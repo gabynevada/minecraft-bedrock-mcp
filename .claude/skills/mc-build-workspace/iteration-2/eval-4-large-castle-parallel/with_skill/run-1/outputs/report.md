@@ -1,0 +1,2 @@
+# Eval4 Big Castle - REFACTORED skill
+SUCCESS structurally (60x60 wall 8h + 4x 14-tall towers, seams continuous). KEY FINDING: could NOT use the team-of-agents section - no Agent dispatch tool exists for subagents in this env. Fell back well to batched RLE fills. NOTE: over-built a huge 48,373-block solid foundation (terrain grade 17) - reported it per scope-discipline, but a full solid slab is heavier than needed (snapshot used a leaner base-at-max-grade). 774s, 52.5k tokens.

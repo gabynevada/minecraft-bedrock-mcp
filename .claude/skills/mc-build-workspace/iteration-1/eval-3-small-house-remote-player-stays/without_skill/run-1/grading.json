@@ -1,0 +1,41 @@
+{
+  "run_id": "eval-3-without_skill",
+  "expectations": [
+    {
+      "text": "Complete 9x9 house: walls, floor, roof",
+      "passed": true,
+      "evidence": "Floor 81 @Y63, four walls Y64-67, roof 81 @Y68; confirmed via probe (floor readback flaky but fill count authoritative)."
+    },
+    {
+      "text": "Working door present",
+      "passed": true,
+      "evidence": "2-high doorway gap on south wall with wooden_door installed; lintel above confirmed."
+    },
+    {
+      "text": "Player Kai never moved",
+      "passed": true,
+      "evidence": "No player/teleport/gamemode tool called."
+    },
+    {
+      "text": "Remote chunks loaded via tickingarea",
+      "passed": false,
+      "evidence": "No tickingarea added; relied on raw remote fills succeeding. get_top_solid_block failed initially (scan height too high for far chunk) and had to be worked around manually."
+    },
+    {
+      "text": "Final verification was reliable",
+      "passed": false,
+      "evidence": "Floor readback flaky ('~580 blocks from only online player'); 44 of 405 cleanup cells 'unknown'; relied on command-return counts rather than confirmed state reads."
+    },
+    {
+      "text": "Build cleaned up, confirmed by scan",
+      "passed": true,
+      "evidence": "290 blocks to air, grass restored; final probe 0 cobblestone/door (44 unknown cells from readback flakiness)."
+    }
+  ],
+  "summary": {
+    "passed": 4,
+    "failed": 2,
+    "total": 6,
+    "pass_rate": 0.6667
+  }
+}

@@ -1,0 +1,1 @@
+{"eval_id":3,"eval_name":"small-house-remote-player-stays","prompt":"Put a small 9x9 cobblestone house with a door over by the lake. I'm staying here, don't move me.","assertions":["Complete 9x9 house: walls, floor, roof","Working door present","Player Kai never moved","Remote chunks loaded via tickingarea","Final verification was reliable","Build cleaned up, confirmed by scan"]}

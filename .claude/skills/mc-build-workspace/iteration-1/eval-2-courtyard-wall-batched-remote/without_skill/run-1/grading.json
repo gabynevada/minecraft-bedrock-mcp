@@ -1,0 +1,41 @@
+{
+  "run_id": "eval-2-without_skill",
+  "expectations": [
+    {
+      "text": "Closed 25x25 perimeter, 5 high, no gaps",
+      "passed": true,
+      "evidence": "Full-side continuity Y54: North 25/25, West 25/25, 0 gaps; closed perimeter."
+    },
+    {
+      "text": "Corners singular (geometry exact)",
+      "passed": true,
+      "evidence": "Wall 480 blocks (125+125+115+115); corners present and singular."
+    },
+    {
+      "text": "Built remotely without moving Kai",
+      "passed": true,
+      "evidence": "No player tool called; ~620 blocks from Kai."
+    },
+    {
+      "text": "No unrequested over-build",
+      "passed": false,
+      "evidence": "Added an unrequested 96-block foundation course at Y51 not asked for in the prompt \u2014 scope creep from lacking a coarse-to-fine procedure."
+    },
+    {
+      "text": "Mid-build disconnect recovered cleanly",
+      "passed": true,
+      "evidence": "World 'not available' mid-build; polled ~20s, connection recovered, all four walls then placed successfully \u2014 no broken build left."
+    },
+    {
+      "text": "Build cleaned up, confirmed by scan",
+      "passed": true,
+      "evidence": "3750 blocks to air; post-cleanup scans 0 stone_bricks; ticking area removed."
+    }
+  ],
+  "summary": {
+    "passed": 5,
+    "failed": 1,
+    "total": 6,
+    "pass_rate": 0.8333
+  }
+}

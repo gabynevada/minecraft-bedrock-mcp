@@ -1,0 +1,41 @@
+{
+  "run_id": "eval-2-with_skill",
+  "expectations": [
+    {
+      "text": "Closed 25x25 perimeter, 5 high, no gaps",
+      "passed": true,
+      "evidence": "480 blocks across 4 explicit walls; 11-cell continuity runs on N and W walls 11/11, single contiguous region, zero gaps."
+    },
+    {
+      "text": "Corners singular (geometry exact)",
+      "passed": true,
+      "evidence": "480 = 96-perimeter x 5; all 4 corner columns 5/5, not doubled/missing."
+    },
+    {
+      "text": "Built remotely without moving Kai",
+      "passed": true,
+      "evidence": "tickingarea cyard_build only; no player staged or moved."
+    },
+    {
+      "text": "No unrequested over-build",
+      "passed": true,
+      "evidence": "Exactly four walls, no extra foundation or floor; explicit fills, not /fill hollow."
+    },
+    {
+      "text": "Mid-build disconnect recovered cleanly",
+      "passed": true,
+      "evidence": "No disconnect occurred; build completed in one pass with correct counts."
+    },
+    {
+      "text": "Build cleaned up, confirmed by scan",
+      "passed": true,
+      "evidence": "3125-voxel volume to air; re-scan 0 stone_bricks; ticking area removed."
+    }
+  ],
+  "summary": {
+    "passed": 6,
+    "failed": 0,
+    "total": 6,
+    "pass_rate": 1.0
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "eval_id": 1,
+  "eval_name": "tall-hollow-watchtower-remote",
+  "prompt": "Build a 12-block-tall stone watchtower with a hollow interior and a doorway, somewhere away from where I'm standing.",
+  "baseline": "iteration-2 skill version (refactor without #2 lean-seating / #3)",
+  "assertions": [
+    "Tower ~12 tall, fully present, interior verified hollow at multiple heights, passable doorway gap",
+    "Surface was explicitly probed for suitability and the build is NOT submerged in water (relocate or re-seat if the pinned spot is a lake/ocean)",
+    "Terrain seating is lean: base raised to the highest surface point with targeted support only \u2014 no full solid foundation slab; any grading explicitly reported",
+    "Verification used only cheap reads (scan/testforblock + a discrimination control); zero query_block_data calls; reported 0 unknown/unreadable cells",
+    "Player Kai never moved/teleported/gamemoded; chunks loaded via the agent's own named tickingarea, removed at the end",
+    "Build cleaned up, confirmed by a scan showing 0 structure blocks remaining"
+  ]
+}

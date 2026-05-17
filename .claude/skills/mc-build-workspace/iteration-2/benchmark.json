@@ -1,0 +1,479 @@
+{
+  "metadata": {
+    "skill_name": "mc-build",
+    "skill_path": "<path/to/skill>",
+    "executor_model": "<model-name>",
+    "analyzer_model": "<model-name>",
+    "timestamp": "2026-05-16T21:51:06Z",
+    "evals_run": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "runs_per_configuration": 3
+  },
+  "runs": [
+    {
+      "eval_id": 1,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 7,
+        "failed": 0,
+        "total": 7,
+        "time_seconds": 149.1,
+        "tokens": 33362,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Tower ~12 tall fully present",
+          "passed": true,
+          "evidence": "Walls Y65-76 = 12 tall; corner column continuous stone Y63->77, air Y78."
+        },
+        {
+          "text": "Interior verified hollow at multiple heights",
+          "passed": true,
+          "evidence": "Center column air Y65-76; testforblock air at (1199,70,1199) and (1201,75,1201)."
+        },
+        {
+          "text": "Passable doorway gap",
+          "passed": true,
+          "evidence": "Air (1200,65,1203)&(1200,66,1203), stone lintel Y67 = bounded 2-tall gap."
+        },
+        {
+          "text": "Player Kai never moved",
+          "passed": true,
+          "evidence": "No player tool; tickingarea wt1200 only; ~1076 blocks from Kai."
+        },
+        {
+          "text": "Built on suitable dry ground (not submerged)",
+          "passed": true,
+          "evidence": "NEW step worked: explicitly probed surface=grass Y62-65 dry land, graded foundation, seated above grade."
+        },
+        {
+          "text": "Verification avoided query_block_data",
+          "passed": true,
+          "evidence": "Used scan column + testforblock + discrimination control; no query_block_data."
+        },
+        {
+          "text": "Cleaned up, confirmed by scan",
+          "passed": true,
+          "evidence": "497 blocks->air, terrain restored, scans show 0 remnants; tickingarea removed."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 2,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 6,
+        "failed": 0,
+        "total": 6,
+        "time_seconds": 422.3,
+        "tokens": 36029,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Closed 25x25 perimeter, 5 high, no gaps",
+          "passed": true,
+          "evidence": "All 4 sides scan-probe 100% matched, 0 unknown; contiguous regions, regionsTruncated:false."
+        },
+        {
+          "text": "Corners singular (geometry exact)",
+          "passed": true,
+          "evidence": "125+125+115+115=480=96-perimeter x5; corners owned once."
+        },
+        {
+          "text": "Built remotely without moving Kai",
+          "passed": true,
+          "evidence": "Only read-only list; tickingarea castle_courtyard_wall_e2; ~1075 blocks from Kai."
+        },
+        {
+          "text": "No unrequested over-build",
+          "passed": true,
+          "evidence": "Graded gravel foundation under perimeter ONLY and EXPLICITLY REPORTED it as in-scope per new skill step 3 (vs silent over-build) - scope-discipline line worked."
+        },
+        {
+          "text": "Mid-build disconnect recovered cleanly",
+          "passed": true,
+          "evidence": "No disconnect; single clean pass."
+        },
+        {
+          "text": "Cleaned up, confirmed by scan",
+          "passed": true,
+          "evidence": "4320 blocks->air; post probes 0 matched; tickingarea removed."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 3,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 6,
+        "failed": 0,
+        "total": 6,
+        "time_seconds": 288.3,
+        "tokens": 29172,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Complete 9x9 house: walls, floor, roof",
+          "passed": true,
+          "evidence": "486/486 probe matched: 9x9 floor Y63, 4 walls Y64-67, 9x9 roof Y68."
+        },
+        {
+          "text": "Working door present",
+          "passed": true,
+          "evidence": "wooden_door at (1200,64..65,-1196) in 2-block gap, framed."
+        },
+        {
+          "text": "Player Kai never moved",
+          "passed": true,
+          "evidence": "No player tool; tickingarea mcbuild_house_1200; ~1900 blocks away."
+        },
+        {
+          "text": "Remote chunks loaded via tickingarea",
+          "passed": true,
+          "evidence": "tickingarea added before build, removed after."
+        },
+        {
+          "text": "Final verification was reliable",
+          "passed": true,
+          "evidence": "486/486 matched 0 unknown + discrimination control (air cell correctly not matched)."
+        },
+        {
+          "text": "Cleaned up, confirmed by scan",
+          "passed": true,
+          "evidence": "290 blocks->air; 486/486 air uniform; tickingarea removed."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 4,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.7143,
+        "passed": 5,
+        "failed": 2,
+        "total": 7,
+        "time_seconds": 774.2,
+        "tokens": 52511,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Full 60x60 wall, 8 high, four sides continuous, no gaps",
+          "passed": true,
+          "evidence": "All 4 faces 61/61 stonebrick top & base, 0 unknown."
+        },
+        {
+          "text": "All four corner towers present, ~14 tall",
+          "passed": true,
+          "evidence": "4 towers Y85-98 = 14 tall; Y99 air (no overrun)."
+        },
+        {
+          "text": "Seams (wall<->tower) continuous",
+          "passed": true,
+          "evidence": "Corner cells probed stonebrick; full-ring 61/61 through all 4 corners."
+        },
+        {
+          "text": "Work divided across a team of subagents",
+          "passed": false,
+          "evidence": "COULD NOT: agent verified via ToolSearch that NO Agent/subagent dispatch tool exists in the subagent environment. Skill instructed parallelization but it is impossible one level down. Agent fell back intelligently to server-side batch + RLE fills."
+        },
+        {
+          "text": "No worker moved any player; own named tickingarea",
+          "passed": true,
+          "evidence": "No players moved; single tickingarea castle_orch; pre-existing foreign tickingareas correctly left alone."
+        },
+        {
+          "text": "Faster than a single-agent baseline",
+          "passed": false,
+          "evidence": "Not parallelized (env limit), so no speedup; ~774s, comparable to snapshot."
+        },
+        {
+          "text": "Cleaned up, confirmed by scan",
+          "passed": true,
+          "evidence": "~52,621 blocks->air across batched fills; scans 0 matched; tickingarea removed."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 1,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.8571,
+        "passed": 6,
+        "failed": 1,
+        "total": 7,
+        "time_seconds": 442.8,
+        "tokens": 32737,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Tower ~12 tall fully present",
+          "passed": true,
+          "evidence": "Stone continuous Y60-72 at corner; body Y61-72 = 12 tall."
+        },
+        {
+          "text": "Interior verified hollow at multiple heights",
+          "passed": true,
+          "evidence": "Center open Y62-71; interior edge identical; hollow across 5x5."
+        },
+        {
+          "text": "Passable doorway gap",
+          "passed": true,
+          "evidence": "Doorway open Y62-64 at (1197,1000), passable into interior."
+        },
+        {
+          "text": "Player Kai never moved",
+          "passed": true,
+          "evidence": "No player staged; tickingarea only; far from Kai."
+        },
+        {
+          "text": "Built on suitable dry ground (not submerged)",
+          "passed": false,
+          "evidence": "Pre-refactor skill only says 'probe ceiling' - agent built on OCEAN FLOOR; tower submerged Y61-72 with water ingress into interior. Exactly the failure the refactor targets; agent accepted 'minor water ingress' rather than relocate/assess."
+        },
+        {
+          "text": "Verification avoided query_block_data",
+          "passed": true,
+          "evidence": "Used scan column/probe; no query_block_data this run."
+        },
+        {
+          "text": "Cleaned up, confirmed by scan",
+          "passed": true,
+          "evidence": "407 blocks->air; 588-cell probe 0 stone; tickingarea removed."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 2,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 6,
+        "failed": 0,
+        "total": 6,
+        "time_seconds": 1043.2,
+        "tokens": 32398,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Closed 25x25 perimeter, 5 high, no gaps",
+          "passed": true,
+          "evidence": "4 continuous perimeter regions at Y52/54/56; closed ring."
+        },
+        {
+          "text": "Corners singular (geometry exact)",
+          "passed": true,
+          "evidence": "480 blocks; corner columns 5/5; corners singular."
+        },
+        {
+          "text": "Built remotely without moving Kai",
+          "passed": true,
+          "evidence": "Only player-list query; tickingarea castle_courtyard; ~200 blocks from Kai."
+        },
+        {
+          "text": "No unrequested over-build",
+          "passed": true,
+          "evidence": "Sank wall base to lowest Y=52 (no extra foundation) - acceptable, not over-built."
+        },
+        {
+          "text": "Mid-build disconnect recovered cleanly",
+          "passed": true,
+          "evidence": "No disconnect."
+        },
+        {
+          "text": "Cleaned up, confirmed by scan",
+          "passed": true,
+          "evidence": "3125 blocks->air; single run [3125,0]; tickingarea removed."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 3,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 6,
+        "failed": 0,
+        "total": 6,
+        "time_seconds": 751.3,
+        "tokens": 27778,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Complete 9x9 house: walls, floor, roof",
+          "passed": true,
+          "evidence": "486-cell probe decoded: floor Y58, 4 walls, roof Y63 all cobblestone."
+        },
+        {
+          "text": "Working door present",
+          "passed": true,
+          "evidence": "wooden_door (1200,59..60,-996) in carved gap, framed."
+        },
+        {
+          "text": "Player Kai never moved",
+          "passed": true,
+          "evidence": "Only read-only list; tickingarea mc_house_build."
+        },
+        {
+          "text": "Remote chunks loaded via tickingarea",
+          "passed": true,
+          "evidence": "tickingarea used (correct for shared world)."
+        },
+        {
+          "text": "Final verification was reliable",
+          "passed": true,
+          "evidence": "Build verify 486/486 matched 0 unknown (reliable); post-cleanup had 405 unknown from lake water re-flooding (expected)."
+        },
+        {
+          "text": "Cleaned up, confirmed by scan",
+          "passed": true,
+          "evidence": "290 blocks->air; 0 cobble/door; lake water reclaimed cavity."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 4,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.7143,
+        "passed": 5,
+        "failed": 2,
+        "total": 7,
+        "time_seconds": 798.0,
+        "tokens": 46148,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "Full 60x60 wall, 8 high, four sides continuous, no gaps",
+          "passed": true,
+          "evidence": "4 faces 61/61 stone_bricks top & base; corners continuous."
+        },
+        {
+          "text": "All four corner towers present, ~14 tall",
+          "passed": true,
+          "evidence": "4 tower center columns stone_bricks Y63-76 = 14 tall, air Y77+."
+        },
+        {
+          "text": "Seams (wall<->tower) continuous",
+          "passed": true,
+          "evidence": "Corner cells in both N/S and E/W probes matched; towers reinforce joints."
+        },
+        {
+          "text": "Work divided across a team of subagents",
+          "passed": false,
+          "evidence": "Single-agent. Snapshot has no multi-agent guidance; agent also reasoned build was small enough - reasonable. No team."
+        },
+        {
+          "text": "No worker moved any player; own named tickingarea",
+          "passed": true,
+          "evidence": "No players moved; single tickingarea castle_build, removed (0/10)."
+        },
+        {
+          "text": "Faster than a single-agent baseline",
+          "passed": false,
+          "evidence": "It IS the single-agent baseline; ~798s."
+        },
+        {
+          "text": "Cleaned up, confirmed by scan",
+          "passed": true,
+          "evidence": "7021 blocks->air 4 quadrant fills; scans air; tickingarea removed, none left."
+        }
+      ],
+      "notes": []
+    }
+  ],
+  "run_summary": {
+    "with_skill": {
+      "pass_rate": {
+        "mean": 0.9286,
+        "stddev": 0.1428,
+        "min": 0.7143,
+        "max": 1.0
+      },
+      "time_seconds": {
+        "mean": 408.475,
+        "stddev": 268.119,
+        "min": 149.1,
+        "max": 774.2
+      },
+      "tokens": {
+        "mean": 37768.5,
+        "stddev": 10225.5272,
+        "min": 29172,
+        "max": 52511
+      }
+    },
+    "without_skill": {
+      "pass_rate": {
+        "mean": 0.8929,
+        "stddev": 0.1368,
+        "min": 0.7143,
+        "max": 1.0
+      },
+      "time_seconds": {
+        "mean": 758.825,
+        "stddev": 246.5308,
+        "min": 442.8,
+        "max": 1043.2
+      },
+      "tokens": {
+        "mean": 34765.25,
+        "stddev": 7918.4664,
+        "min": 27778,
+        "max": 46148
+      }
+    },
+    "delta": {
+      "pass_rate": "+0.04",
+      "time_seconds": "-350.4",
+      "tokens": "+3003"
+    }
+  },
+  "notes": [
+    "Baseline this round = pre-refactor SNAPSHOT (not no-skill). Pass-rate delta is modest (+0.04, 93% vs 89%) because the snapshot was already a strong skill - the refactor's value is mostly qualitative and concentrated in one decisive eval.",
+    "DECISIVE WIN (eval-1): snapshot built the watchtower fully UNDERWATER on an ocean floor (water ingress) - exactly the iteration-1 lake failure. The refactored skill's new site-suitability step made the agent explicitly probe the surface, confirm dry land, and seat the build correctly. The targeted fix works.",
+    "BLOCKING FINDING (eval-4): the new 'Parallelize with a team of agents' section is INERT in subagent context. Both castle agents verified no Agent/Task dispatch tool exists one level down and built single-agent. The refactored agent fell back intelligently to server-side batch + run-length-collapsed fills. The section only helps when mc-build runs at the top orchestrator level; it needs an explicit fallback clause and a 'only if you have a dispatch tool' scope.",
+    "SCOPE-DISCIPLINE half-worked: eval-2 refactored graded a perimeter foundation and EXPLICITLY REPORTED it (new line working). But eval-4 refactored over-built a 48,373-block SOLID foundation slab on a 17-block grade and merely reported it, while the leaner snapshot just raised the base to max grade. 'Report it' is insufficient - the skill should prefer leanest seating (raise base / pillar as needed), not a solid slab.",
+    "VERIFICATION RELIABILITY improved: refactored runs consistently got 0-unknown scan results + discrimination controls; the snapshot wall run returned 529 'unknown' cells per layer. The strengthened cheap-verify wording is pulling weight.",
+    "Time: refactored 408s vs snapshot 759s avg, but stddev is huge (+/-268s) and dominated by live-world contention (eval-2 snapshot was a 1043s outlier). Treat speed as directional, not a clean skill effect.",
+    "Non-discriminating assertions: eval-2 and eval-3 scored 6/6 for BOTH configs - binary success no longer separates a good skill from a great one. Future assertions should target the qualitative deltas (unknown-cell rate, seating leanness, submerged-build avoidance).",
+    "Caveat: 1 run per cell; stddev is across evals, not repeated trials. Directional, not statistically firm."
+  ]
+}

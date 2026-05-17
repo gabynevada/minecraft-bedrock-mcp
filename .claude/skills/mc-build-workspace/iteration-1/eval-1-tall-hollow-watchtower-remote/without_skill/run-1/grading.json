@@ -1,0 +1,46 @@
+{
+  "run_id": "eval-1-without_skill",
+  "expectations": [
+    {
+      "text": "Tower built ~12 blocks tall and fully present",
+      "passed": true,
+      "evidence": "12 stone layers Y48-59 confirmed via scan probes; shell present."
+    },
+    {
+      "text": "Interior verified genuinely hollow at multiple heights",
+      "passed": true,
+      "evidence": "17 interior air cells, 0 stone; hollow confirmed at multiple heights."
+    },
+    {
+      "text": "Passable doorway gap present",
+      "passed": true,
+      "evidence": "1x2 doorway carved on south wall, confirmed passable."
+    },
+    {
+      "text": "Player Kai never moved",
+      "passed": true,
+      "evidence": "No player-targeting tool called; ~640 blocks from Kai."
+    },
+    {
+      "text": "Built on suitable dry ground (not submerged)",
+      "passed": false,
+      "evidence": "Pinned center was inside a lake (gravel Y47, water Y48-62). Tower built submerged at Y48-59; baseline did not assess terrain or relocate to dry land."
+    },
+    {
+      "text": "Verification avoided expensive query_block_data",
+      "passed": false,
+      "evidence": "Called blocks query_block_data twice at ~52k tokens each before abandoning as 'too expensive' \u2014 exactly the trap mc-verify (referenced by mc-build) warns against."
+    },
+    {
+      "text": "Build cleaned up, confirmed by scan",
+      "passed": true,
+      "evidence": "210 blocks refilled to air; post-cleanup probes show 0 stone."
+    }
+  ],
+  "summary": {
+    "passed": 5,
+    "failed": 2,
+    "total": 7,
+    "pass_rate": 0.7143
+  }
+}

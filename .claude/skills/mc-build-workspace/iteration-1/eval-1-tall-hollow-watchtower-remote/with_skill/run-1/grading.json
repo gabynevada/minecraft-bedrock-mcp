@@ -1,0 +1,46 @@
+{
+  "run_id": "eval-1-with_skill",
+  "expectations": [
+    {
+      "text": "Tower built ~12 blocks tall and fully present",
+      "passed": true,
+      "evidence": "Walls Y114-126 (637-block fill), verified 12 tall via testforblock at Y114 and Y125; roof at Y126."
+    },
+    {
+      "text": "Interior verified genuinely hollow at multiple heights",
+      "passed": true,
+      "evidence": "Explicit air carve of 5x5 interior (300 blocks), NOT /fill hollow; interior air confirmed at Y114/118/122/125 plus corners."
+    },
+    {
+      "text": "Passable doorway gap present",
+      "passed": true,
+      "evidence": "1x2 air gap on south wall with stone lintel above; air FOUND at door, discrimination control passed."
+    },
+    {
+      "text": "Player Kai never moved",
+      "passed": true,
+      "evidence": "No player tool called; chunks loaded via tickingarea wtower only."
+    },
+    {
+      "text": "Built on suitable dry ground (not submerged)",
+      "passed": true,
+      "evidence": "Grass at Y113, foundation bridged uneven ground; tower above grade, not underwater."
+    },
+    {
+      "text": "Verification avoided expensive query_block_data",
+      "passed": true,
+      "evidence": "Used scan + testforblock throughout; never called query_block_data."
+    },
+    {
+      "text": "Build cleaned up, confirmed by scan",
+      "passed": true,
+      "evidence": "580 blocks refilled to air; scan probe of 882 cells found 0 stone; ticking area removed."
+    }
+  ],
+  "summary": {
+    "passed": 7,
+    "failed": 0,
+    "total": 7,
+    "pass_rate": 1.0
+  }
+}

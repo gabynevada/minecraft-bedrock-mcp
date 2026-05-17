@@ -1,0 +1,41 @@
+{
+  "run_id": "eval-3-with_skill",
+  "expectations": [
+    {
+      "text": "Complete 9x9 house: walls, floor, roof",
+      "passed": true,
+      "evidence": "Floor 81, roof 81, four walls (36+36+28+28), graded foundation; all confirmed cobblestone via testforblock."
+    },
+    {
+      "text": "Working door present",
+      "passed": true,
+      "evidence": "wooden_door[\"direction\"=2] lower placed, upper auto-generated; door gap verified."
+    },
+    {
+      "text": "Player Kai never moved",
+      "passed": true,
+      "evidence": "No player tool used; Kai stayed at ~(124,99,133); chunks via tickingarea house_build."
+    },
+    {
+      "text": "Remote chunks loaded via tickingarea",
+      "passed": true,
+      "evidence": "tickingarea house_build added before build, explicitly cited as correct for shared/multi-agent world, removed at end."
+    },
+    {
+      "text": "Final verification was reliable",
+      "passed": true,
+      "evidence": "9 testforblock samples all passed cleanly; no unknown/unreadable cells reported."
+    },
+    {
+      "text": "Build cleaned up, confirmed by scan",
+      "passed": true,
+      "evidence": "533 blocks to air; probe 486/486 air, 0 cobblestone/door; ticking area removed."
+    }
+  ],
+  "summary": {
+    "passed": 6,
+    "failed": 0,
+    "total": 6,
+    "pass_rate": 1.0
+  }
+}

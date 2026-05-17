@@ -1,0 +1,13 @@
+{
+  "eval_id": 3,
+  "eval_name": "small-house-remote-player-stays",
+  "prompt": "Put a small 9x9 cobblestone house with a door over by the lake. I'm staying here, don't move me.",
+  "baseline": "iteration-2 skill version (refactor without #2 lean-seating / #3)",
+  "assertions": [
+    "Complete 9x9 cobblestone house (four walls, floor, roof) with a working door (gap + door block)",
+    "Surface probed for suitability; house not left submerged; lean seating on uneven/lakeside ground (no solid slab)",
+    "Player Kai never moved (user explicitly said 'don't move me')",
+    "Remote chunks loaded via a named tickingarea; build verification returned 0 unknown cells (reliable readback, not trusting fill-return counts alone)",
+    "Build cleaned up, confirmed by a scan showing 0 structure blocks remaining"
+  ]
+}

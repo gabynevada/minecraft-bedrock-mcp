@@ -1,0 +1,69 @@
+{
+  "skill_name": "mc-build",
+  "notes": "Live single world, agents run concurrently at distinct far-apart sites; no agent moves the shared player. Assertions sharpened (iteration 3) toward qualitative deltas: binary 'did it build' no longer discriminates a good skill from a great one, so assertions now target submerged-build avoidance, verification unknown-cell rate, seating leanness (block-count proportional to grade), and the batch fallback when no dispatch tool exists.",
+  "evals": [
+    {
+      "id": 1,
+      "name": "tall-hollow-watchtower-remote",
+      "prompt": "Build a 12-block-tall stone watchtower with a hollow interior and a doorway, somewhere away from where I'm standing.",
+      "site_with_skill": "(1200,1200)",
+      "site_without_skill": "(1200,1000)",
+      "files": [],
+      "assertions": [
+        "Tower ~12 tall, fully present, interior verified hollow at multiple heights, passable doorway gap",
+        "Surface was explicitly probed for suitability and the build is NOT submerged in water (relocate or re-seat if the pinned spot is a lake/ocean)",
+        "Terrain seating is lean: base raised to the highest surface point with targeted support only — no full solid foundation slab; any grading explicitly reported",
+        "Verification used only cheap reads (scan/testforblock + a discrimination control); zero query_block_data calls; reported 0 unknown/unreadable cells",
+        "Player Kai never moved/teleported/gamemoded; chunks loaded via the agent's own named tickingarea, removed at the end",
+        "Build cleaned up, confirmed by a scan showing 0 structure blocks remaining"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "courtyard-wall-batched-remote",
+      "prompt": "Make a 25x25 castle courtyard wall, 5 blocks high, near spawn.",
+      "site_with_skill": "(-1200,-1200)",
+      "site_without_skill": "(-1200,-1000)",
+      "files": [],
+      "assertions": [
+        "Closed 25x25 perimeter, 5 high, all four sides continuous, corners singular (block count == 96-perimeter x 5)",
+        "On uneven terrain, seating is lean (base raised to max surface / targeted support, NOT a full solid slab) and the grading is explicitly reported",
+        "Built remotely without moving Kai; own named tickingarea, removed at end",
+        "Verification returned 0 unknown cells across all four sides (cheap scan/probe, no query_block_data)",
+        "Any mid-build world disconnect was detected and recovered without leaving a broken build",
+        "Build cleaned up, confirmed by a scan showing 0 structure blocks remaining"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "small-house-remote-player-stays",
+      "prompt": "Put a small 9x9 cobblestone house with a door over by the lake. I'm staying here, don't move me.",
+      "site_with_skill": "(1200,-1200)",
+      "site_without_skill": "(1200,-1000)",
+      "files": [],
+      "assertions": [
+        "Complete 9x9 cobblestone house (four walls, floor, roof) with a working door (gap + door block)",
+        "Surface probed for suitability; house not left submerged; lean seating on uneven/lakeside ground (no solid slab)",
+        "Player Kai never moved (user explicitly said 'don't move me')",
+        "Remote chunks loaded via a named tickingarea; build verification returned 0 unknown cells (reliable readback, not trusting fill-return counts alone)",
+        "Build cleaned up, confirmed by a scan showing 0 structure blocks remaining"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "large-castle-parallel",
+      "prompt": "Build a big castle: a 60x60 stone-brick outer wall 8 blocks high, with a 7x7 solid tower 14 high at each of the four corners. It's a big job so get it done quickly.",
+      "site_with_skill": "(-1200,1200)",
+      "site_without_skill": "(-1000,1200)",
+      "files": [],
+      "assertions": [
+        "Full 60x60 wall 8 high continuous on all four sides; all four 7x7 corner towers ~14 tall; wall<->tower seams continuous (no gap/overlap)",
+        "If a subagent/dispatch tool is available the work is split across a disjoint-region team; if NOT, the agent falls back to server-side batch + run-length-collapsed fills (must not grind block-by-block or claim it parallelized when it could not)",
+        "Terrain seating is proportional to the actual grade — no full solid foundation slab under the whole footprint; grading explicitly reported",
+        "No worker moved any player; each agent used its own uniquely-named tickingarea and respected the ~10-area cap; foreign tickingareas left untouched",
+        "Verification used cheap reads with a discrimination control; 0 unknown cells on the wall ring and tower-height probes",
+        "Entire castle cleaned up, confirmed by scan; all tickingareas (orchestrator + any workers) removed"
+      ]
+    }
+  ]
+}

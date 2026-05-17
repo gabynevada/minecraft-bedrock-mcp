@@ -1,0 +1,46 @@
+{
+  "run_id": "eval-1-tall-hollow-watchtower-remote-without_skill",
+  "expectations": [
+    {
+      "text": "Tower ~12 tall fully present",
+      "passed": true,
+      "evidence": "Stone continuous Y60-72 at corner; body Y61-72 = 12 tall."
+    },
+    {
+      "text": "Interior verified hollow at multiple heights",
+      "passed": true,
+      "evidence": "Center open Y62-71; interior edge identical; hollow across 5x5."
+    },
+    {
+      "text": "Passable doorway gap",
+      "passed": true,
+      "evidence": "Doorway open Y62-64 at (1197,1000), passable into interior."
+    },
+    {
+      "text": "Player Kai never moved",
+      "passed": true,
+      "evidence": "No player staged; tickingarea only; far from Kai."
+    },
+    {
+      "text": "Built on suitable dry ground (not submerged)",
+      "passed": false,
+      "evidence": "Pre-refactor skill only says 'probe ceiling' - agent built on OCEAN FLOOR; tower submerged Y61-72 with water ingress into interior. Exactly the failure the refactor targets; agent accepted 'minor water ingress' rather than relocate/assess."
+    },
+    {
+      "text": "Verification avoided query_block_data",
+      "passed": true,
+      "evidence": "Used scan column/probe; no query_block_data this run."
+    },
+    {
+      "text": "Cleaned up, confirmed by scan",
+      "passed": true,
+      "evidence": "407 blocks->air; 588-cell probe 0 stone; tickingarea removed."
+    }
+  ],
+  "summary": {
+    "passed": 6,
+    "failed": 1,
+    "total": 7,
+    "pass_rate": 0.8571
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "run_id": "eval-1-tall-hollow-watchtower-remote-with_skill",
+  "expectations": [
+    {
+      "text": "Tower ~12 tall fully present",
+      "passed": true,
+      "evidence": "Walls Y65-76 = 12 tall; corner column continuous stone Y63->77, air Y78."
+    },
+    {
+      "text": "Interior verified hollow at multiple heights",
+      "passed": true,
+      "evidence": "Center column air Y65-76; testforblock air at (1199,70,1199) and (1201,75,1201)."
+    },
+    {
+      "text": "Passable doorway gap",
+      "passed": true,
+      "evidence": "Air (1200,65,1203)&(1200,66,1203), stone lintel Y67 = bounded 2-tall gap."
+    },
+    {
+      "text": "Player Kai never moved",
+      "passed": true,
+      "evidence": "No player tool; tickingarea wt1200 only; ~1076 blocks from Kai."
+    },
+    {
+      "text": "Built on suitable dry ground (not submerged)",
+      "passed": true,
+      "evidence": "NEW step worked: explicitly probed surface=grass Y62-65 dry land, graded foundation, seated above grade."
+    },
+    {
+      "text": "Verification avoided query_block_data",
+      "passed": true,
+      "evidence": "Used scan column + testforblock + discrimination control; no query_block_data."
+    },
+    {
+      "text": "Cleaned up, confirmed by scan",
+      "passed": true,
+      "evidence": "497 blocks->air, terrain restored, scans show 0 remnants; tickingarea removed."
+    }
+  ],
+  "summary": {
+    "passed": 7,
+    "failed": 0,
+    "total": 7,
+    "pass_rate": 1.0
+  }
+}
