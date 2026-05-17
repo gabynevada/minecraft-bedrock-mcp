@@ -1,6 +1,6 @@
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
-import { WeatherType } from "socket-be";
+import { WeatherType } from "../../types/minecraft.js";
 
 /**
  * World management tool

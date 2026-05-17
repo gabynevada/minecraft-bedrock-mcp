@@ -3,7 +3,7 @@
  * Block placement execution combining coordinate optimization and rotation
  */
 
-import { World } from "socket-be";
+import type { World } from "../../types/minecraft.js";
 import {
   optimizeBlocks,
   getOptimizationStats,

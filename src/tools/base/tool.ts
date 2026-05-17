@@ -4,7 +4,7 @@ import {
   ToolCallResult,
   ToolCallData,
 } from "../../types.js";
-import { World, Agent } from "socket-be";
+import type { World, Agent } from "../../types/minecraft.js";
 
 /**
  * Interface representing a single step within a sequence

@@ -6,7 +6,8 @@ RUN bun install --frozen-lockfile
 
 COPY src/ ./src/
 
-EXPOSE 8059
+# 8059: behavior-pack API (PackBridge)   8060: Streamable HTTP MCP listener
+EXPOSE 8059 8060
 
 HEALTHCHECK --interval=2s --timeout=2s --retries=20 \
   CMD wget -qO- http://localhost:8059/api/status || exit 1

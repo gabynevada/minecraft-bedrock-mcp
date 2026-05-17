@@ -1,0 +1,420 @@
+/**
+ * mcp-http.ts — Streamable HTTP MCP transport with a multi-session manager.
+ *
+ * This replaces the single stdio transport so that MULTIPLE AI agents can
+ * connect concurrently and collaboratively drive ONE shared Minecraft world.
+ *
+ * ── Shared-world model ──────────────────────────────────────────────────────
+ *
+ * Each connecting client gets its own independent MCP session:
+ *   - one `StreamableHTTPServerTransport` (keyed by an `Mcp-Session-Id`), and
+ *   - one fresh `McpServer` with the full tool set registered on it.
+ *
+ * All those per-session `McpServer` instances funnel into the SAME shared
+ * `PackBridge` singleton (constructed once in server-pack.ts and closed over by
+ * the injected `registerTools` callback). The bridge owns the only connection
+ * to the behavior pack running in BDS.
+ *
+ * Concurrency safety comes from the bridge itself: every tool invocation, no
+ * matter which session issued it, enqueues a `Task` with a unique id onto the
+ * bridge's single task queue. The pack drains that queue and POSTs results back
+ * correlated strictly by task id, so requests from different agents interleave
+ * safely without any cross-session state in this transport layer. This module
+ * therefore only manages session lifecycle (create / route / tear down) and
+ * never touches world state directly.
+ *
+ * Usage (from server-pack.ts):
+ *   const http = new McpHttpServer({
+ *     port: 8060,
+ *     token: process.env.MCP_TOKEN ?? "",
+ *     registerTools: (mcp) => registerAllTools(mcp, sharedBridge),
+ *   });
+ *   http.start();
+ */
+
+import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import { randomUUID } from "node:crypto";
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+
+// ─── Configuration ────────────────────────────────────────────────────────────
+
+/** Hard cap on concurrent sessions; further inits get HTTP 503. */
+const MAX_SESSIONS = 32;
+
+/** Default hosts permitted by DNS-rebinding protection. */
+const DEFAULT_ALLOWED_HOSTS: string[] = ["127.0.0.1", "localhost"];
+
+const MCP_PATH = "/mcp";
+
+// ─── Public API ───────────────────────────────────────────────────────────────
+
+export interface McpHttpServerOptions {
+  /** TCP port to listen on. */
+  port: number;
+  /** Shared bearer token; every /mcp request must send `Authorization: Bearer <token>`. */
+  token: string;
+  /**
+   * Injected callback. Invoked once per NEW session with a fresh `McpServer`.
+   * The implementation (server-pack.ts) must register the full tool set on it,
+   * delegating to the shared tool instances + shared PackBridge.
+   */
+  registerTools: (server: McpServer) => void;
+  /** Extra hostnames allowed in addition to 127.0.0.1 / localhost. */
+  allowedHosts?: string[];
+  /** Allowed `Origin` header values for DNS-rebinding protection. */
+  allowedOrigins?: string[];
+}
+
+interface Session {
+  transport: StreamableHTTPServerTransport;
+  server: McpServer;
+}
+
+export class McpHttpServer {
+  private readonly port: number;
+  private readonly token: string;
+  private readonly registerTools: (server: McpServer) => void;
+  private readonly allowedHosts: string[];
+  private readonly allowedOrigins: string[] | undefined;
+
+  private readonly sessions = new Map<string, Session>();
+  private httpServer: ReturnType<typeof createServer> | null = null;
+
+  constructor(opts: McpHttpServerOptions) {
+    this.port = opts.port;
+    this.token = opts.token;
+    this.registerTools = opts.registerTools;
+    // The SDK's DNS-rebinding check matches the *full* Host header, which
+    // includes the port (e.g. "localhost:8060"). Accept both the bare host
+    // and the host:port form for every allowed host so a client connecting
+    // to http://<host>:<port>/mcp is not rejected.
+    const baseHosts = [...DEFAULT_ALLOWED_HOSTS, ...(opts.allowedHosts ?? [])];
+    this.allowedHosts = [
+      ...new Set(
+        baseHosts.flatMap((h) =>
+          h.includes(":") ? [h] : [h, `${h}:${opts.port}`]
+        )
+      ),
+    ];
+    this.allowedOrigins = opts.allowedOrigins;
+  }
+
+  // ── Lifecycle ──────────────────────────────────────────────────────────────
+
+  start(): void {
+    this.httpServer = createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    this.httpServer.listen(this.port, () => {
+      console.error(
+        `MCP Streamable HTTP server listening on http://127.0.0.1:${this.port}${MCP_PATH}`
+      );
+    });
+  }
+
+  async stop(): Promise<void> {
+    for (const [id, session] of this.sessions) {
+      try {
+        await session.transport.close();
+        await session.server.close();
+      } catch (err) {
+        console.error(`Error closing session ${id}: ${String(err)}`);
+      }
+      this.sessions.delete(id);
+    }
+    await new Promise<void>((resolve) => {
+      if (!this.httpServer) {
+        resolve();
+        return;
+      }
+      this.httpServer.close(() => resolve());
+    });
+    this.httpServer = null;
+  }
+
+  // ── Request routing ────────────────────────────────────────────────────────
+
+  private async handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    const url = req.url ?? "/";
+    const method = req.method ?? "GET";
+
+    // Path-prefix match so query strings on /mcp still route correctly.
+    const path = url.split("?")[0] ?? "/";
+    if (path !== MCP_PATH) {
+      this.sendJson(res, 404, {
+        jsonrpc: "2.0",
+        error: { code: -32601, message: "Not found" },
+        id: null,
+      });
+      return;
+    }
+
+    if (!this.isAuthorized(req)) {
+      const remote = req.socket.remoteAddress ?? "unknown";
+      console.error(`Auth failure: rejected /mcp request from ${remote}`);
+      // Advertise plain bearer auth (RFC 6750) so MCP clients report a clean
+      // "unauthorized" instead of starting an OAuth discovery cascade (which
+      // surfaces as a confusing ZodError/404). Distinguish a missing header
+      // (invalid_request) from a present-but-wrong token (invalid_token).
+      const hasAuthHeader = typeof req.headers["authorization"] === "string";
+      const authError = hasAuthHeader ? "invalid_token" : "invalid_request";
+      res.setHeader(
+        "WWW-Authenticate",
+        `Bearer realm="minecraft-bedrock-mcp", error="${authError}"`
+      );
+      this.sendJson(res, 401, {
+        jsonrpc: "2.0",
+        error: { code: -32001, message: "Unauthorized" },
+        id: null,
+      });
+      return;
+    }
+
+    try {
+      if (method === "POST") {
+        await this.handlePost(req, res);
+        return;
+      }
+      if (method === "GET") {
+        this.handleSessionScoped(req, res);
+        return;
+      }
+      if (method === "DELETE") {
+        await this.handleDelete(req, res);
+        return;
+      }
+      this.sendJson(res, 405, {
+        jsonrpc: "2.0",
+        error: { code: -32600, message: "Method not allowed" },
+        id: null,
+      });
+    } catch (err) {
+      console.error(`Unhandled /mcp error: ${String(err)}`);
+      if (!res.headersSent) {
+        this.sendJson(res, 500, {
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Internal server error" },
+          id: null,
+        });
+      }
+    }
+  }
+
+  // ── POST: initialize (new session) or route to existing session ────────────
+
+  private async handlePost(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    const sessionId = this.sessionHeader(req);
+
+    let body: unknown;
+    try {
+      body = await this.readBody(req);
+    } catch {
+      this.sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: { code: -32700, message: "Parse error: invalid JSON body" },
+        id: null,
+      });
+      return;
+    }
+
+    // Existing session → route straight to its transport.
+    if (sessionId) {
+      const session = this.sessions.get(sessionId);
+      if (!session) {
+        this.sendJson(res, 400, {
+          jsonrpc: "2.0",
+          error: { code: -32600, message: "Unknown or expired session id" },
+          id: null,
+        });
+        return;
+      }
+      await session.transport.handleRequest(req, res, body);
+      return;
+    }
+
+    // No session id → only an initialize request may create one.
+    if (!isInitializeRequest(body)) {
+      this.sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: {
+          code: -32600,
+          message:
+            "Bad Request: no Mcp-Session-Id and not an initialize request",
+        },
+        id: null,
+      });
+      return;
+    }
+
+    if (this.sessions.size >= MAX_SESSIONS) {
+      console.error(
+        `Session cap reached (${MAX_SESSIONS}); rejecting new initialize request`
+      );
+      this.sendJson(res, 503, {
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: `Too many concurrent sessions (max ${MAX_SESSIONS})`,
+        },
+        id: null,
+      });
+      return;
+    }
+
+    await this.createSession(req, res, body);
+  }
+
+  private async createSession(
+    req: IncomingMessage,
+    res: ServerResponse,
+    body: unknown
+  ): Promise<void> {
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      enableDnsRebindingProtection: true,
+      allowedHosts: this.allowedHosts,
+      ...(this.allowedOrigins ? { allowedOrigins: this.allowedOrigins } : {}),
+      onsessioninitialized: (sid: string) => {
+        this.sessions.set(sid, { transport, server });
+        console.error(
+          `Session created: ${sid} (active sessions: ${this.sessions.size})`
+        );
+      },
+    });
+
+    const server = new McpServer(
+      { name: "minecraft-bedrock-pack-mcp", version: "1.0.0" },
+      { capabilities: { tools: {} } }
+    );
+    this.registerTools(server);
+
+    transport.onclose = (): void => {
+      const sid = transport.sessionId;
+      if (sid && this.sessions.delete(sid)) {
+        console.error(
+          `Session closed: ${sid} (active sessions: ${this.sessions.size})`
+        );
+      }
+      void server.close().catch((err: unknown) => {
+        console.error(`Error closing McpServer for ${sid}: ${String(err)}`);
+      });
+    };
+
+    // The concrete transport's accessor types are `(() => void) | undefined`
+    // while the `Transport` interface declares them as exact-optional, so under
+    // `exactOptionalPropertyTypes` the structural check fails. The transport is
+    // a valid Transport at runtime; narrow via the interface for the call.
+    await server.connect(transport as unknown as Transport);
+    await transport.handleRequest(req, res, body);
+  }
+
+  // ── GET: SSE stream for an existing session ────────────────────────────────
+
+  private handleSessionScoped(req: IncomingMessage, res: ServerResponse): void {
+    const sessionId = this.sessionHeader(req);
+    const session = sessionId ? this.sessions.get(sessionId) : undefined;
+    if (!session) {
+      this.sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: { code: -32600, message: "Unknown or missing session id" },
+        id: null,
+      });
+      return;
+    }
+    void session.transport.handleRequest(req, res);
+  }
+
+  // ── DELETE: explicit session teardown ──────────────────────────────────────
+
+  private async handleDelete(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    const sessionId = this.sessionHeader(req);
+    const session = sessionId ? this.sessions.get(sessionId) : undefined;
+    if (!sessionId || !session) {
+      this.sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: { code: -32600, message: "Unknown or missing session id" },
+        id: null,
+      });
+      return;
+    }
+    // Let the transport process the DELETE (it will fire onclose); ensure the
+    // map entry is gone regardless of onclose timing.
+    await session.transport.handleRequest(req, res);
+    if (this.sessions.delete(sessionId)) {
+      console.error(
+        `Session deleted: ${sessionId} (active sessions: ${this.sessions.size})`
+      );
+      void session.server.close().catch(() => {});
+    }
+  }
+
+  // ── Helpers ────────────────────────────────────────────────────────────────
+
+  private isAuthorized(req: IncomingMessage): boolean {
+    const header = req.headers["authorization"];
+    if (typeof header !== "string") return false;
+    const prefix = "Bearer ";
+    if (!header.startsWith(prefix)) return false;
+    const presented = header.slice(prefix.length);
+    return timingSafeEqualStr(presented, this.token);
+  }
+
+  private sessionHeader(req: IncomingMessage): string | undefined {
+    const raw = req.headers["mcp-session-id"];
+    if (typeof raw === "string" && raw.length > 0) return raw;
+    if (Array.isArray(raw) && raw.length > 0) return raw[0];
+    return undefined;
+  }
+
+  private readBody(req: IncomingMessage): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        if (raw.length === 0) {
+          resolve(undefined);
+          return;
+        }
+        try {
+          resolve(JSON.parse(raw));
+        } catch (e) {
+          reject(e instanceof Error ? e : new Error(String(e)));
+        }
+      });
+      req.on("error", reject);
+    });
+  }
+
+  private sendJson(res: ServerResponse, status: number, data: unknown): void {
+    const payload = JSON.stringify(data);
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+    });
+    res.end(payload);
+  }
+}
+
+/** Length-aware constant-time-ish string comparison. */
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}

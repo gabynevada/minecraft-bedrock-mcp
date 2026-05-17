@@ -1,6 +1,6 @@
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
-import { DisplaySlotId, ObjectiveSortOrder } from "socket-be";
+import { DisplaySlotId, ObjectiveSortOrder } from "../../types/minecraft.js";
 
 /**
  * Parameters accepted by the system tool's operations

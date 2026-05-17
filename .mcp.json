@@ -1,33 +1,13 @@
 {
   "mcpServers": {
     "minecraft-bedrock": {
-      "command": "docker",
-      "args": [
-        "run",
-        "-i",
-        "--rm",
-        "--network",
-        "minecraft-bedrock_default",
-        "--network-alias",
-        "bridge",
-        "mcp-bridge:local"
-      ],
-      "_comment": "behavior-pack mode (containerized): the bridge runs as a container on the BDS Docker network with alias 'bridge'; the pack polls http://bridge:8059. MCP stdio is piped through `docker run -i`. Rebuild after bridge code changes: docker build -f Dockerfile.bridge -t mcp-bridge:local ."
+      "type": "http",
+      "url": "http://localhost:8060/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_BRIDGE_TOKEN}"
+      },
+      "_comment": "behavior-pack mode over Streamable HTTP. The bridge runs as a persistent container (docker-compose service 'bridge') on the BDS Docker network; the pack polls http://bridge:8059 internally while agents connect to the MCP listener published on :8060. MCP_BRIDGE_TOKEN must be set in the environment (see .env / .env.example) and match the token the bridge was started with. Rebuild after bridge code changes: docker build -f Dockerfile.bridge -t mcp-bridge:local . && docker compose up -d bridge"
     }
   },
-  "_host_mode": {
-    "minecraft-bedrock": {
-      "command": "bun",
-      "args": ["src/server-pack.ts", "--port=8059"],
-      "_comment": "behavior-pack mode, bridge on host (co-located BDS, not Docker). Pack BRIDGE_URL must be http://localhost:8059 for this mode."
-    }
-  },
-  "_socket_mode": {
-    "minecraft-bedrock": {
-      "command": "bun",
-      "args": ["src/server.ts", "--port=8059"],
-      "_comment": "socket-be mode: player runs /connect localhost:8059/ws in Minecraft"
-    }
-  },
-  "_switch_instructions": "Only one server can be active under 'mcpServers'. To switch modes, swap the active entry with one of '_host_mode' / '_socket_mode'. Containerized mode requires the mcp-bridge:local image and the BDS network 'minecraft-bedrock_default'."
+  "_switch_instructions": "Only the behavior-pack bridge transport is supported, exposed as Streamable HTTP on :8060. Start the bridge with `docker compose up -d bridge` (requires the mcp-bridge:local image, the BDS network 'minecraft-bedrock_default', and MCP_BRIDGE_TOKEN in .env). Multiple agents may connect concurrently to the same URL; they share one Minecraft world."
 }

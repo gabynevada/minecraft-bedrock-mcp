@@ -1,6 +1,6 @@
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
-import { GameMode, AbilityType } from "socket-be";
+import { GameMode, AbilityType } from "../../types/minecraft.js";
 
 /**
  * Player operation tool

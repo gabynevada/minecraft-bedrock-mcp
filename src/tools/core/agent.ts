@@ -1,6 +1,6 @@
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
-import { AgentDirection } from "socket-be";
+import { AgentDirection } from "../../types/minecraft.js";
 
 /**
  * Coerce an arbitrary agent-SDK return value into a JSON-safe ToolCallData.
