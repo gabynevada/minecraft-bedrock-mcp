@@ -27,7 +27,13 @@ export interface TaskCmd {
 export interface TaskPlayerOp {
   type: "playerOp";
   id: string;
-  op: "getLocation" | "query" | "getTags" | "getPing" | "getAbilities" | "getInventory";
+  op:
+    | "getLocation"
+    | "query"
+    | "getTags"
+    | "getPing"
+    | "getAbilities"
+    | "getInventory";
   playerName: string;
 }
 
@@ -135,9 +141,7 @@ export class PackBridge {
     });
     this.httpServer.listen(this.port, () => {
       if (process.stdin.isTTY !== false) {
-        console.error(
-          `PackBridge HTTP server listening on port ${this.port}`
-        );
+        console.error(`PackBridge HTTP server listening on port ${this.port}`);
       }
     });
 
@@ -310,9 +314,7 @@ export class PackBridge {
     switch (ev.type) {
       case "playerJoin":
         if (ev.playerName) {
-          this._players = this._players.filter(
-            (p) => p.name !== ev.playerName
-          );
+          this._players = this._players.filter((p) => p.name !== ev.playerName);
           const joined: PackPlayer = {
             name: ev.playerName,
             xuid: "",
@@ -334,9 +336,7 @@ export class PackBridge {
         break;
       case "playerLeave":
         if (ev.playerName) {
-          this._players = this._players.filter(
-            (p) => p.name !== ev.playerName
-          );
+          this._players = this._players.filter((p) => p.name !== ev.playerName);
           if (this._localPlayer?.name === ev.playerName) {
             this._localPlayer = this._players[0] ?? null;
           }
@@ -472,9 +472,10 @@ export class PackWorldAdapter {
     duration?: number
   ): Promise<void> {
     const type = weatherTypeToString(weatherType);
-    const cmd = duration !== undefined
-      ? `weather ${type} ${duration}`
-      : `weather ${type}`;
+    const cmd =
+      duration !== undefined
+        ? `weather ${type} ${duration}`
+        : `weather ${type}`;
     await this.bridge.runCommand(cmd);
   }
 
@@ -483,9 +484,14 @@ export class PackWorldAdapter {
     return "unknown";
   }
 
-  async getTopSolidBlock(
-    location?: { x?: number; y?: number; z?: number }
-  ): Promise<{ blockName: string; location: { x: number; y: number; z: number } }> {
+  async getTopSolidBlock(location?: {
+    x?: number;
+    y?: number;
+    z?: number;
+  }): Promise<{
+    blockName: string;
+    location: { x: number; y: number; z: number };
+  }> {
     const x = location?.x ?? 0;
     const z = location?.z ?? 0;
     const yMax = location?.y ?? 320;
@@ -565,11 +571,13 @@ export class PackPlayerAdapter {
       op: "getLocation",
       playerName: this.data.name,
     });
-    return (r.data as { x: number; y: number; z: number } | undefined) ?? {
-      x: 0,
-      y: 64,
-      z: 0,
-    };
+    return (
+      (r.data as { x: number; y: number; z: number } | undefined) ?? {
+        x: 0,
+        y: 64,
+        z: 0,
+      }
+    );
   }
 
   async query(): Promise<{ yRot: number; xRot: number }> {
@@ -579,10 +587,12 @@ export class PackPlayerAdapter {
       op: "query",
       playerName: this.data.name,
     });
-    return (r.data as { yRot: number; xRot: number } | undefined) ?? {
-      yRot: 0,
-      xRot: 0,
-    };
+    return (
+      (r.data as { yRot: number; xRot: number } | undefined) ?? {
+        yRot: 0,
+        xRot: 0,
+      }
+    );
   }
 
   async sendMessage(message: string): Promise<void> {
@@ -598,7 +608,8 @@ export class PackPlayerAdapter {
   }
 
   async setGameMode(gameMode?: { toString(): string }): Promise<void> {
-    const mode = gameMode !== undefined ? gameModeToString(gameMode) : "survival";
+    const mode =
+      gameMode !== undefined ? gameModeToString(gameMode) : "survival";
     await this.bridge.runCommand(`gamemode ${mode} ${this.data.name}`);
   }
 
@@ -669,25 +680,31 @@ export class PackPlayerAdapter {
     yRot?: number,
     xRot?: number
   ): Promise<void> {
-    const rot =
-      yRot !== undefined ? ` ${yRot} ${xRot ?? 0}` : "";
+    const rot = yRot !== undefined ? ` ${yRot} ${xRot ?? 0}` : "";
     await this.bridge.runCommand(`tp ${this.data.name} ${x} ${y} ${z}${rot}`);
   }
 
   async setRotation(yRot: number, xRot = 0): Promise<void> {
-    await this.bridge.runCommand(
-      `tp ${this.data.name} ~ ~ ~ ${yRot} ${xRot}`
-    );
+    await this.bridge.runCommand(`tp ${this.data.name} ~ ~ ~ ${yRot} ${xRot}`);
   }
 
-  async getInventory(): Promise<Array<{ slot: number; typeId: string; amount: number; nameTag?: string }>> {
+  async getInventory(): Promise<
+    Array<{ slot: number; typeId: string; amount: number; nameTag?: string }>
+  > {
     const r = await this.bridge.enqueueTask({
       type: "playerOp",
       id: randomUUID(),
       op: "getInventory",
       playerName: this.data.name,
     });
-    return (r.data as Array<{ slot: number; typeId: string; amount: number; nameTag?: string }>) ?? [];
+    return (
+      (r.data as Array<{
+        slot: number;
+        typeId: string;
+        amount: number;
+        nameTag?: string;
+      }>) ?? []
+    );
   }
 }
 
@@ -731,9 +748,9 @@ export class PackAgentAdapter {
     await this.cmd(`place ${slot} ${String(direction)}`);
   }
 
-  async inspect(
-    direction: { toString(): string }
-  ): Promise<Record<string, unknown>> {
+  async inspect(direction: {
+    toString(): string;
+  }): Promise<Record<string, unknown>> {
     const r = await this.cmd(`inspect ${String(direction)}`);
     return { block: r.statusMessage || "unknown", statusCode: r.statusCode };
   }

@@ -140,7 +140,9 @@ class MinecraftPackMCPServer {
         console.error(`Player joined: ${name}`);
       }
       void this.bridge.world
-        .sendMessage(`§b[MCP Server] §fWelcome, ${name}! The AI assistant is available.`)
+        .sendMessage(
+          `§b[MCP Server] §fWelcome, ${name}! The AI assistant is available.`
+        )
         .catch(() => {});
     });
 
@@ -203,9 +205,9 @@ class MinecraftPackMCPServer {
       t.setSocketBEInstances(null, null); // will be set when pack connects
     });
 
-    const sequenceTool = this.tools.find(
-      (t) => t.name === "sequence"
-    ) as SequenceTool | undefined;
+    const sequenceTool = this.tools.find((t) => t.name === "sequence") as
+      | SequenceTool
+      | undefined;
     if (sequenceTool) {
       const registry = new Map<string, BaseTool>();
       this.tools.forEach((t) => registry.set(t.name, t));
@@ -244,9 +246,7 @@ class MinecraftPackMCPServer {
           );
           return this.mcpText("Message sent successfully");
         } catch (err) {
-          return this.mcpText(
-            `❌ ${enrichErrorWithHints(String(err))}`
-          );
+          return this.mcpText(`❌ ${enrichErrorWithHints(String(err))}`);
         }
       }
     );
@@ -300,7 +300,11 @@ class MinecraftPackMCPServer {
 
       this.mcpServer.registerTool(
         tool.name,
-        { title: tool.name, description: tool.description, inputSchema: zodSchema },
+        {
+          title: tool.name,
+          description: tool.description,
+          inputSchema: zodSchema,
+        },
         async (args: Record<string, unknown>) => {
           try {
             const result = await tool.execute(args);
@@ -311,20 +315,35 @@ class MinecraftPackMCPServer {
                 const buildData = asDataRecord(result.data);
                 const blocks = asDataRecord(buildData?.["blocks"] ?? null);
                 const blocksLength = readNumber(blocks, "length");
-                const stats = asDataRecord(buildData?.["optimizationStats"] ?? null);
+                const stats = asDataRecord(
+                  buildData?.["optimizationStats"] ?? null
+                );
                 const statsBefore = readNumber(stats, "before");
                 const statsAfter = readNumber(stats, "after");
                 const blocksPlaced = readNumber(buildData, "blocksPlaced");
                 const buildTime = readNumber(buildData, "buildTime");
                 const optimized = optimizeBuildResult({
                   success: result.success,
-                  ...(result.message !== undefined ? { message: result.message } : {}),
+                  ...(result.message !== undefined
+                    ? { message: result.message }
+                    : {}),
                   data: {
                     ...(blocksPlaced !== undefined ? { blocksPlaced } : {}),
-                    ...(blocksLength !== undefined ? { blocks: { length: blocksLength } } : {}),
+                    ...(blocksLength !== undefined
+                      ? { blocks: { length: blocksLength } }
+                      : {}),
                     ...(buildTime !== undefined ? { buildTime } : {}),
                     ...(statsBefore !== undefined || statsAfter !== undefined
-                      ? { optimizationStats: { ...(statsBefore !== undefined ? { before: statsBefore } : {}), ...(statsAfter !== undefined ? { after: statsAfter } : {}) } }
+                      ? {
+                          optimizationStats: {
+                            ...(statsBefore !== undefined
+                              ? { before: statsBefore }
+                              : {}),
+                            ...(statsAfter !== undefined
+                              ? { after: statsAfter }
+                              : {}),
+                          },
+                        }
                       : {}),
                   },
                 });
@@ -333,7 +352,8 @@ class MinecraftPackMCPServer {
                   text += `\n\n📊 Summary:\n${JSON.stringify(optimized.summary, null, 2)}`;
                 }
               } else {
-                text = result.message ?? `Tool ${tool.name} executed successfully`;
+                text =
+                  result.message ?? `Tool ${tool.name} executed successfully`;
                 if (result.data) {
                   const dataStr = JSON.stringify(result.data, null, 2);
                   const sizeWarn = checkResponseSize(dataStr);
@@ -381,7 +401,10 @@ class MinecraftPackMCPServer {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.toLowerCase().includes("timeout") || msg.toLowerCase().includes("not connected")) {
+      if (
+        msg.toLowerCase().includes("timeout") ||
+        msg.toLowerCase().includes("not connected")
+      ) {
         return {
           success: false,
           message: `${msg}. ${this.disconnectedMessage()}`,

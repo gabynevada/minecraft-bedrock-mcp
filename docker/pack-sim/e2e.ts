@@ -31,7 +31,11 @@ function fail(label: string, detail?: unknown): void {
 }
 
 function assert(cond: boolean, label: string, detail?: unknown): void {
-  if (cond) { pass(label); } else { fail(label, detail); }
+  if (cond) {
+    pass(label);
+  } else {
+    fail(label, detail);
+  }
 }
 
 // ─── HTTP helpers (mirror main.js) ───────────────────────────────────────────
@@ -87,8 +91,22 @@ const LOCAL_PLAYER = {
 // Simulates the 3-tick poll interval from main.js.  Runs for a fixed number
 // of ticks, resolving any tasks it receives with fake-but-realistic data.
 
-type Task = { type: string; id: string; cmd?: string; op?: string; playerName?: string; query?: string; x?: number; z?: number };
-type TaskResult = { id: string; statusCode: number; statusMessage: string; data?: unknown };
+type Task = {
+  type: string;
+  id: string;
+  cmd?: string;
+  op?: string;
+  playerName?: string;
+  query?: string;
+  x?: number;
+  z?: number;
+};
+type TaskResult = {
+  id: string;
+  statusCode: number;
+  statusMessage: string;
+  data?: unknown;
+};
 
 async function runPollLoop(ticks: number): Promise<Task[]> {
   const seen: Task[] = [];
@@ -103,24 +121,45 @@ async function runPollLoop(ticks: number): Promise<Task[]> {
         return { id: task.id, statusCode: 0, statusMessage: "ok" };
       }
       if (task.type === "playerOp" && task.op === "getLocation") {
-        return { id: task.id, statusCode: 0, statusMessage: "", data: { x: 10, y: 64, z: -5 } };
+        return {
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "",
+          data: { x: 10, y: 64, z: -5 },
+        };
       }
       if (task.type === "playerOp" && task.op === "query") {
-        return { id: task.id, statusCode: 0, statusMessage: "", data: { yRot: 90, xRot: 0 } };
+        return {
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "",
+          data: { yRot: 90, xRot: 0 },
+        };
       }
       if (task.type === "playerOp" && task.op === "getInventory") {
         return {
-          id: task.id, statusCode: 0, statusMessage: "",
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "",
           data: [{ slot: 0, typeId: "minecraft:diamond_sword", amount: 1 }],
         };
       }
       if (task.type === "dimQuery") {
         return {
-          id: task.id, statusCode: 0, statusMessage: "",
-          data: { blockName: "minecraft:grass_block", location: { x: task.x ?? 0, y: 64, z: task.z ?? 0 } },
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "",
+          data: {
+            blockName: "minecraft:grass_block",
+            location: { x: task.x ?? 0, y: 64, z: task.z ?? 0 },
+          },
         };
       }
-      return { id: task.id, statusCode: -1, statusMessage: "Unknown task type" };
+      return {
+        id: task.id,
+        statusCode: -1,
+        statusMessage: "Unknown task type",
+      };
     });
 
     await postJson("/api/results", results);
@@ -158,8 +197,16 @@ async function main(): Promise<void> {
 
   const s1 = (await getJson("/api/status")) as Record<string, unknown>;
   assert(s1["connected"] === true, "connected after hello", s1);
-  assert(s1["worldName"] === "Docker Test World", "worldName matches", s1["worldName"]);
-  assert(s1["playerCount"] === 1, "playerCount = 1 after hello", s1["playerCount"]);
+  assert(
+    s1["worldName"] === "Docker Test World",
+    "worldName matches",
+    s1["worldName"]
+  );
+  assert(
+    s1["playerCount"] === 1,
+    "playerCount = 1 after hello",
+    s1["playerCount"]
+  );
 
   // ── 3. Drain greeting task then assert poll empty ─────────────────────────
   // server-pack.ts queues a `say` command on connect ("AI tools are now available").
@@ -178,18 +225,29 @@ async function main(): Promise<void> {
   await postJson("/api/event", { type: "playerJoin", playerName: "Kai" });
   await runPollLoop(5); // drain playerJoin welcome message
   const s2 = (await getJson("/api/status")) as Record<string, unknown>;
-  assert(s2["playerCount"] === 2, "playerCount = 2 after playerJoin", s2["playerCount"]);
+  assert(
+    s2["playerCount"] === 2,
+    "playerCount = 2 after playerJoin",
+    s2["playerCount"]
+  );
 
   await postJson("/api/event", { type: "playerLeave", playerName: "Kai" });
   const s3 = (await getJson("/api/status")) as Record<string, unknown>;
-  assert(s3["playerCount"] === 1, "playerCount = 1 after playerLeave", s3["playerCount"]);
+  assert(
+    s3["playerCount"] === 1,
+    "playerCount = 1 after playerLeave",
+    s3["playerCount"]
+  );
 
   // ── 5. Poll loop — verify stable after draining ───────────────────────────
   // All greeting tasks have been drained above.  An extra 10-tick pass should
   // see nothing new.  Command round-trips are covered by pack-bridge.test.ts.
   console.log("\n[5] Poll loop (10 ticks × 150ms — should be idle)");
   const seen = await runPollLoop(10);
-  assert(seen.length === 0, `poll loop idle — no unexpected tasks (saw ${seen.length})`);
+  assert(
+    seen.length === 0,
+    `poll loop idle — no unexpected tasks (saw ${seen.length})`
+  );
 
   // ── 6. Disconnect ─────────────────────────────────────────────────────────
   console.log("\n[6] Disconnect");

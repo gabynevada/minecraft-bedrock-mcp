@@ -46,7 +46,13 @@ interface TaskCmd {
 interface TaskPlayerOp {
   type: "playerOp";
   id: string;
-  op: "getLocation" | "query" | "getTags" | "getPing" | "getAbilities" | "getInventory";
+  op:
+    | "getLocation"
+    | "query"
+    | "getTags"
+    | "getPing"
+    | "getAbilities"
+    | "getInventory";
   playerName: string;
 }
 
@@ -202,18 +208,34 @@ async function handlePlayerOp(task: TaskPlayerOp): Promise<TaskResult> {
 
       case "getInventory": {
         // EntityInventoryComponent is available in @minecraft/server stable
-        const inv = player.getComponent("inventory") as {
-          container?: {
-            size: number;
-            getItem(slot: number): { typeId: string; amount: number; nameTag?: string } | undefined;
-          };
-        } | undefined;
-        const items: Array<{ slot: number; typeId: string; amount: number; nameTag?: string }> = [];
+        const inv = player.getComponent("inventory") as
+          | {
+              container?: {
+                size: number;
+                getItem(
+                  slot: number
+                ):
+                  | { typeId: string; amount: number; nameTag?: string }
+                  | undefined;
+              };
+            }
+          | undefined;
+        const items: Array<{
+          slot: number;
+          typeId: string;
+          amount: number;
+          nameTag?: string;
+        }> = [];
         if (inv?.container) {
           for (let i = 0; i < inv.container.size; i++) {
             const item = inv.container.getItem(i);
             if (item) {
-              items.push({ slot: i, typeId: item.typeId, amount: item.amount, ...(item.nameTag ? { nameTag: item.nameTag } : {}) });
+              items.push({
+                slot: i,
+                typeId: item.typeId,
+                amount: item.amount,
+                ...(item.nameTag ? { nameTag: item.nameTag } : {}),
+              });
             }
           }
         }
@@ -241,7 +263,11 @@ function handleDimQuery(task: TaskDimQuery): TaskResult {
           statusMessage: "",
           data: {
             blockName: block.typeId,
-            location: { x: block.location.x, y: block.location.y, z: block.location.z },
+            location: {
+              x: block.location.x,
+              y: block.location.y,
+              z: block.location.z,
+            },
           },
         };
       }

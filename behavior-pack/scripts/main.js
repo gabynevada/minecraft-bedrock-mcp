@@ -145,7 +145,12 @@ async function handlePlayerOp(task) {
                     for (let i = 0; i < inv.container.size; i++) {
                         const item = inv.container.getItem(i);
                         if (item) {
-                            items.push({ slot: i, typeId: item.typeId, amount: item.amount, ...(item.nameTag ? { nameTag: item.nameTag } : {}) });
+                            items.push({
+                                slot: i,
+                                typeId: item.typeId,
+                                amount: item.amount,
+                                ...(item.nameTag ? { nameTag: item.nameTag } : {}),
+                            });
                         }
                     }
                 }
@@ -170,7 +175,11 @@ function handleDimQuery(task) {
                     statusMessage: "",
                     data: {
                         blockName: block.typeId,
-                        location: { x: block.location.x, y: block.location.y, z: block.location.z },
+                        location: {
+                            x: block.location.x,
+                            y: block.location.y,
+                            z: block.location.z,
+                        },
                     },
                 };
             }

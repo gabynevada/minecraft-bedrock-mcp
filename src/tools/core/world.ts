@@ -131,7 +131,9 @@ export class WorldTool extends BaseTool {
           // One round-trip instead of three: derive day and timeOfDay from gametime.
           const timeResult = await this.world.runCommand("time query gametime");
           const totalTicks = Number(
-            String((timeResult as Record<string, unknown>).statusMessage ?? "0").match(/\d+/)?.[0] ?? 0
+            String(
+              (timeResult as Record<string, unknown>).statusMessage ?? "0"
+            ).match(/\d+/)?.[0] ?? 0
           );
           const timeOfDay = totalTicks % 24000;
           const day = Math.floor(totalTicks / 24000);

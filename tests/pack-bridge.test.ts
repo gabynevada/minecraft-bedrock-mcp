@@ -49,7 +49,12 @@ async function packPoll(): Promise<{ tasks: Array<Record<string, unknown>> }> {
 }
 
 async function packResults(
-  results: Array<{ id: string; statusCode: number; statusMessage: string; data?: unknown }>
+  results: Array<{
+    id: string;
+    statusCode: number;
+    statusMessage: string;
+    data?: unknown;
+  }>
 ): Promise<Response> {
   return fetch(`${BASE}/api/results`, {
     method: "POST",
@@ -71,7 +76,10 @@ async function packEvent(
 
 /** Tick: poll for any pending tasks and resolve them all with a simple success. */
 async function resolvePendingTasks(
-  overrides: Record<string, { statusCode: number; statusMessage: string; data?: unknown }> = {}
+  overrides: Record<
+    string,
+    { statusCode: number; statusMessage: string; data?: unknown }
+  > = {}
 ): Promise<Array<Record<string, unknown>>> {
   const { tasks } = await packPoll();
   if (tasks.length === 0) return [];
@@ -109,7 +117,9 @@ describe("PackBridge HTTP transport", () => {
 
   test("POST /api/hello registers pack and marks bridge connected", async () => {
     let connectFired = false;
-    bridge.onConnect(() => { connectFired = true; });
+    bridge.onConnect(() => {
+      connectFired = true;
+    });
 
     const res = await packHello();
     expect(res.status).toBe(200);
@@ -133,7 +143,9 @@ describe("PackBridge HTTP transport", () => {
     expect(tasks[0]?.["cmd"]).toBe("time set day");
 
     const taskId = tasks[0]?.["id"] as string;
-    await packResults([{ id: taskId, statusCode: 0, statusMessage: "Time set" }]);
+    await packResults([
+      { id: taskId, statusCode: 0, statusMessage: "Time set" },
+    ]);
 
     const result = await cmdPromise;
     expect(result.statusCode).toBe(0);
@@ -165,11 +177,17 @@ describe("PackBridge HTTP transport", () => {
     const sendPromise = bridge.world.sendMessage("Hello, world!");
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find(
-      (t) => (t["cmd"] as string | undefined)?.startsWith("say ")
+    const task = tasks.find((t) =>
+      (t["cmd"] as string | undefined)?.startsWith("say ")
     );
     expect(task).toBeDefined();
-    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await packResults(
+      tasks.map((t) => ({
+        id: t["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+      }))
+    );
     await sendPromise;
   });
 
@@ -177,11 +195,17 @@ describe("PackBridge HTTP transport", () => {
     const sendPromise = bridge.world.sendMessage("Hi Kai!", "Kai");
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find(
-      (t) => (t["cmd"] as string | undefined)?.startsWith("tell Kai ")
+    const task = tasks.find((t) =>
+      (t["cmd"] as string | undefined)?.startsWith("tell Kai ")
     );
     expect(task).toBeDefined();
-    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await packResults(
+      tasks.map((t) => ({
+        id: t["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+      }))
+    );
     await sendPromise;
   });
 
@@ -198,8 +222,16 @@ describe("PackBridge HTTP transport", () => {
     const p = bridge.world.setTimeOfDay(6000);
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    expect((tasks[0]?.["cmd"] as string | undefined)?.trim()).toBe("time set 6000");
-    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    expect((tasks[0]?.["cmd"] as string | undefined)?.trim()).toBe(
+      "time set 6000"
+    );
+    await packResults(
+      tasks.map((t) => ({
+        id: t["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+      }))
+    );
     await p;
   });
 
@@ -247,7 +279,9 @@ describe("PackBridge HTTP transport", () => {
     const p = localPlayer!.getLocation();
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find((t) => t["type"] === "playerOp" && t["op"] === "getLocation");
+    const task = tasks.find(
+      (t) => t["type"] === "playerOp" && t["op"] === "getLocation"
+    );
     expect(task).toBeDefined();
     expect(task?.["playerName"]).toBe("Gaby");
 
@@ -270,9 +304,16 @@ describe("PackBridge HTTP transport", () => {
     const p = localPlayer.query();
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find((t) => t["type"] === "playerOp" && t["op"] === "query");
+    const task = tasks.find(
+      (t) => t["type"] === "playerOp" && t["op"] === "query"
+    );
     await packResults([
-      { id: task?.["id"] as string, statusCode: 0, statusMessage: "", data: { yRot: 90, xRot: -10 } },
+      {
+        id: task?.["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+        data: { yRot: 90, xRot: -10 },
+      },
     ]);
     const q = await p;
     expect(q.yRot).toBe(90);
@@ -284,9 +325,17 @@ describe("PackBridge HTTP transport", () => {
     const p = localPlayer.teleport(10, 64, -5);
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find((t) => (t["cmd"] as string | undefined)?.startsWith("tp Gaby 10 64 -5"));
+    const task = tasks.find((t) =>
+      (t["cmd"] as string | undefined)?.startsWith("tp Gaby 10 64 -5")
+    );
     expect(task).toBeDefined();
-    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await packResults(
+      tasks.map((t) => ({
+        id: t["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+      }))
+    );
     await p;
   });
 
@@ -295,9 +344,17 @@ describe("PackBridge HTTP transport", () => {
     const p = localPlayer.teleport(100, 70, 200, -90, 0);
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find((t) => (t["cmd"] as string | undefined)?.includes("tp Gaby 100 70 200 -90 0"));
+    const task = tasks.find((t) =>
+      (t["cmd"] as string | undefined)?.includes("tp Gaby 100 70 200 -90 0")
+    );
     expect(task).toBeDefined();
-    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await packResults(
+      tasks.map((t) => ({
+        id: t["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+      }))
+    );
     await p;
   });
 
@@ -306,9 +363,17 @@ describe("PackBridge HTTP transport", () => {
     const p = localPlayer.setRotation(180, 0);
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find((t) => (t["cmd"] as string | undefined)?.includes("tp Gaby ~ ~ ~ 180 0"));
+    const task = tasks.find((t) =>
+      (t["cmd"] as string | undefined)?.includes("tp Gaby ~ ~ ~ 180 0")
+    );
     expect(task).toBeDefined();
-    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await packResults(
+      tasks.map((t) => ({
+        id: t["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+      }))
+    );
     await p;
   });
 
@@ -317,7 +382,9 @@ describe("PackBridge HTTP transport", () => {
     const p = localPlayer.getInventory();
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find((t) => t["type"] === "playerOp" && t["op"] === "getInventory");
+    const task = tasks.find(
+      (t) => t["type"] === "playerOp" && t["op"] === "getInventory"
+    );
     expect(task).toBeDefined();
     expect(task?.["playerName"]).toBe("Gaby");
 
@@ -326,7 +393,12 @@ describe("PackBridge HTTP transport", () => {
       { slot: 1, typeId: "minecraft:bread", amount: 16 },
     ];
     await packResults([
-      { id: task?.["id"] as string, statusCode: 0, statusMessage: "", data: fakeInventory },
+      {
+        id: task?.["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+        data: fakeInventory,
+      },
     ]);
     const items = await p;
     expect(items).toHaveLength(2);
@@ -338,15 +410,25 @@ describe("PackBridge HTTP transport", () => {
     const p = bridge.agent.move({ toString: () => "forward" });
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const task = tasks.find((t) => (t["cmd"] as string | undefined)?.startsWith("agent move"));
+    const task = tasks.find((t) =>
+      (t["cmd"] as string | undefined)?.startsWith("agent move")
+    );
     expect(task).toBeDefined();
-    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await packResults(
+      tasks.map((t) => ({
+        id: t["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+      }))
+    );
     await p;
   });
 
   test("POST /api/event playerJoin adds player to state cache", async () => {
     let joinedName = "";
-    bridge.onPlayerJoin((n) => { joinedName = n; });
+    bridge.onPlayerJoin((n) => {
+      joinedName = n;
+    });
 
     await packEvent("playerJoin", "Kai");
     expect(bridge.playersData.some((p) => p.name === "Kai")).toBe(true);
@@ -355,7 +437,9 @@ describe("PackBridge HTTP transport", () => {
 
   test("POST /api/event playerLeave removes player from state cache", async () => {
     let leftName = "";
-    bridge.onPlayerLeave((n) => { leftName = n; });
+    bridge.onPlayerLeave((n) => {
+      leftName = n;
+    });
 
     await packEvent("playerLeave", "Kai");
     expect(bridge.playersData.some((p) => p.name === "Kai")).toBe(false);
@@ -380,7 +464,11 @@ describe("PackBridge HTTP transport", () => {
     // Resolve all
     const allTasks = [...batch1, ...batch2];
     await packResults(
-      allTasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "ok" }))
+      allTasks.map((t) => ({
+        id: t["id"] as string,
+        statusCode: 0,
+        statusMessage: "ok",
+      }))
     );
     await Promise.all(promises);
   });
@@ -409,7 +497,9 @@ describe("PackBridge HTTP transport", () => {
 
   test("POST /api/disconnect marks bridge as disconnected", async () => {
     let disconnectFired = false;
-    bridge.onDisconnect(() => { disconnectFired = true; });
+    bridge.onDisconnect(() => {
+      disconnectFired = true;
+    });
 
     const res = await fetch(`${BASE}/api/disconnect`, {
       method: "POST",
