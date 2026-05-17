@@ -85,7 +85,7 @@ export interface TaskEntityOp {
 export interface TaskBlockQueryOp {
   type: "blockQueryOp";
   id: string;
-  op: "get" | "scan" | "find";
+  op: "get" | "scan" | "find" | "heightmap";
   x?: number;
   y?: number;
   z?: number;
@@ -93,6 +93,8 @@ export interface TaskBlockQueryOp {
   from?: Vec3;
   to?: Vec3;
   blockType?: string;
+  columns?: Array<{ x: number; z: number }>;
+  yMax?: number;
 }
 
 export interface TaskSoundOp {

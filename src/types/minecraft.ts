@@ -464,7 +464,7 @@ export interface EntityOpArgs {
 }
 
 export interface BlockQueryOpArgs {
-  op: "get" | "scan" | "find";
+  op: "get" | "scan" | "find" | "heightmap";
   x?: number;
   y?: number;
   z?: number;
@@ -472,6 +472,8 @@ export interface BlockQueryOpArgs {
   from?: Vector3;
   to?: Vector3;
   blockType?: string;
+  columns?: Array<{ x: number; z: number }>;
+  yMax?: number;
 }
 
 export interface SoundOpArgs {

@@ -103,7 +103,7 @@ interface TaskEntityOp {
 interface TaskBlockQueryOp {
   type: "blockQueryOp";
   id: string;
-  op: "get" | "scan" | "find";
+  op: "get" | "scan" | "find" | "heightmap";
   x?: number;
   y?: number;
   z?: number;
@@ -111,6 +111,8 @@ interface TaskBlockQueryOp {
   from?: Vec3;
   to?: Vec3;
   blockType?: string;
+  columns?: Array<{ x: number; z: number }>;
+  yMax?: number;
 }
 
 interface TaskSoundOp {
@@ -569,6 +571,23 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
           }
         }
         return ok(task.id, { matches, count: matches.length });
+      }
+      case "heightmap": {
+        const cols = task.columns ?? [];
+        if (cols.length === 0) return fail(task.id, "heightmap requires columns");
+        const yMax = task.yMax ?? 320;
+        const columns = cols.map(({ x, z }) => {
+          try {
+            const block = getOverworld().getTopmostBlock({ x, z }, yMax);
+            if (block) {
+              return { x, z, y: block.location.y, blockName: block.typeId };
+            }
+          } catch {
+            // getTopmostBlock may throw on unloaded chunks; fall through
+          }
+          return { x, z, y: null as number | null, blockName: null as string | null };
+        });
+        return ok(task.id, { columns });
       }
     }
   } catch (e) {

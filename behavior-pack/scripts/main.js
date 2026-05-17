@@ -412,6 +412,25 @@ function handleBlockQueryOp(task) {
                 }
                 return ok(task.id, { matches, count: matches.length });
             }
+            case "heightmap": {
+                const cols = task.columns ?? [];
+                if (cols.length === 0)
+                    return fail(task.id, "heightmap requires columns");
+                const yMax = task.yMax ?? 320;
+                const columns = cols.map(({ x, z }) => {
+                    try {
+                        const block = getOverworld().getTopmostBlock({ x, z }, yMax);
+                        if (block) {
+                            return { x, z, y: block.location.y, blockName: block.typeId };
+                        }
+                    }
+                    catch {
+                        // getTopmostBlock may throw on unloaded chunks; fall through
+                    }
+                    return { x, z, y: null, blockName: null };
+                });
+                return ok(task.id, { columns });
+            }
         }
     }
     catch (e) {

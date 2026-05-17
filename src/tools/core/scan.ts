@@ -213,7 +213,10 @@ export class ScanTool extends BaseTool {
     }
   }
 
-  /** Cheap surface-Y sweep via getTopSolidBlock per column. */
+  /** Max columns sent per blockQueryOp heightmap batch call. */
+  private static readonly HEIGHTMAP_BATCH = 256;
+
+  /** Cheap surface-Y sweep via batched blockQueryOp heightmap calls. */
   private async heightmap(
     x: number,
     z: number,
@@ -247,6 +250,13 @@ export class ScanTool extends BaseTool {
       };
     }
 
+    const allCoords: Array<{ x: number; z: number }> = [];
+    for (let cx = minX; cx <= maxX; cx++) {
+      for (let cz = minZ; cz <= maxZ; cz++) {
+        allCoords.push({ x: cx, z: cz });
+      }
+    }
+
     const columns: Array<{
       x: number;
       z: number;
@@ -255,25 +265,26 @@ export class ScanTool extends BaseTool {
     }> = [];
 
     const sweep = async () => {
-      let n = 0;
-      for (let cx = minX; cx <= maxX; cx++) {
-        for (let cz = minZ; cz <= maxZ; cz++) {
-          try {
-            const top = await this.world!.getTopSolidBlock({
-              x: cx,
-              y: yMax,
-              z: cz,
-            });
-            columns.push({
-              x: cx,
-              z: cz,
-              y: top?.location?.y ?? null,
-              blockName: top?.blockName ?? null,
-            });
-          } catch {
-            columns.push({ x: cx, z: cz, y: null, blockName: null });
-          }
-          if (++n % 16 === 0) await this.delay(0.005);
+      for (let i = 0; i < allCoords.length; i += ScanTool.HEIGHTMAP_BATCH) {
+        const batch = allCoords.slice(i, i + ScanTool.HEIGHTMAP_BATCH);
+        const res = await this.world!.blockQueryOp({
+          op: "heightmap",
+          columns: batch,
+          yMax,
+        });
+        if (res.statusCode < 0) {
+          throw new Error(res.statusMessage || "heightmap batch failed");
+        }
+        const data = (res.data ?? {}) as {
+          columns?: Array<{
+            x: number;
+            z: number;
+            y: number | null;
+            blockName: string | null;
+          }>;
+        };
+        for (const col of data.columns ?? []) {
+          columns.push(col);
         }
       }
     };
