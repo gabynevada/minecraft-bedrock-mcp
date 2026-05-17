@@ -1,5 +1,5 @@
 import { expect, test, describe } from "bun:test";
-import type { World } from "socket-be";
+import type { World } from "../src/types/minecraft.js";
 import { SpawnTool } from "../src/tools/core/spawn.js";
 import type { ToolCallResult } from "../src/types.js";
 

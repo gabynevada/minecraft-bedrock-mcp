@@ -1,6 +1,10 @@
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
-import { SetBlockMode, FillBlocksMode, FillBlocksOptions } from "socket-be";
+import {
+  SetBlockMode,
+  FillBlocksMode,
+  type FillBlocksOptions,
+} from "../../types/minecraft.js";
 import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
 
 /**

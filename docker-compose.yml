@@ -1,14 +1,20 @@
 # Minecraft Bedrock + MCP infrastructure.
 #
 #   minecraft-bedrock  itzg BDS; runs the mcp-bridge behavior pack
+#   bridge             long-lived MCP bridge (Streamable HTTP transport)
 #   bedrock-connect    console portal (PS5 etc.) -> our server
 #   coredns            DNS hijack so consoles land in bedrock-connect
 #
-# The MCP bridge itself is NOT a service here: it runs as `docker run -i`
-# launched by the MCP client over stdio (see .mcp.json), joining the
-# network below with alias "bridge". The pack polls http://bridge:8059.
+# The MCP bridge is now a persistent service (network alias "bridge"). It
+# serves two ports:
+#   - 8059  behavior-pack API, internal to the Docker network only
+#           (the pack polls http://bridge:8059)
+#   - 8060  Streamable HTTP MCP listener, published to the host so AI
+#           agents can connect (Authorization: Bearer $MCP_BRIDGE_TOKEN)
 #
-# Setup: copy .env.example -> .env and set BDS_DATA_DIR, then `docker compose up -d`.
+# Setup: copy .env.example -> .env, set BDS_DATA_DIR and MCP_BRIDGE_TOKEN,
+# build the bridge image (`docker build -f Dockerfile.bridge -t mcp-bridge:local .`),
+# then `docker compose up -d`.
 
 # Pin the project name so the network is always "minecraft-bedrock_default"
 # regardless of the repo directory name (.mcp.json depends on it).
@@ -57,6 +63,28 @@ services:
       - ./behavior-pack/scripts:/data/behavior_packs/mcp-bridge/scripts:ro
     stdin_open: true
     tty: true
+    restart: unless-stopped
+
+  bridge:
+    image: mcp-bridge:local
+    container_name: mcp-bridge
+    # Long-lived MCP bridge. 8059 (pack API) stays internal to the Docker
+    # network; only 8060 (Streamable HTTP MCP) is published to the host.
+    build:
+      context: .
+      dockerfile: Dockerfile.bridge
+    networks:
+      default:
+        aliases:
+          - bridge
+    ports:
+      - "8060:8060"
+    env_file:
+      - .env
+    environment:
+      # MCP_BRIDGE_TOKEN is mandatory (server-pack.ts fails fast without it).
+      MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:?set MCP_BRIDGE_TOKEN in .env}"
+      MCP_PORT: "${MCP_PORT:-8060}"
     restart: unless-stopped
 
   bedrock-connect:

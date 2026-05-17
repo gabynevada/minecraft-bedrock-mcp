@@ -24,11 +24,10 @@ bun start
 
 ### 2. Minecraft Connection
 
-Open a world in Minecraft (with cheats enabled), then in chat:
-
-```
-/connect localhost:8001/ws
-```
+This server uses a **behavior pack** as its Minecraft transport — there is no
+`/connect` step. Install the included behavior pack into your world (cheats
+enabled) and run the bridge so the pack can reach it. The pack polls the bridge
+over HTTP; see `.mcp.json` and the deployment docs for the containerized setup.
 
 ### 3. AI Assistant Setup
 
@@ -39,7 +38,7 @@ Add to your MCP client configuration (e.g., Claude Desktop):
   "mcpServers": {
     "minecraft-bedrock": {
       "command": "bun",
-      "args": ["C:/path/to/minecraft-bedrock-education-mcp/dist/server.js"]
+      "args": ["C:/path/to/minecraft-bedrock-education-mcp/dist/server-pack.js"]
     }
   }
 }
@@ -130,7 +129,7 @@ This project is **pure ESM** (`"type": "module"`) and runs on the **Bun** runtim
 ```bash
 bun run dev      # run TypeScript source directly (no build step)
 bun run build    # type-check + emit ESM to dist/ via tsc
-bun start        # run the compiled dist/server.js
+bun start        # run the compiled dist/server-pack.js
 bun test         # run the test suite
 ```
 
@@ -169,12 +168,10 @@ GPL-3.0
 
 ## Acknowledgments
 
-- [SocketBE](https://github.com/tutinoko2048/SocketBE) - Minecraft Bedrock WebSocket integration library
 - [Model Context Protocol](https://modelcontextprotocol.io) - AI integration protocol specification
 - [Anthropic](https://www.anthropic.com) - Claude AI and MCP TypeScript SDK
 
 ## Related Links
 
 - [Official MCP Specification](https://modelcontextprotocol.io)
-- [Socket-BE GitHub](https://github.com/tutinoko2048/SocketBE)
 - [Minecraft Wiki](https://minecraft.wiki)

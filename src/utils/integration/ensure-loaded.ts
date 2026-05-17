@@ -12,7 +12,7 @@
  * the write still proceeds — behavior is then no worse than before.
  */
 
-import { World } from "socket-be";
+import type { World } from "../../types/minecraft.js";
 
 export interface RegionBounds {
   minX: number;

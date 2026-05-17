@@ -562,6 +562,18 @@ export class PackPlayerAdapter {
     return this.data.isLocalPlayer;
   }
 
+  /**
+   * On-screen title/subtitle/action-bar display.
+   *
+   * socket-be / @minecraft/server expose this as a live `ScreenDisplay`
+   * object on the player. In pack mode there is no scripting handle to the
+   * player object here, so this returns a command-backed adapter that drives
+   * Bedrock's `titleraw` / `title` commands targeted at this player.
+   */
+  get onScreenDisplay(): PackScreenDisplayAdapter {
+    return new PackScreenDisplayAdapter(this.bridge, this.data);
+  }
+
   // ── Methods ────────────────────────────────────────────────────────────────
 
   async getLocation(): Promise<{ x: number; y: number; z: number }> {
@@ -705,6 +717,119 @@ export class PackPlayerAdapter {
         nameTag?: string;
       }>) ?? []
     );
+  }
+}
+
+// ─── PackScreenDisplayAdapter ─────────────────────────────────────────────────
+
+/**
+ * Duck-type-compatible with socket-be's ScreenDisplay
+ * (Player.onScreenDisplay). socket-be / @minecraft/server back this with a
+ * live scripting handle; in pack mode there is no such handle, so every
+ * member is emulated through Bedrock chat commands targeted at the owning
+ * player:
+ *
+ *   - title / subtitle / actionbar →
+ *       `titleraw <target> title|subtitle|actionbar <rawtext-json>`
+ *   - fade/stay/fade-out timing    → `titleraw <target> times <in> <stay> <out>`
+ *   - clear / reset                → `title <target> clear|reset`
+ *
+ * The player is targeted with a `@a[name="<name>"]` selector so names
+ * containing spaces work and only the owning player is affected. Arbitrary
+ * text is delivered via `titleraw` + JSON `rawtext` so it cannot break out of
+ * the command (no formatting-code or quoting pitfalls of plain `title`).
+ */
+/** Title fade/stay timing in ticks (duck-types minecraft.ts TitleTimeOptions). */
+type TitleTimeOptions = { fadeIn: number; stay: number; fadeOut: number };
+
+export class PackScreenDisplayAdapter {
+  constructor(
+    private readonly bridge: PackBridge,
+    private readonly data: PackPlayer
+  ) {}
+
+  /**
+   * Reflects whether this display can currently be driven: the pack must be
+   * connected and the player handle valid (mirrors `PackPlayerAdapter.isValid`
+   * combined with the bridge connection used by other adapters' `isValid`).
+   */
+  get isValid(): boolean {
+    return this.bridge.isConnected && this.data.isValid;
+  }
+
+  /** `@a[name="<name>"]` selector targeting only the owning player. */
+  private get target(): string {
+    return `@a[name=${JSON.stringify(this.data.name)}]`;
+  }
+
+  /** Build a `{"rawtext":[{"text":"…"}]}` payload that safely carries any text. */
+  private rawtext(text: string): string {
+    return JSON.stringify({ rawtext: [{ text }] });
+  }
+
+  private async titleraw(
+    kind: "title" | "subtitle" | "actionbar",
+    text: string
+  ): Promise<void> {
+    await this.bridge.runCommand(
+      `titleraw ${this.target} ${kind} ${this.rawtext(text)}`
+    );
+  }
+
+  /** Bedrock: `titleraw <t> times <fadeIn> <stay> <fadeOut>` (ticks). */
+  private async times(
+    fadeIn: number,
+    stay: number,
+    fadeOut: number
+  ): Promise<void> {
+    await this.bridge.runCommand(
+      `titleraw ${this.target} times ${Math.round(fadeIn)} ${Math.round(
+        stay
+      )} ${Math.round(fadeOut)}`
+    );
+  }
+
+  /**
+   * Show a title (optionally with subtitle + timing). In Bedrock the `times`
+   * must be applied before the title is shown for it to take effect, and the
+   * subtitle must be queued before the title (the title command is what
+   * actually renders both).
+   */
+  async setTitle(
+    title: string,
+    options?: { subtitle?: string; times?: TitleTimeOptions }
+  ): Promise<void> {
+    if (options?.times) {
+      await this.times(
+        options.times.fadeIn,
+        options.times.stay,
+        options.times.fadeOut
+      );
+    }
+    if (options?.subtitle !== undefined) {
+      await this.titleraw("subtitle", options.subtitle);
+    }
+    await this.titleraw("title", title);
+  }
+
+  async updateSubtitle(subtitle: string): Promise<void> {
+    await this.titleraw("subtitle", subtitle);
+  }
+
+  async setActionBar(text: string): Promise<void> {
+    await this.titleraw("actionbar", text);
+  }
+
+  async setTitleDuration(options: TitleTimeOptions): Promise<void> {
+    await this.times(options.fadeIn, options.stay, options.fadeOut);
+  }
+
+  async clearTitle(): Promise<void> {
+    await this.bridge.runCommand(`title ${this.target} clear`);
+  }
+
+  async resetTitle(): Promise<void> {
+    await this.bridge.runCommand(`title ${this.target} reset`);
   }
 }
 

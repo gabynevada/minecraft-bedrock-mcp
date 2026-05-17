@@ -1,23 +1,33 @@
 /**
  * server-pack.ts — MCP server using the behavior-pack transport.
  *
- * Identical feature surface to server.ts (same tools, same MCP stdio transport)
- * but instead of socket-be / Minecraft /connect, a Bedrock behavior pack
- * automatically connects via HTTP polling (POST /api/hello, GET /api/poll,
- * POST /api/results, POST /api/event).
+ * Same feature surface as before (same tools, same token-optimization /
+ * error-hint / response-formatting behavior) but the MCP transport is now
+ * Streamable HTTP instead of stdio, and the bridge runs as a long-lived
+ * service. A Bedrock behavior pack still connects automatically via HTTP
+ * polling (POST /api/hello, GET /api/poll, POST /api/results, POST /api/event)
+ * against the PackBridge HTTP port.
+ *
+ * Two listeners run in one process:
+ *   - PackBridge      on  --port=        (default 8059) — behavior-pack API
+ *   - MCP HTTP server on  --mcp-port=    (default 8060) — Streamable HTTP MCP
+ *
+ * Each MCP client gets its own session + fresh McpServer (created by
+ * McpHttpServer), but every session shares the SAME PackBridge singleton and
+ * the SAME tool instances, so all agents collaboratively drive one world.
  *
  * Usage:
- *   bun src/server-pack.ts --port=8059
+ *   MCP_BRIDGE_TOKEN=… bun src/server-pack.ts --port=8059 --mcp-port=8060
  *
  * The behavior pack in behavior-pack/ must be deployed to the BDS server.
  * It will connect automatically on world load — no /connect needed.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
 import { PackBridge } from "./transport/pack-bridge.js";
+import { McpHttpServer } from "./transport/mcp-http.js";
 import type { ToolCallResult } from "./types.js";
 
 // Advanced Building tools
@@ -61,8 +71,9 @@ import {
 import { SchemaToZodConverter } from "./utils/schema-converter.js";
 import { enrichErrorWithHints } from "./utils/error-hints.js";
 
-// socket-be type imports needed only for the cast in setSocketBEInstances
-import type { World, Agent } from "socket-be";
+// Local Minecraft type surface (replaces the removed `socket-be` package).
+// Used only for the structural cast in updateToolsWithBridgeAdapters.
+import type { World, Agent } from "./types/minecraft.js";
 
 function asDataRecord(
   data: ToolCallResult["data"]
@@ -84,43 +95,51 @@ function readNumber(
 class MinecraftPackMCPServer {
   private bridge: PackBridge;
   private tools: BaseTool[] = [];
-  private mcpServer: McpServer;
+  private mcpHttp: McpHttpServer | null = null;
   private port = 8059;
   private shuttingDown = false;
 
   constructor() {
     this.bridge = new PackBridge(this.port);
-    this.mcpServer = new McpServer(
-      { name: "minecraft-bedrock-pack-mcp", version: "1.0.0" },
-      { capabilities: { tools: {} } }
-    );
   }
 
-  async start(port: number = 8059, locale?: SupportedLocale): Promise<void> {
+  async start(
+    port: number,
+    mcpPort: number,
+    token: string,
+    locale?: SupportedLocale,
+    allowedHosts?: string[],
+    allowedOrigins?: string[]
+  ): Promise<void> {
     this.port = port;
     this.bridge = new PackBridge(port);
 
     initializeLocale(locale);
-    await this.setupMCPServer();
-    this.setupBridge();
-  }
 
-  private async setupMCPServer(): Promise<void> {
+    // Build the shared tool set ONCE; all MCP sessions delegate to it.
     this.initializeTools();
-    this.registerBasicTools();
-    this.registerModularTools();
 
-    const transport = new StdioServerTransport();
-    await this.mcpServer.connect(transport);
+    // Start the bridge (behavior-pack API listener) ONCE.
+    this.setupBridge();
+
+    // Start the Streamable HTTP MCP listener. registerTools is invoked once
+    // per NEW session with a fresh McpServer; we register the full tool set on
+    // that server, delegating to the shared tools + shared bridge.
+    this.mcpHttp = new McpHttpServer({
+      port: mcpPort,
+      token,
+      registerTools: (mcp: McpServer): void => this.registerAllTools(mcp),
+      ...(allowedHosts ? { allowedHosts } : {}),
+      ...(allowedOrigins ? { allowedOrigins } : {}),
+    });
+    this.mcpHttp.start();
   }
 
   private setupBridge(): void {
     this.bridge.onConnect(() => {
-      if (process.stdin.isTTY !== false) {
-        console.error("Behavior pack connected — AI tools are now available.");
-      }
+      console.error("Behavior pack connected — AI tools are now available.");
 
-      // Update all tools with the bridge's world/agent adapters
+      // Update all (shared) tools with the bridge's world/agent adapters.
       this.updateToolsWithBridgeAdapters();
 
       void this.bridge.world
@@ -129,16 +148,12 @@ class MinecraftPackMCPServer {
     });
 
     this.bridge.onDisconnect(() => {
-      if (process.stdin.isTTY !== false) {
-        console.error("Behavior pack disconnected.");
-      }
+      console.error("Behavior pack disconnected.");
       this.tools.forEach((t) => t.setSocketBEInstances(null, null));
     });
 
     this.bridge.onPlayerJoin((name: string) => {
-      if (process.stdin.isTTY !== false) {
-        console.error(`Player joined: ${name}`);
-      }
+      console.error(`Player joined: ${name}`);
       void this.bridge.world
         .sendMessage(
           `§b[MCP Server] §fWelcome, ${name}! The AI assistant is available.`
@@ -147,23 +162,20 @@ class MinecraftPackMCPServer {
     });
 
     this.bridge.onPlayerLeave((name: string) => {
-      if (process.stdin.isTTY !== false) {
-        console.error(`Player left: ${name}`);
-      }
+      console.error(`Player left: ${name}`);
     });
 
     this.bridge.start();
 
-    if (process.stdin.isTTY !== false) {
-      console.error(
-        `PackBridge listening on port ${this.port} — deploy the behavior pack to connect.`
-      );
-    }
+    console.error(
+      `PackBridge listening on port ${this.port} — deploy the behavior pack to connect.`
+    );
   }
 
   private updateToolsWithBridgeAdapters(): void {
-    // The adapters are duck-type compatible with socket-be's World and Agent.
-    // The cast is safe because all methods the tools call are implemented.
+    // The adapters are duck-type compatible with the local World and Agent
+    // type surface. The cast is safe because all methods the tools call are
+    // implemented by the pack adapters.
     const world = this.bridge.world as unknown as World;
     const agent = this.bridge.agent as unknown as Agent;
     this.tools.forEach((t) => t.setSocketBEInstances(world, agent));
@@ -223,8 +235,18 @@ class MinecraftPackMCPServer {
     return `Minecraft behavior pack is not connected. Deploy the behavior pack in BDS and ensure it can reach port ${this.port}.`;
   }
 
-  private registerBasicTools(): void {
-    this.mcpServer.registerTool(
+  /**
+   * Register the FULL tool set onto the supplied McpServer. Called once per new
+   * MCP session by McpHttpServer. The McpServer is per-session; `this.tools`
+   * and `this.bridge` are shared singletons, so handlers naturally share state.
+   */
+  private registerAllTools(mcp: McpServer): void {
+    this.registerBasicTools(mcp);
+    this.registerModularTools(mcp);
+  }
+
+  private registerBasicTools(mcp: McpServer): void {
+    mcp.registerTool(
       "send_message",
       {
         title: "Send Message",
@@ -251,7 +273,7 @@ class MinecraftPackMCPServer {
       }
     );
 
-    this.mcpServer.registerTool(
+    mcp.registerTool(
       "execute_command",
       {
         title: "Execute Command",
@@ -292,13 +314,13 @@ class MinecraftPackMCPServer {
     );
   }
 
-  private registerModularTools(): void {
+  private registerModularTools(mcp: McpServer): void {
     const converter = new SchemaToZodConverter();
 
     this.tools.forEach((tool) => {
       const zodSchema = converter.convert(tool.inputSchema);
 
-      this.mcpServer.registerTool(
+      mcp.registerTool(
         tool.name,
         {
           title: tool.name,
@@ -417,8 +439,9 @@ class MinecraftPackMCPServer {
   async shutdown(signal: string): Promise<void> {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
-    if (process.stdin.isTTY !== false) {
-      console.error(`Received ${signal}, shutting down…`);
+    console.error(`Received ${signal}, shutting down…`);
+    if (this.mcpHttp) {
+      await this.mcpHttp.stop();
     }
     this.bridge.stop();
     process.exit(0);
@@ -438,6 +461,21 @@ const getPort = (): number => {
   return 8059;
 };
 
+const getMcpPort = (): number => {
+  // CLI flag wins over env, env over default.
+  const arg = process.argv.find((a) => a.startsWith("--mcp-port="));
+  if (arg) {
+    const v = parseInt(arg.split("=")[1] ?? "", 10);
+    if (!isNaN(v) && v > 0 && v <= 65535) return v;
+  }
+  const env = process.env["MCP_PORT"];
+  if (env) {
+    const v = parseInt(env, 10);
+    if (!isNaN(v) && v > 0 && v <= 65535) return v;
+  }
+  return 8060;
+};
+
 const getLocale = (): SupportedLocale | undefined => {
   const arg = process.argv.find((a) => a.startsWith("--lang="));
   if (arg) {
@@ -447,7 +485,37 @@ const getLocale = (): SupportedLocale | undefined => {
   return undefined;
 };
 
-void server.start(getPort(), getLocale());
+const getToken = (): string => {
+  const token = process.env["MCP_BRIDGE_TOKEN"];
+  if (!token || token.trim().length === 0) {
+    console.error(
+      "FATAL: MCP_BRIDGE_TOKEN is not set. Authentication is mandatory for " +
+        "the Streamable HTTP MCP transport. Set MCP_BRIDGE_TOKEN to a strong " +
+        "secret (see .env.example) and restart."
+    );
+    process.exit(1);
+  }
+  return token;
+};
+
+const splitEnvList = (name: string): string[] | undefined => {
+  const raw = process.env[name];
+  if (!raw) return undefined;
+  const parts = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return parts.length > 0 ? parts : undefined;
+};
+
+void server.start(
+  getPort(),
+  getMcpPort(),
+  getToken(),
+  getLocale(),
+  splitEnvList("MCP_ALLOWED_HOSTS"),
+  splitEnvList("MCP_ALLOWED_ORIGINS")
+);
 
 process.on("unhandledRejection", (reason) => {
   console.error("[unhandledRejection]", reason);

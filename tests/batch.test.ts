@@ -1,5 +1,5 @@
 import { expect, test, describe } from "bun:test";
-import type { World } from "socket-be";
+import type { World } from "../src/types/minecraft.js";
 import { BatchTool } from "../src/tools/core/batch.js";
 import { BaseTool } from "../src/tools/base/tool.js";
 import type { ToolCallResult, InputSchema } from "../src/types.js";
