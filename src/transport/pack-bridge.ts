@@ -1,0 +1,877 @@
+/**
+ * PackBridge — HTTP-polling bridge between the Bun MCP server and a Minecraft
+ * behavior pack running inside BDS.
+ *
+ * The behavior pack polls GET /api/poll every ~150 ms (3 ticks), executes the
+ * returned tasks using @minecraft/server scripting API or runCommand, then
+ * POSTs all results back via POST /api/results.  Events (playerJoin, etc.)
+ * arrive via POST /api/event.  The pack registers on startup via POST /api/hello.
+ *
+ * This module also exports adapter classes (PackWorldAdapter, PackPlayerAdapter,
+ * PackAgentAdapter, PackScoreboardAdapter) whose shapes are duck-type-compatible
+ * with the interfaces socket-be exposes, so all existing tools work without
+ * modification — server-pack.ts passes them in with an `as unknown as World` cast.
+ */
+
+import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import { randomUUID } from "node:crypto";
+
+// ─── Wire-protocol types (mirrored in behavior-pack/scripts/main.ts) ─────────
+
+export interface TaskCmd {
+  type: "cmd";
+  id: string;
+  cmd: string;
+}
+
+export interface TaskPlayerOp {
+  type: "playerOp";
+  id: string;
+  op: "getLocation" | "query" | "getTags" | "getPing" | "getAbilities" | "getInventory";
+  playerName: string;
+}
+
+export interface TaskDimQuery {
+  type: "dimQuery";
+  id: string;
+  query: "getTopSolidBlock";
+  x: number;
+  z: number;
+  yMax?: number;
+}
+
+export type Task = TaskCmd | TaskPlayerOp | TaskDimQuery;
+
+export interface TaskResult {
+  id: string;
+  statusCode: number;
+  statusMessage: string;
+  /** Extra structured data for rich operations (playerOp, dimQuery). */
+  data?: unknown;
+}
+
+export interface PackPlayer {
+  name: string;
+  xuid: string;
+  isLocalPlayer: boolean;
+  isValid: boolean;
+  isLoaded: boolean;
+  rawName: string;
+  uniqueId: string;
+  uuid: string;
+  deviceId: string;
+}
+
+export interface HelloBody {
+  packVersion: string;
+  worldName: string;
+  localPlayer: PackPlayer | null;
+  players: PackPlayer[];
+}
+
+export interface EventBody {
+  type: "playerJoin" | "playerLeave" | "chat";
+  playerName?: string;
+  sender?: string;
+  message?: string;
+}
+
+// ─── PackBridge ───────────────────────────────────────────────────────────────
+
+type ConnectCb = () => void;
+type PlayerCb = (name: string) => void;
+
+interface Pending {
+  resolve: (r: TaskResult) => void;
+  reject: (e: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export class PackBridge {
+  private taskQueue: Task[] = [];
+  private pending = new Map<string, Pending>();
+
+  // State cache — updated by hello + events
+  private _worldName = "Unknown";
+  private _connectedAt: Date | null = null;
+  private _localPlayer: PackPlayer | null = null;
+  private _players: PackPlayer[] = [];
+  private _connected = false;
+  private _lastPollAt = 0;
+
+  // Adapters are created once and reused; their behaviour reflects _connected.
+  readonly world: PackWorldAdapter;
+  readonly agent: PackAgentAdapter;
+
+  private httpServer: ReturnType<typeof createServer> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+  private onConnectCb: ConnectCb | null = null;
+  private onDisconnectCb: ConnectCb | null = null;
+  private onPlayerJoinCb: PlayerCb | null = null;
+  private onPlayerLeaveCb: PlayerCb | null = null;
+
+  constructor(
+    private readonly port: number,
+    private readonly cmdTimeoutMs = 10000,
+    /** Seconds without a poll before treating pack as disconnected. */
+    private readonly pollTimeoutSec = 15
+  ) {
+    this.world = new PackWorldAdapter(this);
+    this.agent = new PackAgentAdapter(this);
+  }
+
+  // ── Lifecycle ──────────────────────────────────────────────────────────────
+
+  start(): void {
+    this.httpServer = createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    this.httpServer.listen(this.port, () => {
+      if (process.stdin.isTTY !== false) {
+        console.error(
+          `PackBridge HTTP server listening on port ${this.port}`
+        );
+      }
+    });
+
+    // Detect pack going offline: if no poll arrives within pollTimeoutSec
+    this.heartbeatTimer = setInterval(() => {
+      if (
+        this._connected &&
+        this._lastPollAt > 0 &&
+        Date.now() - this._lastPollAt > this.pollTimeoutSec * 1000
+      ) {
+        this.markDisconnected("poll timeout");
+      }
+    }, 5000);
+  }
+
+  stop(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.httpServer?.close();
+    this.markDisconnected("bridge stopped");
+  }
+
+  get isConnected(): boolean {
+    return this._connected;
+  }
+
+  get worldName(): string {
+    return this._worldName;
+  }
+
+  get connectedAt(): Date | null {
+    return this._connectedAt;
+  }
+
+  get localPlayerData(): PackPlayer | null {
+    return this._localPlayer;
+  }
+
+  get playersData(): PackPlayer[] {
+    return [...this._players];
+  }
+
+  onConnect(cb: ConnectCb): void {
+    this.onConnectCb = cb;
+  }
+  onDisconnect(cb: ConnectCb): void {
+    this.onDisconnectCb = cb;
+  }
+  onPlayerJoin(cb: PlayerCb): void {
+    this.onPlayerJoinCb = cb;
+  }
+  onPlayerLeave(cb: PlayerCb): void {
+    this.onPlayerLeaveCb = cb;
+  }
+
+  // ── Task dispatch ─────────────────────────────────────────────────────────
+
+  enqueueTask(task: Task): Promise<TaskResult> {
+    if (!this._connected) {
+      return Promise.reject(new Error("Pack not connected"));
+    }
+
+    return new Promise<TaskResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(task.id);
+        reject(
+          new Error(
+            `Task timed out (${this.cmdTimeoutMs}ms): ${JSON.stringify(task)}`
+          )
+        );
+      }, this.cmdTimeoutMs);
+
+      this.pending.set(task.id, { resolve, reject, timer });
+      this.taskQueue.push(task);
+    });
+  }
+
+  /** Shortcut: queue a command and return its TaskResult. */
+  runCommand(cmd: string): Promise<TaskResult> {
+    return this.enqueueTask({ type: "cmd", id: randomUUID(), cmd });
+  }
+
+  // ── HTTP request routing ──────────────────────────────────────────────────
+
+  private async handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    const url = req.url ?? "/";
+    const method = req.method ?? "GET";
+
+    const json = (data: unknown, status = 200): void => {
+      const body = JSON.stringify(data);
+      res.writeHead(status, {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+      });
+      res.end(body);
+    };
+
+    try {
+      if (method === "POST" && url === "/api/hello") {
+        const body = await readJson<HelloBody>(req);
+        this._worldName = body.worldName ?? "Unknown";
+        this._localPlayer = body.localPlayer ?? null;
+        this._players = body.players ?? [];
+        this._connectedAt = new Date();
+        this._lastPollAt = Date.now();
+        if (!this._connected) {
+          this._connected = true;
+          this.onConnectCb?.();
+        }
+        json({ ok: true });
+        return;
+      }
+
+      if (method === "GET" && url === "/api/poll") {
+        this._lastPollAt = Date.now();
+        const tasks = this.taskQueue.splice(0, 20);
+        json({ tasks, connected: this._connected });
+        return;
+      }
+
+      if (method === "POST" && url === "/api/results") {
+        const results = await readJson<TaskResult[]>(req);
+        for (const r of results) {
+          const p = this.pending.get(r.id);
+          if (p) {
+            clearTimeout(p.timer);
+            this.pending.delete(r.id);
+            p.resolve(r);
+          }
+        }
+        json({ ok: true });
+        return;
+      }
+
+      if (method === "POST" && url === "/api/event") {
+        const ev = await readJson<EventBody>(req);
+        this.handlePackEvent(ev);
+        json({ ok: true });
+        return;
+      }
+
+      if (method === "POST" && url === "/api/disconnect") {
+        this.markDisconnected("pack signalled disconnect");
+        json({ ok: true });
+        return;
+      }
+
+      if (method === "GET" && url === "/api/status") {
+        json({
+          connected: this._connected,
+          worldName: this._worldName,
+          playerCount: this._players.length,
+          queueDepth: this.taskQueue.length,
+        });
+        return;
+      }
+
+      json({ error: "not found" }, 404);
+    } catch (err) {
+      json({ error: String(err) }, 500);
+    }
+  }
+
+  private handlePackEvent(ev: EventBody): void {
+    switch (ev.type) {
+      case "playerJoin":
+        if (ev.playerName) {
+          this._players = this._players.filter(
+            (p) => p.name !== ev.playerName
+          );
+          this._players.push({
+            name: ev.playerName,
+            xuid: "",
+            isLocalPlayer: false,
+            isValid: true,
+            isLoaded: true,
+            rawName: ev.playerName,
+            uniqueId: "",
+            uuid: "",
+            deviceId: "",
+          });
+          this.onPlayerJoinCb?.(ev.playerName);
+        }
+        break;
+      case "playerLeave":
+        if (ev.playerName) {
+          this._players = this._players.filter(
+            (p) => p.name !== ev.playerName
+          );
+          this.onPlayerLeaveCb?.(ev.playerName);
+        }
+        break;
+    }
+  }
+
+  private markDisconnected(reason: string): void {
+    if (!this._connected) return;
+    if (process.stdin.isTTY !== false) {
+      console.error(`Pack disconnected: ${reason}`);
+    }
+    this._connected = false;
+    this._localPlayer = null;
+    this._players = [];
+    for (const [id, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`Pack disconnected: ${reason}`));
+      this.pending.delete(id);
+    }
+    this.taskQueue.length = 0;
+    this.onDisconnectCb?.();
+  }
+}
+
+// ─── PackWorldAdapter ─────────────────────────────────────────────────────────
+
+/**
+ * Duck-type-compatible with socket-be's World.
+ * Cast: `tool.setSocketBEInstances(packWorldAdapter as unknown as World, ...)`
+ */
+export class PackWorldAdapter {
+  constructor(private readonly bridge: PackBridge) {}
+
+  // ── Properties ─────────────────────────────────────────────────────────────
+
+  get name(): string {
+    return this.bridge.worldName;
+  }
+  get connectedAt(): Date | null {
+    return this.bridge.connectedAt;
+  }
+  get averagePing(): number {
+    return 0;
+  }
+  get maxPlayers(): number {
+    return 20;
+  }
+  get isValid(): boolean {
+    return this.bridge.isConnected;
+  }
+
+  get localPlayer(): PackPlayerAdapter | null {
+    const d = this.bridge.localPlayerData;
+    return d ? new PackPlayerAdapter(this.bridge, d) : null;
+  }
+
+  get scoreboard(): PackScoreboardAdapter {
+    return new PackScoreboardAdapter(this.bridge);
+  }
+
+  // ── Methods ────────────────────────────────────────────────────────────────
+
+  async runCommand(cmd: string): Promise<Record<string, unknown>> {
+    const r = await this.bridge.runCommand(cmd);
+    return {
+      statusCode: r.statusCode,
+      statusMessage: r.statusMessage,
+      ...(r.data != null ? { data: r.data } : {}),
+    };
+  }
+
+  async sendMessage(message: string, target?: string): Promise<void> {
+    const cmd = target ? `tell ${target} ${message}` : `say ${message}`;
+    await this.bridge.runCommand(cmd);
+  }
+
+  async getPlayers(): Promise<PackPlayerAdapter[]> {
+    return this.bridge.playersData.map(
+      (p) => new PackPlayerAdapter(this.bridge, p)
+    );
+  }
+
+  async setTimeOfDay(ticks: number): Promise<void> {
+    await this.bridge.runCommand(`time set ${ticks}`);
+  }
+
+  async getDay(): Promise<number> {
+    const r = await this.bridge.runCommand("time query day");
+    const match = r.statusMessage.match(/\d+/);
+    return match?.[0] !== undefined ? parseInt(match[0], 10) : 0;
+  }
+
+  async setWeather(
+    weatherType: { toString(): string },
+    duration?: number
+  ): Promise<void> {
+    const type = weatherTypeToString(weatherType);
+    const cmd = duration !== undefined
+      ? `weather ${type} ${duration}`
+      : `weather ${type}`;
+    await this.bridge.runCommand(cmd);
+  }
+
+  async getWeather(): Promise<string> {
+    // Bedrock has no "weather query" command; return unknown.
+    return "unknown";
+  }
+
+  async getTopSolidBlock(
+    location?: { x?: number; y?: number; z?: number }
+  ): Promise<{ blockName: string; location: { x: number; y: number; z: number } }> {
+    const x = location?.x ?? 0;
+    const z = location?.z ?? 0;
+    const yMax = location?.y ?? 320;
+
+    const task: TaskDimQuery = {
+      type: "dimQuery",
+      id: randomUUID(),
+      query: "getTopSolidBlock",
+      x,
+      z,
+      yMax,
+    };
+    const r = await this.bridge.enqueueTask(task);
+    if (r.data != null) {
+      return r.data as {
+        blockName: string;
+        location: { x: number; y: number; z: number };
+      };
+    }
+    return { blockName: "minecraft:air", location: { x, y: 0, z } };
+  }
+
+  /** queryData is Education-Edition specific; return empty in pack mode. */
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  async queryData(_type: "block" | "item" | "mob"): Promise<unknown[]> {
+    return [];
+  }
+
+  async getOrCreateAgent(): Promise<PackAgentAdapter> {
+    return this.bridge.agent;
+  }
+}
+
+// ─── PackPlayerAdapter ────────────────────────────────────────────────────────
+
+export class PackPlayerAdapter {
+  constructor(
+    private readonly bridge: PackBridge,
+    private readonly data: PackPlayer
+  ) {}
+
+  // ── Properties ─────────────────────────────────────────────────────────────
+
+  get name(): string {
+    return this.data.name;
+  }
+  get rawName(): string {
+    return this.data.rawName || this.data.name;
+  }
+  get uniqueId(): string {
+    return this.data.uniqueId || "";
+  }
+  get uuid(): string {
+    return this.data.uuid || "";
+  }
+  get deviceId(): string {
+    return this.data.deviceId || "";
+  }
+  get xuid(): string {
+    return this.data.xuid || "";
+  }
+  get isValid(): boolean {
+    return this.data.isValid;
+  }
+  get isLoaded(): boolean {
+    return this.data.isLoaded;
+  }
+  get isLocalPlayer(): boolean {
+    return this.data.isLocalPlayer;
+  }
+
+  // ── Methods ────────────────────────────────────────────────────────────────
+
+  async getLocation(): Promise<{ x: number; y: number; z: number }> {
+    const r = await this.bridge.enqueueTask({
+      type: "playerOp",
+      id: randomUUID(),
+      op: "getLocation",
+      playerName: this.data.name,
+    });
+    return (r.data as { x: number; y: number; z: number } | undefined) ?? {
+      x: 0,
+      y: 64,
+      z: 0,
+    };
+  }
+
+  async query(): Promise<{ yRot: number; xRot: number }> {
+    const r = await this.bridge.enqueueTask({
+      type: "playerOp",
+      id: randomUUID(),
+      op: "query",
+      playerName: this.data.name,
+    });
+    return (r.data as { yRot: number; xRot: number } | undefined) ?? {
+      yRot: 0,
+      xRot: 0,
+    };
+  }
+
+  async sendMessage(message: string): Promise<void> {
+    await this.bridge.runCommand(`tell ${this.data.name} ${message}`);
+  }
+
+  async giveItem(
+    itemId: string,
+    amount: number,
+    _opts?: unknown
+  ): Promise<void> {
+    await this.bridge.runCommand(`give ${this.data.name} ${itemId} ${amount}`);
+  }
+
+  async setGameMode(gameMode?: { toString(): string }): Promise<void> {
+    const mode = gameMode !== undefined ? gameModeToString(gameMode) : "survival";
+    await this.bridge.runCommand(`gamemode ${mode} ${this.data.name}`);
+  }
+
+  async addLevel(levels: number): Promise<void> {
+    await this.bridge.runCommand(`xp ${levels}L ${this.data.name}`);
+  }
+
+  async getAbilities(): Promise<Record<string, unknown>> {
+    const r = await this.bridge.enqueueTask({
+      type: "playerOp",
+      id: randomUUID(),
+      op: "getAbilities",
+      playerName: this.data.name,
+    });
+    return (r.data as Record<string, unknown> | undefined) ?? {};
+  }
+
+  async updateAbility(
+    ability: { toString(): string },
+    value: boolean
+  ): Promise<void> {
+    await this.bridge.runCommand(
+      `ability ${this.data.name} ${String(ability)} ${value}`
+    );
+  }
+
+  async getTags(): Promise<string[]> {
+    const r = await this.bridge.enqueueTask({
+      type: "playerOp",
+      id: randomUUID(),
+      op: "getTags",
+      playerName: this.data.name,
+    });
+    if (Array.isArray(r.data)) return r.data as string[];
+    // Fallback: parse "tag list" command output
+    const cmdResult = await this.bridge.runCommand(
+      `tag ${this.data.name} list`
+    );
+    if (cmdResult.statusCode < 0) return [];
+    // Bedrock: "The entity has the following tags: tag1, tag2"
+    const match = cmdResult.statusMessage.match(/tags?: (.+)/i);
+    if (!match?.[1]) return [];
+    return match[1]
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+  }
+
+  async hasTag(tag: string): Promise<boolean> {
+    const tags = await this.getTags();
+    return tags.includes(tag);
+  }
+
+  async getPing(): Promise<number> {
+    const r = await this.bridge.enqueueTask({
+      type: "playerOp",
+      id: randomUUID(),
+      op: "getPing",
+      playerName: this.data.name,
+    });
+    return typeof r.data === "number" ? r.data : 0;
+  }
+
+  async teleport(
+    x: number,
+    y: number,
+    z: number,
+    yRot?: number,
+    xRot?: number
+  ): Promise<void> {
+    const rot =
+      yRot !== undefined ? ` ${yRot} ${xRot ?? 0}` : "";
+    await this.bridge.runCommand(`tp ${this.data.name} ${x} ${y} ${z}${rot}`);
+  }
+
+  async setRotation(yRot: number, xRot = 0): Promise<void> {
+    await this.bridge.runCommand(
+      `tp ${this.data.name} ~ ~ ~ ${yRot} ${xRot}`
+    );
+  }
+
+  async getInventory(): Promise<Array<{ slot: number; typeId: string; amount: number; nameTag?: string }>> {
+    const r = await this.bridge.enqueueTask({
+      type: "playerOp",
+      id: randomUUID(),
+      op: "getInventory",
+      playerName: this.data.name,
+    });
+    return (r.data as Array<{ slot: number; typeId: string; amount: number; nameTag?: string }>) ?? [];
+  }
+}
+
+// ─── PackAgentAdapter ─────────────────────────────────────────────────────────
+
+export class PackAgentAdapter {
+  constructor(private readonly bridge: PackBridge) {}
+
+  private async cmd(agentCmd: string): Promise<TaskResult> {
+    return this.bridge.runCommand(`agent ${agentCmd}`);
+  }
+
+  async move(direction: { toString(): string }): Promise<void> {
+    await this.cmd(`move ${String(direction)}`);
+  }
+
+  async turn(direction: { toString(): string }): Promise<void> {
+    await this.cmd(`turn ${String(direction)}`);
+  }
+
+  async teleport(coords?: { x: number; y: number; z: number }): Promise<void> {
+    if (coords !== undefined) {
+      await this.cmd(`teleport ${coords.x} ${coords.y} ${coords.z}`);
+    } else {
+      await this.cmd("teleport");
+    }
+  }
+
+  async attack(direction: { toString(): string }): Promise<void> {
+    await this.cmd(`attack ${String(direction)}`);
+  }
+
+  async destroyBlock(direction: { toString(): string }): Promise<void> {
+    await this.cmd(`destroy ${String(direction)}`);
+  }
+
+  async placeBlock(
+    direction: { toString(): string },
+    slot: number
+  ): Promise<void> {
+    await this.cmd(`place ${slot} ${String(direction)}`);
+  }
+
+  async inspect(
+    direction: { toString(): string }
+  ): Promise<Record<string, unknown>> {
+    const r = await this.cmd(`inspect ${String(direction)}`);
+    return { block: r.statusMessage || "unknown", statusCode: r.statusCode };
+  }
+
+  async detect(direction: { toString(): string }): Promise<boolean> {
+    const r = await this.cmd(`detect ${String(direction)}`);
+    return r.statusCode === 0;
+  }
+
+  async getLocation(): Promise<{ x: number; y: number; z: number }> {
+    const r = await this.cmd("getposition");
+    const nums = r.statusMessage.match(/-?\d+(\.\d+)?/g);
+    if (nums !== null && nums.length >= 3) {
+      return {
+        x: parseFloat(nums[0] ?? "0"),
+        y: parseFloat(nums[1] ?? "0"),
+        z: parseFloat(nums[2] ?? "0"),
+      };
+    }
+    return { x: 0, y: 64, z: 0 };
+  }
+
+  async collect(itemId: string): Promise<void> {
+    await this.cmd(`collect ${itemId}`);
+  }
+
+  async dropItem(
+    direction: { toString(): string },
+    slot: number,
+    amount: number
+  ): Promise<void> {
+    await this.cmd(`drop ${slot} ${amount} ${String(direction)}`);
+  }
+
+  async dropAllItems(direction: { toString(): string }): Promise<void> {
+    await this.cmd(`dropall ${String(direction)}`);
+  }
+
+  async getItemDetail(slot: number): Promise<Record<string, unknown>> {
+    const r = await this.cmd(`getitemdetail ${slot}`);
+    return { item: r.statusMessage || "air", statusCode: r.statusCode };
+  }
+
+  async getItemCount(slot: number): Promise<number> {
+    const r = await this.cmd(`getitemcount ${slot}`);
+    const match = r.statusMessage.match(/\d+/);
+    return match?.[0] !== undefined ? parseInt(match[0], 10) : 0;
+  }
+
+  async getItemSpace(slot: number): Promise<number> {
+    const r = await this.cmd(`getitemspace ${slot}`);
+    const match = r.statusMessage.match(/\d+/);
+    return match?.[0] !== undefined ? parseInt(match[0], 10) : 64;
+  }
+
+  async setItem(
+    slot: number,
+    itemId: string,
+    amount: number,
+    data: number
+  ): Promise<void> {
+    await this.cmd(`setitem ${slot} ${itemId} ${amount} ${data}`);
+  }
+}
+
+// ─── PackScoreboardAdapter ────────────────────────────────────────────────────
+
+type ScoreboardObjective = {
+  id: string;
+  displayName: string;
+  toJSON(): Record<string, unknown>;
+};
+
+export class PackScoreboardAdapter {
+  constructor(private readonly bridge: PackBridge) {}
+
+  private async cmd(scoreCmd: string): Promise<TaskResult> {
+    return this.bridge.runCommand(`scoreboard ${scoreCmd}`);
+  }
+
+  async getObjectives(): Promise<ScoreboardObjective[]> {
+    await this.cmd("objectives list");
+    // Parsing the list from statusMessage is fragile; return empty.
+    return [];
+  }
+
+  async addObjective(
+    id: string,
+    displayName?: string
+  ): Promise<ScoreboardObjective | null> {
+    const displayArg = displayName !== undefined ? ` "${displayName}"` : "";
+    await this.cmd(`objectives add ${id} dummy${displayArg}`);
+    const obj = { id, displayName: displayName ?? id };
+    return { ...obj, toJSON: () => obj };
+  }
+
+  async removeObjective(id: string): Promise<boolean> {
+    const r = await this.cmd(`objectives remove ${id}`);
+    return r.statusCode >= 0;
+  }
+
+  async getScore(player: string, objectiveId: string): Promise<number> {
+    const r = await this.cmd(`players get ${player} ${objectiveId}`);
+    const match = r.statusMessage.match(/-?\d+/);
+    return match?.[0] !== undefined ? parseInt(match[0], 10) : 0;
+  }
+
+  async setScore(
+    player: string,
+    objectiveId: string,
+    score: number
+  ): Promise<number> {
+    await this.cmd(`players set ${player} ${objectiveId} ${score}`);
+    return score;
+  }
+
+  async addScore(
+    player: string,
+    objectiveId: string,
+    score: number
+  ): Promise<number> {
+    await this.cmd(`players add ${player} ${objectiveId} ${score}`);
+    return score;
+  }
+
+  async removeScore(
+    player: string,
+    objectiveId: string,
+    score: number
+  ): Promise<number> {
+    await this.cmd(`players remove ${player} ${objectiveId} ${score}`);
+    return 0;
+  }
+
+  async resetScore(player: string, objectiveId?: string): Promise<void> {
+    const objArg = objectiveId !== undefined ? ` ${objectiveId}` : "";
+    await this.cmd(`players reset ${player}${objArg}`);
+  }
+
+  async setDisplay(
+    displaySlot: { toString(): string },
+    objectiveId?: string,
+    sortOrder?: { toString(): string }
+  ): Promise<void> {
+    const slot = String(displaySlot);
+    const objArg = objectiveId !== undefined ? ` ${objectiveId}` : "";
+    const sortArg = sortOrder !== undefined ? ` ${String(sortOrder)}` : "";
+    await this.cmd(`objectives setdisplay ${slot}${objArg}${sortArg}`);
+  }
+
+  async getScores(
+    player: string
+  ): Promise<Array<{ objective: string; score: number }>> {
+    await this.cmd(`players list ${player}`);
+    return [];
+  }
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function readJson<T>(req: IncomingMessage): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString()) as T);
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function weatherTypeToString(wt: { toString(): string }): string {
+  const s = String(wt).toLowerCase();
+  if (s.includes("rain")) return "rain";
+  if (s.includes("thunder")) return "thunder";
+  return "clear";
+}
+
+function gameModeToString(gm: { toString(): string }): string {
+  const s = String(gm).toLowerCase();
+  if (s.includes("creative")) return "creative";
+  if (s.includes("adventure")) return "adventure";
+  if (s.includes("spectator")) return "spectator";
+  return "survival";
+}

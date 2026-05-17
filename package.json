@@ -1,0 +1,62 @@
+{
+  "name": "minecraft-bedrock-education-mcp",
+  "version": "1.0.0",
+  "description": "TypeScript-based MCP server for controlling Minecraft Bedrock Edition and Education Edition via WebSocket with hierarchical tools for player, agent, world, and building operations",
+  "type": "module",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsgo",
+    "start": "bun dist/server.js",
+    "start:pack": "bun dist/server-pack.js",
+    "dev": "bun run src/server.ts",
+    "dev:pack": "bun run src/server-pack.ts",
+    "debug": "bun --inspect src/server.ts",
+    "debug:pack": "bun --inspect src/server-pack.ts",
+    "pack:build": "cd behavior-pack && npm install && npx tsc",
+    "test": "bun test",
+    "test:watch": "bun test --watch",
+    "test:coverage": "bun test --coverage",
+    "test:build": "tsgo && echo 'Build test completed'",
+    "test:auto": "bun dist/server.js --auto-test",
+    "lint": "eslint . --max-warnings 0",
+    "typecheck": "tsgo --noEmit",
+    "typecheck:tests": "tsgo --noEmit -p tests/tsconfig.json",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "socket-be": "^2.6.0",
+    "ws": "^8.20.1",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/bun": "^1.3.14",
+    "@types/node": "^25.8.0",
+    "@types/ws": "^8.18.1",
+    "@typescript/native-preview": "^7.0.0-dev.20260516.1",
+    "eslint": "^10.4.0",
+    "prettier": "^3.8.3",
+    "typedoc": "^0.28.19",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.59.3"
+  },
+  "keywords": [
+    "minecraft",
+    "bedrock",
+    "websocket",
+    "mcp",
+    "model-context-protocol",
+    "typescript",
+    "claude",
+    "ai",
+    "automation",
+    "gaming"
+  ],
+  "author": "mcbk-mcp contributors",
+  "license": "MIT",
+  "engines": {
+    "bun": ">=1.3.0"
+  }
+}

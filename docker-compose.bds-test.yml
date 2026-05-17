@@ -1,0 +1,27 @@
+services:
+  # The MCP bridge server — same image that would run in production alongside BDS.
+  bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile.bridge
+    ports:
+      - "8059:8059"
+    healthcheck:
+      test: wget -qO- http://localhost:8059/api/status || exit 1
+      interval: 2s
+      timeout: 2s
+      retries: 20
+      start_period: 5s
+
+  # Pack simulator — mimics behavior-pack/scripts/main.js over the network.
+  # Runs in a separate container to prove the HTTP protocol works across
+  # Docker networking, not just on loopback.
+  pack-sim:
+    build:
+      context: .
+      dockerfile: docker/pack-sim/Dockerfile
+    environment:
+      BRIDGE_URL: http://bridge:8059
+    depends_on:
+      bridge:
+        condition: service_healthy

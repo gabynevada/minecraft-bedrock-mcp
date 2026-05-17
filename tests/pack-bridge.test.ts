@@ -1,0 +1,437 @@
+/**
+ * Integration tests for the PackBridge HTTP transport.
+ *
+ * These tests simulate exactly what behavior-pack/scripts/main.js does:
+ * POST /api/hello → GET /api/poll → POST /api/results → POST /api/event
+ *
+ * A real behavior pack running in BDS would go through these same endpoints.
+ * No Minecraft installation required.
+ */
+
+import { describe, test, expect, beforeAll, afterAll } from "bun:test";
+import { PackBridge } from "../src/transport/pack-bridge.js";
+import type { PackPlayer } from "../src/transport/pack-bridge.js";
+
+// Use a port that won't collide with a running server
+const TEST_PORT = 9923;
+const BASE = `http://localhost:${TEST_PORT}`;
+
+const FAKE_PLAYER: PackPlayer = {
+  name: "Gaby",
+  xuid: "xuid-gaby",
+  isLocalPlayer: true,
+  isValid: true,
+  isLoaded: true,
+  rawName: "Gaby",
+  uniqueId: "uid-gaby",
+  uuid: "uuid-gaby",
+  deviceId: "dev-gaby",
+};
+
+// ─── Helpers (mirror what main.js does) ──────────────────────────────────────
+
+async function packHello(extraPlayers: PackPlayer[] = []): Promise<Response> {
+  return fetch(`${BASE}/api/hello`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      packVersion: "1.0.0",
+      worldName: "Test World",
+      localPlayer: FAKE_PLAYER,
+      players: [FAKE_PLAYER, ...extraPlayers],
+    }),
+  });
+}
+
+async function packPoll(): Promise<{ tasks: Array<Record<string, unknown>> }> {
+  const res = await fetch(`${BASE}/api/poll`);
+  return res.json() as Promise<{ tasks: Array<Record<string, unknown>> }>;
+}
+
+async function packResults(
+  results: Array<{ id: string; statusCode: number; statusMessage: string; data?: unknown }>
+): Promise<Response> {
+  return fetch(`${BASE}/api/results`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(results),
+  });
+}
+
+async function packEvent(
+  type: "playerJoin" | "playerLeave",
+  playerName: string
+): Promise<Response> {
+  return fetch(`${BASE}/api/event`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ type, playerName }),
+  });
+}
+
+/** Tick: poll for any pending tasks and resolve them all with a simple success. */
+async function resolvePendingTasks(
+  overrides: Record<string, { statusCode: number; statusMessage: string; data?: unknown }> = {}
+): Promise<Array<Record<string, unknown>>> {
+  const { tasks } = await packPoll();
+  if (tasks.length === 0) return [];
+  const results = tasks.map((t) => {
+    const id = t["id"] as string;
+    const override = overrides[id];
+    return override
+      ? { id, ...override }
+      : { id, statusCode: 0, statusMessage: "ok" };
+  });
+  await packResults(results);
+  return tasks;
+}
+
+// ─── Setup ────────────────────────────────────────────────────────────────────
+
+let bridge: PackBridge;
+
+beforeAll(() => {
+  bridge = new PackBridge(TEST_PORT, 5000, 30);
+  bridge.start();
+});
+
+afterAll(() => {
+  bridge.stop();
+});
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+describe("PackBridge HTTP transport", () => {
+  test("server starts and poll returns empty before hello", async () => {
+    const { tasks } = await packPoll();
+    expect(tasks).toEqual([]);
+  });
+
+  test("POST /api/hello registers pack and marks bridge connected", async () => {
+    let connectFired = false;
+    bridge.onConnect(() => { connectFired = true; });
+
+    const res = await packHello();
+    expect(res.status).toBe(200);
+    expect(bridge.isConnected).toBe(true);
+    expect(connectFired).toBe(true);
+    expect(bridge.worldName).toBe("Test World");
+    expect(bridge.localPlayerData?.name).toBe("Gaby");
+    expect(bridge.playersData.some((p) => p.name === "Gaby")).toBe(true);
+  });
+
+  test("runCommand queues a task that the poll endpoint returns", async () => {
+    // Queue command without awaiting (would block until pack responds)
+    const cmdPromise = bridge.runCommand("time set day");
+
+    // Small yield so the task is registered before we poll
+    await new Promise((r) => setTimeout(r, 10));
+
+    const { tasks } = await packPoll();
+    expect(tasks.length).toBe(1);
+    expect(tasks[0]?.["type"]).toBe("cmd");
+    expect(tasks[0]?.["cmd"]).toBe("time set day");
+
+    const taskId = tasks[0]?.["id"] as string;
+    await packResults([{ id: taskId, statusCode: 0, statusMessage: "Time set" }]);
+
+    const result = await cmdPromise;
+    expect(result.statusCode).toBe(0);
+    expect(result.statusMessage).toBe("Time set");
+  });
+
+  test("failed command returns negative statusCode", async () => {
+    const cmdPromise = bridge.runCommand("setblock 0 0 0 invalid_block");
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const taskId = tasks[0]?.["id"] as string;
+    await packResults([
+      { id: taskId, statusCode: -2, statusMessage: "Unknown block type" },
+    ]);
+    const result = await cmdPromise;
+    expect(result.statusCode).toBe(-2);
+  });
+
+  test("PackWorldAdapter.runCommand wraps result in statusCode/statusMessage", async () => {
+    const cmdPromise = bridge.world.runCommand("say hello");
+    await new Promise((r) => setTimeout(r, 10));
+    await resolvePendingTasks();
+    const result = await cmdPromise;
+    expect(result).toHaveProperty("statusCode");
+    expect(result).toHaveProperty("statusMessage");
+  });
+
+  test("PackWorldAdapter.sendMessage issues a tell/say command", async () => {
+    const sendPromise = bridge.world.sendMessage("Hello, world!");
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find(
+      (t) => (t["cmd"] as string | undefined)?.startsWith("say ")
+    );
+    expect(task).toBeDefined();
+    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await sendPromise;
+  });
+
+  test("PackWorldAdapter.sendMessage with target uses tell command", async () => {
+    const sendPromise = bridge.world.sendMessage("Hi Kai!", "Kai");
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find(
+      (t) => (t["cmd"] as string | undefined)?.startsWith("tell Kai ")
+    );
+    expect(task).toBeDefined();
+    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await sendPromise;
+  });
+
+  test("PackWorldAdapter.getPlayers returns players from state cache (no round-trip)", async () => {
+    const players = await bridge.world.getPlayers();
+    expect(players.length).toBeGreaterThan(0);
+    expect(players[0]?.name).toBe("Gaby");
+    // Poll should have nothing queued — getPlayers reads the cache
+    const { tasks } = await packPoll();
+    expect(tasks).toHaveLength(0);
+  });
+
+  test("PackWorldAdapter.setTimeOfDay issues correct command", async () => {
+    const p = bridge.world.setTimeOfDay(6000);
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    expect((tasks[0]?.["cmd"] as string | undefined)?.trim()).toBe("time set 6000");
+    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await p;
+  });
+
+  test("PackWorldAdapter.getDay parses day number from statusMessage", async () => {
+    const p = bridge.world.getDay();
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const taskId = tasks[0]?.["id"] as string;
+    await packResults([
+      { id: taskId, statusCode: 0, statusMessage: "Current day is 42" },
+    ]);
+    const day = await p;
+    expect(day).toBe(42);
+  });
+
+  test("PackWorldAdapter.getTopSolidBlock enqueues a dimQuery task", async () => {
+    const p = bridge.world.getTopSolidBlock({ x: 100, z: 200 });
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => t["type"] === "dimQuery");
+    expect(task).toBeDefined();
+    expect(task?.["query"]).toBe("getTopSolidBlock");
+    expect(task?.["x"]).toBe(100);
+    expect(task?.["z"]).toBe(200);
+
+    await packResults([
+      {
+        id: task?.["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+        data: {
+          blockName: "minecraft:grass_block",
+          location: { x: 100, y: 65, z: 200 },
+        },
+      },
+    ]);
+    const result = await p;
+    expect(result.blockName).toBe("minecraft:grass_block");
+    expect(result.location.y).toBe(65);
+  });
+
+  test("PackPlayerAdapter.getLocation enqueues a playerOp task", async () => {
+    const localPlayer = bridge.world.localPlayer;
+    expect(localPlayer).not.toBeNull();
+    const p = localPlayer!.getLocation();
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => t["type"] === "playerOp" && t["op"] === "getLocation");
+    expect(task).toBeDefined();
+    expect(task?.["playerName"]).toBe("Gaby");
+
+    await packResults([
+      {
+        id: task?.["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+        data: { x: -45.5, y: 64, z: -123.2 },
+      },
+    ]);
+    const loc = await p;
+    expect(loc.x).toBe(-45.5);
+    expect(loc.y).toBe(64);
+    expect(loc.z).toBe(-123.2);
+  });
+
+  test("PackPlayerAdapter.query returns yRot/xRot from pack", async () => {
+    const localPlayer = bridge.world.localPlayer!;
+    const p = localPlayer.query();
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => t["type"] === "playerOp" && t["op"] === "query");
+    await packResults([
+      { id: task?.["id"] as string, statusCode: 0, statusMessage: "", data: { yRot: 90, xRot: -10 } },
+    ]);
+    const q = await p;
+    expect(q.yRot).toBe(90);
+    expect(q.xRot).toBe(-10);
+  });
+
+  test("PackPlayerAdapter.teleport issues tp command", async () => {
+    const localPlayer = bridge.world.localPlayer!;
+    const p = localPlayer.teleport(10, 64, -5);
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => (t["cmd"] as string | undefined)?.startsWith("tp Gaby 10 64 -5"));
+    expect(task).toBeDefined();
+    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await p;
+  });
+
+  test("PackPlayerAdapter.teleport with rotation appends yRot xRot", async () => {
+    const localPlayer = bridge.world.localPlayer!;
+    const p = localPlayer.teleport(100, 70, 200, -90, 0);
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => (t["cmd"] as string | undefined)?.includes("tp Gaby 100 70 200 -90 0"));
+    expect(task).toBeDefined();
+    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await p;
+  });
+
+  test("PackPlayerAdapter.setRotation issues tp ~ ~ ~ command", async () => {
+    const localPlayer = bridge.world.localPlayer!;
+    const p = localPlayer.setRotation(180, 0);
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => (t["cmd"] as string | undefined)?.includes("tp Gaby ~ ~ ~ 180 0"));
+    expect(task).toBeDefined();
+    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await p;
+  });
+
+  test("PackPlayerAdapter.getInventory enqueues playerOp and returns items", async () => {
+    const localPlayer = bridge.world.localPlayer!;
+    const p = localPlayer.getInventory();
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => t["type"] === "playerOp" && t["op"] === "getInventory");
+    expect(task).toBeDefined();
+    expect(task?.["playerName"]).toBe("Gaby");
+
+    const fakeInventory = [
+      { slot: 0, typeId: "minecraft:diamond_sword", amount: 1 },
+      { slot: 1, typeId: "minecraft:bread", amount: 16 },
+    ];
+    await packResults([
+      { id: task?.["id"] as string, statusCode: 0, statusMessage: "", data: fakeInventory },
+    ]);
+    const items = await p;
+    expect(items).toHaveLength(2);
+    expect(items[0]?.typeId).toBe("minecraft:diamond_sword");
+    expect(items[1]?.slot).toBe(1);
+  });
+
+  test("PackAgentAdapter.move issues agent move command", async () => {
+    const p = bridge.agent.move({ toString: () => "forward" });
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => (t["cmd"] as string | undefined)?.startsWith("agent move"));
+    expect(task).toBeDefined();
+    await packResults(tasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "" })));
+    await p;
+  });
+
+  test("POST /api/event playerJoin adds player to state cache", async () => {
+    let joinedName = "";
+    bridge.onPlayerJoin((n) => { joinedName = n; });
+
+    await packEvent("playerJoin", "Kai");
+    expect(bridge.playersData.some((p) => p.name === "Kai")).toBe(true);
+    expect(joinedName).toBe("Kai");
+  });
+
+  test("POST /api/event playerLeave removes player from state cache", async () => {
+    let leftName = "";
+    bridge.onPlayerLeave((n) => { leftName = n; });
+
+    await packEvent("playerLeave", "Kai");
+    expect(bridge.playersData.some((p) => p.name === "Kai")).toBe(false);
+    expect(leftName).toBe("Kai");
+  });
+
+  test("batch poll drains up to 20 tasks at once", async () => {
+    // Queue 25 commands
+    const promises = Array.from({ length: 25 }, (_, i) =>
+      bridge.runCommand(`say cmd-${i}`)
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    // First poll gets 20
+    const { tasks: batch1 } = await packPoll();
+    expect(batch1.length).toBe(20);
+
+    // Second poll gets the remaining 5
+    const { tasks: batch2 } = await packPoll();
+    expect(batch2.length).toBe(5);
+
+    // Resolve all
+    const allTasks = [...batch1, ...batch2];
+    await packResults(
+      allTasks.map((t) => ({ id: t["id"] as string, statusCode: 0, statusMessage: "ok" }))
+    );
+    await Promise.all(promises);
+  });
+
+  test("command times out if no result is posted", async () => {
+    const shortBridge = new PackBridge(TEST_PORT + 1, 100, 30);
+    shortBridge.start();
+    try {
+      await fetch(`http://localhost:${TEST_PORT + 1}/api/hello`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          packVersion: "1.0.0",
+          worldName: "Timeout World",
+          localPlayer: null,
+          players: [],
+        }),
+      });
+      await expect(shortBridge.runCommand("time set day")).rejects.toThrow(
+        /timed out/i
+      );
+    } finally {
+      shortBridge.stop();
+    }
+  });
+
+  test("POST /api/disconnect marks bridge as disconnected", async () => {
+    let disconnectFired = false;
+    bridge.onDisconnect(() => { disconnectFired = true; });
+
+    const res = await fetch(`${BASE}/api/disconnect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(res.status).toBe(200);
+    expect(bridge.isConnected).toBe(false);
+    expect(disconnectFired).toBe(true);
+  });
+
+  test("enqueueTask rejects immediately when disconnected", async () => {
+    expect(bridge.isConnected).toBe(false);
+    await expect(bridge.runCommand("say hi")).rejects.toThrow(/not connected/i);
+  });
+
+  test("re-connect after disconnect works", async () => {
+    const res = await packHello();
+    expect(res.status).toBe(200);
+    expect(bridge.isConnected).toBe(true);
+
+    // Clean up any queued tasks
+    await resolvePendingTasks();
+  });
+});

@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "minecraft-bedrock": {
+      "command": "bun",
+      "args": ["src/server.ts", "--port=8059"],
+      "_comment": "socket-be mode: player runs /connect localhost:8059/ws in Minecraft"
+    }
+  },
+  "_pack_mode": {
+    "minecraft-bedrock": {
+      "command": "bun",
+      "args": ["src/server-pack.ts", "--port=8059"],
+      "_comment": "behavior-pack mode: always-on, no /connect needed. Deploy behavior-pack/ to BDS."
+    }
+  },
+  "_switch_instructions": "To switch modes: rename the active key to 'minecraft-bedrock' and move the other to '_socket_mode' or '_pack_mode'. Only one server can be active at a time."
+}

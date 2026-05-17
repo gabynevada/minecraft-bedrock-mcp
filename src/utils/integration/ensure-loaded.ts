@@ -1,0 +1,169 @@
+/**
+ * Chunk-loading guard for block writes.
+ *
+ * Bedrock only applies setblock/fill in loaded chunks. Builds away from any
+ * player silently fail or partially apply. Experiment (Phase 0 / Track 2)
+ * confirmed that `tickingarea add <region>` makes a player-less region fully
+ * writable for both setblock and fill. This helper wraps a write operation:
+ * add a temporary ticking area covering the target region, run the writes,
+ * then always remove the ticking area.
+ *
+ * Best-effort: if the ticking-area add fails (e.g. the 10-area cap is hit),
+ * the write still proceeds — behavior is then no worse than before.
+ */
+
+import { World } from "socket-be";
+
+export interface RegionBounds {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+}
+
+let areaSeq = 0;
+
+/**
+ * Names of ticking areas this process has added and not yet removed.
+ *
+ * `withLoadedRegion` normally removes its area in a `finally`, but a process
+ * kill (SIGINT/SIGTERM) mid-build skips that, leaving areas in the user's
+ * world. The shutdown handler drains this set as a best-effort cleanup.
+ */
+export const activeTickingAreas = new Set<string>();
+
+/**
+ * Best-effort removal of every ticking area this process still owns. Used by
+ * the graceful-shutdown path. Never throws; each removal is independent.
+ */
+export async function removeTrackedTickingAreas(world: World): Promise<void> {
+  await Promise.all(
+    [...activeTickingAreas].map(async (name) => {
+      try {
+        await world.runCommand(`tickingarea remove ${name}`, {
+          timeout: 2000,
+        });
+      } catch {
+        // Best-effort: a leftover area is preferable to blocking shutdown.
+      } finally {
+        activeTickingAreas.delete(name);
+      }
+    })
+  );
+}
+
+/**
+ * Run `fn` with a temporary ticking area covering `region` so writes land even
+ * when no player is nearby. The ticking area is always removed afterward.
+ *
+ * @param world  socket-be World (has runCommand)
+ * @param region target bounds (any corner order)
+ * @param fn     the write operation to perform while the region is loaded
+ * @param settleMs ms to wait after adding the area before writing (chunk gen)
+ */
+export async function withLoadedRegion<T>(
+  world: World,
+  region: RegionBounds,
+  fn: () => Promise<T>,
+  settleMs: number = 800
+): Promise<T> {
+  const minX = Math.floor(Math.min(region.minX, region.maxX));
+  const minY = Math.floor(Math.min(region.minY, region.maxY));
+  const minZ = Math.floor(Math.min(region.minZ, region.maxZ));
+  const maxX = Math.floor(Math.max(region.minX, region.maxX));
+  const maxY = Math.floor(Math.max(region.minY, region.maxY));
+  const maxZ = Math.floor(Math.max(region.minZ, region.maxZ));
+
+  // Unique, command-safe name (lowercase alphanumeric + underscore).
+  const name = `mcpld_${Date.now().toString(36)}_${(areaSeq++).toString(36)}`;
+
+  let added = false;
+  try {
+    try {
+      const res = await world.runCommand(
+        `tickingarea add ${minX} ${minY} ${minZ} ${maxX} ${maxY} ${maxZ} ${name}`
+      );
+      // socket-be: statusCode < 0 means failure.
+      const statusCode: number = res.statusCode;
+      added = !(statusCode < 0);
+      if (added) {
+        activeTickingAreas.add(name);
+      }
+    } catch {
+      added = false; // best-effort; proceed without the guarantee
+    }
+
+    if (added && settleMs > 0) {
+      await new Promise((r) => setTimeout(r, settleMs));
+    }
+
+    // A never-generated chunk can take several seconds to come online even
+    // after the ticking area is added. If the write throws (socket-be throws
+    // on setblock/fill failure), retry while the area is still held, with
+    // increasing backoff, before giving up.
+    if (!added) {
+      return await fn();
+    }
+    const backoffsMs = [0, 800, 1500, 2500, 4000];
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < backoffsMs.length; attempt++) {
+      const backoff = backoffsMs[attempt] ?? 0;
+      if (backoff > 0) {
+        await new Promise((r) => setTimeout(r, backoff));
+      }
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  } finally {
+    if (added) {
+      try {
+        await world.runCommand(`tickingarea remove ${name}`);
+      } catch {
+        // Leave it; ticking areas survive restarts but this is best-effort.
+      } finally {
+        activeTickingAreas.delete(name);
+      }
+    }
+  }
+}
+
+/**
+ * True when a fill error is the benign "0 blocks filled" case — Bedrock
+ * returns this (and socket-be throws on it) when every target block is
+ * already the requested block. That is a successful no-op, not a failure.
+ */
+export function isBenignZeroFill(err: unknown): boolean {
+  const m = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return m.includes("0 blocks filled");
+}
+
+/** Bounding box of a list of {from,to} rectangles. */
+export function boundsOfRectangles(
+  rectangles: Array<{
+    from: { x: number; y: number; z: number };
+    to: { x: number; y: number; z: number };
+  }>
+): RegionBounds | null {
+  if (!rectangles.length) return null;
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity;
+  for (const r of rectangles) {
+    minX = Math.min(minX, r.from.x, r.to.x);
+    minY = Math.min(minY, r.from.y, r.to.y);
+    minZ = Math.min(minZ, r.from.z, r.to.z);
+    maxX = Math.max(maxX, r.from.x, r.to.x);
+    maxY = Math.max(maxY, r.from.y, r.to.y);
+    maxZ = Math.max(maxZ, r.from.z, r.to.z);
+  }
+  return { minX, minY, minZ, maxX, maxY, maxZ };
+}

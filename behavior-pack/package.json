@@ -1,0 +1,15 @@
+{
+  "name": "minecraft-mcp-bridge-pack",
+  "version": "1.0.0",
+  "description": "Behavior pack that connects BDS to the MCP bridge server",
+  "private": true,
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch"
+  },
+  "devDependencies": {
+    "@minecraft/server": "^1.14.0",
+    "@minecraft/server-net": "^1.0.0-beta",
+    "typescript": "^5.0.0"
+  }
+}
