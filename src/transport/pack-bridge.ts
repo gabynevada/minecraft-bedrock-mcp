@@ -118,6 +118,25 @@ export interface TaskPersistOp {
   playerName?: string;
 }
 
+export interface TaskBlockWriteOp {
+  type: "blockWriteOp";
+  id: string;
+  op: "set" | "fill";
+  blockId: string;
+  blockStates?: Record<string, string | number | boolean>;
+  location?: Vec3;
+  from?: Vec3;
+  to?: Vec3;
+}
+
+export interface TaskScoreboardOp {
+  type: "scoreboardOp";
+  id: string;
+  op: "getObjectives" | "getScore" | "getScores";
+  objectiveId?: string;
+  player?: string;
+}
+
 export type Task =
   | TaskCmd
   | TaskPlayerOp
@@ -127,7 +146,9 @@ export type Task =
   | TaskEntityOp
   | TaskBlockQueryOp
   | TaskSoundOp
-  | TaskPersistOp;
+  | TaskPersistOp
+  | TaskBlockWriteOp
+  | TaskScoreboardOp;
 
 // ─── Rich operation result shapes (data field of TaskResult) ─────────────────
 
@@ -220,6 +241,7 @@ export class PackBridge {
   private onDisconnectCb: ConnectCb | null = null;
   private onPlayerJoinCb: PlayerCb | null = null;
   private onPlayerLeaveCb: PlayerCb | null = null;
+  private onChatCb: ((sender: string, message: string) => void) | null = null;
 
   constructor(
     private readonly port: number,
@@ -296,6 +318,9 @@ export class PackBridge {
   onPlayerLeave(cb: PlayerCb): void {
     this.onPlayerLeaveCb = cb;
   }
+  onChat(cb: (sender: string, message: string) => void): void {
+    this.onChatCb = cb;
+  }
 
   // ── Task dispatch ─────────────────────────────────────────────────────────
 
@@ -346,6 +371,14 @@ export class PackBridge {
 
   persistOp(args: Omit<TaskPersistOp, "type" | "id">): Promise<TaskResult> {
     return this.enqueueTask({ type: "persistOp", id: randomUUID(), ...args });
+  }
+
+  blockWriteOp(args: Omit<TaskBlockWriteOp, "type" | "id">): Promise<TaskResult> {
+    return this.enqueueTask({ type: "blockWriteOp", id: randomUUID(), ...args });
+  }
+
+  scoreboardOp(args: Omit<TaskScoreboardOp, "type" | "id">): Promise<TaskResult> {
+    return this.enqueueTask({ type: "scoreboardOp", id: randomUUID(), ...args });
   }
 
   // ── HTTP request routing ──────────────────────────────────────────────────
@@ -463,6 +496,11 @@ export class PackBridge {
             this._localPlayer = this._players[0] ?? null;
           }
           this.onPlayerLeaveCb?.(ev.playerName);
+        }
+        break;
+      case "chat":
+        if (ev.sender && ev.message) {
+          this.onChatCb?.(ev.sender, ev.message);
         }
         break;
     }
@@ -634,6 +672,36 @@ export class PackWorldAdapter {
       };
     }
     return { blockName: "minecraft:air", location: { x, y: 0, z } };
+  }
+
+  async setBlock(
+    location: Vec3,
+    blockId: string,
+    options?: { states?: Record<string, string | number | boolean> }
+  ): Promise<void> {
+    await this.bridge.blockWriteOp({
+      op: "set",
+      blockId,
+      location,
+      ...(options?.states ? { blockStates: options.states } : {}),
+    });
+  }
+
+  async fillBlocks(
+    from: Vec3,
+    to: Vec3,
+    blockId: string,
+    options?: { states?: Record<string, string | number | boolean> }
+  ): Promise<number> {
+    const r = await this.bridge.blockWriteOp({
+      op: "fill",
+      blockId,
+      from,
+      to,
+      ...(options?.states ? { blockStates: options.states } : {}),
+    });
+    const d = r.data as { placed?: number } | undefined;
+    return d?.placed ?? 0;
   }
 
   /** queryData is Education-Edition specific; return empty in pack mode. */
@@ -1103,9 +1171,9 @@ export class PackScoreboardAdapter {
   }
 
   async getObjectives(): Promise<ScoreboardObjective[]> {
-    await this.cmd("objectives list");
-    // Parsing the list from statusMessage is fragile; return empty.
-    return [];
+    const r = await this.bridge.scoreboardOp({ op: "getObjectives" });
+    const d = r.data as { objectives?: Array<{ id: string; displayName: string }> } | undefined;
+    return (d?.objectives ?? []).map((o) => ({ ...o, toJSON: () => o }));
   }
 
   async addObjective(
@@ -1124,9 +1192,9 @@ export class PackScoreboardAdapter {
   }
 
   async getScore(player: string, objectiveId: string): Promise<number> {
-    const r = await this.cmd(`players get ${player} ${objectiveId}`);
-    const match = r.statusMessage.match(/-?\d+/);
-    return match?.[0] !== undefined ? parseInt(match[0], 10) : 0;
+    const r = await this.bridge.scoreboardOp({ op: "getScore", objectiveId, player });
+    const d = r.data as { score?: number } | undefined;
+    return d?.score ?? 0;
   }
 
   async setScore(
@@ -1175,8 +1243,9 @@ export class PackScoreboardAdapter {
   async getScores(
     player: string
   ): Promise<Array<{ objective: string; score: number }>> {
-    await this.cmd(`players list ${player}`);
-    return [];
+    const r = await this.bridge.scoreboardOp({ op: "getScores", player });
+    const d = r.data as { scores?: Array<{ objective: string; score: number }> } | undefined;
+    return d?.scores ?? [];
   }
 }
 

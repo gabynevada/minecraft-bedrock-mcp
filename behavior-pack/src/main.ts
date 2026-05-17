@@ -18,7 +18,7 @@
  * Wire protocol mirrors src/transport/pack-bridge.ts TaskResult/Task types.
  */
 
-import { world, system, Player } from "@minecraft/server";
+import { world, system, Player, BlockPermutation, BlockVolume } from "@minecraft/server";
 import {
   http,
   HttpRequest,
@@ -136,6 +136,25 @@ interface TaskPersistOp {
   playerName?: string;
 }
 
+interface TaskBlockWriteOp {
+  type: "blockWriteOp";
+  id: string;
+  op: "set" | "fill";
+  blockId: string;
+  blockStates?: Record<string, string | number | boolean>;
+  location?: Vec3;
+  from?: Vec3;
+  to?: Vec3;
+}
+
+interface TaskScoreboardOp {
+  type: "scoreboardOp";
+  id: string;
+  op: "getObjectives" | "getScore" | "getScores";
+  objectiveId?: string;
+  player?: string;
+}
+
 type Task =
   | TaskCmd
   | TaskPlayerOp
@@ -145,7 +164,9 @@ type Task =
   | TaskEntityOp
   | TaskBlockQueryOp
   | TaskSoundOp
-  | TaskPersistOp;
+  | TaskPersistOp
+  | TaskBlockWriteOp
+  | TaskScoreboardOp;
 
 interface TaskResult {
   id: string;
@@ -658,6 +679,67 @@ function handlePersistOp(task: TaskPersistOp): TaskResult {
   }
 }
 
+function handleBlockWriteOp(task: TaskBlockWriteOp): TaskResult {
+  try {
+    const permutation =
+      task.blockStates && Object.keys(task.blockStates).length > 0
+        ? BlockPermutation.resolve(task.blockId, task.blockStates)
+        : BlockPermutation.resolve(task.blockId);
+
+    if (task.op === "set") {
+      if (!task.location) return fail(task.id, "location required for set");
+      getOverworld().setBlockPermutation(task.location, permutation);
+      return ok(task.id, { placed: 1 });
+    }
+
+    if (task.op === "fill") {
+      if (!task.from || !task.to) return fail(task.id, "from/to required for fill");
+      const result = getOverworld().fillBlocks(new BlockVolume(task.from, task.to), permutation);
+      return ok(task.id, { placed: result.getCapacity() });
+    }
+
+    return fail(task.id, `Unknown blockWriteOp: ${task.op}`);
+  } catch (e) {
+    return fail(task.id, String(e));
+  }
+}
+
+function handleScoreboardOp(task: TaskScoreboardOp): TaskResult {
+  try {
+    switch (task.op) {
+      case "getObjectives": {
+        const objectives = world.scoreboard.getObjectives().map((o) => ({
+          id: o.id,
+          displayName: o.displayName,
+        }));
+        return ok(task.id, { objectives });
+      }
+      case "getScore": {
+        if (!task.objectiveId || !task.player) {
+          return fail(task.id, "objectiveId and player required");
+        }
+        const objective = world.scoreboard.getObjective(task.objectiveId);
+        if (!objective) return fail(task.id, `Objective ${task.objectiveId} not found`);
+        const participant = findPlayer(task.player) ?? task.player;
+        const score = objective.getScore(participant);
+        return ok(task.id, { score: score ?? 0 });
+      }
+      case "getScores": {
+        if (!task.player) return fail(task.id, "player required");
+        const scores: Array<{ objective: string; score: number }> = [];
+        for (const obj of world.scoreboard.getObjectives()) {
+          const participant = findPlayer(task.player) ?? task.player;
+          const score = obj.getScore(participant);
+          if (score !== undefined) scores.push({ objective: obj.id, score });
+        }
+        return ok(task.id, { scores });
+      }
+    }
+  } catch (e) {
+    return fail(task.id, String(e));
+  }
+}
+
 async function executeTask(task: Task): Promise<TaskResult> {
   switch (task.type) {
     case "cmd":
@@ -678,6 +760,10 @@ async function executeTask(task: Task): Promise<TaskResult> {
       return Promise.resolve(handleSoundOp(task));
     case "persistOp":
       return Promise.resolve(handlePersistOp(task));
+    case "blockWriteOp":
+      return Promise.resolve(handleBlockWriteOp(task));
+    case "scoreboardOp":
+      return Promise.resolve(handleScoreboardOp(task));
   }
 }
 
@@ -773,6 +859,14 @@ world.afterEvents.playerLeave.subscribe((ev) => {
     type: "playerLeave",
     playerName: ev.playerName,
   });
+});
+
+// chatSend is on beforeEvents in beta API but not declared in stable @minecraft/server types.
+interface ChatSendEvent { sender: { name: string }; message: string; }
+(world.beforeEvents as unknown as {
+  chatSend?: { subscribe(cb: (ev: ChatSendEvent) => void): void };
+}).chatSend?.subscribe((ev) => {
+  void post("/api/event", { type: "chat", sender: ev.sender.name, message: ev.message });
 });
 
 // ─── Startup ──────────────────────────────────────────────────────────────────

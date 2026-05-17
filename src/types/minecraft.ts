@@ -511,9 +511,9 @@ export interface PersistOpArgs {
  *  - `getWeather`: socket-be returns `WeatherType`; the pack adapter returns
  *    the string `"unknown"`. Widened to `WeatherType | string`.
  *  - `setBlock` / `fillBlocks`: referenced by
- *    `src/utils/integration/build-executor.ts` (socket-be path); not
- *    implemented by `PackWorldAdapter` (pack mode builds via commands), but
- *    kept on the interface so the build executor type-checks.
+ *    `src/utils/integration/build-executor.ts`. Now implemented by
+ *    `PackWorldAdapter` via the native `blockWriteOp` task (uses
+ *    `dimension.setBlock` / `dimension.fillBlocks` + `BlockPermutation`).
  */
 export interface World {
   // ── Properties ────────────────────────────────────────────────────────────
