@@ -48,6 +48,12 @@ const MAX_SESSIONS = 32;
 /** Default hosts permitted by DNS-rebinding protection. */
 const DEFAULT_ALLOWED_HOSTS: string[] = ["127.0.0.1", "localhost"];
 
+/** Default idle TTL: a session with no requests for this long is reaped. */
+const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
+
+/** Default interval between idle-session sweeps. */
+const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
+
 const MCP_PATH = "/mcp";
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -67,11 +73,22 @@ export interface McpHttpServerOptions {
   allowedHosts?: string[];
   /** Allowed `Origin` header values for DNS-rebinding protection. */
   allowedOrigins?: string[];
+  /**
+   * Reap a session after it has had no requests for this many ms. A client
+   * that goes away without sending DELETE (process killed, network drop)
+   * otherwise pins its transport + McpServer until the MAX_SESSIONS cap is
+   * hit. Set <= 0 to disable reaping. Default 600000 (10 min).
+   */
+  idleTimeoutMs?: number;
+  /** Interval between idle-session sweeps. Default 60000 (1 min). */
+  sweepIntervalMs?: number;
 }
 
 interface Session {
   transport: StreamableHTTPServerTransport;
   server: McpServer;
+  /** Epoch ms of the last request routed to this session; drives reaping. */
+  lastActivity: number;
 }
 
 export class McpHttpServer {
@@ -80,9 +97,12 @@ export class McpHttpServer {
   private readonly registerTools: (server: McpServer) => void;
   private readonly allowedHosts: string[];
   private readonly allowedOrigins: string[] | undefined;
+  private readonly idleTimeoutMs: number;
+  private readonly sweepIntervalMs: number;
 
   private readonly sessions = new Map<string, Session>();
   private httpServer: ReturnType<typeof createServer> | null = null;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: McpHttpServerOptions) {
     this.port = opts.port;
@@ -101,6 +121,8 @@ export class McpHttpServer {
       ),
     ];
     this.allowedOrigins = opts.allowedOrigins;
+    this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
   }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -114,9 +136,20 @@ export class McpHttpServer {
         `MCP Streamable HTTP server listening on http://127.0.0.1:${this.port}${MCP_PATH}`
       );
     });
+    if (this.idleTimeoutMs > 0) {
+      this.sweepTimer = setInterval(() => {
+        this.reapIdleSessions();
+      }, this.sweepIntervalMs);
+      // Don't let the reaper alone keep the event loop alive.
+      this.sweepTimer.unref?.();
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     for (const [id, session] of this.sessions) {
       try {
         await session.transport.close();
@@ -238,6 +271,7 @@ export class McpHttpServer {
         });
         return;
       }
+      session.lastActivity = Date.now();
       await session.transport.handleRequest(req, res, body);
       return;
     }
@@ -285,7 +319,11 @@ export class McpHttpServer {
       allowedHosts: this.allowedHosts,
       ...(this.allowedOrigins ? { allowedOrigins: this.allowedOrigins } : {}),
       onsessioninitialized: (sid: string) => {
-        this.sessions.set(sid, { transport, server });
+        this.sessions.set(sid, {
+          transport,
+          server,
+          lastActivity: Date.now(),
+        });
         console.error(
           `Session created: ${sid} (active sessions: ${this.sessions.size})`
         );
@@ -331,6 +369,7 @@ export class McpHttpServer {
       });
       return;
     }
+    session.lastActivity = Date.now();
     void session.transport.handleRequest(req, res);
   }
 
@@ -357,6 +396,29 @@ export class McpHttpServer {
       console.error(
         `Session deleted: ${sessionId} (active sessions: ${this.sessions.size})`
       );
+      void session.server.close().catch(() => {});
+    }
+  }
+
+  // ── Idle-session reaper ────────────────────────────────────────────────────
+
+  /**
+   * Closes sessions that have had no request for `idleTimeoutMs`. A client
+   * that goes away without a DELETE (process killed, network drop) otherwise
+   * pins its transport + McpServer until the MAX_SESSIONS cap. The map entry
+   * is deleted first so the transport's own `onclose` (which also deletes) is
+   * an idempotent no-op.
+   */
+  private reapIdleSessions(): void {
+    const now = Date.now();
+    for (const [id, session] of this.sessions) {
+      const idleMs = now - session.lastActivity;
+      if (idleMs <= this.idleTimeoutMs) continue;
+      this.sessions.delete(id);
+      console.error(
+        `Reaping idle session ${id} (idle ${Math.round(idleMs / 1000)}s; active sessions: ${this.sessions.size})`
+      );
+      void session.transport.close().catch(() => {});
       void session.server.close().catch(() => {});
     }
   }

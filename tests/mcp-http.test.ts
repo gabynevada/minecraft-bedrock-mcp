@@ -299,3 +299,108 @@ describe("McpHttpServer Streamable HTTP transport", () => {
     expect(res.status).toBe(404);
   });
 });
+
+// ─── Idle-session reaper ──────────────────────────────────────────────────────
+//
+// A dedicated server on its own port with a tiny idle TTL so the reaper fires
+// within the test. Verifies (a) an idle session is reaped (its id is then
+// rejected) and (b) an active session is kept alive (lastActivity is touched
+// on every routed request, so it survives across several TTL windows).
+
+const REAP_PORT = 9932;
+const REAP_URL = `http://127.0.0.1:${REAP_PORT}/mcp`;
+const REAP_IDLE_MS = 250;
+const sleep = (ms: number): Promise<void> =>
+  new Promise((r) => setTimeout(r, ms));
+
+function reapHeaders(sessionId?: string): Record<string, string> {
+  const h: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+    Host: `127.0.0.1:${REAP_PORT}`,
+    Authorization: `Bearer ${TOKEN}`,
+  };
+  if (sessionId) h["Mcp-Session-Id"] = sessionId;
+  return h;
+}
+
+async function reapInit(): Promise<string> {
+  const res = await fetch(REAP_URL, {
+    method: "POST",
+    headers: reapHeaders(),
+    body: JSON.stringify(INIT_BODY),
+  });
+  expect(res.status).toBe(200);
+  const sessionId = res.headers.get("mcp-session-id");
+  expect(sessionId).not.toBeNull();
+  await fetch(REAP_URL, {
+    method: "POST",
+    headers: reapHeaders(sessionId!),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    }),
+  });
+  return sessionId!;
+}
+
+/** A cheap routed request used both to keep a session warm and to probe it. */
+async function reapPing(sessionId: string): Promise<Response> {
+  return fetch(REAP_URL, {
+    method: "POST",
+    headers: reapHeaders(sessionId),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/list",
+      params: {},
+    }),
+  });
+}
+
+describe("McpHttpServer idle-session reaper", () => {
+  let reapServer: McpHttpServer;
+
+  beforeAll(() => {
+    reapServer = new McpHttpServer({
+      port: REAP_PORT,
+      token: TOKEN,
+      registerTools: registerEchoTool,
+      idleTimeoutMs: REAP_IDLE_MS,
+      sweepIntervalMs: 50,
+    });
+    reapServer.start();
+  });
+
+  afterAll(async () => {
+    await reapServer.stop();
+  });
+
+  test("an idle session is reaped and its id is then rejected", async () => {
+    const sessionId = await reapInit();
+
+    // While warm, the session id is valid.
+    const warm = await reapPing(sessionId);
+    expect(warm.status).toBe(200);
+
+    // Idle past the TTL plus a couple of sweep intervals.
+    await sleep(REAP_IDLE_MS + 300);
+
+    const stale = await reapPing(sessionId);
+    const body = await stale.text();
+    expect([400, 404]).toContain(stale.status);
+    expect(body).toContain("Unknown or expired session id");
+  });
+
+  test("an actively used session is NOT reaped across TTL windows", async () => {
+    const sessionId = await reapInit();
+
+    // Keep it warm with traffic more frequent than the TTL, for longer than
+    // the TTL — the reaper must never collect it while it stays active.
+    for (let i = 0; i < 6; i++) {
+      await sleep(Math.floor(REAP_IDLE_MS / 2));
+      const ping = await reapPing(sessionId);
+      expect(ping.status).toBe(200);
+    }
+  });
+});
