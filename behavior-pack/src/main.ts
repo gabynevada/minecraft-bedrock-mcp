@@ -71,7 +71,79 @@ interface TaskWorldOp {
   op: "getTime";
 }
 
-type Task = TaskCmd | TaskPlayerOp | TaskDimQuery | TaskWorldOp;
+interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface TaskEffectOp {
+  type: "effectOp";
+  id: string;
+  op: "add" | "list" | "remove" | "clear";
+  playerName: string;
+  effect?: string;
+  duration?: number;
+  amplifier?: number;
+  showParticles?: boolean;
+}
+
+interface TaskEntityOp {
+  type: "entityOp";
+  id: string;
+  op: "query" | "count" | "remove" | "tag_add" | "tag_remove";
+  entityType?: string;
+  location?: Vec3;
+  maxDistance?: number;
+  closest?: number;
+  tags?: string[];
+  tagName?: string;
+}
+
+interface TaskBlockQueryOp {
+  type: "blockQueryOp";
+  id: string;
+  op: "get" | "scan" | "find";
+  x?: number;
+  y?: number;
+  z?: number;
+  locations?: Vec3[];
+  from?: Vec3;
+  to?: Vec3;
+  blockType?: string;
+}
+
+interface TaskSoundOp {
+  type: "soundOp";
+  id: string;
+  op: "play_player" | "play_world";
+  playerName?: string;
+  sound: string;
+  volume?: number;
+  pitch?: number;
+  location?: Vec3;
+}
+
+interface TaskPersistOp {
+  type: "persistOp";
+  id: string;
+  op: "get" | "set" | "delete" | "list_keys";
+  scope: "world" | "player";
+  key?: string;
+  value?: string | number | boolean;
+  playerName?: string;
+}
+
+type Task =
+  | TaskCmd
+  | TaskPlayerOp
+  | TaskDimQuery
+  | TaskWorldOp
+  | TaskEffectOp
+  | TaskEntityOp
+  | TaskBlockQueryOp
+  | TaskSoundOp
+  | TaskPersistOp;
 
 interface TaskResult {
   id: string;
@@ -308,6 +380,265 @@ function handleWorldOp(task: TaskWorldOp): TaskResult {
   return { id: task.id, statusCode: -1, statusMessage: "Unknown worldOp" };
 }
 
+const TICKS_PER_SECOND = 20;
+const MAX_ENTITIES = 64;
+const MAX_SCAN_LOCATIONS = 64;
+const MAX_FIND_VOLUME = 4096;
+
+function ok(id: string, data?: unknown): TaskResult {
+  return { id, statusCode: 0, statusMessage: "", ...(data !== undefined ? { data } : {}) };
+}
+
+function fail(id: string, message: string): TaskResult {
+  return { id, statusCode: -1, statusMessage: message };
+}
+
+function handleEffectOp(task: TaskEffectOp): TaskResult {
+  const player = findPlayer(task.playerName);
+  if (!player) return fail(task.id, `Player ${task.playerName} not found`);
+  try {
+    switch (task.op) {
+      case "add": {
+        if (!task.effect) return fail(task.id, "effect is required for add");
+        const ticks = Math.max(1, Math.round((task.duration ?? 30) * TICKS_PER_SECOND));
+        player.addEffect(task.effect, ticks, {
+          amplifier: task.amplifier ?? 0,
+          showParticles: task.showParticles !== false,
+        });
+        return ok(task.id, { applied: true });
+      }
+      case "list": {
+        const effects = player.getEffects().map((e) => ({
+          type: e.typeId,
+          duration: e.duration,
+          amplifier: e.amplifier,
+        }));
+        return ok(task.id, { effects });
+      }
+      case "remove": {
+        if (!task.effect) return fail(task.id, "effect is required for remove");
+        const removed = player.removeEffect(task.effect);
+        return ok(task.id, { removed });
+      }
+      case "clear": {
+        let count = 0;
+        for (const e of player.getEffects()) {
+          if (player.removeEffect(e.typeId)) count++;
+        }
+        return ok(task.id, { cleared: count });
+      }
+    }
+  } catch (e) {
+    return fail(task.id, String(e));
+  }
+}
+
+interface EntityQueryOpts {
+  type?: string;
+  location?: { x: number; y: number; z: number };
+  maxDistance?: number;
+  closest?: number;
+  tags?: string[];
+}
+
+function handleEntityOp(task: TaskEntityOp): TaskResult {
+  try {
+    const opts: EntityQueryOpts = {};
+    if (task.entityType) opts.type = task.entityType;
+    if (task.tags && task.tags.length > 0) opts.tags = task.tags;
+
+    let location = task.location;
+    if (!location && (task.maxDistance !== undefined || task.closest !== undefined)) {
+      const first = world.getPlayers()[0];
+      if (first) location = first.location;
+    }
+    if (location) opts.location = location;
+    if (task.maxDistance !== undefined) opts.maxDistance = task.maxDistance;
+    if (task.closest !== undefined) opts.closest = task.closest;
+
+    const entities = getOverworld().getEntities(opts);
+
+    if (task.op === "count") {
+      return ok(task.id, { count: entities.length });
+    }
+    if (task.op === "query") {
+      const truncated = entities.length > MAX_ENTITIES;
+      const list = entities.slice(0, MAX_ENTITIES).map((e) => ({
+        id: e.id,
+        typeId: e.typeId,
+        location: { x: e.location.x, y: e.location.y, z: e.location.z },
+        nameTag: e.nameTag,
+      }));
+      return ok(task.id, { entities: list, count: entities.length, truncated });
+    }
+    if (task.op === "remove") {
+      let count = 0;
+      for (const e of entities) {
+        try {
+          // Players cannot be removed via the scripting API; skip them.
+          if (e.typeId === "minecraft:player") continue;
+          e.remove();
+          count++;
+        } catch {
+          // Entity already gone / unremovable — skip.
+        }
+      }
+      return ok(task.id, { removed: count });
+    }
+    if (task.op === "tag_add" || task.op === "tag_remove") {
+      if (!task.tagName) return fail(task.id, "tagName is required for tag ops");
+      let count = 0;
+      for (const e of entities) {
+        try {
+          if (task.op === "tag_add") e.addTag(task.tagName);
+          else e.removeTag(task.tagName);
+          count++;
+        } catch {
+          // Skip entities that reject the tag mutation.
+        }
+      }
+      return ok(task.id, { affected: count });
+    }
+    return fail(task.id, `Unknown entityOp: ${task.op}`);
+  } catch (e) {
+    return fail(task.id, String(e));
+  }
+}
+
+function readBlock(
+  loc: { x: number; y: number; z: number }
+): { block: string; states: Record<string, string | number | boolean> } | null {
+  const block = getOverworld().getBlock(loc);
+  if (!block) return null;
+  return { block: block.typeId, states: block.permutation.getAllStates() };
+}
+
+function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
+  try {
+    switch (task.op) {
+      case "get": {
+        if (task.x === undefined || task.y === undefined || task.z === undefined) {
+          return fail(task.id, "get requires x, y, z");
+        }
+        const loc = { x: task.x, y: task.y, z: task.z };
+        const r = readBlock(loc);
+        if (!r) return ok(task.id, { block: "minecraft:air", states: {}, location: loc, unloaded: true });
+        return ok(task.id, { ...r, location: loc });
+      }
+      case "scan": {
+        const locs = task.locations ?? [];
+        if (locs.length === 0) return fail(task.id, "scan requires locations");
+        if (locs.length > MAX_SCAN_LOCATIONS) {
+          return fail(task.id, `scan capped at ${MAX_SCAN_LOCATIONS} locations per call`);
+        }
+        const blocks = locs.map((l) => {
+          const r = readBlock(l);
+          return {
+            x: l.x,
+            y: l.y,
+            z: l.z,
+            block: r ? r.block : "minecraft:air",
+            states: r ? r.states : {},
+          };
+        });
+        return ok(task.id, { blocks });
+      }
+      case "find": {
+        if (!task.from || !task.to || !task.blockType) {
+          return fail(task.id, "find requires from, to, blockType");
+        }
+        const minX = Math.min(task.from.x, task.to.x);
+        const maxX = Math.max(task.from.x, task.to.x);
+        const minY = Math.min(task.from.y, task.to.y);
+        const maxY = Math.max(task.from.y, task.to.y);
+        const minZ = Math.min(task.from.z, task.to.z);
+        const maxZ = Math.max(task.from.z, task.to.z);
+        const volume =
+          (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+        if (volume > MAX_FIND_VOLUME) {
+          return fail(task.id, `find volume ${volume} exceeds ${MAX_FIND_VOLUME}`);
+        }
+        const want = task.blockType;
+        const matches: Array<{ x: number; y: number; z: number }> = [];
+        for (let y = minY; y <= maxY; y++) {
+          for (let z = minZ; z <= maxZ; z++) {
+            for (let x = minX; x <= maxX; x++) {
+              const r = readBlock({ x, y, z });
+              if (r && r.block === want) matches.push({ x, y, z });
+            }
+          }
+        }
+        return ok(task.id, { matches, count: matches.length });
+      }
+    }
+  } catch (e) {
+    return fail(task.id, String(e));
+  }
+}
+
+function handleSoundOp(task: TaskSoundOp): TaskResult {
+  try {
+    if (task.op === "play_player") {
+      if (!task.playerName) return fail(task.id, "playerName is required for play_player");
+      const player = findPlayer(task.playerName);
+      if (!player) return fail(task.id, `Player ${task.playerName} not found`);
+      player.playSound(task.sound, {
+        ...(task.volume !== undefined ? { volume: task.volume } : {}),
+        ...(task.pitch !== undefined ? { pitch: task.pitch } : {}),
+        ...(task.location ? { location: task.location } : {}),
+      });
+      return ok(task.id, { played: true });
+    }
+    if (task.op === "play_world") {
+      if (!task.location) return fail(task.id, "location is required for play_world");
+      getOverworld().playSound(task.sound, task.location, {
+        ...(task.volume !== undefined ? { volume: task.volume } : {}),
+        ...(task.pitch !== undefined ? { pitch: task.pitch } : {}),
+      });
+      return ok(task.id, { played: true });
+    }
+    return fail(task.id, `Unknown soundOp: ${task.op}`);
+  } catch (e) {
+    return fail(task.id, String(e));
+  }
+}
+
+function handlePersistOp(task: TaskPersistOp): TaskResult {
+  try {
+    let target: typeof world | Player;
+    if (task.scope === "world") {
+      target = world;
+    } else {
+      if (!task.playerName) return fail(task.id, "playerName is required for player scope");
+      const player = findPlayer(task.playerName);
+      if (!player) return fail(task.id, `Player ${task.playerName} not found`);
+      target = player;
+    }
+    switch (task.op) {
+      case "get": {
+        if (!task.key) return fail(task.id, "key is required for get");
+        const value = target.getDynamicProperty(task.key);
+        return ok(task.id, { value: value ?? null });
+      }
+      case "set": {
+        if (!task.key) return fail(task.id, "key is required for set");
+        target.setDynamicProperty(task.key, task.value);
+        return ok(task.id, { set: true });
+      }
+      case "delete": {
+        if (!task.key) return fail(task.id, "key is required for delete");
+        target.setDynamicProperty(task.key, undefined);
+        return ok(task.id, { deleted: true });
+      }
+      case "list_keys": {
+        return ok(task.id, { keys: target.getDynamicPropertyIds() });
+      }
+    }
+  } catch (e) {
+    return fail(task.id, String(e));
+  }
+}
+
 async function executeTask(task: Task): Promise<TaskResult> {
   switch (task.type) {
     case "cmd":
@@ -318,6 +649,16 @@ async function executeTask(task: Task): Promise<TaskResult> {
       return Promise.resolve(handleDimQuery(task));
     case "worldOp":
       return Promise.resolve(handleWorldOp(task));
+    case "effectOp":
+      return Promise.resolve(handleEffectOp(task));
+    case "entityOp":
+      return Promise.resolve(handleEntityOp(task));
+    case "blockQueryOp":
+      return Promise.resolve(handleBlockQueryOp(task));
+    case "soundOp":
+      return Promise.resolve(handleSoundOp(task));
+    case "persistOp":
+      return Promise.resolve(handlePersistOp(task));
   }
 }
 

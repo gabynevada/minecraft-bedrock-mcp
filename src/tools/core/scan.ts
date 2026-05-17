@@ -12,25 +12,24 @@ import { SCAN_LIMITS } from "../../utils/constants/scan-limits.js";
  *
  *  - `heightmap` — `getTopSolidBlock` per column (1 call/column). Cheap.
  *    Returns the surface-Y grid: footprint, extent, roofline. RUN THIS FIRST.
- *  - `column`    — non-destructive vertical probe of one x/z column against a
- *    candidate palette. Cheap drill for sampling wall/material composition.
- *  - `probe`     — non-destructive voxel readback of a bounded box against a
- *    candidate palette. Expensive (≈ cells × palette). Output is
+ *  - `column`    — non-destructive vertical readback of one x/z column.
+ *  - `probe`     — non-destructive voxel readback of a bounded box. Output is
  *    schematic-compatible (palette+size+voxels and an optimized regions form)
- *    so it round-trips straight back into the `schematic` tool.
+ *    so it round-trips straight back into the `schematic` tool, plus a rich
+ *    `cells` list carrying each block's permutation states.
  *
- * Probes are NON-DESTRUCTIVE: they use `/testforblock`, never `fill ... air`.
+ * Readback uses the scripting block-query path (`Dimension.getBlock`): one
+ * structural call per cell, no commands, full block state captured. It is
+ * NON-DESTRUCTIVE (never writes).
  *
- * Limitations: matches base block id only — block states / aux data (wool
- * colour, stair facing, log axis, waterlogging) are not distinguished. A cell
- * that matches no palette entry is reported as "unknown" (emitted as a skip
- * so `schematic` leaves it untouched) — the tool cannot tell air from a block
- * absent from the supplied palette.
+ * `palette` is optional and advisory: if supplied it filters the output to
+ * blocks of interest (cells outside it are treated as skip/unknown); if
+ * omitted, every non-air cell is reported with its real block id and states.
  */
 export class ScanTool extends BaseTool {
   readonly name = "scan";
   readonly description =
-    "Understand an existing area so it can be modified. Actions: heightmap(cheap surface-Y grid: footprint/extent/roofline — run first), column(cheap non-destructive vertical probe vs a palette), probe(bounded non-destructive voxel readback vs a palette; output feeds straight into the `schematic` tool). Non-destructive (/testforblock). Matches base block id only — block states/aux not captured; cells matching no palette entry are 'unknown'.";
+    "Understand an existing area so it can be modified. Actions: heightmap(cheap surface-Y grid: footprint/extent/roofline — run first), column(non-destructive vertical readback of one x/z column), probe(bounded non-destructive voxel readback; output feeds straight into the `schematic` tool and includes per-cell block states). Uses the scripting block-query path (no commands); captures full block state (stair facing, log axis, etc.). palette is optional — supply it to filter to blocks of interest, omit it to capture every non-air block.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -55,7 +54,7 @@ export class ScanTool extends BaseTool {
       palette: {
         type: "array",
         description:
-          "Candidate block ids to test each cell against (probe/column). First match wins.",
+          "Optional advisory filter (probe/column): if supplied, only these block ids are reported (others become skip/unknown); if omitted, every non-air block is reported.",
         items: { type: "string", description: "Block id" },
       },
       steps: {
@@ -123,11 +122,6 @@ export class ScanTool extends BaseTool {
           ) {
             return this.createErrorResponse("column requires x, z, y, y2");
           }
-          if (!args.palette || args.palette.length === 0) {
-            return this.createErrorResponse(
-              "column requires a non-empty palette"
-            );
-          }
           const r = await this.probeRegion(
             args.x,
             args.y,
@@ -138,7 +132,11 @@ export class ScanTool extends BaseTool {
             args.palette
           );
           if (!r.ok) return this.createErrorResponse(r.error);
-          const cells = r.points.map((p) => ({ y: p.y, block: p.block }));
+          const cells = r.points.map((p) => ({
+            y: p.y,
+            block: p.block,
+            states: p.states,
+          }));
           result = {
             x: args.x,
             z: args.z,
@@ -162,11 +160,6 @@ export class ScanTool extends BaseTool {
               "probe requires x, y, z, x2, y2, z2"
             );
           }
-          if (!args.palette || args.palette.length === 0) {
-            return this.createErrorResponse(
-              "probe requires a non-empty palette"
-            );
-          }
           const r = await this.probeRegion(
             args.x,
             args.y,
@@ -187,7 +180,7 @@ export class ScanTool extends BaseTool {
             r.points,
             r.stats
           );
-          message = `Probed ${r.stats.cells} cells in ${r.stats.probesUsed} commands; ${r.stats.matched} matched, ${r.stats.unknown} unknown`;
+          message = `Probed ${r.stats.cells} cells in ${r.stats.scanCalls} block-query calls; ${r.stats.matched} matched, ${r.stats.unknown} unknown`;
           break;
         }
 
@@ -297,10 +290,23 @@ export class ScanTool extends BaseTool {
     };
   }
 
+  /** Air-equivalent block ids treated as "no block" (schematic skip). */
+  private static readonly AIR_IDS = new Set([
+    "minecraft:air",
+    "minecraft:cave_air",
+    "minecraft:void_air",
+  ]);
+
+  /** Locations sent per blockQueryOp scan call (matches the pack cap). */
+  private static readonly SCAN_BATCH = 64;
+
   /**
-   * Non-destructive voxel sweep of a box against `palette`.
-   * Each cell is tested with `/testforblock` (statusCode >= 0 = match);
-   * first palette match wins, no match → block: null.
+   * Non-destructive voxel readback of a box via the scripting block-query
+   * path. One structural `getBlock` per cell (batched), no commands, full
+   * permutation state captured. `palette` is an optional advisory filter:
+   * when supplied, cells whose block id is outside it are reported as
+   * `block: null` (schematic skip); when omitted, every non-air cell is
+   * reported with its real id and states.
    */
   private async probeRegion(
     x: number,
@@ -309,15 +315,20 @@ export class ScanTool extends BaseTool {
     x2: number,
     y2: number,
     z2: number,
-    palette: string[]
+    palette?: string[]
   ): Promise<
     | { ok: false; error: string }
     | {
         ok: true;
-        points: Array<Position & { block: string | null }>;
+        points: Array<
+          Position & {
+            block: string | null;
+            states: Record<string, string | number | boolean>;
+          }
+        >;
         stats: {
           cells: number;
-          probesUsed: number;
+          scanCalls: number;
           matched: number;
           unknown: number;
         };
@@ -332,7 +343,7 @@ export class ScanTool extends BaseTool {
         error: "Invalid coordinates. Y must be between -64 and 320.",
       };
     }
-    if (palette.length > SCAN_LIMITS.MAX_PALETTE) {
+    if (palette && palette.length > SCAN_LIMITS.MAX_PALETTE) {
       return {
         ok: false,
         error: `Palette too large (${palette.length}, max ${SCAN_LIMITS.MAX_PALETTE}). Trim the candidate list.`,
@@ -353,44 +364,65 @@ export class ScanTool extends BaseTool {
         error: `Region too large (${cells} cells, max ${SCAN_LIMITS.MAX_PROBE_CELLS}). Run 'heightmap' first to find the footprint, then probe a smaller box.`,
       };
     }
-    if (cells * palette.length > SCAN_LIMITS.MAX_TOTAL_PROBES) {
-      return {
-        ok: false,
-        error: `Worst-case probes ${cells * palette.length} exceeds ${SCAN_LIMITS.MAX_TOTAL_PROBES} (cells × palette). Shrink the region or the palette.`,
-      };
+
+    const filter =
+      palette && palette.length > 0
+        ? new Set(palette.map((b) => this.normalizeBlockId(b)))
+        : null;
+
+    // x-fastest, then z, then y — matches the schematic voxel ordering.
+    const coords: Position[] = [];
+    for (let py = minY; py <= maxY; py++) {
+      for (let pz = minZ; pz <= maxZ; pz++) {
+        for (let px = minX; px <= maxX; px++) {
+          coords.push({ x: px, y: py, z: pz });
+        }
+      }
     }
 
-    const candidates = palette.map((b) => this.normalizeBlockId(b));
-    const points: Array<Position & { block: string | null }> = [];
-    let probesUsed = 0;
+    const points: Array<
+      Position & {
+        block: string | null;
+        states: Record<string, string | number | boolean>;
+      }
+    > = [];
+    let scanCalls = 0;
     let matched = 0;
 
     const sweep = async () => {
-      // x-fastest, then z, then y — matches the schematic voxel ordering.
-      for (let py = minY; py <= maxY; py++) {
-        for (let pz = minZ; pz <= maxZ; pz++) {
-          for (let px = minX; px <= maxX; px++) {
-            let hit: string | null = null;
-            for (const block of candidates) {
-              probesUsed++;
-              try {
-                const res = await this.world!.runCommand(
-                  `testforblock ${px} ${py} ${pz} ${block}`
-                );
-                const statusCode = (res as { statusCode?: number }).statusCode;
-                if (typeof statusCode === "number" && statusCode >= 0) {
-                  hit = block;
-                  break;
-                }
-              } catch {
-                // Throw or negative status = not this block; try next.
-              }
-            }
-            if (hit) matched++;
-            points.push({ x: px, y: py, z: pz, block: hit });
-            if (probesUsed % 10 === 0) await this.delay(0.005);
-          }
+      for (let i = 0; i < coords.length; i += ScanTool.SCAN_BATCH) {
+        const batch = coords.slice(i, i + ScanTool.SCAN_BATCH);
+        scanCalls++;
+        const res = await this.world!.blockQueryOp({
+          op: "scan",
+          locations: batch,
+        });
+        if (res.statusCode < 0) {
+          throw new Error(res.statusMessage || "block-query scan failed");
         }
+        const data = (res.data ?? {}) as {
+          blocks?: Array<{
+            x: number;
+            y: number;
+            z: number;
+            block: string;
+            states: Record<string, string | number | boolean>;
+          }>;
+        };
+        for (const b of data.blocks ?? []) {
+          const isAir = ScanTool.AIR_IDS.has(b.block);
+          const outside = filter ? !filter.has(b.block) : false;
+          const keep = !isAir && !outside;
+          if (keep) matched++;
+          points.push({
+            x: b.x,
+            y: b.y,
+            z: b.z,
+            block: keep ? b.block : null,
+            states: keep ? b.states : {},
+          });
+        }
+        if (scanCalls % 4 === 0) await this.delay(0.005);
       }
     };
 
@@ -405,17 +437,21 @@ export class ScanTool extends BaseTool {
       points,
       stats: {
         cells,
-        probesUsed,
+        scanCalls,
         matched,
         unknown: cells - matched,
       },
     };
   }
 
+  /** Cap on the rich per-cell `cells` list echoed alongside the schematic. */
+  private static readonly MAX_ECHOED_CELLS = 4096;
+
   /**
    * Convert probed points into schematic-compatible output:
    * a palette + size + RLE voxels grid (x-fastest, then z, then y) plus an
-   * optimized `regions` form. Both round-trip into the `schematic` tool.
+   * optimized `regions` form (both round-trip into the `schematic` tool) and
+   * a rich `cells` list carrying each kept block's permutation states.
    */
   private toSchematicOutput(
     x: number,
@@ -424,10 +460,15 @@ export class ScanTool extends BaseTool {
     x2: number,
     y2: number,
     z2: number,
-    points: Array<Position & { block: string | null }>,
+    points: Array<
+      Position & {
+        block: string | null;
+        states: Record<string, string | number | boolean>;
+      }
+    >,
     stats: {
       cells: number;
-      probesUsed: number;
+      scanCalls: number;
       matched: number;
       unknown: number;
     }
@@ -513,6 +554,20 @@ export class ScanTool extends BaseTool {
       if (regionsTruncated) break;
     }
 
+    // Rich per-cell list (states passthrough). Capped so a big probe can't
+    // token-bomb; schematic round-trip uses palette/voxels/regions, not this.
+    const kept = points.filter((p) => p.block);
+    const cellsTruncated = kept.length > ScanTool.MAX_ECHOED_CELLS;
+    const cellStates = kept
+      .slice(0, ScanTool.MAX_ECHOED_CELLS)
+      .map((p) => ({
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        block: p.block,
+        states: p.states,
+      }));
+
     return {
       // Feed `{ palette, size, voxels, origin }` straight to the schematic tool.
       origin: { x: minX, y: minY, z: minZ },
@@ -521,6 +576,8 @@ export class ScanTool extends BaseTool {
       voxels,
       ...(regionsTruncated ? {} : { regions }),
       regionsTruncated,
+      ...(cellsTruncated ? {} : { cells: cellStates }),
+      cellsTruncated,
       stats,
     };
   }

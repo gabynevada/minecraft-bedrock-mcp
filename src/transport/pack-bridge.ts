@@ -52,7 +52,103 @@ export interface TaskWorldOp {
   op: "getTime";
 }
 
-export type Task = TaskCmd | TaskPlayerOp | TaskDimQuery | TaskWorldOp;
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface TaskEffectOp {
+  type: "effectOp";
+  id: string;
+  op: "add" | "list" | "remove" | "clear";
+  playerName: string;
+  effect?: string;
+  /** Duration in seconds (converted to ticks pack-side). */
+  duration?: number;
+  amplifier?: number;
+  showParticles?: boolean;
+}
+
+export interface TaskEntityOp {
+  type: "entityOp";
+  id: string;
+  op: "query" | "count" | "remove" | "tag_add" | "tag_remove";
+  entityType?: string;
+  location?: Vec3;
+  maxDistance?: number;
+  closest?: number;
+  tags?: string[];
+  tagName?: string;
+}
+
+export interface TaskBlockQueryOp {
+  type: "blockQueryOp";
+  id: string;
+  op: "get" | "scan" | "find";
+  x?: number;
+  y?: number;
+  z?: number;
+  locations?: Vec3[];
+  from?: Vec3;
+  to?: Vec3;
+  blockType?: string;
+}
+
+export interface TaskSoundOp {
+  type: "soundOp";
+  id: string;
+  op: "play_player" | "play_world";
+  playerName?: string;
+  sound: string;
+  volume?: number;
+  pitch?: number;
+  location?: Vec3;
+}
+
+export interface TaskPersistOp {
+  type: "persistOp";
+  id: string;
+  op: "get" | "set" | "delete" | "list_keys";
+  scope: "world" | "player";
+  key?: string;
+  value?: string | number | boolean;
+  playerName?: string;
+}
+
+export type Task =
+  | TaskCmd
+  | TaskPlayerOp
+  | TaskDimQuery
+  | TaskWorldOp
+  | TaskEffectOp
+  | TaskEntityOp
+  | TaskBlockQueryOp
+  | TaskSoundOp
+  | TaskPersistOp;
+
+// ─── Rich operation result shapes (data field of TaskResult) ─────────────────
+
+export interface EffectInfo {
+  type: string;
+  duration: number;
+  amplifier: number;
+}
+
+export interface EntityInfo {
+  id: string;
+  typeId: string;
+  location: Vec3;
+  nameTag: string;
+}
+
+export interface BlockInfo {
+  x: number;
+  y: number;
+  z: number;
+  block: string;
+  states: Record<string, string | number | boolean>;
+}
 
 export interface TaskResult {
   id: string;
@@ -224,6 +320,30 @@ export class PackBridge {
   /** Shortcut: queue a command and return its TaskResult. */
   runCommand(cmd: string): Promise<TaskResult> {
     return this.enqueueTask({ type: "cmd", id: randomUUID(), cmd });
+  }
+
+  // ── Rich scripting-API operations (mirror pack handlers) ──────────────────
+
+  effectOp(args: Omit<TaskEffectOp, "type" | "id">): Promise<TaskResult> {
+    return this.enqueueTask({ type: "effectOp", id: randomUUID(), ...args });
+  }
+
+  entityOp(args: Omit<TaskEntityOp, "type" | "id">): Promise<TaskResult> {
+    return this.enqueueTask({ type: "entityOp", id: randomUUID(), ...args });
+  }
+
+  blockQueryOp(
+    args: Omit<TaskBlockQueryOp, "type" | "id">
+  ): Promise<TaskResult> {
+    return this.enqueueTask({ type: "blockQueryOp", id: randomUUID(), ...args });
+  }
+
+  soundOp(args: Omit<TaskSoundOp, "type" | "id">): Promise<TaskResult> {
+    return this.enqueueTask({ type: "soundOp", id: randomUUID(), ...args });
+  }
+
+  persistOp(args: Omit<TaskPersistOp, "type" | "id">): Promise<TaskResult> {
+    return this.enqueueTask({ type: "persistOp", id: randomUUID(), ...args });
   }
 
   // ── HTTP request routing ──────────────────────────────────────────────────
@@ -521,6 +641,30 @@ export class PackWorldAdapter {
 
   async getOrCreateAgent(): Promise<PackAgentAdapter> {
     return this.bridge.agent;
+  }
+
+  // ── Rich scripting-API operations (delegate to the bridge) ────────────────
+
+  effectOp(args: Omit<TaskEffectOp, "type" | "id">): Promise<TaskResult> {
+    return this.bridge.effectOp(args);
+  }
+
+  entityOp(args: Omit<TaskEntityOp, "type" | "id">): Promise<TaskResult> {
+    return this.bridge.entityOp(args);
+  }
+
+  blockQueryOp(
+    args: Omit<TaskBlockQueryOp, "type" | "id">
+  ): Promise<TaskResult> {
+    return this.bridge.blockQueryOp(args);
+  }
+
+  soundOp(args: Omit<TaskSoundOp, "type" | "id">): Promise<TaskResult> {
+    return this.bridge.soundOp(args);
+  }
+
+  persistOp(args: Omit<TaskPersistOp, "type" | "id">): Promise<TaskResult> {
+    return this.bridge.persistOp(args);
   }
 }
 

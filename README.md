@@ -59,6 +59,12 @@ For other MCP clients, refer to their respective documentation.
 - `system` - Scoreboard and UI display
 - `minecraft_wiki` - Wiki search
 - `sequence` - Multi-tool chaining execution
+- `scan` - Non-destructive area readback (heightmap/column/probe; captures block states)
+- `effects` - Apply/query/remove status effects on a player
+- `entities` - Query/filter/remove/tag entities (mobs, items, projectiles)
+- `block_query` - Read the real block type + permutation state at coordinates
+- `sounds` - Play a sound to a player or at a world location
+- `persistent_data` - Read/write key-value data that persists in the world save
 
 ### Building Tools (12 types)
 

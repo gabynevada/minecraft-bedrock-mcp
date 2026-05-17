@@ -57,6 +57,11 @@ import { BatchTool } from "./tools/core/batch.js";
 import { SchematicTool } from "./tools/core/schematic.js";
 import { ScanTool } from "./tools/core/scan.js";
 import { MinecraftWikiTool } from "./tools/core/minecraft-wiki.js";
+import { EffectsTool } from "./tools/core/effects.js";
+import { EntitiesTool } from "./tools/core/entities.js";
+import { BlockQueryTool } from "./tools/core/block-query.js";
+import { SoundsTool } from "./tools/core/sounds.js";
+import { PersistentDataTool } from "./tools/core/persistent-data.js";
 
 import type { BaseTool } from "./tools/base/tool.js";
 import {
@@ -195,6 +200,11 @@ class MinecraftPackMCPServer {
       new SchematicTool(),
       new ScanTool(),
       new MinecraftWikiTool(),
+      new EffectsTool(),
+      new EntitiesTool(),
+      new BlockQueryTool(),
+      new SoundsTool(),
+      new PersistentDataTool(),
       new BuildCubeTool(),
       new BuildLineTool(),
       new BuildSphereTool(),

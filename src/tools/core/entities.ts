@@ -1,0 +1,148 @@
+import { BaseTool } from "../base/tool.js";
+import { ToolCallResult, InputSchema } from "../../types.js";
+
+/**
+ * Entity query / filter / mutate tool backed by Dimension.getEntities.
+ * At least one filter is required so an LLM cannot enumerate the whole
+ * dimension; query results are capped at 64 entities pack-side.
+ */
+export class EntitiesTool extends BaseTool {
+  readonly name = "entities";
+  readonly description =
+    "Query/filter/operate on entities via the scripting API. Ops: query(matched entities: id/typeId/location/nameTag, max 64), count(number only), remove(despawn matched, players skipped), tag_add/tag_remove(apply/remove a tag to matched). Filters (composable, ≥1 required): entityType, maxDistance+location, closest, tags. location defaults to the first player when a radius/closest filter is set.";
+
+  readonly inputSchema: InputSchema = {
+    type: "object",
+    properties: {
+      op: {
+        type: "string",
+        description: "Operation to perform",
+        enum: ["query", "count", "remove", "tag_add", "tag_remove"],
+      },
+      entityType: {
+        type: "string",
+        description:
+          "Entity type id filter, e.g. minecraft:zombie, minecraft:item",
+      },
+      x: { type: "number", description: "Center X (search origin)" },
+      y: { type: "number", description: "Center Y (search origin)" },
+      z: { type: "number", description: "Center Z (search origin)" },
+      maxDistance: {
+        type: "number",
+        description: "Search radius in blocks from the center",
+        minimum: 0,
+      },
+      closest: {
+        type: "number",
+        description: "Limit to the N nearest entities to the center",
+        minimum: 1,
+      },
+      tags: {
+        type: "array",
+        description: "Entity must have ALL listed tags",
+        items: { type: "string", description: "Tag" },
+      },
+      tagName: {
+        type: "string",
+        description: "Tag to add/remove (required for tag_add/tag_remove)",
+      },
+    },
+    required: ["op"],
+  };
+
+  async execute(args: {
+    op: string;
+    entityType?: string;
+    x?: number;
+    y?: number;
+    z?: number;
+    maxDistance?: number;
+    closest?: number;
+    tags?: string[];
+    tagName?: string;
+  }): Promise<ToolCallResult> {
+    if (!this.world) {
+      return {
+        success: false,
+        message: "World not available. Ensure Minecraft is connected.",
+      };
+    }
+
+    const op = args.op as
+      | "query"
+      | "count"
+      | "remove"
+      | "tag_add"
+      | "tag_remove";
+
+    const hasFilter =
+      !!args.entityType ||
+      args.maxDistance !== undefined ||
+      args.closest !== undefined ||
+      (args.tags?.length ?? 0) > 0;
+    if (!hasFilter) {
+      return this.createErrorResponse(
+        "At least one filter is required (entityType, maxDistance, closest, or tags)."
+      );
+    }
+    if ((op === "tag_add" || op === "tag_remove") && !args.tagName) {
+      return this.createErrorResponse(`tagName is required for op '${op}'`);
+    }
+
+    const location =
+      args.x !== undefined && args.y !== undefined && args.z !== undefined
+        ? { x: args.x, y: args.y, z: args.z }
+        : undefined;
+
+    try {
+      const r = await this.world.entityOp({
+        op,
+        ...(args.entityType ? { entityType: args.entityType } : {}),
+        ...(location ? { location } : {}),
+        ...(args.maxDistance !== undefined
+          ? { maxDistance: args.maxDistance }
+          : {}),
+        ...(args.closest !== undefined ? { closest: args.closest } : {}),
+        ...(args.tags?.length ? { tags: args.tags } : {}),
+        ...(args.tagName ? { tagName: args.tagName } : {}),
+      });
+
+      if (r.statusCode < 0) {
+        return this.createErrorResponse(
+          r.statusMessage || "Entity operation failed"
+        );
+      }
+
+      const data = (r.data ?? {}) as Record<string, unknown>;
+      let message: string;
+      switch (op) {
+        case "query":
+          message = `Matched ${data["count"] ?? 0} entit(y/ies)${
+            data["truncated"] ? " (returning first 64)" : ""
+          }`;
+          break;
+        case "count":
+          message = `${data["count"] ?? 0} entit(y/ies) match`;
+          break;
+        case "remove":
+          message = `Removed ${data["removed"] ?? 0} entit(y/ies)`;
+          break;
+        case "tag_add":
+        case "tag_remove":
+          message = `${op === "tag_add" ? "Tagged" : "Untagged"} ${data["affected"] ?? 0} entit(y/ies)`;
+          break;
+      }
+
+      return {
+        success: true,
+        message,
+        data: { op, ...data, timestamp: Date.now() },
+      };
+    } catch (error) {
+      return {
+        success: false,
+        message: `Entities error: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+}

@@ -430,6 +430,67 @@ export interface Agent {
   ): Promise<void>;
 }
 
+// ─── Rich scripting-API operations ───────────────────────────────────────────
+
+/**
+ * Result of a rich pack operation (effect/entity/block-query/sound/persist).
+ * Mirrors `TaskResult` in {@link file://./../transport/pack-bridge.ts}:
+ * `statusCode < 0` means the operation failed; `data` carries the op-specific
+ * payload. Implemented by the `*Op` methods on `PackWorldAdapter`.
+ */
+export interface PackOpResult {
+  statusCode: number;
+  statusMessage: string;
+  data?: unknown;
+}
+
+export interface EffectOpArgs {
+  op: "add" | "list" | "remove" | "clear";
+  playerName: string;
+  effect?: string;
+  duration?: number;
+  amplifier?: number;
+  showParticles?: boolean;
+}
+
+export interface EntityOpArgs {
+  op: "query" | "count" | "remove" | "tag_add" | "tag_remove";
+  entityType?: string;
+  location?: Vector3;
+  maxDistance?: number;
+  closest?: number;
+  tags?: string[];
+  tagName?: string;
+}
+
+export interface BlockQueryOpArgs {
+  op: "get" | "scan" | "find";
+  x?: number;
+  y?: number;
+  z?: number;
+  locations?: Vector3[];
+  from?: Vector3;
+  to?: Vector3;
+  blockType?: string;
+}
+
+export interface SoundOpArgs {
+  op: "play_player" | "play_world";
+  playerName?: string;
+  sound: string;
+  volume?: number;
+  pitch?: number;
+  location?: Vector3;
+}
+
+export interface PersistOpArgs {
+  op: "get" | "set" | "delete" | "list_keys";
+  scope: "world" | "player";
+  key?: string;
+  value?: string | number | boolean;
+  playerName?: string;
+}
+
 // ─── World ───────────────────────────────────────────────────────────────────
 
 /**
@@ -497,4 +558,11 @@ export interface World {
 
   // ── Agent ─────────────────────────────────────────────────────────────────
   getOrCreateAgent(): Promise<Agent>;
+
+  // ── Rich scripting-API operations (pack mode only) ────────────────────────
+  effectOp(args: EffectOpArgs): Promise<PackOpResult>;
+  entityOp(args: EntityOpArgs): Promise<PackOpResult>;
+  blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;
+  soundOp(args: SoundOpArgs): Promise<PackOpResult>;
+  persistOp(args: PersistOpArgs): Promise<PackOpResult>;
 }
