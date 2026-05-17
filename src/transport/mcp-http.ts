@@ -89,6 +89,8 @@ interface Session {
   server: McpServer;
   /** Epoch ms of the last request routed to this session; drives reaping. */
   lastActivity: number;
+  /** Idempotent teardown: deletes the map entry and closes the McpServer. */
+  close: (reason: string) => void;
 }
 
 export class McpHttpServer {
@@ -150,14 +152,9 @@ export class McpHttpServer {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     }
-    for (const [id, session] of this.sessions) {
-      try {
-        await session.transport.close();
-        await session.server.close();
-      } catch (err) {
-        console.error(`Error closing session ${id}: ${String(err)}`);
-      }
-      this.sessions.delete(id);
+    // Snapshot: each close() mutates the sessions map.
+    for (const session of [...this.sessions.values()]) {
+      session.close("server stopping");
     }
     await new Promise<void>((resolve) => {
       if (!this.httpServer) {
@@ -323,6 +320,7 @@ export class McpHttpServer {
           transport,
           server,
           lastActivity: Date.now(),
+          close: teardown,
         });
         console.error(
           `Session created: ${sid} (active sessions: ${this.sessions.size})`
@@ -336,17 +334,26 @@ export class McpHttpServer {
     );
     this.registerTools(server);
 
-    transport.onclose = (): void => {
+    // Single idempotent teardown for this session. The SDK's `connect()`
+    // wraps our `transport.onclose`, and `server.close()` calls
+    // `transport.close()` which fires `onclose` again — without the `closed`
+    // guard that recursed infinitely (RangeError: Maximum call stack size
+    // exceeded). The guard makes the re-entry a no-op so close resolves once.
+    let closed = false;
+    const teardown = (reason: string): void => {
+      if (closed) return;
+      closed = true;
       const sid = transport.sessionId;
-      if (sid && this.sessions.delete(sid)) {
-        console.error(
-          `Session closed: ${sid} (active sessions: ${this.sessions.size})`
-        );
-      }
+      if (sid) this.sessions.delete(sid);
+      console.error(
+        `Session closed: ${sid ?? "(uninitialized)"} — ${reason} (active sessions: ${this.sessions.size})`
+      );
       void server.close().catch((err: unknown) => {
         console.error(`Error closing McpServer for ${sid}: ${String(err)}`);
       });
     };
+
+    transport.onclose = (): void => teardown("transport onclose");
 
     // The concrete transport's accessor types are `(() => void) | undefined`
     // while the `Transport` interface declares them as exact-optional, so under
@@ -389,15 +396,11 @@ export class McpHttpServer {
       });
       return;
     }
-    // Let the transport process the DELETE (it will fire onclose); ensure the
-    // map entry is gone regardless of onclose timing.
+    // Let the transport process the DELETE (it fires onclose → teardown);
+    // call close() too so cleanup is guaranteed regardless of onclose timing.
+    // teardown is idempotent, so the double path is safe.
     await session.transport.handleRequest(req, res);
-    if (this.sessions.delete(sessionId)) {
-      console.error(
-        `Session deleted: ${sessionId} (active sessions: ${this.sessions.size})`
-      );
-      void session.server.close().catch(() => {});
-    }
+    session.close("client DELETE");
   }
 
   // ── Idle-session reaper ────────────────────────────────────────────────────
@@ -405,21 +408,19 @@ export class McpHttpServer {
   /**
    * Closes sessions that have had no request for `idleTimeoutMs`. A client
    * that goes away without a DELETE (process killed, network drop) otherwise
-   * pins its transport + McpServer until the MAX_SESSIONS cap. The map entry
-   * is deleted first so the transport's own `onclose` (which also deletes) is
-   * an idempotent no-op.
+   * pins its transport + McpServer until the MAX_SESSIONS cap. Routes through
+   * the session's idempotent `close()` (which deletes the map entry and closes
+   * the McpServer → transport); the snapshot avoids mutating during iteration.
    */
   private reapIdleSessions(): void {
     const now = Date.now();
-    for (const [id, session] of this.sessions) {
+    for (const [id, session] of [...this.sessions]) {
       const idleMs = now - session.lastActivity;
       if (idleMs <= this.idleTimeoutMs) continue;
-      this.sessions.delete(id);
       console.error(
-        `Reaping idle session ${id} (idle ${Math.round(idleMs / 1000)}s; active sessions: ${this.sessions.size})`
+        `Reaping idle session ${id} (idle ${Math.round(idleMs / 1000)}s)`
       );
-      void session.transport.close().catch(() => {});
-      void session.server.close().catch(() => {});
+      session.close("idle timeout");
     }
   }
 

@@ -30,7 +30,11 @@ interface SystemArgs {
 export class SystemTool extends BaseTool {
   readonly name = "system";
   readonly description =
-    "System features: scoreboards (create/edit/delete objectives), screen displays (titles/subtitles/action_bars), player UI notifications. Actions: scoreboard_create/edit/delete, title_show(big_text), subtitle_show(small_text), actionbar_show(bottom_message). Perfect for displaying game stats, notifications, or creating UI elements";
+    "System features, selected by `category` + `action`. " +
+    "category=scoreboard actions: list_objectives, create_objective, remove_objective, get_score, set_score, add_score, remove_score, reset_score, set_display, get_all_scores. " +
+    "category=screen actions: show_title (big centered text; supports subtitle + fade_in/stay/fade_out), update_subtitle, show_action_bar (bottom message), set_title_duration, clear_title, reset_title, check_screen_valid. " +
+    "category=sequence: run multiple system steps in order. " +
+    "Use for scoreboards/game stats, on-screen titles & action bars, and player UI notifications.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
