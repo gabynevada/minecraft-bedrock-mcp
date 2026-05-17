@@ -460,7 +460,6 @@ export class PackWorldAdapter {
   }
 
   /** queryData is Education-Edition specific; return empty in pack mode. */
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async queryData(_type: "block" | "item" | "mob"): Promise<unknown[]> {
     return [];
   }

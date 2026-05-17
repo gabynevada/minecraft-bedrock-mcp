@@ -101,7 +101,7 @@ function handleDimQuery(task) {
           data: { blockName: block.typeId, location: { x: block.location.x, y: block.location.y, z: block.location.z } }
         };
       }
-    } catch (_) {
+    } catch {
       // getTopmostBlock may not be available; fall through to default
     }
     return { id: task.id, statusCode: 0, statusMessage: "", data: { blockName: "minecraft:air", location: { x: task.x, y: 0, z: task.z } } };
@@ -131,7 +131,7 @@ async function pollAndExecute() {
       results.push(await executeTask(task));
     }
     await post("/api/results", results);
-  } catch (_) {
+  } catch {
     // Network errors are silent — bridge may be temporarily unavailable.
   } finally {
     polling = false;
@@ -185,7 +185,7 @@ system.runInterval(() => {
         await sendHello();
         registered = true;
         system.runInterval(() => { pollAndExecute().catch(() => {}); }, POLL_INTERVAL_TICKS);
-      } catch (_) {
+      } catch {
         reconnectDelay = 20;
       }
     })().catch(() => {});

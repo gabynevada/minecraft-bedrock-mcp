@@ -31,7 +31,7 @@ function fail(label: string, detail?: unknown): void {
 }
 
 function assert(cond: boolean, label: string, detail?: unknown): void {
-  cond ? pass(label) : fail(label, detail);
+  if (cond) { pass(label); } else { fail(label, detail); }
 }
 
 // ─── HTTP helpers (mirror main.js) ───────────────────────────────────────────

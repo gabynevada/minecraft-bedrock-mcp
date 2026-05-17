@@ -281,7 +281,7 @@ export class PlayerTool extends BaseTool {
 
         case "face": {
           let yRot: number;
-          let xRot = args.x_rot ?? 0;
+          const xRot = args.x_rot ?? 0;
           if (args.y_rot !== undefined) {
             yRot = args.y_rot;
           } else if (args.face_direction) {
