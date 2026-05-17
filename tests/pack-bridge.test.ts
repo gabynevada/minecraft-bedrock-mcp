@@ -235,16 +235,44 @@ describe("PackBridge HTTP transport", () => {
     await p;
   });
 
-  test("PackWorldAdapter.getDay parses day number from statusMessage", async () => {
+  test("PackWorldAdapter.getDay returns day from a worldOp getTime task", async () => {
     const p = bridge.world.getDay();
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
-    const taskId = tasks[0]?.["id"] as string;
+    const task = tasks.find((t) => t["type"] === "worldOp");
+    expect(task).toBeDefined();
+    expect(task?.["op"]).toBe("getTime");
+    // @minecraft/server runCommand() returns no text, so the day comes from
+    // the scripting world clock, not parsed command output.
     await packResults([
-      { id: taskId, statusCode: 0, statusMessage: "Current day is 42" },
+      {
+        id: task?.["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+        data: { absoluteTime: 1006000, timeOfDay: 6000, day: 42 },
+      },
     ]);
-    const day = await p;
-    expect(day).toBe(42);
+    expect(await p).toBe(42);
+  });
+
+  test("PackWorldAdapter.runCommand emulates `time query gametime`", async () => {
+    const p = bridge.world.runCommand("time query gametime");
+    await new Promise((r) => setTimeout(r, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find((t) => t["type"] === "worldOp");
+    expect(task?.["op"]).toBe("getTime");
+    await packResults([
+      {
+        id: task?.["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+        data: { absoluteTime: 1006000, timeOfDay: 6000, day: 41 },
+      },
+    ]);
+    const r = await p;
+    // Tools regex the statusMessage for digits; it must carry the gametime.
+    expect(r["statusCode"]).toBe(0);
+    expect(r["statusMessage"]).toBe("1006000");
   });
 
   test("PackWorldAdapter.getTopSolidBlock enqueues a dimQuery task", async () => {
