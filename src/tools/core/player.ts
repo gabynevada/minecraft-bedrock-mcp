@@ -204,6 +204,26 @@ export class PlayerTool extends BaseTool {
       let result: ToolCallData | undefined;
       let message: string;
 
+      // list_all_players is world-scoped, not player-scoped: handle it before
+      // the player guard so it works even with no "local" player resolved.
+      if (action === "list_all_players") {
+        const allPlayers = await this.world.getPlayers();
+        return {
+          success: true,
+          message: `Found ${allPlayers.length} players online`,
+          data: {
+            action,
+            result: allPlayers.map((p) => ({
+              name: p.name,
+              isLocalPlayer: p.isLocalPlayer,
+              isValid: p.isValid,
+              isLoaded: p.isLoaded,
+            })),
+            timestamp: Date.now(),
+          },
+        };
+      }
+
       // Get target player
       let player = this.world.localPlayer;
       if (args.player_name) {
@@ -408,18 +428,6 @@ export class PlayerTool extends BaseTool {
           result = await player.getPing();
           message = `Ping retrieved for ${player.name}: ${result}ms`;
           break;
-
-        case "list_all_players": {
-          const allPlayers = await this.world.getPlayers();
-          result = allPlayers.map((p) => ({
-            name: p.name,
-            isLocalPlayer: p.isLocalPlayer,
-            isValid: p.isValid,
-            isLoaded: p.isLoaded,
-          }));
-          message = `Found ${allPlayers.length} players online`;
-          break;
-        }
 
         case "sequence":
           if (!args.steps) {

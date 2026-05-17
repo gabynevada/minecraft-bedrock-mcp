@@ -8,9 +8,12 @@
  * Events (player join/leave) are pushed immediately.
  *
  * Requires:
- *   - @minecraft/server 1.14.0+ (stable)
- *   - @minecraft/server-net 1.0.0-beta (enabled via permissions.json)
- *   - BDS server.properties: allow-outbound-script=true (or equivalent)
+ *   - @minecraft/server / @minecraft/server-net at manifest version "beta"
+ *     (numbered API versions are dropped by recent BDS; "beta" is stable here)
+ *   - "Beta APIs" experiment enabled on the world
+ *   - @minecraft/server-net allowed via permissions.json (incl. host "bridge:8059")
+ *   - Bridge reachable at http://bridge:8059 (container on the BDS Docker
+ *     network with network-alias "bridge"; see .mcp.json)
  *
  * Wire protocol mirrors src/transport/pack-bridge.ts TaskResult/Task types.
  */
@@ -25,7 +28,10 @@ import {
 
 // ─── Configuration ────────────────────────────────────────────────────────────
 
-const BRIDGE_URL = "http://localhost:8059";
+// The bridge runs as a container on the same Docker network as BDS, joined
+// with network-alias "bridge" (see .mcp.json). Docker's embedded DNS resolves
+// it regardless of host OS — one canonical address, correct by construction.
+const BRIDGE_URL = "http://bridge:8059";
 const PACK_VERSION = "1.0.0";
 const POLL_INTERVAL_TICKS = 3; // ~150 ms
 
@@ -53,7 +59,13 @@ interface TaskDimQuery {
   yMax?: number;
 }
 
-type Task = TaskCmd | TaskPlayerOp | TaskDimQuery;
+interface TaskWorldOp {
+  type: "worldOp";
+  id: string;
+  op: "getTime";
+}
+
+type Task = TaskCmd | TaskPlayerOp | TaskDimQuery | TaskWorldOp;
 
 interface TaskResult {
   id: string;
@@ -77,22 +89,36 @@ async function post(path: string, body: unknown): Promise<void> {
   await http.request(req);
 }
 
-async function pollTasks(): Promise<Task[]> {
-  const req = new HttpRequest(`${BRIDGE_URL}/api/poll`);
-  req.method = HttpRequestMethod.Get;
-  const res = await http.request(req);
-  if (res.status !== 200) return [];
-  const body = JSON.parse(res.body) as PollResponse;
-  return body.tasks ?? [];
+/**
+ * Polls the bridge. Returns the parsed response (including the bridge's view
+ * of whether *this* pack is registered), or null on any network/HTTP error
+ * (bridge gone — e.g. the MCP session ended and its container was removed).
+ */
+async function poll(): Promise<PollResponse | null> {
+  try {
+    const req = new HttpRequest(`${BRIDGE_URL}/api/poll`);
+    req.method = HttpRequestMethod.Get;
+    const res = await http.request(req);
+    if (res.status !== 200) return null;
+    const body = JSON.parse(res.body) as PollResponse;
+    return { tasks: body.tasks ?? [], connected: body.connected !== false };
+  } catch {
+    return null;
+  }
 }
 
 // ─── Task handlers ────────────────────────────────────────────────────────────
 
-const overworld = world.getDimension("overworld");
+// Lazily resolved: world.getDimension() is a native call that cannot run
+// during early (module-evaluation) execution on modern @minecraft/server.
+let _overworld: ReturnType<typeof world.getDimension> | undefined;
+function getOverworld(): ReturnType<typeof world.getDimension> {
+  return (_overworld ??= world.getDimension("overworld"));
+}
 
 function handleCmd(task: TaskCmd): TaskResult {
   try {
-    const result = overworld.runCommand(task.cmd);
+    const result = getOverworld().runCommand(task.cmd);
     return {
       id: task.id,
       statusCode: result.successCount > 0 ? 0 : -1,
@@ -204,7 +230,7 @@ function handleDimQuery(task: TaskDimQuery): TaskResult {
     try {
       const yMax = task.yMax ?? 320;
       // getTopmostBlock returns the highest non-air block at (x, z) below yMax.
-      const block = overworld.getTopmostBlock(
+      const block = getOverworld().getTopmostBlock(
         { x: task.x, z: task.z },
         yMax
       );
@@ -235,6 +261,27 @@ function handleDimQuery(task: TaskDimQuery): TaskResult {
   return { id: task.id, statusCode: -1, statusMessage: "Unknown dimQuery" };
 }
 
+function handleWorldOp(task: TaskWorldOp): TaskResult {
+  if (task.op === "getTime") {
+    try {
+      return {
+        id: task.id,
+        statusCode: 0,
+        statusMessage: "",
+        data: {
+          // getAbsoluteTime() ≈ socket-be's `time query gametime`
+          absoluteTime: world.getAbsoluteTime(),
+          timeOfDay: world.getTimeOfDay(),
+          day: world.getDay(),
+        },
+      };
+    } catch (e) {
+      return { id: task.id, statusCode: -1, statusMessage: String(e) };
+    }
+  }
+  return { id: task.id, statusCode: -1, statusMessage: "Unknown worldOp" };
+}
+
 async function executeTask(task: Task): Promise<TaskResult> {
   switch (task.type) {
     case "cmd":
@@ -243,27 +290,56 @@ async function executeTask(task: Task): Promise<TaskResult> {
       return handlePlayerOp(task);
     case "dimQuery":
       return Promise.resolve(handleDimQuery(task));
+    case "worldOp":
+      return Promise.resolve(handleWorldOp(task));
   }
 }
 
 // ─── Poll loop ────────────────────────────────────────────────────────────────
 
 let polling = false;
+let registered = false;
 
-async function pollAndExecute(): Promise<void> {
+/**
+ * One self-healing cycle: (re)register with the bridge if needed, then poll
+ * and execute tasks.
+ *
+ * The bridge runs as an ephemeral container that is recreated on every MCP
+ * session (see .mcp.json), so registration is NOT one-shot: whenever a poll
+ * fails (bridge gone) or the bridge reports it doesn't know this pack
+ * (connected:false — a fresh container), we drop `registered` and re-send
+ * hello on the next tick. A single interval drives this; there is never a
+ * second poll loop to leak.
+ */
+async function tick(): Promise<void> {
   if (polling) return;
   polling = true;
   try {
-    const tasks = await pollTasks();
-    if (tasks.length === 0) return;
+    if (!registered) {
+      try {
+        await sendHello();
+        registered = true;
+      } catch {
+        return; // bridge not up yet; retry next tick
+      }
+    }
+
+    const res = await poll();
+    if (res === null || !res.connected) {
+      // Bridge gone, or a new bridge container that hasn't seen our hello.
+      registered = false;
+      return;
+    }
+    if (res.tasks.length === 0) return;
 
     const results: TaskResult[] = [];
-    for (const task of tasks) {
+    for (const task of res.tasks) {
       results.push(await executeTask(task));
     }
     await post("/api/results", results);
   } catch {
-    // Network errors are silent — bridge may be temporarily unavailable.
+    // Any unexpected failure: force re-registration on the next tick.
+    registered = false;
   } finally {
     polling = false;
   }
@@ -315,29 +391,8 @@ world.afterEvents.playerLeave.subscribe((ev) => {
 
 // ─── Startup ──────────────────────────────────────────────────────────────────
 
-let registered = false;
-let reconnectDelay = 20; // ticks before first registration attempt
-
+// Single driver: registers, polls, and re-registers on bridge loss. Runs
+// every POLL_INTERVAL_TICKS (~150 ms); the `polling` guard prevents overlap.
 system.runInterval(() => {
-  if (reconnectDelay > 0) {
-    reconnectDelay--;
-    return;
-  }
-
-  if (!registered) {
-    // Attempt initial hello
-    void (async () => {
-      try {
-        await sendHello();
-        registered = true;
-        // Start the poll loop after a successful hello
-        system.runInterval(() => {
-          void pollAndExecute();
-        }, POLL_INTERVAL_TICKS);
-      } catch {
-        // Bridge not yet available; retry next second (~20 ticks)
-        reconnectDelay = 20;
-      }
-    })();
-  }
-}, 1);
+  void tick();
+}, POLL_INTERVAL_TICKS);

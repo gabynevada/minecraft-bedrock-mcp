@@ -1,193 +1,318 @@
 /**
- * Compiled output of behavior-pack/src/main.ts
- * Auto-generated — edit src/main.ts and run `npm run build` to regenerate.
+ * Minecraft MCP Bridge — Behavior Pack Entry Point
+ *
+ * This script runs inside Bedrock Dedicated Server (BDS) as a behavior pack.
+ * On world load it registers with the MCP bridge server via HTTP, then polls
+ * every 3 ticks (~150 ms) for pending tasks (commands + rich operations),
+ * executes them using @minecraft/server scripting APIs, and posts results back.
+ * Events (player join/leave) are pushed immediately.
+ *
+ * Requires:
+ *   - @minecraft/server / @minecraft/server-net at manifest version "beta"
+ *     (numbered API versions are dropped by recent BDS; "beta" is stable here)
+ *   - "Beta APIs" experiment enabled on the world
+ *   - @minecraft/server-net allowed via permissions.json (incl. host "bridge:8059")
+ *   - Bridge reachable at http://bridge:8059 (container on the BDS Docker
+ *     network with network-alias "bridge"; see .mcp.json)
+ *
+ * Wire protocol mirrors src/transport/pack-bridge.ts TaskResult/Task types.
  */
-
 import { world, system } from "@minecraft/server";
-import { http, HttpRequest, HttpRequestMethod, HttpHeader } from "@minecraft/server-net";
-
-const BRIDGE_URL = "http://localhost:8059";
+import { http, HttpRequest, HttpRequestMethod, HttpHeader, } from "@minecraft/server-net";
+// ─── Configuration ────────────────────────────────────────────────────────────
+// The bridge runs as a container on the same Docker network as BDS, joined
+// with network-alias "bridge" (see .mcp.json). Docker's embedded DNS resolves
+// it regardless of host OS — one canonical address, correct by construction.
+const BRIDGE_URL = "http://bridge:8059";
 const PACK_VERSION = "1.0.0";
-const POLL_INTERVAL_TICKS = 3;
-
+const POLL_INTERVAL_TICKS = 3; // ~150 ms
+// ─── HTTP helpers ─────────────────────────────────────────────────────────────
 async function post(path, body) {
-  const req = new HttpRequest(`${BRIDGE_URL}${path}`);
-  req.method = HttpRequestMethod.Post;
-  req.body = JSON.stringify(body);
-  req.headers = [new HttpHeader("Content-Type", "application/json")];
-  await http.request(req);
+    const req = new HttpRequest(`${BRIDGE_URL}${path}`);
+    req.method = HttpRequestMethod.Post;
+    req.body = JSON.stringify(body);
+    req.headers = [new HttpHeader("Content-Type", "application/json")];
+    await http.request(req);
 }
-
-async function pollTasks() {
-  const req = new HttpRequest(`${BRIDGE_URL}/api/poll`);
-  req.method = HttpRequestMethod.Get;
-  const res = await http.request(req);
-  if (res.status !== 200) return [];
-  const body = JSON.parse(res.body);
-  return body.tasks ?? [];
-}
-
-const overworld = world.getDimension("overworld");
-
-function handleCmd(task) {
-  try {
-    const result = overworld.runCommand(task.cmd);
-    return { id: task.id, statusCode: result.successCount > 0 ? 0 : -1, statusMessage: "" };
-  } catch (e) {
-    return { id: task.id, statusCode: -1, statusMessage: String(e) };
-  }
-}
-
-function findPlayer(name) {
-  return world.getPlayers().find((p) => p.name === name);
-}
-
-async function handlePlayerOp(task) {
-  const player = findPlayer(task.playerName);
-  if (!player) {
-    return { id: task.id, statusCode: -1, statusMessage: `Player ${task.playerName} not found` };
-  }
-  try {
-    switch (task.op) {
-      case "getLocation": {
-        const loc = player.location;
-        return { id: task.id, statusCode: 0, statusMessage: "", data: { x: loc.x, y: loc.y, z: loc.z } };
-      }
-      case "query": {
-        const rot = player.getRotation();
-        return { id: task.id, statusCode: 0, statusMessage: "", data: { yRot: rot.y, xRot: rot.x } };
-      }
-      case "getTags": {
-        return { id: task.id, statusCode: 0, statusMessage: "", data: player.getTags() };
-      }
-      case "getPing": {
-        return { id: task.id, statusCode: 0, statusMessage: "", data: 0 };
-      }
-      case "getAbilities": {
-        return {
-          id: task.id, statusCode: 0, statusMessage: "",
-          data: { mayfly: false, worldbuilder: false, mute: false }
-        };
-      }
-      case "getInventory": {
-        const inv = player.getComponent("inventory");
-        const items = [];
-        if (inv?.container) {
-          for (let i = 0; i < inv.container.size; i++) {
-            const item = inv.container.getItem(i);
-            if (item) {
-              items.push({ slot: i, typeId: item.typeId, amount: item.amount, ...(item.nameTag ? { nameTag: item.nameTag } : {}) });
-            }
-          }
-        }
-        return { id: task.id, statusCode: 0, statusMessage: "", data: items };
-      }
-      default:
-        return { id: task.id, statusCode: -1, statusMessage: `Unknown playerOp: ${task.op}` };
-    }
-  } catch (e) {
-    return { id: task.id, statusCode: -1, statusMessage: String(e) };
-  }
-}
-
-function handleDimQuery(task) {
-  if (task.query === "getTopSolidBlock") {
+/**
+ * Polls the bridge. Returns the parsed response (including the bridge's view
+ * of whether *this* pack is registered), or null on any network/HTTP error
+ * (bridge gone — e.g. the MCP session ended and its container was removed).
+ */
+async function poll() {
     try {
-      const yMax = task.yMax ?? 320;
-      const block = overworld.getTopmostBlock({ x: task.x, z: task.z }, yMax);
-      if (block) {
+        const req = new HttpRequest(`${BRIDGE_URL}/api/poll`);
+        req.method = HttpRequestMethod.Get;
+        const res = await http.request(req);
+        if (res.status !== 200)
+            return null;
+        const body = JSON.parse(res.body);
+        return { tasks: body.tasks ?? [], connected: body.connected !== false };
+    }
+    catch {
+        return null;
+    }
+}
+// ─── Task handlers ────────────────────────────────────────────────────────────
+// Lazily resolved: world.getDimension() is a native call that cannot run
+// during early (module-evaluation) execution on modern @minecraft/server.
+let _overworld;
+function getOverworld() {
+    return (_overworld ?? (_overworld = world.getDimension("overworld")));
+}
+function handleCmd(task) {
+    try {
+        const result = getOverworld().runCommand(task.cmd);
         return {
-          id: task.id, statusCode: 0, statusMessage: "",
-          data: { blockName: block.typeId, location: { x: block.location.x, y: block.location.y, z: block.location.z } }
+            id: task.id,
+            statusCode: result.successCount > 0 ? 0 : -1,
+            statusMessage: "",
         };
-      }
-    } catch {
-      // getTopmostBlock may not be available; fall through to default
     }
-    return { id: task.id, statusCode: 0, statusMessage: "", data: { blockName: "minecraft:air", location: { x: task.x, y: 0, z: task.z } } };
-  }
-  return { id: task.id, statusCode: -1, statusMessage: "Unknown dimQuery" };
+    catch (e) {
+        return {
+            id: task.id,
+            statusCode: -1,
+            statusMessage: String(e),
+        };
+    }
 }
-
+function findPlayer(name) {
+    return world.getPlayers().find((p) => p.name === name);
+}
+async function handlePlayerOp(task) {
+    const player = findPlayer(task.playerName);
+    if (!player) {
+        return {
+            id: task.id,
+            statusCode: -1,
+            statusMessage: `Player ${task.playerName} not found`,
+        };
+    }
+    try {
+        switch (task.op) {
+            case "getLocation": {
+                const loc = player.location;
+                return {
+                    id: task.id,
+                    statusCode: 0,
+                    statusMessage: "",
+                    data: { x: loc.x, y: loc.y, z: loc.z },
+                };
+            }
+            case "query": {
+                const rot = player.getRotation();
+                return {
+                    id: task.id,
+                    statusCode: 0,
+                    statusMessage: "",
+                    // yRot matches socket-be convention (Minecraft yaw)
+                    data: { yRot: rot.y, xRot: rot.x },
+                };
+            }
+            case "getTags": {
+                const tags = player.getTags();
+                return {
+                    id: task.id,
+                    statusCode: 0,
+                    statusMessage: "",
+                    data: tags,
+                };
+            }
+            case "getPing": {
+                // @minecraft/server 1.14 exposes player.clientSystemInfo.maxRenderDistance
+                // but not ping directly. Return 0 as a safe default.
+                return {
+                    id: task.id,
+                    statusCode: 0,
+                    statusMessage: "",
+                    data: 0,
+                };
+            }
+            case "getAbilities": {
+                return {
+                    id: task.id,
+                    statusCode: 0,
+                    statusMessage: "",
+                    data: { mayfly: false, worldbuilder: false, mute: false },
+                };
+            }
+            case "getInventory": {
+                // EntityInventoryComponent is available in @minecraft/server stable
+                const inv = player.getComponent("inventory");
+                const items = [];
+                if (inv?.container) {
+                    for (let i = 0; i < inv.container.size; i++) {
+                        const item = inv.container.getItem(i);
+                        if (item) {
+                            items.push({ slot: i, typeId: item.typeId, amount: item.amount, ...(item.nameTag ? { nameTag: item.nameTag } : {}) });
+                        }
+                    }
+                }
+                return { id: task.id, statusCode: 0, statusMessage: "", data: items };
+            }
+        }
+    }
+    catch (e) {
+        return { id: task.id, statusCode: -1, statusMessage: String(e) };
+    }
+}
+function handleDimQuery(task) {
+    if (task.query === "getTopSolidBlock") {
+        try {
+            const yMax = task.yMax ?? 320;
+            // getTopmostBlock returns the highest non-air block at (x, z) below yMax.
+            const block = getOverworld().getTopmostBlock({ x: task.x, z: task.z }, yMax);
+            if (block) {
+                return {
+                    id: task.id,
+                    statusCode: 0,
+                    statusMessage: "",
+                    data: {
+                        blockName: block.typeId,
+                        location: { x: block.location.x, y: block.location.y, z: block.location.z },
+                    },
+                };
+            }
+        }
+        catch {
+            // getTopmostBlock may not be available in all Bedrock versions; fall through.
+        }
+        return {
+            id: task.id,
+            statusCode: 0,
+            statusMessage: "",
+            data: {
+                blockName: "minecraft:air",
+                location: { x: task.x, y: 0, z: task.z },
+            },
+        };
+    }
+    return { id: task.id, statusCode: -1, statusMessage: "Unknown dimQuery" };
+}
+function handleWorldOp(task) {
+    if (task.op === "getTime") {
+        try {
+            return {
+                id: task.id,
+                statusCode: 0,
+                statusMessage: "",
+                data: {
+                    // getAbsoluteTime() ≈ socket-be's `time query gametime`
+                    absoluteTime: world.getAbsoluteTime(),
+                    timeOfDay: world.getTimeOfDay(),
+                    day: world.getDay(),
+                },
+            };
+        }
+        catch (e) {
+            return { id: task.id, statusCode: -1, statusMessage: String(e) };
+        }
+    }
+    return { id: task.id, statusCode: -1, statusMessage: "Unknown worldOp" };
+}
 async function executeTask(task) {
-  switch (task.type) {
-    case "cmd": return handleCmd(task);
-    case "playerOp": return handlePlayerOp(task);
-    case "dimQuery": return handleDimQuery(task);
-    default: return { id: task.id, statusCode: -1, statusMessage: "Unknown task type" };
-  }
-}
-
-let polling = false;
-
-async function pollAndExecute() {
-  if (polling) return;
-  polling = true;
-  try {
-    const tasks = await pollTasks();
-    if (tasks.length === 0) return;
-    const results = [];
-    for (const task of tasks) {
-      results.push(await executeTask(task));
+    switch (task.type) {
+        case "cmd":
+            return Promise.resolve(handleCmd(task));
+        case "playerOp":
+            return handlePlayerOp(task);
+        case "dimQuery":
+            return Promise.resolve(handleDimQuery(task));
+        case "worldOp":
+            return Promise.resolve(handleWorldOp(task));
     }
-    await post("/api/results", results);
-  } catch {
-    // Network errors are silent — bridge may be temporarily unavailable.
-  } finally {
-    polling = false;
-  }
 }
-
-function buildPackPlayer(p) {
-  return {
-    name: p.name,
-    xuid: p.id,
-    isLocalPlayer: false,
-    isValid: p.isValid(),
-    isLoaded: true,
-    rawName: p.nameTag || p.name,
-    uniqueId: p.id,
-    uuid: p.id,
-    deviceId: p.id,
-  };
-}
-
-async function sendHello() {
-  const players = world.getPlayers();
-  const localPlayer = players[0] ?? null;
-  await post("/api/hello", {
-    packVersion: PACK_VERSION,
-    worldName: "BDS World",
-    localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
-    players: players.map(buildPackPlayer),
-  });
-}
-
-world.afterEvents.playerJoin.subscribe((ev) => {
-  post("/api/event", { type: "playerJoin", playerName: ev.playerName }).catch(() => {});
-});
-
-world.afterEvents.playerLeave.subscribe((ev) => {
-  post("/api/event", { type: "playerLeave", playerName: ev.playerName }).catch(() => {});
-});
-
+// ─── Poll loop ────────────────────────────────────────────────────────────────
+let polling = false;
 let registered = false;
-let reconnectDelay = 20;
-
+/**
+ * One self-healing cycle: (re)register with the bridge if needed, then poll
+ * and execute tasks.
+ *
+ * The bridge runs as an ephemeral container that is recreated on every MCP
+ * session (see .mcp.json), so registration is NOT one-shot: whenever a poll
+ * fails (bridge gone) or the bridge reports it doesn't know this pack
+ * (connected:false — a fresh container), we drop `registered` and re-send
+ * hello on the next tick. A single interval drives this; there is never a
+ * second poll loop to leak.
+ */
+async function tick() {
+    if (polling)
+        return;
+    polling = true;
+    try {
+        if (!registered) {
+            try {
+                await sendHello();
+                registered = true;
+            }
+            catch {
+                return; // bridge not up yet; retry next tick
+            }
+        }
+        const res = await poll();
+        if (res === null || !res.connected) {
+            // Bridge gone, or a new bridge container that hasn't seen our hello.
+            registered = false;
+            return;
+        }
+        if (res.tasks.length === 0)
+            return;
+        const results = [];
+        for (const task of res.tasks) {
+            results.push(await executeTask(task));
+        }
+        await post("/api/results", results);
+    }
+    catch {
+        // Any unexpected failure: force re-registration on the next tick.
+        registered = false;
+    }
+    finally {
+        polling = false;
+    }
+}
+// ─── Hello / registration ─────────────────────────────────────────────────────
+function buildPackPlayer(p) {
+    return {
+        name: p.name,
+        xuid: p.id, // scripting API uses id, not xuid
+        isLocalPlayer: false,
+        isValid: p.isValid,
+        isLoaded: true,
+        rawName: p.nameTag || p.name,
+        uniqueId: p.id,
+        uuid: p.id,
+        deviceId: p.id,
+    };
+}
+async function sendHello() {
+    const players = world.getPlayers();
+    const localPlayer = players[0] ?? null;
+    await post("/api/hello", {
+        packVersion: PACK_VERSION,
+        worldName: "BDS World",
+        localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
+        players: players.map(buildPackPlayer),
+    });
+}
+// ─── Event subscriptions ──────────────────────────────────────────────────────
+world.afterEvents.playerJoin.subscribe((ev) => {
+    void post("/api/event", {
+        type: "playerJoin",
+        playerName: ev.playerName,
+    });
+});
+world.afterEvents.playerLeave.subscribe((ev) => {
+    void post("/api/event", {
+        type: "playerLeave",
+        playerName: ev.playerName,
+    });
+});
+// ─── Startup ──────────────────────────────────────────────────────────────────
+// Single driver: registers, polls, and re-registers on bridge loss. Runs
+// every POLL_INTERVAL_TICKS (~150 ms); the `polling` guard prevents overlap.
 system.runInterval(() => {
-  if (reconnectDelay > 0) {
-    reconnectDelay--;
-    return;
-  }
-  if (!registered) {
-    (async () => {
-      try {
-        await sendHello();
-        registered = true;
-        system.runInterval(() => { pollAndExecute().catch(() => {}); }, POLL_INTERVAL_TICKS);
-      } catch {
-        reconnectDelay = 20;
-      }
-    })().catch(() => {});
-  }
-}, 1);
+    void tick();
+}, POLL_INTERVAL_TICKS);

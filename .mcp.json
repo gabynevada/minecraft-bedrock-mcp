@@ -1,17 +1,33 @@
 {
   "mcpServers": {
     "minecraft-bedrock": {
+      "command": "docker",
+      "args": [
+        "run",
+        "-i",
+        "--rm",
+        "--network",
+        "minecraft-bedrock_default",
+        "--network-alias",
+        "bridge",
+        "mcp-bridge:local"
+      ],
+      "_comment": "behavior-pack mode (containerized): the bridge runs as a container on the BDS Docker network with alias 'bridge'; the pack polls http://bridge:8059. MCP stdio is piped through `docker run -i`. Rebuild after bridge code changes: docker build -f Dockerfile.bridge -t mcp-bridge:local ."
+    }
+  },
+  "_host_mode": {
+    "minecraft-bedrock": {
+      "command": "bun",
+      "args": ["src/server-pack.ts", "--port=8059"],
+      "_comment": "behavior-pack mode, bridge on host (co-located BDS, not Docker). Pack BRIDGE_URL must be http://localhost:8059 for this mode."
+    }
+  },
+  "_socket_mode": {
+    "minecraft-bedrock": {
       "command": "bun",
       "args": ["src/server.ts", "--port=8059"],
       "_comment": "socket-be mode: player runs /connect localhost:8059/ws in Minecraft"
     }
   },
-  "_pack_mode": {
-    "minecraft-bedrock": {
-      "command": "bun",
-      "args": ["src/server-pack.ts", "--port=8059"],
-      "_comment": "behavior-pack mode: always-on, no /connect needed. Deploy behavior-pack/ to BDS."
-    }
-  },
-  "_switch_instructions": "To switch modes: rename the active key to 'minecraft-bedrock' and move the other to '_socket_mode' or '_pack_mode'. Only one server can be active at a time."
+  "_switch_instructions": "Only one server can be active under 'mcpServers'. To switch modes, swap the active entry with one of '_host_mode' / '_socket_mode'. Containerized mode requires the mcp-bridge:local image and the BDS network 'minecraft-bedrock_default'."
 }

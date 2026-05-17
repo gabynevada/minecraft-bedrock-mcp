@@ -1,0 +1,18 @@
+# CoreDNS: hijack Bedrock "Featured Server" hostnames so a console
+# (which can't enter a custom server) lands in BedrockConnect instead.
+# Everything else is forwarded to public resolvers unchanged.
+. {
+    hosts {
+        192.168.1.51 hivebedrock.network
+        192.168.1.51 geo.hivebedrock.network
+        192.168.1.51 play.inpvp.net
+        192.168.1.51 mco.lbsg.net
+        192.168.1.51 play.galaxite.net
+        192.168.1.51 play.enchanted.gg
+        fallthrough
+    }
+    forward . 1.1.1.1 8.8.8.8
+    cache 30
+    log
+    errors
+}
