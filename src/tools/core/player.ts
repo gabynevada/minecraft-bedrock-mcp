@@ -204,6 +204,26 @@ export class PlayerTool extends BaseTool {
       let result: ToolCallData | undefined;
       let message: string;
 
+      // list_all_players is world-scoped, not player-scoped: handle it before
+      // the player guard so it works even with no "local" player resolved.
+      if (action === "list_all_players") {
+        const allPlayers = await this.world.getPlayers();
+        return {
+          success: true,
+          message: `Found ${allPlayers.length} players online`,
+          data: {
+            action,
+            result: allPlayers.map((p) => ({
+              name: p.name,
+              isLocalPlayer: p.isLocalPlayer,
+              isValid: p.isValid,
+              isLoaded: p.isLoaded,
+            })),
+            timestamp: Date.now(),
+          },
+        };
+      }
+
       // Get target player
       let player = this.world.localPlayer;
       if (args.player_name) {
@@ -259,10 +279,16 @@ export class PlayerTool extends BaseTool {
         }
 
         case "teleport": {
-          if (args.x === undefined || args.y === undefined || args.z === undefined) {
+          if (
+            args.x === undefined ||
+            args.y === undefined ||
+            args.z === undefined
+          ) {
             return { success: false, message: "x, y, z required for teleport" };
           }
-          const p = player as unknown as { teleport?: (...a: unknown[]) => Promise<void> };
+          const p = player as unknown as {
+            teleport?: (...a: unknown[]) => Promise<void>;
+          };
           if (typeof p.teleport === "function") {
             await p.teleport(args.x, args.y, args.z, args.y_rot, args.x_rot);
           } else {
@@ -292,7 +318,9 @@ export class PlayerTool extends BaseTool {
               message: "face_direction or y_rot required for face",
             };
           }
-          const pr = player as unknown as { setRotation?: (y: number, x: number) => Promise<void> };
+          const pr = player as unknown as {
+            setRotation?: (y: number, x: number) => Promise<void>;
+          };
           if (typeof pr.setRotation === "function") {
             await pr.setRotation(yRot, xRot);
           } else {
@@ -306,7 +334,9 @@ export class PlayerTool extends BaseTool {
         }
 
         case "get_inventory": {
-          const pi = player as unknown as { getInventory?: () => Promise<unknown> };
+          const pi = player as unknown as {
+            getInventory?: () => Promise<unknown>;
+          };
           if (typeof pi.getInventory === "function") {
             result = await pi.getInventory();
           } else {
@@ -409,18 +439,6 @@ export class PlayerTool extends BaseTool {
           message = `Ping retrieved for ${player.name}: ${result}ms`;
           break;
 
-        case "list_all_players": {
-          const allPlayers = await this.world.getPlayers();
-          result = allPlayers.map((p) => ({
-            name: p.name,
-            isLocalPlayer: p.isLocalPlayer,
-            isValid: p.isValid,
-            isLoaded: p.isLoaded,
-          }));
-          message = `Found ${allPlayers.length} players online`;
-          break;
-        }
-
         case "sequence":
           if (!args.steps) {
             return this.createErrorResponse(
@@ -453,11 +471,16 @@ export class PlayerTool extends BaseTool {
 
   private cardinalToYaw(direction: string): number {
     switch (direction.toLowerCase()) {
-      case "south": return 0;
-      case "west":  return 90;
-      case "north": return 180;
-      case "east":  return -90;
-      default:      return 0;
+      case "south":
+        return 0;
+      case "west":
+        return 90;
+      case "north":
+        return 180;
+      case "east":
+        return -90;
+      default:
+        return 0;
     }
   }
 

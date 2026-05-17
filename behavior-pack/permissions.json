@@ -1,8 +1,7 @@
 {
-  "allowed_modules": [
-    "@minecraft/server-net"
-  ],
+  "allowed_modules": ["@minecraft/server-net"],
   "allowed_outbound_http_hosts": [
+    "bridge:8059",
     "localhost:8059",
     "127.0.0.1:8059"
   ]

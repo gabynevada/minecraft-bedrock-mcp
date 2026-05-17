@@ -1,0 +1,90 @@
+# Minecraft Bedrock + MCP infrastructure.
+#
+#   minecraft-bedrock  itzg BDS; runs the mcp-bridge behavior pack
+#   bedrock-connect    console portal (PS5 etc.) -> our server
+#   coredns            DNS hijack so consoles land in bedrock-connect
+#
+# The MCP bridge itself is NOT a service here: it runs as `docker run -i`
+# launched by the MCP client over stdio (see .mcp.json), joining the
+# network below with alias "bridge". The pack polls http://bridge:8059.
+#
+# Setup: copy .env.example -> .env and set BDS_DATA_DIR, then `docker compose up -d`.
+
+# Pin the project name so the network is always "minecraft-bedrock_default"
+# regardless of the repo directory name (.mcp.json depends on it).
+name: minecraft-bedrock
+
+networks:
+  default:
+    # Force a stable network name independent of the project/dir name.
+    name: minecraft-bedrock_default
+
+services:
+  minecraft-bedrock:
+    image: itzg/minecraft-bedrock-server
+    container_name: minecraft-bedrock
+    # Bedrock dedicated server is x86_64-only; this Mac is arm64,
+    # so run under emulation (OrbStack/Docker Desktop provide it).
+    platform: linux/amd64
+    ports:
+      # Moved off 19132 so BedrockConnect can take it. The PS5 is
+      # transferred here (port 19133) by BedrockConnect.
+      - "19133:19132/udp"
+    environment:
+      EULA: "TRUE"
+      GAMEMODE: survival
+      DIFFICULTY: normal
+      ALLOW_CHEATS: "true"
+      SERVER_NAME: "Escorial"
+      # World generated with the Beta APIs experiment enabled (required by
+      # the mcp-bridge pack's @minecraft/server-net import).
+      LEVEL_NAME: "mcpworld"
+      # Set CONTENT_LOG_CONSOLE_OUTPUT_ENABLED=true to surface
+      # behavior-pack script errors on the console when debugging.
+      MEMORY_LIMIT: 4G
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+    volumes:
+      # Stateful world + server binary live outside the repo (327 MB).
+      # Set BDS_DATA_DIR in .env (see .env.example).
+      - "${BDS_DATA_DIR:?set BDS_DATA_DIR in .env}:/data"
+      # Auto-deploy the behavior pack straight from the repo (read-only).
+      # Edit behavior-pack/, `bun x tsc`, then restart this service.
+      - ./behavior-pack/manifest.json:/data/behavior_packs/mcp-bridge/manifest.json:ro
+      - ./behavior-pack/permissions.json:/data/behavior_packs/mcp-bridge/permissions.json:ro
+      - ./behavior-pack/scripts:/data/behavior_packs/mcp-bridge/scripts:ro
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+
+  bedrock-connect:
+    image: pugmatt/bedrock-connect
+    container_name: bedrock-connect
+    ports:
+      - "19132:19132/udp"
+    environment:
+      # Show only our local server in the menu (no public featured list).
+      BC_CUSTOM_SERVERS: /config/servers.json
+      BC_FETCH_FEATURED_IPS: "false"
+      # Portal-only: skip Xbox chain validation here (older build fails it
+      # with "Chain not signed"). The target world still authenticates
+      # players on transfer, so world security is unaffected.
+      BC_ONLINE_MODE: "false"
+      BC_MOTD: /config/motd.txt
+    volumes:
+      - ./bedrockconnect/servers.json:/config/servers.json:ro
+      - ./bedrockconnect/motd.txt:/config/motd.txt:ro
+    restart: unless-stopped
+
+  coredns:
+    image: coredns/coredns
+    container_name: bedrock-dns
+    command: -conf /Corefile
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+    volumes:
+      - ./bedrockconnect/Corefile:/Corefile:ro
+    restart: unless-stopped
