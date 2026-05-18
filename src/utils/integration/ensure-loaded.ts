@@ -62,12 +62,19 @@ export async function removeTrackedTickingAreas(world: World): Promise<void> {
  * @param region target bounds (any corner order)
  * @param fn     the write operation to perform while the region is loaded
  * @param settleMs ms to wait after adding the area before writing (chunk gen)
+ * @param isComplete optional predicate; when it returns false the write is
+ *   retried with backoff while the ticking area is still held. This covers
+ *   the case where `fn` does not throw but reports a short/partial result
+ *   (e.g. fillBlocks with ignoreChunkBoundErrors landing in a sky region
+ *   whose chunks are still generating). Without it the backoff loop only
+ *   engages on a thrown error, so a caught-and-returned partial never retries.
  */
 export async function withLoadedRegion<T>(
   world: World,
   region: RegionBounds,
   fn: () => Promise<T>,
-  settleMs: number = 800
+  settleMs: number = 800,
+  isComplete?: (result: T) => boolean
 ): Promise<T> {
   const minX = Math.floor(Math.min(region.minX, region.maxX));
   const minY = Math.floor(Math.min(region.minY, region.maxY));
@@ -108,16 +115,31 @@ export async function withLoadedRegion<T>(
     }
     const backoffsMs = [0, 800, 1500, 2500, 4000];
     let lastErr: unknown;
+    let lastResult: T | undefined;
+    let haveResult = false;
     for (let attempt = 0; attempt < backoffsMs.length; attempt++) {
       const backoff = backoffsMs[attempt] ?? 0;
       if (backoff > 0) {
         await new Promise((r) => setTimeout(r, backoff));
       }
       try {
-        return await fn();
+        const result = await fn();
+        lastResult = result;
+        haveResult = true;
+        // No predicate, or the write is complete: done. Otherwise keep the
+        // ticking area held and retry — the region's chunks are likely still
+        // generating (a freshly added sky tickingarea is not instantly live).
+        if (!isComplete || isComplete(result)) {
+          return result;
+        }
       } catch (err) {
         lastErr = err;
       }
+    }
+    // Backoff exhausted. Prefer returning the best partial result we got
+    // (the caller inspects it and reports an honest partial) over throwing.
+    if (haveResult) {
+      return lastResult as T;
     }
     throw lastErr;
   } finally {

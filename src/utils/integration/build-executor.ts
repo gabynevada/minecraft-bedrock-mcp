@@ -79,25 +79,36 @@ export async function executeBuildWithOptimization(
     // Optimize block placement
     const optimization = optimizeBlocks(finalPositions);
 
-    // Execute fillBlocks with the optimized cuboids
+    // Execute fillBlocks with the optimized cuboids.
     // Track the SERVER-CONFIRMED placed count, not the intended count.
-    // world.fillBlocks() returns the real fillCount from Bedrock; world.setBlock()
-    // returns void and throws on failure (so a success means exactly 1 block).
-    let placedRectangles = 0;
-    let actualBlocksPlaced = 0;
-    let countEstimated = false;
-
+    // world.fillBlocks() returns the real placed count from the pack (only
+    // blocks that actually landed, since fillBlocks runs with
+    // ignoreChunkBoundErrors); world.setBlock() returns void and throws on
+    // failure (so a success means exactly 1 block).
     type WriteFailure = {
       rect: { from: Position; to: Position };
       errorMsg: string;
+    };
+    type WriteOutcome = {
+      failure: WriteFailure | null;
+      placed: number;
+      rectanglesDone: number;
+      countEstimated: boolean;
     };
 
     // Perform the writes while a temporary ticking area keeps the target
     // region loaded — otherwise builds away from any player silently fail
     // (confirmed by the Track 2 experiment). Best-effort: if the ticking
-    // area can't be added, the writes still run. Returns the failing
-    // rectangle (or null on full success).
-    const writeAll = async (): Promise<WriteFailure | null> => {
+    // area can't be added, the writes still run.
+    //
+    // Counters are local to each invocation: withLoadedRegion may call this
+    // more than once (backoff retry while sky chunks are still generating),
+    // and fillBlocks is idempotent, so each attempt is a clean re-measure
+    // rather than an accumulation that would double-count on retry.
+    const writeAll = async (): Promise<WriteOutcome> => {
+      let placed = 0;
+      let rectanglesDone = 0;
+      let countEstimated = false;
       for (const rect of optimization.rectangles) {
         const rectVolume =
           (Math.abs(rect.to.x - rect.from.x) + 1) *
@@ -111,24 +122,24 @@ export async function executeBuildWithOptimization(
             rect.from.z === rect.to.z
           ) {
             await world.setBlock(rect.from, blockId);
-            actualBlocksPlaced += 1;
+            placed += 1;
           } else {
             const filled = await world.fillBlocks(rect.from, rect.to, blockId);
             if (typeof filled === "number") {
-              actualBlocksPlaced += filled;
+              placed += filled;
             } else {
               // Server did not echo a fill count; fall back to the requested
               // volume and flag the total as estimated rather than confirmed.
-              actualBlocksPlaced += rectVolume;
+              placed += rectVolume;
               countEstimated = true;
             }
           }
-          placedRectangles++;
+          rectanglesDone++;
         } catch (blockError) {
           // "0 blocks filled" = every target block was already correct.
           // That is a successful no-op, not a failure — count 0, keep going.
           if (isBenignZeroFill(blockError)) {
-            placedRectangles++;
+            rectanglesDone++;
             continue;
           }
           const errorMsg =
@@ -139,16 +150,30 @@ export async function executeBuildWithOptimization(
             blockError instanceof Error ? blockError.stack : "N/A";
           console.error(`[build-executor] Block placement error: ${errorMsg}`);
           console.error(`[build-executor] Error stack: ${errorStack}`);
-          return { rect, errorMsg }; // stop placing further rectangles
+          return { failure: { rect, errorMsg }, placed, rectanglesDone, countEstimated };
         }
       }
-      return null;
+      return { failure: null, placed, rectanglesDone, countEstimated };
     };
 
+    const requestedTotal = optimization.originalBlockCount;
+    // A write is "complete" only when it neither failed nor came up short.
+    // A short count (no throw) means fillBlocks ran with
+    // ignoreChunkBoundErrors and part of the region's chunks were still
+    // generating — retry with backoff while the ticking area stays held,
+    // mirroring why the `/fill` command path (force-loads chunks) works.
+    const isComplete = (o: WriteOutcome): boolean =>
+      o.failure === null && o.placed >= requestedTotal;
+
     const bounds = boundsOfRectangles(optimization.rectangles);
-    const failure: WriteFailure | null = bounds
-      ? await withLoadedRegion(world, bounds, writeAll)
+    const outcome: WriteOutcome = bounds
+      ? await withLoadedRegion(world, bounds, writeAll, 800, isComplete)
       : await writeAll();
+
+    const failure = outcome.failure;
+    const actualBlocksPlaced = outcome.placed;
+    const placedRectangles = outcome.rectanglesDone;
+    const countEstimated = outcome.countEstimated;
 
     if (failure) {
       const { rect, errorMsg } = failure;

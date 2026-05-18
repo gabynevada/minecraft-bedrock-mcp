@@ -694,8 +694,20 @@ function handleBlockWriteOp(task: TaskBlockWriteOp): TaskResult {
 
     if (task.op === "fill") {
       if (!task.from || !task.to) return fail(task.id, "from/to required for fill");
-      const result = getOverworld().fillBlocks(new BlockVolume(task.from, task.to), permutation);
-      return ok(task.id, { placed: result.getCapacity() });
+      // ignoreChunkBoundErrors: fill the loaded portion instead of throwing
+      // UnloadedChunksError and aborting the whole rectangle. The returned
+      // ListBlockVolume contains only the blocks actually placed; count those
+      // by iterating it. getCapacity() is the bounding-box volume (W*D*H), not
+      // the placed count, so it over-reports on partial fills and produces
+      // false "fully placed" results for sky builds.
+      const result = getOverworld().fillBlocks(
+        new BlockVolume(task.from, task.to),
+        permutation,
+        { ignoreChunkBoundErrors: true }
+      );
+      let placed = 0;
+      for (const _ of result.getBlockLocationIterator()) placed++;
+      return ok(task.id, { placed });
     }
 
     return fail(task.id, `Unknown blockWriteOp: ${task.op}`);
