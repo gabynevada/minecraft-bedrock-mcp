@@ -207,7 +207,7 @@ export class CameraTool extends BaseTool {
     const commands: string[] = [];
 
     // Set camera position
-    commands.push(`camera @s set minecraft:free pos ${x} ${y} ${z}`);
+    commands.push(`camera @a set minecraft:free pos ${x} ${y} ${z}`);
 
     // Set look direction based on available parameters
     if (
@@ -219,17 +219,17 @@ export class CameraTool extends BaseTool {
         return this.createErrorResponse("Invalid look_at coordinates");
       }
       commands.push(
-        `camera @s set minecraft:free facing ${look_at_x} ${look_at_y} ${look_at_z}`
+        `camera @a set minecraft:free facing ${look_at_x} ${look_at_y} ${look_at_z}`
       );
     } else if (entity) {
-      commands.push(`camera @s set minecraft:free facing ${entity}`);
+      commands.push(`camera @a set minecraft:free facing ${entity}`);
     } else if (pitch !== undefined && yaw !== undefined) {
       if (pitch < -90 || pitch > 90 || yaw < -180 || yaw > 180) {
         return this.createErrorResponse(
           "Invalid rotation: pitch (-90 to 90), yaw (-180 to 180)"
         );
       }
-      commands.push(`camera @s set minecraft:free rot ${pitch} ${yaw}`);
+      commands.push(`camera @a set minecraft:free rot ${pitch} ${yaw}`);
     }
 
     // A camera setup is all-or-nothing: halt if any sub-command fails.
@@ -288,18 +288,18 @@ export class CameraTool extends BaseTool {
       if (!this.validateCoordinates(look_at_x, look_at_y, look_at_z)) {
         return this.createErrorResponse("Invalid look_at coordinates");
       }
-      command = `camera @s set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${look_at_x} ${look_at_y} ${look_at_z}`;
+      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${look_at_x} ${look_at_y} ${look_at_z}`;
     } else if (entity) {
-      command = `camera @s set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${entity}`;
+      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${entity}`;
     } else if (pitch !== undefined && yaw !== undefined) {
       if (pitch < -90 || pitch > 90 || yaw < -180 || yaw > 180) {
         return this.createErrorResponse(
           "Invalid rotation: pitch (-90 to 90), yaw (-180 to 180)"
         );
       }
-      command = `camera @s set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} rot ${pitch} ${yaw}`;
+      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} rot ${pitch} ${yaw}`;
     } else {
-      command = `camera @s set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z}`;
+      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z}`;
     }
 
     const result = await this.executeCommand(command);
@@ -307,7 +307,7 @@ export class CameraTool extends BaseTool {
     if (auto_clear && result.success) {
       setTimeout(
         async () => {
-          await this.executeCommand("camera @s clear");
+          await this.executeCommand("camera @a clear");
         },
         (duration + 0.5) * 1000
       );
@@ -353,9 +353,9 @@ export class CameraTool extends BaseTool {
 
     let command: string;
     if (x !== undefined && y !== undefined && z !== undefined) {
-      command = `camera @s set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${entity}`;
+      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${entity}`;
     } else {
-      command = `camera @s set minecraft:free facing ${entity}`;
+      command = `camera @a set minecraft:free facing ${entity}`;
     }
 
     const result = await this.executeCommand(command);
@@ -363,7 +363,7 @@ export class CameraTool extends BaseTool {
     if (auto_clear && result.success && duration > 0) {
       setTimeout(
         async () => {
-          await this.executeCommand("camera @s clear");
+          await this.executeCommand("camera @a clear");
         },
         (duration + 0.5) * 1000
       );
@@ -392,7 +392,7 @@ export class CameraTool extends BaseTool {
 
     const [r, g, b] = colorMap[color] || [0, 0, 0];
 
-    const command = `camera @s fade time ${fade_in} ${fade_hold} ${fade_out} color ${r} ${g} ${b}`;
+    const command = `camera @a fade time ${fade_in} ${fade_hold} ${fade_out} color ${r} ${g} ${b}`;
     return this.executeCommand(command);
   }
 
@@ -400,7 +400,7 @@ export class CameraTool extends BaseTool {
    * Resets camera to normal view
    */
   private async resetCamera(): Promise<ToolCallResult> {
-    return this.executeCommand("camera @s clear");
+    return this.executeCommand("camera @a clear");
   }
 
   /**
@@ -415,27 +415,27 @@ export class CameraTool extends BaseTool {
 
     switch (mode) {
       case "first_person":
-        return this.executeCommand("camera @s set minecraft:first_person");
+        return this.executeCommand("camera @a set minecraft:first_person");
 
       case "third_person":
-        return this.executeCommand("camera @s set minecraft:third_person");
+        return this.executeCommand("camera @a set minecraft:third_person");
 
       case "front_view":
         return this.executeCommand(
-          "camera @s set minecraft:third_person_front"
+          "camera @a set minecraft:third_person_front"
         );
 
       case "enable_movement":
-        return this.executeCommand("inputpermission set @s movement enabled");
+        return this.executeCommand("inputpermission set @a movement enabled");
 
       case "disable_movement":
-        return this.executeCommand("inputpermission set @s movement disabled");
+        return this.executeCommand("inputpermission set @a movement disabled");
 
       case "enable_camera_control":
-        return this.executeCommand("inputpermission set @s camera enabled");
+        return this.executeCommand("inputpermission set @a camera enabled");
 
       case "disable_camera_control":
-        return this.executeCommand("inputpermission set @s camera disabled");
+        return this.executeCommand("inputpermission set @a camera disabled");
 
       default:
         return this.createErrorResponse(`Unknown mode: ${mode}`);
