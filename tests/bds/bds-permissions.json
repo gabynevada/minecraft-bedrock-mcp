@@ -1,0 +1,14 @@
+{
+  "allowed_modules": [
+    "@minecraft/server",
+    "@minecraft/server-net",
+    "@minecraft/server-gametest",
+    "@minecraft/server-ui",
+    "@minecraft/server-admin"
+  ],
+  "allowed_outbound_http_hosts": [
+    "bridge:8059",
+    "localhost:8059",
+    "127.0.0.1:8059"
+  ]
+}

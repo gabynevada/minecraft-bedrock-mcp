@@ -1,0 +1,289 @@
+/**
+ * Full-stack per-tool integration tests.
+ *
+ * Boots the real server (ephemeral ports) + FakePack + MCP client and drives
+ * tools end-to-end, asserting BOTH the MCP response and the wire effect the
+ * FakePack observed (commands / rich ops), including build-then-read-back
+ * round-trips. No Minecraft, no Docker.
+ */
+
+import { describe, test, expect, beforeAll, afterAll } from "bun:test";
+import { startHarness, type Harness } from "./helpers/harness.js";
+import { makePlayer } from "./helpers/fake-world.js";
+
+let h: Harness;
+
+beforeAll(async () => {
+  h = await startHarness({
+    world: {
+      worldName: "E2E World",
+      players: [
+        makePlayer("Gaby", { location: { x: 0, y: 64, z: 0 } }),
+        makePlayer("Kai", { location: { x: 10, y: 64, z: -5 } }),
+      ],
+    },
+  });
+});
+
+afterAll(async () => {
+  await h?.stop();
+});
+
+describe("MCP transport surface", () => {
+  test("tools/list exposes the full tool set", async () => {
+    const names = await h.client.listTools();
+    expect(names).toContain("send_message");
+    expect(names).toContain("execute_command");
+    expect(names).toContain("block_query");
+    expect(names).toContain("scan");
+    expect(names.length).toBeGreaterThan(25);
+  });
+});
+
+describe("basic tools", () => {
+  test("send_message reaches the world as a command", async () => {
+    h.pack.clearLog();
+    const out = await h.client.callTool("send_message", {
+      message: "hello world",
+    });
+    expect(out.isError).toBe(false);
+    await h.pack.drain();
+    expect(h.pack.commands.some((c) => c.includes("hello world"))).toBe(true);
+  });
+
+  test("execute_command → block_query round-trips through the world", async () => {
+    h.pack.clearLog();
+    const set = await h.client.callTool("execute_command", {
+      command: "setblock 5 64 5 minecraft:stone",
+    });
+    expect(set.isError).toBe(false);
+    await h.pack.drain();
+    expect(h.world.getBlockDirect(5, 64, 5).block).toBe("minecraft:stone");
+
+    const got = await h.client.callTool("block_query", {
+      op: "get",
+      x: 5,
+      y: 64,
+      z: 5,
+    });
+    expect(got.isError).toBe(false);
+    expect(got.text).toContain("minecraft:stone");
+  });
+});
+
+describe("query tools", () => {
+  test("block_query scan reads back a filled region", async () => {
+    h.pack.clearLog();
+    await h.client.callTool("execute_command", {
+      command: "fill 0 70 0 2 70 2 minecraft:glass",
+    });
+    await h.pack.drain();
+    expect(h.world.getBlockDirect(1, 70, 1).block).toBe("minecraft:glass");
+
+    const locations = [];
+    for (let x = 0; x <= 2; x++)
+      for (let z = 0; z <= 2; z++) locations.push({ x, y: 70, z });
+    const scan = await h.client.callTool("block_query", {
+      op: "scan",
+      locations,
+    });
+    expect(scan.isError).toBe(false);
+    expect(scan.text.toLowerCase()).toContain("glass");
+  });
+
+  test("scan probe reads back a non-air box", async () => {
+    h.pack.clearLog();
+    await h.client.callTool("execute_command", {
+      command: "fill 50 64 50 52 66 52 minecraft:bricks",
+    });
+    await h.pack.drain();
+    const probe = await h.client.callTool("scan", {
+      action: "probe",
+      x: 50,
+      y: 64,
+      z: 50,
+      x2: 52,
+      y2: 66,
+      z2: 52,
+    });
+    expect(probe.isError).toBe(false);
+    expect(probe.text.toLowerCase()).toContain("brick");
+  });
+
+  test("scan heightmap finds the surface placed via command", async () => {
+    h.pack.clearLog();
+    await h.client.callTool("execute_command", {
+      command: "setblock 300 72 300 minecraft:gold_block",
+    });
+    await h.pack.drain();
+    const hm = await h.client.callTool("scan", {
+      action: "heightmap",
+      x: 300,
+      z: 300,
+      x2: 300,
+      z2: 300,
+    });
+    expect(hm.isError).toBe(false);
+  });
+
+  test("block_query find locates placed blocks", async () => {
+    h.pack.clearLog();
+    await h.client.callTool("execute_command", {
+      command: "setblock 100 64 100 minecraft:diamond_block",
+    });
+    await h.pack.drain();
+    const find = await h.client.callTool("block_query", {
+      op: "find",
+      from: { x: 98, y: 63, z: 98 },
+      to: { x: 102, y: 66, z: 102 },
+      blockType: "minecraft:diamond_block",
+    });
+    expect(find.isError).toBe(false);
+    expect(find.text).toMatch(/1 .*diamond_block/);
+  });
+});
+
+describe("player tools", () => {
+  test("player get_location returns the targeted player's position", async () => {
+    const out = await h.client.callTool("player", {
+      action: "get_location",
+      player_name: "Kai",
+    });
+    expect(out.isError).toBe(false);
+    expect(out.text).toContain('"x": 10');
+  });
+
+  test("player get_tags round-trips a tag set via command", async () => {
+    h.pack.clearLog();
+    await h.client.callTool("execute_command", {
+      command: "tag Gaby add vip",
+    });
+    await h.pack.drain();
+    const tags = await h.client.callTool("player", {
+      action: "get_tags",
+      player_name: "Gaby",
+    });
+    expect(tags.isError).toBe(false);
+    expect(tags.text).toContain("vip");
+  });
+});
+
+describe("rich-op tools", () => {
+  test("persistent_data set/get round-trips (world scope)", async () => {
+    const set = await h.client.callTool("persistent_data", {
+      op: "set",
+      scope: "world",
+      key: "e2e_key",
+      value: "e2e_value",
+    });
+    expect(set.isError).toBe(false);
+    const get = await h.client.callTool("persistent_data", {
+      op: "get",
+      scope: "world",
+      key: "e2e_key",
+    });
+    expect(get.isError).toBe(false);
+    expect(get.text).toContain("e2e_value");
+  });
+
+  test("effects add then list reflects the applied effect", async () => {
+    const add = await h.client.callTool("effects", {
+      op: "add",
+      player: "Gaby",
+      effect: "speed",
+      duration: 30,
+      amplifier: 1,
+    });
+    expect(add.isError).toBe(false);
+    const list = await h.client.callTool("effects", {
+      op: "list",
+      player: "Gaby",
+    });
+    expect(list.isError).toBe(false);
+    expect(list.text.toLowerCase()).toContain("speed");
+  });
+
+  test("entities count reflects a summoned entity", async () => {
+    h.pack.clearLog();
+    await h.client.callTool("execute_command", {
+      command: "summon minecraft:cow 0 64 0",
+    });
+    await h.pack.drain();
+    const count = await h.client.callTool("entities", {
+      op: "count",
+      entityType: "minecraft:cow",
+    });
+    expect(count.isError).toBe(false);
+    expect(count.text).toMatch(/1|count/);
+  });
+});
+
+describe("build tools", () => {
+  test("build_cube places blocks via blockWriteOp (round-trip)", async () => {
+    h.pack.clearLog();
+    const out = await h.client.callTool("build_cube", {
+      x1: 200,
+      y1: 64,
+      z1: 200,
+      x2: 202,
+      y2: 66,
+      z2: 202,
+      material: "minecraft:stone",
+    });
+    expect(out.isError).toBe(false);
+    await h.pack.drain();
+    // 3x3x3 solid cube → corner and center are stone in the world model.
+    expect(h.world.getBlockDirect(200, 64, 200).block).toBe("minecraft:stone");
+    expect(h.world.getBlockDirect(201, 65, 201).block).toBe("minecraft:stone");
+    expect(h.world.getBlockDirect(202, 66, 202).block).toBe("minecraft:stone");
+    // It must travel as blockWriteOp tasks, not raw setblock/fill commands.
+    expect(h.pack.tasksOfType("blockWriteOp").length).toBeGreaterThan(0);
+
+    const find = await h.client.callTool("block_query", {
+      op: "find",
+      from: { x: 200, y: 64, z: 200 },
+      to: { x: 202, y: 66, z: 202 },
+      blockType: "minecraft:stone",
+    });
+    expect(find.isError).toBe(false);
+    expect(find.text).toMatch(/27 .*stone/);
+  });
+});
+
+describe("scoreboard (system tool)", () => {
+  test("create_objective → set_score → get_score round-trips", async () => {
+    const create = await h.client.callTool("system", {
+      category: "scoreboard",
+      action: "create_objective",
+      objective_id: "kills",
+      display_name: "Kills",
+    });
+    expect(create.isError).toBe(false);
+
+    const set = await h.client.callTool("system", {
+      category: "scoreboard",
+      action: "set_score",
+      objective_id: "kills",
+      player_name: "Gaby",
+      score: 7,
+    });
+    expect(set.isError).toBe(false);
+    await h.pack.drain();
+
+    const get = await h.client.callTool("system", {
+      category: "scoreboard",
+      action: "get_score",
+      objective_id: "kills",
+      player_name: "Gaby",
+    });
+    expect(get.isError).toBe(false);
+    expect(get.text).toContain("7");
+
+    const list = await h.client.callTool("system", {
+      category: "scoreboard",
+      action: "list_objectives",
+    });
+    expect(list.isError).toBe(false);
+    expect(list.text.toLowerCase()).toContain("kills");
+  });
+});

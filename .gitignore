@@ -76,3 +76,6 @@ CLAUDE.md
 
 # Documentation (development only)
 doc/
+
+# Tier 2 runtime MC_PACK staging (assembled by run-bds-e2e.sh)
+.bds-e2e/

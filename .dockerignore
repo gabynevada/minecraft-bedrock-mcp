@@ -1,0 +1,15 @@
+# Keep build contexts small. The bds-bot/bds-e2e images need tests/ and
+# package files; everything below is never needed by any image here.
+node_modules
+dist
+.git
+.github
+typedoc-out
+tmp
+temp
+*.log
+.env
+.DS_Store
+docs
+plans
+bedrockconnect

@@ -1,0 +1,866 @@
+/**
+ * In-memory Minecraft world model for full-stack integration tests.
+ *
+ * This is the "richer scripted fixtures" backend. It is a faithful re-
+ * implementation of every task handler in `behavior-pack/src/main.ts`
+ * (the real behavior pack), but backed by a mutable in-memory model instead
+ * of a live Bedrock world. That faithfulness is the whole point: a tool that
+ * works against this model works against the real pack, because both speak
+ * the exact same `Task` → `TaskResult` wire contract.
+ *
+ * Crucially, command effects are *modelled*: a `setblock` / `fill` arriving as
+ * a `cmd` task mutates the block map, and a later `blockQueryOp` reads it back.
+ * That makes real build-then-verify round-trips possible in CI with no
+ * Minecraft and no Docker.
+ *
+ * The model intentionally diverges from BDS in only one documented way:
+ * unknown/unmodelled commands are accepted as success (statusCode 0), the
+ * same way a real server would accept any syntactically-valid command we
+ * don't bother simulating. Tests assert on the recorded command strings for
+ * those, not on world state.
+ */
+
+import type { Task, TaskResult } from "../../src/transport/pack-bridge.js";
+
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface StoredBlock {
+  block: string;
+  states: Record<string, string | number | boolean>;
+}
+
+export interface FakePlayerState {
+  name: string;
+  location: Vec3;
+  /** Minecraft rotation: y = yaw, x = pitch. */
+  rotation: { x: number; y: number };
+  tags: string[];
+  abilities: Record<string, boolean>;
+  inventory: Array<{
+    slot: number;
+    typeId: string;
+    amount: number;
+    nameTag?: string;
+  }>;
+  effects: Array<{ type: string; duration: number; amplifier: number }>;
+  dynamicProps: Map<string, string | number | boolean>;
+}
+
+export interface FakeEntityState {
+  id: string;
+  typeId: string;
+  location: Vec3;
+  nameTag: string;
+  tags: string[];
+}
+
+const TICKS_PER_SECOND = 20;
+const MAX_ENTITIES = 64;
+const MAX_SCAN_LOCATIONS = 64;
+const MAX_FIND_VOLUME = 4096;
+
+function key(x: number, y: number, z: number): string {
+  return `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+}
+
+/** Mirror BaseTool.normalizeBlockId so stored typeIds look like the pack's. */
+export function normalizeBlockId(id: string): string {
+  const t = id.trim();
+  if (!t.includes(":")) return `minecraft:${t.toLowerCase()}`;
+  return t.toLowerCase();
+}
+
+/**
+ * Parse the block argument of a setblock/fill command, including an optional
+ * Bedrock block-state suffix: `minecraft:oak_log["pillar_axis"="x"]` or
+ * `oak_stairs[weirdo_direction=1]`. Tolerant by design.
+ */
+function parseBlockArg(raw: string): StoredBlock {
+  const m = /^([^[\]]+)(\[(.*)\])?$/.exec(raw.trim());
+  if (!m) return { block: normalizeBlockId(raw), states: {} };
+  const block = normalizeBlockId(m[1] as string);
+  const states: Record<string, string | number | boolean> = {};
+  const inner = m[3];
+  if (inner && inner.trim().length > 0) {
+    for (const pair of inner.split(",")) {
+      const eq = pair.indexOf("=");
+      if (eq === -1) continue;
+      const k = pair.slice(0, eq).trim().replace(/^"|"$/g, "");
+      const vRaw = pair.slice(eq + 1).trim();
+      let v: string | number | boolean;
+      if (/^"-?\d+(\.\d+)?"$/.test(vRaw)) {
+        // quoted numeric → keep as string (Bedrock string state)
+        v = vRaw.replace(/^"|"$/g, "");
+      } else if (vRaw === "true" || vRaw === "false") {
+        v = vRaw === "true";
+      } else if (/^-?\d+$/.test(vRaw)) {
+        v = parseInt(vRaw, 10);
+      } else {
+        v = vRaw.replace(/^"|"$/g, "");
+      }
+      states[k] = v;
+    }
+  }
+  return { block, states };
+}
+
+function ok(id: string, data?: unknown): TaskResult {
+  return {
+    id,
+    statusCode: 0,
+    statusMessage: "",
+    ...(data !== undefined ? { data } : {}),
+  };
+}
+
+function fail(id: string, message: string): TaskResult {
+  return { id, statusCode: -1, statusMessage: message };
+}
+
+export interface FakeWorldOptions {
+  worldName?: string;
+  /** Seed players. Defaults to a single local player "Gaby" at (0,64,0). */
+  players?: FakePlayerState[];
+}
+
+export function makePlayer(
+  name: string,
+  overrides: Partial<FakePlayerState> = {}
+): FakePlayerState {
+  return {
+    name,
+    location: { x: 0, y: 64, z: 0 },
+    rotation: { x: 0, y: 0 },
+    tags: [],
+    abilities: { mayfly: false, worldbuilder: false, mute: false },
+    inventory: [],
+    effects: [],
+    dynamicProps: new Map(),
+    ...overrides,
+  };
+}
+
+/**
+ * The in-memory world. `executeTask` is the single entry point and is a
+ * drop-in behavioural equivalent of `executeTask` in behavior-pack/src/main.ts.
+ */
+export class FakeWorld {
+  readonly worldName: string;
+  private blocks = new Map<string, StoredBlock>();
+  players: FakePlayerState[];
+  entities: FakeEntityState[] = [];
+  worldProps = new Map<string, string | number | boolean>();
+  time = { absoluteTime: 0, timeOfDay: 1000, day: 0 };
+  weather = "clear";
+  /** objectiveId → { displayName, scores: player→score }. */
+  scoreboard = new Map<
+    string,
+    { displayName: string; scores: Map<string, number> }
+  >();
+
+  /** Every raw command string that arrived as a `cmd` task, in order. */
+  readonly commandLog: string[] = [];
+  private entitySeq = 0;
+
+  constructor(opts: FakeWorldOptions = {}) {
+    this.worldName = opts.worldName ?? "FakeWorld";
+    this.players = opts.players ?? [makePlayer("Gaby")];
+  }
+
+  // ── Direct world helpers (for test setup / assertions) ───────────────────
+
+  setBlockDirect(
+    x: number,
+    y: number,
+    z: number,
+    block: string,
+    states: Record<string, string | number | boolean> = {}
+  ): void {
+    this.blocks.set(key(x, y, z), { block: normalizeBlockId(block), states });
+  }
+
+  getBlockDirect(x: number, y: number, z: number): StoredBlock {
+    return (
+      this.blocks.get(key(x, y, z)) ?? { block: "minecraft:air", states: {} }
+    );
+  }
+
+  blockCount(): number {
+    return this.blocks.size;
+  }
+
+  findPlayer(name: string): FakePlayerState | undefined {
+    return this.players.find((p) => p.name === name);
+  }
+
+  // ── Task dispatch (mirrors behavior-pack/src/main.ts executeTask) ────────
+
+  executeTask(task: Task): TaskResult {
+    switch (task.type) {
+      case "cmd":
+        return this.handleCmd(task.id, task.cmd);
+      case "playerOp":
+        return this.handlePlayerOp(task);
+      case "dimQuery":
+        return this.handleDimQuery(task);
+      case "worldOp":
+        return this.handleWorldOp(task);
+      case "effectOp":
+        return this.handleEffectOp(task);
+      case "entityOp":
+        return this.handleEntityOp(task);
+      case "blockQueryOp":
+        return this.handleBlockQueryOp(task);
+      case "soundOp":
+        return this.handleSoundOp(task);
+      case "persistOp":
+        return this.handlePersistOp(task);
+      case "blockWriteOp":
+        return this.handleBlockWriteOp(task);
+      case "scoreboardOp":
+        return this.handleScoreboardOp(task);
+      default: {
+        const t = task as { id?: string; type?: string };
+        return fail(t.id ?? "?", `Unknown task type: ${String(t.type)}`);
+      }
+    }
+  }
+
+  // ── cmd ──────────────────────────────────────────────────────────────────
+
+  private handleCmd(id: string, cmd: string): TaskResult {
+    this.commandLog.push(cmd);
+    try {
+      const successCount = this.applyCommand(cmd);
+      return { id, statusCode: successCount > 0 ? 0 : -1, statusMessage: "" };
+    } catch (e) {
+      return fail(id, String(e));
+    }
+  }
+
+  /**
+   * Interpret the subset of commands the tools emit. Returns a Bedrock-style
+   * successCount. Unmodelled-but-well-formed commands return 1 (a real server
+   * would accept them); empty/garbage returns 0.
+   */
+  private applyCommand(raw: string): number {
+    const cmd = raw.trim().replace(/^\//, "");
+    if (cmd.length === 0) return 0;
+    const parts = cmd.split(/\s+/);
+    const verb = (parts[0] ?? "").toLowerCase();
+
+    switch (verb) {
+      case "setblock": {
+        // setblock <x> <y> <z> <block...> [mode]
+        const x = this.coord(parts[1]);
+        const y = this.coord(parts[2]);
+        const z = this.coord(parts[3]);
+        if (x === null || y === null || z === null || !parts[4]) return 0;
+        // block token may contain bracketed states with spaces stripped;
+        // join the remainder minus a trailing oldBlockHandling keyword.
+        let rest = parts.slice(4);
+        const modes = ["destroy", "keep", "replace"];
+        const last = rest[rest.length - 1] ?? "";
+        if (rest.length > 1 && modes.includes(last.toLowerCase()))
+          rest = rest.slice(0, -1);
+        const { block, states } = parseBlockArg(rest.join(" "));
+        this.blocks.set(key(x, y, z), { block, states });
+        return 1;
+      }
+      case "fill": {
+        // fill <x1> <y1> <z1> <x2> <y2> <z2> <block...> [mode] [replace ...]
+        const c = parts.slice(1, 7).map((p) => this.coord(p));
+        if (c.length < 6 || c.some((v) => v === null) || !parts[7]) return 0;
+        const [x1, y1, z1, x2, y2, z2] = c as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ];
+        const rest = parts.slice(7);
+        const fillModes = ["destroy", "hollow", "keep", "outline", "replace"];
+        // Drop a trailing fill mode token (and any `replace <filter>` tail).
+        const modeIdx = rest.findIndex((t) =>
+          fillModes.includes(t.toLowerCase())
+        );
+        const blockTokens = modeIdx === -1 ? rest : rest.slice(0, modeIdx);
+        const mode =
+          modeIdx === -1 ? "replace" : (rest[modeIdx] as string).toLowerCase();
+        const { block, states } = parseBlockArg(blockTokens.join(" "));
+        const lo = {
+          x: Math.min(x1, x2),
+          y: Math.min(y1, y2),
+          z: Math.min(z1, z2),
+        };
+        const hi = {
+          x: Math.max(x1, x2),
+          y: Math.max(y1, y2),
+          z: Math.max(z1, z2),
+        };
+        let n = 0;
+        const sx = hi.x - lo.x;
+        const sy = hi.y - lo.y;
+        const sz = hi.z - lo.z;
+        for (let bx = lo.x; bx <= hi.x; bx++) {
+          for (let by = lo.y; by <= hi.y; by++) {
+            for (let bz = lo.z; bz <= hi.z; bz++) {
+              const onShell =
+                bx === lo.x ||
+                bx === hi.x ||
+                by === lo.y ||
+                by === hi.y ||
+                bz === lo.z ||
+                bz === hi.z;
+              if (mode === "hollow" || mode === "outline") {
+                if (!onShell) {
+                  if (mode === "hollow")
+                    this.blocks.set(key(bx, by, bz), {
+                      block: "minecraft:air",
+                      states: {},
+                    });
+                  continue;
+                }
+              }
+              this.blocks.set(key(bx, by, bz), { block, states });
+              n++;
+            }
+          }
+        }
+        void sx;
+        void sy;
+        void sz;
+        return n > 0 ? n : 1;
+      }
+      case "tickingarea":
+        // add/remove — keeps regions "loaded"; our world is always loaded.
+        return 1;
+      case "time": {
+        if ((parts[1] ?? "").toLowerCase() === "set") {
+          const v = parts[2] ?? "";
+          const named: Record<string, number> = {
+            day: 1000,
+            noon: 6000,
+            sunset: 12000,
+            night: 13000,
+            midnight: 18000,
+            sunrise: 23000,
+          };
+          const t =
+            named[v.toLowerCase()] ??
+            (Number.isFinite(Number(v)) ? Number(v) : 1000);
+          this.time.timeOfDay = t;
+        }
+        return 1;
+      }
+      case "weather": {
+        this.weather = (parts[1] ?? "clear").toLowerCase();
+        return 1;
+      }
+      case "summon": {
+        const type = parts[1];
+        if (!type) return 0;
+        const ex = this.coord(parts[2]);
+        const ey = this.coord(parts[3]);
+        const ez = this.coord(parts[4]);
+        this.entities.push({
+          id: `e${++this.entitySeq}`,
+          typeId: normalizeBlockId(type),
+          location: {
+            x: ex ?? 0,
+            y: ey ?? 64,
+            z: ez ?? 0,
+          },
+          nameTag: "",
+          tags: [],
+        });
+        return 1;
+      }
+      case "kill": {
+        // kill @e[type=...] — naive: clears non-player entities.
+        const before = this.entities.length;
+        this.entities = [];
+        return before >= 0 ? 1 : 1;
+      }
+      case "tp":
+      case "teleport": {
+        const p = this.findPlayer(parts[1] ?? "");
+        const tx = this.coord(parts[2]);
+        const ty = this.coord(parts[3]);
+        const tz = this.coord(parts[4]);
+        if (p && tx !== null && ty !== null && tz !== null) {
+          p.location = { x: tx, y: ty, z: tz };
+        }
+        return 1;
+      }
+      case "tag": {
+        // tag <player> add|remove <name>
+        const p = this.findPlayer(parts[1] ?? "");
+        const action = (parts[2] ?? "").toLowerCase();
+        const name = parts[3];
+        if (p && name) {
+          if (action === "add" && !p.tags.includes(name)) p.tags.push(name);
+          if (action === "remove") p.tags = p.tags.filter((t) => t !== name);
+        }
+        return 1;
+      }
+      case "scoreboard": {
+        // objectives add <id> <criteria> [display...]
+        // players set|add|remove|reset <player> <obj> [n]
+        const sub = (parts[1] ?? "").toLowerCase();
+        if (sub === "objectives" && (parts[2] ?? "").toLowerCase() === "add") {
+          const id = parts[3];
+          if (!id) return 0;
+          const display = parts.slice(5).join(" ").replace(/^"|"$/g, "");
+          if (!this.scoreboard.has(id))
+            this.scoreboard.set(id, {
+              displayName: display || id,
+              scores: new Map(),
+            });
+          return 1;
+        }
+        if (
+          sub === "objectives" &&
+          (parts[2] ?? "").toLowerCase() === "remove"
+        ) {
+          if (parts[3]) this.scoreboard.delete(parts[3]);
+          return 1;
+        }
+        if (sub === "players") {
+          const action = (parts[2] ?? "").toLowerCase();
+          const player = parts[3];
+          const objId = parts[4];
+          const n = Number(parts[5]);
+          if (!player || !objId) return action === "reset" ? 1 : 0;
+          const obj =
+            this.scoreboard.get(objId) ??
+            (this.scoreboard.set(objId, {
+              displayName: objId,
+              scores: new Map(),
+            }),
+            this.scoreboard.get(objId)!);
+          const cur = obj.scores.get(player) ?? 0;
+          if (action === "set" && Number.isFinite(n)) obj.scores.set(player, n);
+          else if (action === "add" && Number.isFinite(n))
+            obj.scores.set(player, cur + n);
+          else if (action === "remove" && Number.isFinite(n))
+            obj.scores.set(player, cur - n);
+          else if (action === "reset") obj.scores.delete(player);
+          return 1;
+        }
+        return 1;
+      }
+      default:
+        // Accepted, unmodelled (say, tellraw, titleraw, gamemode, give, xp,
+        // playsound, effect, particle, camera, …). A real server would
+        // accept these; tests assert on the recorded command string.
+        return 1;
+    }
+  }
+
+  private coord(token: string | undefined): number | null {
+    if (token === undefined) return null;
+    // Reject relative/local coords (~ ^) — tools emit absolute coords.
+    if (/^[~^]/.test(token)) return null;
+    const n = Number(token);
+    return Number.isFinite(n) ? Math.floor(n) : null;
+  }
+
+  // ── playerOp (mirrors handlePlayerOp) ────────────────────────────────────
+
+  private handlePlayerOp(
+    task: Extract<Task, { type: "playerOp" }>
+  ): TaskResult {
+    const p = this.findPlayer(task.playerName);
+    if (!p) return fail(task.id, `Player ${task.playerName} not found`);
+    switch (task.op) {
+      case "getLocation":
+        return ok(task.id, {
+          x: p.location.x,
+          y: p.location.y,
+          z: p.location.z,
+        });
+      case "query":
+        return ok(task.id, { yRot: p.rotation.y, xRot: p.rotation.x });
+      case "getTags":
+        return ok(task.id, [...p.tags]);
+      case "getPing":
+        return ok(task.id, 0);
+      case "getAbilities":
+        return ok(task.id, { ...p.abilities });
+      case "getInventory":
+        return ok(
+          task.id,
+          p.inventory.map((i) => ({ ...i }))
+        );
+      default:
+        return fail(task.id, `Unknown playerOp`);
+    }
+  }
+
+  // ── dimQuery (mirrors handleDimQuery) ────────────────────────────────────
+
+  private handleDimQuery(
+    task: Extract<Task, { type: "dimQuery" }>
+  ): TaskResult {
+    if (task.query !== "getTopSolidBlock")
+      return fail(task.id, "Unknown dimQuery");
+    const top = this.topmost(task.x, task.z, task.yMax ?? 320);
+    if (top) {
+      return ok(task.id, {
+        blockName: top.block,
+        location: { x: task.x, y: top.y, z: task.z },
+      });
+    }
+    return ok(task.id, {
+      blockName: "minecraft:air",
+      location: { x: task.x, y: 0, z: task.z },
+    });
+  }
+
+  private topmost(
+    x: number,
+    z: number,
+    yMax: number
+  ): { y: number; block: string } | null {
+    let best: { y: number; block: string } | null = null;
+    for (const [k, v] of this.blocks) {
+      if (v.block === "minecraft:air") continue;
+      const [bx, by, bz] = k.split(",").map(Number) as [number, number, number];
+      if (bx === Math.floor(x) && bz === Math.floor(z) && by <= yMax) {
+        if (!best || by > best.y) best = { y: by, block: v.block };
+      }
+    }
+    return best;
+  }
+
+  // ── worldOp (mirrors handleWorldOp) ──────────────────────────────────────
+
+  private handleWorldOp(task: Extract<Task, { type: "worldOp" }>): TaskResult {
+    if (task.op === "getTime") {
+      return ok(task.id, {
+        absoluteTime: this.time.absoluteTime,
+        timeOfDay: this.time.timeOfDay,
+        day: this.time.day,
+      });
+    }
+    return fail(task.id, "Unknown worldOp");
+  }
+
+  // ── effectOp (mirrors handleEffectOp) ────────────────────────────────────
+
+  private handleEffectOp(
+    task: Extract<Task, { type: "effectOp" }>
+  ): TaskResult {
+    const p = this.findPlayer(task.playerName);
+    if (!p) return fail(task.id, `Player ${task.playerName} not found`);
+    switch (task.op) {
+      case "add": {
+        if (!task.effect) return fail(task.id, "effect is required for add");
+        const ticks = Math.max(
+          1,
+          Math.round((task.duration ?? 30) * TICKS_PER_SECOND)
+        );
+        p.effects = p.effects.filter((e) => e.type !== task.effect);
+        p.effects.push({
+          type: task.effect,
+          duration: ticks,
+          amplifier: task.amplifier ?? 0,
+        });
+        return ok(task.id, { applied: true });
+      }
+      case "list":
+        return ok(task.id, { effects: p.effects.map((e) => ({ ...e })) });
+      case "remove": {
+        if (!task.effect) return fail(task.id, "effect is required for remove");
+        const had = p.effects.some((e) => e.type === task.effect);
+        p.effects = p.effects.filter((e) => e.type !== task.effect);
+        return ok(task.id, { removed: had });
+      }
+      case "clear": {
+        const count = p.effects.length;
+        p.effects = [];
+        return ok(task.id, { cleared: count });
+      }
+      default:
+        return fail(task.id, "Unknown effectOp");
+    }
+  }
+
+  // ── entityOp (mirrors handleEntityOp) ────────────────────────────────────
+
+  private handleEntityOp(
+    task: Extract<Task, { type: "entityOp" }>
+  ): TaskResult {
+    let pool = this.entities.slice();
+    if (task.entityType) {
+      const want = normalizeBlockId(task.entityType);
+      pool = pool.filter((e) => e.typeId === want);
+    }
+    if (task.tags && task.tags.length > 0) {
+      pool = pool.filter((e) =>
+        (task.tags as string[]).every((t) => e.tags.includes(t))
+      );
+    }
+    const origin = task.location ??
+      this.players[0]?.location ?? { x: 0, y: 0, z: 0 };
+    if (task.maxDistance !== undefined) {
+      pool = pool.filter(
+        (e) => dist(e.location, origin) <= (task.maxDistance as number)
+      );
+    }
+    pool.sort((a, b) => dist(a.location, origin) - dist(b.location, origin));
+    if (task.closest !== undefined) pool = pool.slice(0, task.closest);
+
+    if (task.op === "count") return ok(task.id, { count: pool.length });
+    if (task.op === "query") {
+      const truncated = pool.length > MAX_ENTITIES;
+      const list = pool.slice(0, MAX_ENTITIES).map((e) => ({
+        id: e.id,
+        typeId: e.typeId,
+        location: { ...e.location },
+        nameTag: e.nameTag,
+      }));
+      return ok(task.id, { entities: list, count: pool.length, truncated });
+    }
+    if (task.op === "remove") {
+      const ids = new Set(pool.map((e) => e.id));
+      const before = this.entities.length;
+      this.entities = this.entities.filter((e) => !ids.has(e.id));
+      return ok(task.id, { removed: before - this.entities.length });
+    }
+    if (task.op === "tag_add" || task.op === "tag_remove") {
+      if (!task.tagName)
+        return fail(task.id, "tagName is required for tag ops");
+      let count = 0;
+      for (const e of pool) {
+        if (task.op === "tag_add") {
+          if (!e.tags.includes(task.tagName)) e.tags.push(task.tagName);
+        } else {
+          e.tags = e.tags.filter((t) => t !== task.tagName);
+        }
+        count++;
+      }
+      return ok(task.id, { affected: count });
+    }
+    return fail(task.id, `Unknown entityOp: ${task.op}`);
+  }
+
+  // ── blockQueryOp (mirrors handleBlockQueryOp) ────────────────────────────
+
+  private handleBlockQueryOp(
+    task: Extract<Task, { type: "blockQueryOp" }>
+  ): TaskResult {
+    switch (task.op) {
+      case "get": {
+        if (
+          task.x === undefined ||
+          task.y === undefined ||
+          task.z === undefined
+        )
+          return fail(task.id, "get requires x, y, z");
+        const loc = { x: task.x, y: task.y, z: task.z };
+        const b = this.getBlockDirect(task.x, task.y, task.z);
+        return ok(task.id, { ...b, location: loc });
+      }
+      case "scan": {
+        const locs = task.locations ?? [];
+        if (locs.length === 0) return fail(task.id, "scan requires locations");
+        if (locs.length > MAX_SCAN_LOCATIONS)
+          return fail(
+            task.id,
+            `scan capped at ${MAX_SCAN_LOCATIONS} locations per call`
+          );
+        const blocks = locs.map((l) => {
+          const b = this.getBlockDirect(l.x, l.y, l.z);
+          return { x: l.x, y: l.y, z: l.z, block: b.block, states: b.states };
+        });
+        return ok(task.id, { blocks });
+      }
+      case "find": {
+        if (!task.from || !task.to || !task.blockType)
+          return fail(task.id, "find requires from, to, blockType");
+        const lo = {
+          x: Math.min(task.from.x, task.to.x),
+          y: Math.min(task.from.y, task.to.y),
+          z: Math.min(task.from.z, task.to.z),
+        };
+        const hi = {
+          x: Math.max(task.from.x, task.to.x),
+          y: Math.max(task.from.y, task.to.y),
+          z: Math.max(task.from.z, task.to.z),
+        };
+        const volume =
+          (hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1);
+        if (volume > MAX_FIND_VOLUME)
+          return fail(
+            task.id,
+            `find volume ${volume} exceeds ${MAX_FIND_VOLUME}`
+          );
+        const want = normalizeBlockId(task.blockType);
+        const matches: Vec3[] = [];
+        for (let y = lo.y; y <= hi.y; y++)
+          for (let z = lo.z; z <= hi.z; z++)
+            for (let x = lo.x; x <= hi.x; x++)
+              if (this.getBlockDirect(x, y, z).block === want)
+                matches.push({ x, y, z });
+        return ok(task.id, { matches, count: matches.length });
+      }
+      case "heightmap": {
+        const cols = task.columns ?? [];
+        if (cols.length === 0)
+          return fail(task.id, "heightmap requires columns");
+        const yMax = task.yMax ?? 320;
+        const columns = cols.map(({ x, z }: { x: number; z: number }) => {
+          const top = this.topmost(x, z, yMax);
+          return top
+            ? { x, z, y: top.y, blockName: top.block }
+            : { x, z, y: null, blockName: null };
+        });
+        return ok(task.id, { columns });
+      }
+      default:
+        return fail(task.id, "Unknown blockQueryOp");
+    }
+  }
+
+  // ── soundOp (mirrors handleSoundOp) ──────────────────────────────────────
+
+  private handleSoundOp(task: Extract<Task, { type: "soundOp" }>): TaskResult {
+    if (task.op === "play_player") {
+      if (!task.playerName)
+        return fail(task.id, "playerName is required for play_player");
+      if (!this.findPlayer(task.playerName))
+        return fail(task.id, `Player ${task.playerName} not found`);
+      return ok(task.id, { played: true });
+    }
+    if (task.op === "play_world") {
+      if (!task.location)
+        return fail(task.id, "location is required for play_world");
+      return ok(task.id, { played: true });
+    }
+    return fail(task.id, `Unknown soundOp: ${task.op}`);
+  }
+
+  // ── persistOp (mirrors handlePersistOp) ──────────────────────────────────
+
+  private handlePersistOp(
+    task: Extract<Task, { type: "persistOp" }>
+  ): TaskResult {
+    let store: Map<string, string | number | boolean>;
+    if (task.scope === "world") {
+      store = this.worldProps;
+    } else {
+      if (!task.playerName)
+        return fail(task.id, "playerName is required for player scope");
+      const p = this.findPlayer(task.playerName);
+      if (!p) return fail(task.id, `Player ${task.playerName} not found`);
+      store = p.dynamicProps;
+    }
+    switch (task.op) {
+      case "get": {
+        if (!task.key) return fail(task.id, "key is required for get");
+        const v = store.get(task.key);
+        return ok(task.id, { value: v ?? null });
+      }
+      case "set": {
+        if (!task.key) return fail(task.id, "key is required for set");
+        if (task.value !== undefined) store.set(task.key, task.value);
+        return ok(task.id, { set: true });
+      }
+      case "delete": {
+        if (!task.key) return fail(task.id, "key is required for delete");
+        store.delete(task.key);
+        return ok(task.id, { deleted: true });
+      }
+      case "list_keys":
+        return ok(task.id, { keys: [...store.keys()] });
+      default:
+        return fail(task.id, "Unknown persistOp");
+    }
+  }
+
+  // ── blockWriteOp (mirrors handleBlockWriteOp) ────────────────────────────
+
+  private handleBlockWriteOp(
+    task: Extract<Task, { type: "blockWriteOp" }>
+  ): TaskResult {
+    const block = normalizeBlockId(task.blockId);
+    const states = task.blockStates ?? {};
+    if (task.op === "set") {
+      if (!task.location) return fail(task.id, "location required for set");
+      this.blocks.set(key(task.location.x, task.location.y, task.location.z), {
+        block,
+        states,
+      });
+      return ok(task.id, { placed: 1 });
+    }
+    if (task.op === "fill") {
+      if (!task.from || !task.to)
+        return fail(task.id, "from/to required for fill");
+      const lo = {
+        x: Math.min(task.from.x, task.to.x),
+        y: Math.min(task.from.y, task.to.y),
+        z: Math.min(task.from.z, task.to.z),
+      };
+      const hi = {
+        x: Math.max(task.from.x, task.to.x),
+        y: Math.max(task.from.y, task.to.y),
+        z: Math.max(task.from.z, task.to.z),
+      };
+      let placed = 0;
+      for (let x = lo.x; x <= hi.x; x++)
+        for (let y = lo.y; y <= hi.y; y++)
+          for (let z = lo.z; z <= hi.z; z++) {
+            this.blocks.set(key(x, y, z), { block, states });
+            placed++;
+          }
+      return ok(task.id, { placed });
+    }
+    return fail(task.id, `Unknown blockWriteOp: ${task.op}`);
+  }
+
+  // ── scoreboardOp (mirrors handleScoreboardOp) ────────────────────────────
+
+  private handleScoreboardOp(
+    task: Extract<Task, { type: "scoreboardOp" }>
+  ): TaskResult {
+    switch (task.op) {
+      case "getObjectives": {
+        const objectives = [...this.scoreboard.entries()].map(([id, o]) => ({
+          id,
+          displayName: o.displayName,
+        }));
+        return ok(task.id, { objectives });
+      }
+      case "getScore": {
+        if (!task.objectiveId || !task.player)
+          return fail(task.id, "objectiveId and player required");
+        const obj = this.scoreboard.get(task.objectiveId);
+        if (!obj)
+          return fail(task.id, `Objective ${task.objectiveId} not found`);
+        return ok(task.id, { score: obj.scores.get(task.player) ?? 0 });
+      }
+      case "getScores": {
+        if (!task.player) return fail(task.id, "player required");
+        const scores: Array<{ objective: string; score: number }> = [];
+        for (const [id, obj] of this.scoreboard) {
+          const s = obj.scores.get(task.player);
+          if (s !== undefined) scores.push({ objective: id, score: s });
+        }
+        return ok(task.id, { scores });
+      }
+      default:
+        return fail(task.id, "Unknown scoreboardOp");
+    }
+  }
+}
+
+function dist(a: Vec3, b: Vec3): number {
+  return Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2);
+}

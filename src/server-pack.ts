@@ -97,7 +97,7 @@ function readNumber(
   return typeof value === "number" ? value : undefined;
 }
 
-class MinecraftPackMCPServer {
+export class MinecraftPackMCPServer {
   private bridge: PackBridge;
   private tools: BaseTool[] = [];
   private mcpHttp: McpHttpServer | null = null;
@@ -450,17 +450,30 @@ class MinecraftPackMCPServer {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     console.error(`Received ${signal}, shutting down…`);
+    await this.teardown();
+    process.exit(0);
+  }
+
+  /**
+   * Stop both listeners without exiting the process. Used by the integration
+   * harness (where `process.exit` would kill the test runner) and by the
+   * in-process `--auto-test` mode.
+   */
+  async stopForTest(): Promise<void> {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+    await this.teardown();
+  }
+
+  private async teardown(): Promise<void> {
     if (this.mcpHttp) {
       await this.mcpHttp.stop();
     }
     this.bridge.stop();
-    process.exit(0);
   }
 }
 
 // ── Entry point ────────────────────────────────────────────────────────────────
-
-const server = new MinecraftPackMCPServer();
 
 const getPort = (): number => {
   const arg = process.argv.find((a) => a.startsWith("--port="));
@@ -518,20 +531,38 @@ const splitEnvList = (name: string): string[] | undefined => {
   return parts.length > 0 ? parts : undefined;
 };
 
-void server.start(
-  getPort(),
-  getMcpPort(),
-  getToken(),
-  getLocale(),
-  splitEnvList("MCP_ALLOWED_HOSTS"),
-  splitEnvList("MCP_ALLOWED_ORIGINS")
-);
+// Only run the server when executed directly (`bun src/server-pack.ts` or the
+// built `dist/server-pack.js`). Importing this module (e.g. from the
+// integration-test harness) must not bind ports or install signal handlers.
+if (import.meta.main) {
+  if (process.argv.includes("--auto-test")) {
+    // The integration sweep runs the full stack against an in-memory world.
+    // It lives in tests/ (kept out of the dist build), so route there.
+    console.error(
+      "The --auto-test sweep moved to `bun run test:auto` " +
+        "(tests/auto-test.ts). It boots this server + a fake pack and " +
+        "exercises every tool end-to-end."
+    );
+    process.exit(2);
+  }
 
-process.on("unhandledRejection", (reason) => {
-  console.error("[unhandledRejection]", reason);
-});
-process.on("uncaughtException", (err) => {
-  console.error("[uncaughtException]", err);
-});
-process.on("SIGINT", () => void server.shutdown("SIGINT"));
-process.on("SIGTERM", () => void server.shutdown("SIGTERM"));
+  const server = new MinecraftPackMCPServer();
+
+  void server.start(
+    getPort(),
+    getMcpPort(),
+    getToken(),
+    getLocale(),
+    splitEnvList("MCP_ALLOWED_HOSTS"),
+    splitEnvList("MCP_ALLOWED_ORIGINS")
+  );
+
+  process.on("unhandledRejection", (reason) => {
+    console.error("[unhandledRejection]", reason);
+  });
+  process.on("uncaughtException", (err) => {
+    console.error("[uncaughtException]", err);
+  });
+  process.on("SIGINT", () => void server.shutdown("SIGINT"));
+  process.on("SIGTERM", () => void server.shutdown("SIGTERM"));
+}

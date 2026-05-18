@@ -1,0 +1,110 @@
+# Tier 2 — fully-automated real-BDS end-to-end stack.
+#
+#   minecraft-bedrock  real itzg BDS, OFFLINE mode, runs the mcp-bridge pack
+#   bridge             real MCP server (PackBridge :8059 + MCP HTTP :8060)
+#   bot                headless Bedrock player (anchors chunks + player tools)
+#   e2e                runs tests/bds/e2e.ts; its exit code IS the run result
+#
+# Run:   bun run test:bds:full         (wrapper: up --exit-code-from e2e)
+# CI:    .github/workflows/bds-e2e.yml (nightly + manual, NOT per-PR)
+#
+# The behavior pack needs the world's "Beta APIs" experiment ON. itzg cannot
+# toggle that on a fresh world, so we import a tiny pre-made template that
+# already has it (FORCE_WORLD_COPY re-imports a clean copy every run). Produce
+# the template ONCE with scripts/make-bds-test-world.sh — see
+# docs/INTEGRATION-TESTING.md. Everything after that is hands-off.
+
+name: mcp-bds-e2e
+
+services:
+  minecraft-bedrock:
+    image: itzg/minecraft-bedrock-server
+    platform: linux/amd64
+    environment:
+      EULA: "TRUE"
+      GAMEMODE: creative
+      DIFFICULTY: peaceful
+      # OFFLINE so the headless bot can join without Xbox auth. This stack is
+      # ephemeral, isolated, and never exposed — safe here, never in prod.
+      ONLINE_MODE: "false"
+      ALLOW_CHEATS: "true"
+      SERVER_NAME: "mcp-e2e"
+      LEVEL_NAME: "mcpworld"
+      # Mojang serves ONLY the current build via itzg's URL — every pinned
+      # older version 404s (confirmed: 1.21.51 and 1.26.20 both gone). So
+      # LATEST is the only reliable choice. It may outpace bedrock-protocol
+      # and stop the bot logging in; that is fine — the bot/player tier is
+      # best-effort (e2e.ts SKIPs it), the no-player tier is the real signal
+      # and needs no bot. Override BDS_VERSION only if you know it downloads.
+      VERSION: "${BDS_VERSION:-LATEST}"
+      # MC_PACK = a zip with the world files at root + data/ (the behavior
+      # pack). itzg moves data/ into behavior_packs/<uuid>, AUTO-GENERATES
+      # world_behavior_packs.json (the activation file BDS needs), and copies
+      # the world in — fixing "Pack Stack - None". Assembled by run-bds-e2e.sh
+      # so it always matches the live behavior-pack/.
+      MC_PACK: "/mcp-pack.zip"
+      FORCE_WORLD_COPY: "true"
+      CONTENT_LOG_CONSOLE_OUTPUT_ENABLED: "true"
+      MEMORY_LIMIT: 4G
+    volumes:
+      - ./.bds-e2e/mcp-pack.zip:/mcp-pack.zip:ro
+      # BDS (1.19.80+) gates Script modules via config/<UUID>/permissions.json,
+      # NOT the pack-local permissions.json (config/default lacks
+      # @minecraft/server-net). BDS keys this by the SCRIPT MODULE uuid
+      # (b2c3d4e5-…), not the pack header uuid (a1b2c3d4-…); mount both so it
+      # is robust to either convention. Grants server-net + the outbound host
+      # the pack polls (bridge:8059).
+      - ./tests/bds/bds-permissions.json:/data/config/b2c3d4e5-f6a7-8901-bcde-f12345678901/permissions.json:ro
+      - ./tests/bds/bds-permissions.json:/data/config/a1b2c3d4-e5f6-7890-abcd-ef1234567890/permissions.json:ro
+    stdin_open: true
+    tty: true
+
+  bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile.bridge
+    environment:
+      MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:-e2e-token}"
+      MCP_PORT: "8060"
+      # The MCP HTTP server has DNS-rebinding protection: it only accepts
+      # Host headers for 127.0.0.1/localhost by default. e2e (and the host)
+      # reach it as "bridge:8060"/"localhost:8060"; allow those. The server
+      # auto-adds the :8060 form, so the bare names suffice.
+      MCP_ALLOWED_HOSTS: "bridge,localhost,127.0.0.1"
+    # 8060 published so you can also poke it from the host while debugging.
+    ports:
+      - "8060:8060"
+    command:
+      ["bun", "run", "src/server-pack.ts", "--port=8059", "--mcp-port=8060"]
+    depends_on:
+      - minecraft-bedrock
+
+  bot:
+    build:
+      context: .
+      dockerfile: docker/bds-bot/Dockerfile
+    environment:
+      BOT_USERNAME: "${BOT_USERNAME:-McpTestBot}"
+      BDS_HOST: "minecraft-bedrock"
+      BDS_PORT: "19132"
+      # Leave unset to auto-detect; set if you pin an unusual BDS_VERSION.
+      BDS_VERSION: "${BOT_BDS_VERSION:-}"
+    depends_on:
+      - minecraft-bedrock
+
+  e2e:
+    build:
+      context: .
+      dockerfile: docker/bds-e2e/Dockerfile
+    environment:
+      MCP_URL: "http://bridge:8060"
+      MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:-e2e-token}"
+      BOT_USERNAME: "${BOT_USERNAME:-McpTestBot}"
+      # Pack must come up (BDS under amd64 emulation is slow) — wait long.
+      PACK_WAIT_MS: "${PACK_WAIT_MS:-300000}"
+      # Bot is best-effort; if it can't log in (version drift) don't burn
+      # 4 min before SKIPping — a short window is enough when it does work.
+      BOT_WAIT_MS: "${BOT_WAIT_MS:-90000}"
+    depends_on:
+      - bridge
+      - bot

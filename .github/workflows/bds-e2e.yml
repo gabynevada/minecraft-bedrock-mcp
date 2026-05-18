@@ -1,0 +1,55 @@
+# Tier 2 — real-BDS end-to-end. NOT on push/PR (slow, heavy, version-locked
+# to the live BDS build). Runs nightly and on manual dispatch only.
+name: BDS e2e
+
+on:
+  schedule:
+    # 07:00 UTC nightly.
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      bds_version:
+        description: "BDS version (LATEST, or a currently-downloadable version)"
+        required: false
+        default: "LATEST"
+
+concurrency:
+  group: bds-e2e
+  cancel-in-progress: true
+
+jobs:
+  bds-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # Ephemeral, isolated, offline stack — a fixed throwaway token is fine.
+      MCP_BRIDGE_TOKEN: e2e-token
+      BDS_VERSION: ${{ github.event.inputs.bds_version || 'LATEST' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight — world template present
+        run: |
+          if [ ! -f tests/bds/world-template/mcpworld.mcworld ]; then
+            echo "::error::tests/bds/world-template/mcpworld.mcworld is missing."
+            echo "Generate it once with scripts/make-bds-test-world.sh and commit it."
+            echo "See docs/INTEGRATION-TESTING.md."
+            exit 1
+          fi
+
+      - name: Run real-BDS e2e stack
+        run: bash scripts/run-bds-e2e.sh
+
+      - name: Collect stack logs on failure
+        if: failure()
+        run: |
+          docker compose -f docker-compose.bds-e2e.yml logs \
+            --no-color --tail=400 > bds-e2e-logs.txt 2>&1 || true
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bds-e2e-logs
+          path: bds-e2e-logs.txt
+          if-no-files-found: ignore
