@@ -54,6 +54,7 @@ For a gabled roof, the two slopes take **opposite** values (e.g. 2 and 3) so eac
 - **Place the LOWER half only (`upper_block_bit=false`). The engine auto-generates the matching upper half.** Explicitly `setblock`-ing the upper half throws "unknown error". Then read both halves back to confirm.
 - The auto-placed door may not adopt the exact state you intended. If verification fails, clear both blocks and re-place the lower with a fully explicit state, then re-verify.
 - `door_hinge_bit` flips the hinge side; `open_bit` set on the lower propagates to the upper (a real linked door — good functional test).
+- **Double doors on a 1-thick wall:** two adjacent leaves with *opposite* `door_hinge_bit` land on opposite faces of the wall — a front/back misalignment that only shows when **closed** (open positions look fine, which hides the bug). *Identical* `door_hinge_bit` on both leaves keeps them coplanar/aligned; trade-off is both swing the same way rather than parting symmetrically. Always verify a double door **closed**, not just open.
 
 ## Trapdoors
 

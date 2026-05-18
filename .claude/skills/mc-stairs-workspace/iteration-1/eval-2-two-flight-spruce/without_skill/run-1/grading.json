@@ -1,0 +1,10 @@
+{
+  "expectations": [
+    {"text": "flight-1-is-north-ascending", "passed": true, "evidence": "weirdo_direction=3 used for flight 1."},
+    {"text": "flight-2-is-east-ascending", "passed": true, "evidence": "weirdo_direction=0 used for flight 2."},
+    {"text": "flight-2-starts-at-correct-height", "passed": false, "evidence": "Baseline started flight 2 at y=89 (landing at y=88 +1). Assertion expected y=88. Assertion itself is wrong (correct is y=87), so this triple-mismatches."},
+    {"text": "uses-spruce-throughout", "passed": true, "evidence": "Spruce used in what was placed."},
+    {"text": "inter-flight-landing-present", "passed": false, "evidence": "Landing is 1 block only, not 3-deep. No fence rails on either flight."}
+  ],
+  "summary": {"passed": 3, "failed": 2, "total": 5, "pass_rate": 0.6}
+}

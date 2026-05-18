@@ -1,0 +1,11 @@
+{
+  "expectations": [
+    {"text": "correct-weirdo-direction-for-south", "passed": true, "evidence": "weirdo_direction=2 used on all stone_brick_stairs fills."},
+    {"text": "uses-stone-brick-stairs-id", "passed": true, "evidence": "stone_brick_stairs id used throughout."},
+    {"text": "fill-block-is-stone-bricks", "passed": true, "evidence": "Wedge fills use stone_bricks. No planks."},
+    {"text": "width-3-spans-correctly", "passed": true, "evidence": "Walkable x=49..51 (3 blocks centered on x=50). Balustrade at x=48 and x=52."},
+    {"text": "no-landing-placed", "passed": true, "evidence": "No landing fill commands. Section 3e skipped correctly."},
+    {"text": "ten-steps-placed", "passed": true, "evidence": "10 stair tread rows at z=100..109."}
+  ],
+  "summary": {"passed": 6, "failed": 0, "total": 6, "pass_rate": 1.0}
+}

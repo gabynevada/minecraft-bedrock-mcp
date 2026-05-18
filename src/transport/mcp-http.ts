@@ -48,8 +48,11 @@ const MAX_SESSIONS = 32;
 /** Default hosts permitted by DNS-rebinding protection. */
 const DEFAULT_ALLOWED_HOSTS: string[] = ["127.0.0.1", "localhost"];
 
-/** Default idle TTL: a session with no requests for this long is reaped. */
+/** Default idle TTL: a session with no requests for this long goes dormant. */
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
+
+/** Dormant sessions (transport closed, ID kept) are purged after this long. */
+const DORMANT_PURGE_MS = 7 * 24 * 60 * 60_000; // 7 days
 
 /** Default interval between idle-session sweeps. */
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
@@ -91,6 +94,12 @@ interface Session {
   lastActivity: number;
   /** Idempotent teardown: deletes the map entry and closes the McpServer. */
   close: (reason: string) => void;
+  /**
+   * When true the transport+server have been torn down but the map entry is
+   * kept so the client can transparently resurrect the session using the same
+   * session ID on its next request.
+   */
+  dormant?: boolean;
 }
 
 export class McpHttpServer {
@@ -261,11 +270,23 @@ export class McpHttpServer {
     if (sessionId) {
       const session = this.sessions.get(sessionId);
       if (!session) {
+        // Completely unknown ID — stale from a previous server restart, etc.
+        // If the client is trying to re-initialize, let it through as fresh.
+        if (isInitializeRequest(body)) {
+          console.error(`Stale session ${sessionId}: accepting re-initialize as fresh connect`);
+          await this.createSession(req, res, body);
+          return;
+        }
         this.sendJson(res, 400, {
           jsonrpc: "2.0",
           error: { code: -32600, message: "Unknown or expired session id" },
           id: null,
         });
+        return;
+      }
+      // Dormant session (transport was reaped but ID kept) → resurrect it.
+      if (session.dormant) {
+        await this.resurrectSession(sessionId, req, res, body);
         return;
       }
       session.lastActivity = Date.now();
@@ -406,22 +427,146 @@ export class McpHttpServer {
   // ── Idle-session reaper ────────────────────────────────────────────────────
 
   /**
-   * Closes sessions that have had no request for `idleTimeoutMs`. A client
-   * that goes away without a DELETE (process killed, network drop) otherwise
-   * pins its transport + McpServer until the MAX_SESSIONS cap. Routes through
-   * the session's idempotent `close()` (which deletes the map entry and closes
-   * the McpServer → transport); the snapshot avoids mutating during iteration.
+   * Transitions idle sessions to *dormant* mode: the transport + McpServer are
+   * torn down (freeing resources) but the session ID stays in the map so the
+   * client can transparently resurrect the session on its next request without
+   * ever seeing an error. Fully purges dormant entries after DORMANT_PURGE_MS.
    */
   private reapIdleSessions(): void {
     const now = Date.now();
     for (const [id, session] of [...this.sessions]) {
       const idleMs = now - session.lastActivity;
+      if (session.dormant) {
+        // Already dormant — purge once the dormant TTL has elapsed.
+        if (idleMs > DORMANT_PURGE_MS) {
+          console.error(`Purging dormant session ${id} (dormant ${Math.round(idleMs / 1000)}s)`);
+          this.sessions.delete(id);
+        }
+        continue;
+      }
       if (idleMs <= this.idleTimeoutMs) continue;
+      // Tear down the transport + server but keep the ID for resurrection.
       console.error(
-        `Reaping idle session ${id} (idle ${Math.round(idleMs / 1000)}s)`
+        `Session ${id} idle ${Math.round(idleMs / 1000)}s — entering dormant mode`
       );
-      session.close("idle timeout");
+      session.dormant = true;
+      void session.server.close().catch((err: unknown) => {
+        console.error(`Error closing McpServer for dormant ${id}: ${String(err)}`);
+      });
     }
+  }
+
+  // ── Session resurrection ───────────────────────────────────────────────────
+
+  /**
+   * Transparently resurrects a dormant session.
+   *
+   * A new transport + McpServer pair is created under the *same session ID* the
+   * client already holds, so the client never needs to re-initialize. A
+   * synthetic `initialize` message is dispatched internally (absorbed into a
+   * null response) to satisfy the SDK's session handshake, then the real
+   * request is forwarded to the freshly bootstrapped session.
+   */
+  private async resurrectSession(
+    sessionId: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+    body: unknown
+  ): Promise<void> {
+    console.error(`Resurrecting dormant session ${sessionId}`);
+
+    const transport = new StreamableHTTPServerTransport({
+      // Reuse the exact same ID so the client's stored session ID stays valid.
+      sessionIdGenerator: () => sessionId,
+      enableDnsRebindingProtection: true,
+      allowedHosts: this.allowedHosts,
+      ...(this.allowedOrigins ? { allowedOrigins: this.allowedOrigins } : {}),
+      onsessioninitialized: (sid: string) => {
+        this.sessions.set(sid, {
+          transport,
+          server,
+          lastActivity: Date.now(),
+          close: teardown,
+        });
+        console.error(`Session resurrected: ${sid}`);
+      },
+    });
+
+    const server = new McpServer(
+      { name: "minecraft-bedrock-pack-mcp", version: "1.0.0" },
+      { capabilities: { tools: {} } }
+    );
+    this.registerTools(server);
+
+    let closed = false;
+    const teardown = (reason: string): void => {
+      if (closed) return;
+      closed = true;
+      this.sessions.delete(sessionId);
+      console.error(`Resurrected session closed: ${sessionId} — ${reason}`);
+      void server.close().catch((err: unknown) => {
+        console.error(`Error closing McpServer for ${sessionId}: ${String(err)}`);
+      });
+    };
+    transport.onclose = (): void => teardown("transport onclose");
+
+    await server.connect(transport as unknown as Transport);
+
+    // Bootstrap the transport with a synthetic initialize so it considers
+    // itself properly initialized before we forward the real request.
+    const syntheticInit = {
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "session-resurrection", version: "1.0.0" },
+      },
+    };
+    await transport.handleRequest(req, this.nullResponse(), syntheticInit);
+
+    // Forward the real request to the now-live session.
+    const session = this.sessions.get(sessionId);
+    if (!session || session.dormant) {
+      this.sendJson(res, 503, {
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Session resurrection failed" },
+        id: null,
+      });
+      return;
+    }
+    session.lastActivity = Date.now();
+    await session.transport.handleRequest(req, res, body);
+  }
+
+  /**
+   * Returns a minimal no-op ServerResponse used to absorb the synthetic
+   * initialize response during session resurrection.
+   */
+  private nullResponse(): ServerResponse {
+    const noop = (): unknown => nres;
+    const nres = {
+      headersSent: false,
+      finished: false,
+      statusCode: 200,
+      writeHead: noop,
+      setHeader: noop,
+      removeHeader: noop,
+      getHeader: () => undefined,
+      hasHeader: () => false,
+      getHeaders: () => ({}),
+      write: () => true,
+      end: noop,
+      on: noop,
+      once: noop,
+      off: noop,
+      emit: () => false,
+      socket: null,
+      writableEnded: false,
+      writableFinished: false,
+    } as unknown as ServerResponse;
+    return nres;
   }
 
   // ── Helpers ────────────────────────────────────────────────────────────────

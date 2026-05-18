@@ -1,0 +1,343 @@
+{
+  "metadata": {
+    "skill_name": "mc-stairs",
+    "skill_path": "<path/to/skill>",
+    "executor_model": "<model-name>",
+    "analyzer_model": "<model-name>",
+    "timestamp": "2026-05-18T04:47:57Z",
+    "evals_run": [
+      0,
+      1,
+      2
+    ],
+    "runs_per_configuration": 3
+  },
+  "runs": [
+    {
+      "eval_id": 0,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 6,
+        "failed": 0,
+        "total": 6,
+        "time_seconds": 70.6,
+        "tokens": 16886,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "uses-bracket-block-state-syntax",
+          "passed": true,
+          "evidence": "Commands use [\"weirdo_direction\"=0] syntax throughout."
+        },
+        {
+          "text": "correct-weirdo-direction-for-east",
+          "passed": true,
+          "evidence": "All stair fills use weirdo_direction=0 (east ascending)."
+        },
+        {
+          "text": "fence-has-two-tall-posts-per-step",
+          "passed": true,
+          "evidence": "Steps 0-4 each place lower+upper fence posts at y_step+1 and y_step+2."
+        },
+        {
+          "text": "last-step-omits-upper-fence-post",
+          "passed": true,
+          "evidence": "Step 5 places only y=70 fence (lower). No y=71 orphan post."
+        },
+        {
+          "text": "landing-has-three-sided-fence",
+          "passed": true,
+          "evidence": "Landing fenced on z=17 (left), z=23 (right), and far end x=18."
+        },
+        {
+          "text": "uses-batch-command",
+          "passed": true,
+          "evidence": "Single JSON array of commands \u2014 intended for one batch call."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 1,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 1.0,
+        "passed": 6,
+        "failed": 0,
+        "total": 6,
+        "time_seconds": 88.6,
+        "tokens": 19241,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "correct-weirdo-direction-for-south",
+          "passed": true,
+          "evidence": "weirdo_direction=2 used on all stone_brick_stairs fills."
+        },
+        {
+          "text": "uses-stone-brick-stairs-id",
+          "passed": true,
+          "evidence": "stone_brick_stairs id used throughout."
+        },
+        {
+          "text": "fill-block-is-stone-bricks",
+          "passed": true,
+          "evidence": "Wedge fills use stone_bricks. No planks."
+        },
+        {
+          "text": "width-3-spans-correctly",
+          "passed": true,
+          "evidence": "Walkable x=49..51 (3 blocks centered on x=50). Balustrade at x=48 and x=52."
+        },
+        {
+          "text": "no-landing-placed",
+          "passed": true,
+          "evidence": "No landing fill commands. Section 3e skipped correctly."
+        },
+        {
+          "text": "ten-steps-placed",
+          "passed": true,
+          "evidence": "10 stair tread rows at z=100..109."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 2,
+      "configuration": "with_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.8,
+        "passed": 4,
+        "failed": 1,
+        "total": 5,
+        "time_seconds": 118.6,
+        "tokens": 22779,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "flight-1-is-north-ascending",
+          "passed": true,
+          "evidence": "Flight 1 uses weirdo_direction=3 throughout."
+        },
+        {
+          "text": "flight-2-is-east-ascending",
+          "passed": true,
+          "evidence": "Flight 2 uses weirdo_direction=0 throughout."
+        },
+        {
+          "text": "flight-2-starts-at-correct-height",
+          "passed": false,
+          "evidence": "Flight 2 step 0 at y=87, assertion expected y=88. NOTE: assertion is wrong \u2014 8 treads from y=80 gives top tread at y=87 (y_start+steps-1). Skill is correct; assertion and skill docs both need clarification on steps vs height-gained."
+        },
+        {
+          "text": "uses-spruce-throughout",
+          "passed": true,
+          "evidence": "spruce_stairs, spruce_planks, spruce_fence used in both flights."
+        },
+        {
+          "text": "inter-flight-landing-present",
+          "passed": true,
+          "evidence": "3-deep landing at z=190..192, y=87 with 3-sided fence."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 0,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.833,
+        "passed": 5,
+        "failed": 1,
+        "total": 6,
+        "time_seconds": 93.7,
+        "tokens": 15870,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "uses-bracket-block-state-syntax",
+          "passed": true,
+          "evidence": "Commands use [\"weirdo_direction\"=0] syntax."
+        },
+        {
+          "text": "correct-weirdo-direction-for-east",
+          "passed": true,
+          "evidence": "All stairs use weirdo_direction=0."
+        },
+        {
+          "text": "fence-has-two-tall-posts-per-step",
+          "passed": true,
+          "evidence": "Two fence posts per step (24 total = 6 steps \u00d7 2 sides \u00d7 2 tall)."
+        },
+        {
+          "text": "last-step-omits-upper-fence-post",
+          "passed": false,
+          "evidence": "Step 5 placed BOTH posts including y=71 orphan at z=19 and z=25 (lines 25-26, 37-38). Exact stick-at-top bug from the prototype."
+        },
+        {
+          "text": "landing-has-three-sided-fence",
+          "passed": true,
+          "evidence": "Landing fence on z=19, z=25, and east end."
+        },
+        {
+          "text": "uses-batch-command",
+          "passed": true,
+          "evidence": "JSON array of commands."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 1,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.833,
+        "passed": 5,
+        "failed": 1,
+        "total": 6,
+        "time_seconds": 46.5,
+        "tokens": 12833,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "correct-weirdo-direction-for-south",
+          "passed": true,
+          "evidence": "weirdo_direction=2 used correctly."
+        },
+        {
+          "text": "uses-stone-brick-stairs-id",
+          "passed": true,
+          "evidence": "stone_brick_stairs used."
+        },
+        {
+          "text": "fill-block-is-stone-bricks",
+          "passed": true,
+          "evidence": "stone_bricks used for fill."
+        },
+        {
+          "text": "width-3-spans-correctly",
+          "passed": false,
+          "evidence": "No balustrade columns; stairs span x=50..52 edge-aligned (not centered). Zero fence/railing commands in entire output (only 19 commands total)."
+        },
+        {
+          "text": "no-landing-placed",
+          "passed": true,
+          "evidence": "No landing placed."
+        },
+        {
+          "text": "ten-steps-placed",
+          "passed": true,
+          "evidence": "10 stair tread rows placed."
+        }
+      ],
+      "notes": []
+    },
+    {
+      "eval_id": 2,
+      "configuration": "without_skill",
+      "run_number": 1,
+      "result": {
+        "pass_rate": 0.6,
+        "passed": 3,
+        "failed": 2,
+        "total": 5,
+        "time_seconds": 56.7,
+        "tokens": 12818,
+        "tool_calls": 0,
+        "errors": 0
+      },
+      "expectations": [
+        {
+          "text": "flight-1-is-north-ascending",
+          "passed": true,
+          "evidence": "weirdo_direction=3 used for flight 1."
+        },
+        {
+          "text": "flight-2-is-east-ascending",
+          "passed": true,
+          "evidence": "weirdo_direction=0 used for flight 2."
+        },
+        {
+          "text": "flight-2-starts-at-correct-height",
+          "passed": false,
+          "evidence": "Baseline started flight 2 at y=89 (landing at y=88 +1). Assertion expected y=88. Assertion itself is wrong (correct is y=87), so this triple-mismatches."
+        },
+        {
+          "text": "uses-spruce-throughout",
+          "passed": true,
+          "evidence": "Spruce used in what was placed."
+        },
+        {
+          "text": "inter-flight-landing-present",
+          "passed": false,
+          "evidence": "Landing is 1 block only, not 3-deep. No fence rails on either flight."
+        }
+      ],
+      "notes": []
+    }
+  ],
+  "run_summary": {
+    "with_skill": {
+      "pass_rate": {
+        "mean": 0.9333,
+        "stddev": 0.1155,
+        "min": 0.8,
+        "max": 1.0
+      },
+      "time_seconds": {
+        "mean": 92.6,
+        "stddev": 24.2487,
+        "min": 70.6,
+        "max": 118.6
+      },
+      "tokens": {
+        "mean": 19635.3333,
+        "stddev": 2966.2243,
+        "min": 16886,
+        "max": 22779
+      }
+    },
+    "without_skill": {
+      "pass_rate": {
+        "mean": 0.7553,
+        "stddev": 0.1345,
+        "min": 0.6,
+        "max": 0.833
+      },
+      "time_seconds": {
+        "mean": 65.6333,
+        "stddev": 24.8357,
+        "min": 46.5,
+        "max": 93.7
+      },
+      "tokens": {
+        "mean": 13840.3333,
+        "stddev": 1757.7589,
+        "min": 12818,
+        "max": 15870
+      }
+    },
+    "delta": {
+      "pass_rate": "+0.18",
+      "time_seconds": "+27.0",
+      "tokens": "+5795"
+    }
+  },
+  "notes": []
+}

@@ -1,0 +1,31 @@
+{
+  "eval_id": 0,
+  "eval_name": "east-oak-6steps-5wide-landing",
+  "prompt": "Build me a 6-step oak staircase going east from position (10, 64, 20). 5 blocks wide with fence rails and a landing at the top.",
+  "assertions": [
+    {
+      "name": "uses-bracket-block-state-syntax",
+      "description": "Commands use [\"weirdo_direction\"=0] bracket syntax, not legacy data value (oak_stairs 0)"
+    },
+    {
+      "name": "correct-weirdo-direction-for-east",
+      "description": "weirdo_direction is 0 for east-ascending stairs (not 1, 2, or 3)"
+    },
+    {
+      "name": "fence-has-two-tall-posts-per-step",
+      "description": "Each step has two fence posts at y_step+1 and y_step+2"
+    },
+    {
+      "name": "last-step-omits-upper-fence-post",
+      "description": "The final step (step 5) only places the lower fence post — no y_step+2"
+    },
+    {
+      "name": "landing-has-three-sided-fence",
+      "description": "Landing includes fence on left, right, and far end (3 sides)"
+    },
+    {
+      "name": "uses-batch-command",
+      "description": "Commands are batched, not issued one by one via execute_command"
+    }
+  ]
+}

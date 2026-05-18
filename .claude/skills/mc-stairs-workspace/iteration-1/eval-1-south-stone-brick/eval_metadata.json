@@ -1,0 +1,31 @@
+{
+  "eval_id": 1,
+  "eval_name": "south-stone-brick-10steps-3wide-no-landing",
+  "prompt": "I need a stone brick staircase going south from (50, 70, 100), 10 steps tall, 3 blocks wide. No landing needed.",
+  "assertions": [
+    {
+      "name": "correct-weirdo-direction-for-south",
+      "description": "weirdo_direction is 2 for south-ascending stairs"
+    },
+    {
+      "name": "uses-stone-brick-stairs-id",
+      "description": "Uses stone_brick_stairs block id (not stone_stairs)"
+    },
+    {
+      "name": "fill-block-is-stone-bricks",
+      "description": "Wedge fill uses stone_bricks (not oak_planks or stone_brick_stairs)"
+    },
+    {
+      "name": "width-3-spans-correctly",
+      "description": "Walkable area is 3 blocks; balustrade/rail 1 block outside each side (total span 5)"
+    },
+    {
+      "name": "no-landing-placed",
+      "description": "No landing platform fill commands present"
+    },
+    {
+      "name": "ten-steps-placed",
+      "description": "Exactly 10 stair tread rows placed (z=100 to z=109)"
+    }
+  ]
+}

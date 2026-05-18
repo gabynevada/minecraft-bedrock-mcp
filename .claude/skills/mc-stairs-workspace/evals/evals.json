@@ -1,0 +1,94 @@
+{
+  "skill_name": "mc-stairs",
+  "evals": [
+    {
+      "id": 0,
+      "prompt": "Build me a 6-step oak staircase going east from position (10, 64, 20). 5 blocks wide with fence rails and a landing at the top.",
+      "expected_output": "A batch of Minecraft commands that: fills a plank wedge, places oak_stairs with weirdo_direction=0 (east ascending), places 2-tall fence rails with the y-overlap trick, skips the upper cap post on the last step, and places a landing platform + 3-sided fence at the top.",
+      "assertions": [
+        {
+          "name": "uses-bracket-block-state-syntax",
+          "description": "Commands use [\"weirdo_direction\"=0] bracket syntax, not legacy data value (oak_stairs 0)"
+        },
+        {
+          "name": "correct-weirdo-direction-for-east",
+          "description": "weirdo_direction is 0 for east-ascending stairs"
+        },
+        {
+          "name": "fence-has-two-tall-posts-per-step",
+          "description": "Each step has two fence posts at y_step+1 and y_step+2 (not just one)"
+        },
+        {
+          "name": "last-step-omits-upper-fence-post",
+          "description": "The final step only places the lower fence post (no y_step+2 on step 5)"
+        },
+        {
+          "name": "landing-has-three-sided-fence",
+          "description": "Landing includes fence on both sides and far end"
+        },
+        {
+          "name": "uses-batch-command",
+          "description": "All commands sent in a single batch call, not individual execute_command calls"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "prompt": "I need a stone brick staircase going south from (50, 70, 100), 10 steps tall, 3 blocks wide. No landing needed.",
+      "expected_output": "Batch commands for a narrow stone brick staircase: stone_brick_stairs with weirdo_direction=2 (south ascending), stone_bricks fill wedge, fence/wall rails on sides, 3-wide walkable surface, no landing added.",
+      "assertions": [
+        {
+          "name": "correct-weirdo-direction-for-south",
+          "description": "weirdo_direction is 2 for south-ascending stairs"
+        },
+        {
+          "name": "uses-stone-brick-stairs-id",
+          "description": "Uses stone_brick_stairs block id (not stone_stairs or stonebrick_stairs)"
+        },
+        {
+          "name": "fill-block-is-stone-bricks",
+          "description": "Wedge fill uses stone_bricks (not stone_brick_stairs or planks)"
+        },
+        {
+          "name": "width-3-spans-correctly",
+          "description": "Walkable fill spans 3 blocks wide; balustrade at 1 block outside each side"
+        },
+        {
+          "name": "no-landing-placed",
+          "description": "No landing platform fill commands since landing=false was requested"
+        },
+        {
+          "name": "ten-steps-placed",
+          "description": "Exactly 10 stair tread rows are placed (step 0 through step 9)"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Build a two-flight staircase: first 8 steps going north from (0, 80, 200), then after the landing turn east for another 6 steps. Use spruce wood.",
+      "expected_output": "Two sequential flights: flight 1 is spruce_stairs weirdo_direction=3 (north) for 8 steps with a landing; flight 2 starts from the landing and uses weirdo_direction=0 (east) for 6 steps with a landing. Landing between flights connects both.",
+      "assertions": [
+        {
+          "name": "flight-1-is-north-ascending",
+          "description": "Flight 1 stairs use weirdo_direction=3 (north)"
+        },
+        {
+          "name": "flight-2-is-east-ascending",
+          "description": "Flight 2 stairs use weirdo_direction=0 (east)"
+        },
+        {
+          "name": "flight-2-starts-at-landing-height",
+          "description": "Flight 2 start y equals flight 1 top y (y=80+8=88)"
+        },
+        {
+          "name": "uses-spruce-throughout",
+          "description": "spruce_stairs, spruce_planks, spruce_fence used consistently"
+        },
+        {
+          "name": "inter-flight-landing-present",
+          "description": "A platform of spruce_planks bridges the two flights"
+        }
+      ]
+    }
+  ]
+}

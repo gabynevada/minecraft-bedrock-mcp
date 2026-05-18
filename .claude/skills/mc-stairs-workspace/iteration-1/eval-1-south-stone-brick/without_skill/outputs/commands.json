@@ -1,0 +1,21 @@
+[
+  "fill 50 70 100 52 70 100 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 71 101 52 71 101 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 101 52 70 101 stone_bricks",
+  "fill 50 72 102 52 72 102 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 102 52 71 102 stone_bricks",
+  "fill 50 73 103 52 73 103 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 103 52 72 103 stone_bricks",
+  "fill 50 74 104 52 74 104 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 104 52 73 104 stone_bricks",
+  "fill 50 75 105 52 75 105 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 105 52 74 105 stone_bricks",
+  "fill 50 76 106 52 76 106 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 106 52 75 106 stone_bricks",
+  "fill 50 77 107 52 77 107 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 107 52 76 107 stone_bricks",
+  "fill 50 78 108 52 78 108 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 108 52 77 108 stone_bricks",
+  "fill 50 79 109 52 79 109 stone_brick_stairs [\"weirdo_direction\"=2]",
+  "fill 50 70 109 52 78 109 stone_bricks"
+]

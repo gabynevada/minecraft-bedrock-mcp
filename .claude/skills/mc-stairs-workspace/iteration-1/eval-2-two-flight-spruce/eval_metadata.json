@@ -1,0 +1,27 @@
+{
+  "eval_id": 2,
+  "eval_name": "two-flight-spruce-north-then-east",
+  "prompt": "Build a two-flight staircase: first 8 steps going north from (0, 80, 200), then after the landing turn east for another 6 steps. Use spruce wood.",
+  "assertions": [
+    {
+      "name": "flight-1-is-north-ascending",
+      "description": "Flight 1 stairs use weirdo_direction=3 (north)"
+    },
+    {
+      "name": "flight-2-is-east-ascending",
+      "description": "Flight 2 stairs use weirdo_direction=0 (east)"
+    },
+    {
+      "name": "flight-2-starts-at-correct-height",
+      "description": "Flight 2 start y equals y=88 (80+8 steps from flight 1)"
+    },
+    {
+      "name": "uses-spruce-throughout",
+      "description": "spruce_stairs, spruce_planks, spruce_fence used — no oak or other wood mixed in"
+    },
+    {
+      "name": "inter-flight-landing-present",
+      "description": "A spruce_planks platform connects the two flights"
+    }
+  ]
+}
