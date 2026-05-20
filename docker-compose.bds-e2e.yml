@@ -58,6 +58,22 @@ services:
       - ./tests/bds/bds-permissions.json:/data/config/a1b2c3d4-e5f6-7890-abcd-ef1234567890/permissions.json:ro
     stdin_open: true
     tty: true
+    # BDS downloads its binary on first start (~20-30s under amd64 emulation on
+    # Apple Silicon) before listening on 19132. Without this gate the bot
+    # connects during the window, takes ECONNREFUSED out of bedrock-protocol's
+    # internal dgram socket (uncatchable from the Client emitter), and dies —
+    # compose's --abort-on-container-exit then tears down e2e mid-handshake.
+    # mc-monitor ships in the itzg image; status-bedrock issues a real Bedrock
+    # ping. MUST probe 127.0.0.1 (not "localhost") — Bedrock binds gameplay on
+    # IPv4:19132 but IPv6:19133, and `localhost` resolves to [::1] first, so
+    # the IPv6 probe lands on an unbound port and the check never passes.
+    healthcheck:
+      test:
+        ["CMD", "mc-monitor", "status-bedrock", "--host", "127.0.0.1", "--port", "19132"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
 
   bridge:
     build:
@@ -90,7 +106,8 @@ services:
       # Leave unset to auto-detect; set if you pin an unusual BDS_VERSION.
       BDS_VERSION: "${BOT_BDS_VERSION:-}"
     depends_on:
-      - minecraft-bedrock
+      minecraft-bedrock:
+        condition: service_healthy
 
   e2e:
     build:
