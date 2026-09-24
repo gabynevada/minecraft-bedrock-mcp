@@ -9,16 +9,17 @@ fi
 
 cd "$CLAUDE_PROJECT_DIR"
 
-# Upgrade Bun to the latest release. `bun upgrade` and bun.sh/install are
-# unreachable under the web sandbox's network policy, but the npm registry
-# is allowed and ships Bun as a native binary. Copy it over ~/.bun/bin/bun
-# so every bun on PATH (incl. the /usr/local/bin symlink) is the new one.
-latest="$(npm view bun version 2>/dev/null || true)"
-if [ -n "$latest" ] && [ "$("$HOME/.bun/bin/bun" --version 2>/dev/null || true)" != "$latest" ]; then
-  npm install -g "bun@$latest" --no-audit --no-fund
-  mkdir -p "$HOME/.bun/bin"
-  install -m 755 "$(npm root -g)/bun/bin/bun.exe" "$HOME/.bun/bin/bun"
-  ln -sf "$HOME/.bun/bin/bun" "$HOME/.bun/bin/bunx"
+# Install/upgrade Bun to the latest release via the official installer
+# (bun.sh/install), which puts it in ~/.bun/bin — the /usr/local/bin/bun
+# symlink points there too. The latest version is read from the redirect
+# of the releases/latest download URL (the GitHub API is blocked here),
+# so the ~30MB download only happens when we're actually out of date.
+latest="$(curl -fsS -o /dev/null -w '%{redirect_url}' \
+  https://github.com/oven-sh/bun/releases/latest/download/bun-linux-x64.zip 2>/dev/null \
+  | sed -n 's#.*/bun-v\([^/]*\)/.*#\1#p' || true)"
+current="$("$HOME/.bun/bin/bun" --version 2>/dev/null || true)"
+if [ -z "$current" ] || { [ -n "$latest" ] && [ "$current" != "$latest" ]; }; then
+  curl -fsSL https://bun.sh/install | bash
 fi
 echo "bun $(bun --version)"
 
