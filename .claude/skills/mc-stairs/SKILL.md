@@ -9,19 +9,19 @@ Builds walkable, railed staircases on the `minecraft-bedrock` MCP server. All me
 
 ## Pick the construction style FIRST
 
-| style | when | treads | underneath |
-|-------|------|--------|------------|
-| **open** (default) | inside a building, between floors, anywhere with a room around it | stair blocks only | hollow — open space below |
-| **solid** | exterior ground→platform, stairs cut into terrain/hillside, a freestanding monument | stair blocks on a wedge | solid wedge fill |
+| style              | when                                                                                | treads                  | underneath                |
+| ------------------ | ----------------------------------------------------------------------------------- | ----------------------- | ------------------------- |
+| **open** (default) | inside a building, between floors, anywhere with a room around it                   | stair blocks only       | hollow — open space below |
+| **solid**          | exterior ground→platform, stairs cut into terrain/hillside, a freestanding monument | stair blocks on a wedge | solid wedge fill          |
 
 **Default to `open` for anything indoors or between floors.** A solid wedge inside a house fills the room with a block mass and wastes ~80% of the floor — this was the #1 failure in testing. Only use `solid` when the stair is against terrain or is meant to read as a massive ramp.
 
 ## Critical facts
 
 - **Block-state syntax is Bedrock bracket style, never legacy data values.**
-  ✓ `oak_stairs ["weirdo_direction"=3]`  ✗ `oak_stairs 3` (fails on this server)
+  ✓ `oak_stairs ["weirdo_direction"=3]` ✗ `oak_stairs 3` (fails on this server)
 - **This server rejects some modern block ids.** Doors must use the legacy id `wooden_door` (not `oak_door`); place only the lower half — Bedrock auto-creates the upper. If a `setblock`/`fill` fails with `Syntax error: Unexpected "<block>"`, try the legacy id before assuming a syntax problem.
-- **Open treads still need an outer stringer.** The fence handrail sits on a sloped solid edge (the "stringer"/balustrade). Drop the stringer and every fence post floats in mid-air. Open the *inner treads*, never the *outer rail column*.
+- **Open treads still need an outer stringer.** The fence handrail sits on a sloped solid edge (the "stringer"/balustrade). Drop the stringer and every fence post floats in mid-air. Open the _inner treads_, never the _outer rail column_.
 - **Fence posts use the 2-tall overlap trick** or they look like disconnected sticks (see Rail system).
 - **Skip the upper cap post at the very last step** — no neighbor to link to → floating orphan.
 - **Use `batch`** for all commands in a flight. **Add a `tickingarea`** first if building away from any player (see `mc-build`).
@@ -29,19 +29,20 @@ Builds walkable, railed staircases on the `minecraft-bedrock` MCP server. All me
 ## Facing / weirdo_direction reference
 
 | facing | player walks | travel axis | sign | weirdo_direction |
-|--------|-------------|-------------|------|------------------|
-| north  | toward −Z   | Z           | −1   | 3                |
-| south  | toward +Z   | Z           | +1   | 2                |
-| east   | toward +X   | X           | +1   | 0                |
-| west   | toward −X   | X           | −1   | 1                |
+| ------ | ------------ | ----------- | ---- | ---------------- |
+| north  | toward −Z    | Z           | −1   | 3                |
+| south  | toward +Z    | Z           | +1   | 2                |
+| east   | toward +X    | X           | +1   | 0                |
+| west   | toward −X    | X           | −1   | 1                |
 
 **Width axis** is always perpendicular to travel.
 
 ## Rail system: the 2-tall overlap trick
 
 For each step i (y_i = y_start + i), on each railed side place **two** fence posts:
+
 - Lower post: `y_i + 1`
-- Upper post: `y_i + 2`  *(omit on the final step — orphan otherwise)*
+- Upper post: `y_i + 2` _(omit on the final step — orphan otherwise)_
 
 Step i's upper post sits at the same y as step i+1's lower post, 1 block apart in travel → they auto-connect into a continuous handrail.
 
@@ -51,15 +52,15 @@ The lower post **must sit on the stringer stair block at `y_i`** (see step c). N
 
 ### 1. Gather parameters
 
-| param | default | notes |
-|-------|---------|-------|
-| `style` | `open` indoors, `solid` for terrain/exterior | see table above |
-| `facing` | (required) | direction player walks to ascend |
-| `start` {x,y,z} | (required) | block coords of the **bottom tread** |
-| `steps` | (required) | = total height gained = (upper floor Y − lower floor Y) |
-| `width` | **2** | walkable blocks. 2 fits a house; use 3+ only for grand/public stairs |
-| `material` | `oak` | prefix for stair/plank/fence ids |
-| `railing` | `fence` | `fence` or `none`. A side against a wall needs no railing |
+| param           | default                                      | notes                                                                |
+| --------------- | -------------------------------------------- | -------------------------------------------------------------------- |
+| `style`         | `open` indoors, `solid` for terrain/exterior | see table above                                                      |
+| `facing`        | (required)                                   | direction player walks to ascend                                     |
+| `start` {x,y,z} | (required)                                   | block coords of the **bottom tread**                                 |
+| `steps`         | (required)                                   | = total height gained = (upper floor Y − lower floor Y)              |
+| `width`         | **2**                                        | walkable blocks. 2 fits a house; use 3+ only for grand/public stairs |
+| `material`      | `oak`                                        | prefix for stair/plank/fence ids                                     |
+| `railing`       | `fence`                                      | `fence` or `none`. A side against a wall needs no railing            |
 
 Stair block `{material}_stairs`, fence `{material}_fence` (stone/brick → `cobblestone_wall` or `iron_bars`).
 
@@ -72,33 +73,39 @@ So when fitting a flight into a room, inset `start` away from the back wall: e.g
 ### 3. Compute positions
 
 For each step i (0 = bottom, steps−1 = top):
+
 ```
 y_step       = y_start + i
 travel_coord = travel_start + (sign × i)        # z or x per facing
 ```
+
 Walkable columns: `width` blocks along the width axis (e.g. x_w0 .. x_w1).
 Rail column(s): the column(s) one block outside the walkable span on each **open** side. A side flush to a wall gets no rail column.
 
 ### 4. Build the flight (one batch)
 
-**Command order matters.** The top tread sits *at* `slabY` (the upper floor's slab level), so it lands inside the §5 stairwell-hole rectangle. If you cut the hole after laying treads, the `air` fill erases the top tread. **Always emit the §5 hole `fill … air` first, then treads, then stringer, then rail, then guard rail.** In one batch, commands run in array order — put the air fill at the front.
+**Command order matters.** The top tread sits _at_ `slabY` (the upper floor's slab level), so it lands inside the §5 stairwell-hole rectangle. If you cut the hole after laying treads, the `air` fill erases the top tread. **Always emit the §5 hole `fill … air` first, then treads, then stringer, then rail, then guard rail.** In one batch, commands run in array order — put the air fill at the front.
 
 **a) Treads** — at each step, the walkable columns:
+
 ```
 fill {x_w0} {y_step} {t}  {x_w1} {y_step} {t}  {material}_stairs ["weirdo_direction"=N]
 ```
 
 **b) Wedge fill — `solid` style ONLY.** Skip entirely for `open`:
+
 ```
 fill {x_w0} {y_start} {t}  {x_w1} {y_step} {t}  {material}_planks
 ```
 
 **c) Stringer (balustrade)** — on every **open/railed** side, a stair block at tread height. This is what the fence stands on:
+
 ```
 setblock {x_rail} {y_step} {t}  {material}_stairs ["weirdo_direction"=N]
 ```
 
 **d) Fence rail** — 2-tall overlap on each railed side, skip upper on the last step:
+
 ```
 setblock {x_rail} {y_step+1} {t}  {material}_fence
 setblock {x_rail} {y_step+2} {t}  {material}_fence    ← omit if last step
@@ -106,9 +113,10 @@ setblock {x_rail} {y_step+2} {t}  {material}_fence    ← omit if last step
 
 ### 5. Stairwell opening in the floor above — span the WHOLE run
 
-When a flight pierces the floor/ceiling above, cut a hole in that slab. **The hole must cover the full horizontal run of the staircase, not just the top landing.** While *ascending*, the player's hitbox straddles the next block up and the head reaches slab level ~2 steps before the top — a hole that only covers the top steps clips the head and the stair becomes impassable (failure #3 in testing).
+When a flight pierces the floor/ceiling above, cut a hole in that slab. **The hole must cover the full horizontal run of the staircase, not just the top landing.** While _ascending_, the player's hitbox straddles the next block up and the head reaches slab level ~2 steps before the top — a hole that only covers the top steps clips the head and the stair becomes impassable (failure #3 in testing).
 
 Open the slab across the **stair width columns**, for the **entire travel extent of the run** (bottom tread coord → top tread coord). Leave solid:
+
 - the **landing tile** just past the top tread (where the player steps off — they need floor there), and
 - the **approach apron** in front of the bottom tread.
 
@@ -134,16 +142,16 @@ Probe a column mid-run and near the top: confirm tread at `y_step`, **air for `y
 
 ## Materials reference
 
-| user says | stair | fill (solid only) | fence/rail |
-|-----------|-------|------|------------|
-| oak | `oak_stairs` | `oak_planks` | `oak_fence` |
-| spruce | `spruce_stairs` | `spruce_planks` | `spruce_fence` |
-| dark oak | `dark_oak_stairs` | `dark_oak_planks` | `dark_oak_fence` |
-| acacia | `acacia_stairs` | `acacia_planks` | `acacia_fence` |
-| stone brick | `stone_brick_stairs` | `stone_bricks` | `cobblestone_wall` / `iron_bars` |
-| cobblestone | `cobblestone_stairs` | `cobblestone` | `cobblestone_wall` |
-| brick | `brick_stairs` | `bricks` | `brick_wall` |
-| nether brick | `nether_brick_stairs` | `nether_bricks` | `nether_brick_fence` |
+| user says    | stair                 | fill (solid only) | fence/rail                       |
+| ------------ | --------------------- | ----------------- | -------------------------------- |
+| oak          | `oak_stairs`          | `oak_planks`      | `oak_fence`                      |
+| spruce       | `spruce_stairs`       | `spruce_planks`   | `spruce_fence`                   |
+| dark oak     | `dark_oak_stairs`     | `dark_oak_planks` | `dark_oak_fence`                 |
+| acacia       | `acacia_stairs`       | `acacia_planks`   | `acacia_fence`                   |
+| stone brick  | `stone_brick_stairs`  | `stone_bricks`    | `cobblestone_wall` / `iron_bars` |
+| cobblestone  | `cobblestone_stairs`  | `cobblestone`     | `cobblestone_wall`               |
+| brick        | `brick_stairs`        | `bricks`          | `brick_wall`                     |
+| nether brick | `nether_brick_stairs` | `nether_bricks`   | `nether_brick_fence`             |
 
 ## Worked example: open 2-wide oak flight inside a house, floor 1 → floor 2
 

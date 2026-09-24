@@ -141,10 +141,7 @@ export function renderHeightmap(
   const maxEdge = input.maxEdge ?? 64;
   const wCols = maxX - minX + 1;
   const hCols = maxZ - minZ + 1;
-  const step = Math.max(
-    1,
-    Math.ceil(Math.max(wCols, hCols) / maxEdge)
-  );
+  const step = Math.max(1, Math.ceil(Math.max(wCols, hCols) / maxEdge));
 
   const reliefRows: string[] = [];
   const materialRows: string[] = [];
@@ -194,14 +191,14 @@ export function renderHeightmap(
     materialRows.push(materialRow);
   }
 
-  const legendParts = [...usedMaterials.entries()].map(
-    ([g, l]) => `${g}=${l}`
-  );
+  const legendParts = [...usedMaterials.entries()].map(([g, l]) => `${g}=${l}`);
   const reliefScale = hasY
     ? `relief ramp "${RELIEF_RAMP.trim()}"  low=y${yMin}  high=y${yMax}`
     : "no surface found";
   const sampleNote =
-    step > 1 ? `  (downsampled ${step}× — 1 glyph ≈ ${step}×${step} blocks)` : "";
+    step > 1
+      ? `  (downsampled ${step}× — 1 glyph ≈ ${step}×${step} blocks)`
+      : "";
 
   return {
     relief:

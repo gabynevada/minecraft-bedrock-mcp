@@ -47,7 +47,9 @@ describe("EffectsTool", () => {
     const { tool } = makeTool({
       statusCode: 0,
       statusMessage: "",
-      data: { effects: [{ type: "minecraft:speed", duration: 200, amplifier: 1 }] },
+      data: {
+        effects: [{ type: "minecraft:speed", duration: 200, amplifier: 1 }],
+      },
     });
     const res = await tool.execute({ op: "list", player: "gabynevada" });
     expect(res.success).toBe(true);

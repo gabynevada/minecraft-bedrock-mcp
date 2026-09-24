@@ -37,7 +37,9 @@ describe("BlockQueryTool", () => {
     expect(calls[0]).toEqual({ op: "get", x: 100, y: 64, z: 200 });
     const data = res.data as Record<string, unknown>;
     expect(data["block"]).toBe("minecraft:oak_stairs");
-    expect((data["states"] as Record<string, unknown>)["weirdo_direction"]).toBe(2);
+    expect(
+      (data["states"] as Record<string, unknown>)["weirdo_direction"]
+    ).toBe(2);
   });
 
   test("scan batches locations into 64-block calls", async () => {

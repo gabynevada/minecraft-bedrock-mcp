@@ -273,7 +273,9 @@ export class McpHttpServer {
         // Completely unknown ID — stale from a previous server restart, etc.
         // If the client is trying to re-initialize, let it through as fresh.
         if (isInitializeRequest(body)) {
-          console.error(`Stale session ${sessionId}: accepting re-initialize as fresh connect`);
+          console.error(
+            `Stale session ${sessionId}: accepting re-initialize as fresh connect`
+          );
           await this.createSession(req, res, body);
           return;
         }
@@ -439,7 +441,9 @@ export class McpHttpServer {
       if (session.dormant) {
         // Already dormant — purge once the dormant TTL has elapsed.
         if (idleMs > DORMANT_PURGE_MS) {
-          console.error(`Purging dormant session ${id} (dormant ${Math.round(idleMs / 1000)}s)`);
+          console.error(
+            `Purging dormant session ${id} (dormant ${Math.round(idleMs / 1000)}s)`
+          );
           this.sessions.delete(id);
         }
         continue;
@@ -451,7 +455,9 @@ export class McpHttpServer {
       );
       session.dormant = true;
       void session.server.close().catch((err: unknown) => {
-        console.error(`Error closing McpServer for dormant ${id}: ${String(err)}`);
+        console.error(
+          `Error closing McpServer for dormant ${id}: ${String(err)}`
+        );
       });
     }
   }
@@ -505,7 +511,9 @@ export class McpHttpServer {
       this.sessions.delete(sessionId);
       console.error(`Resurrected session closed: ${sessionId} — ${reason}`);
       void server.close().catch((err: unknown) => {
-        console.error(`Error closing McpServer for ${sessionId}: ${String(err)}`);
+        console.error(
+          `Error closing McpServer for ${sessionId}: ${String(err)}`
+        );
       });
     };
     transport.onclose = (): void => teardown("transport onclose");

@@ -9,15 +9,15 @@ Reliable building on the `minecraft-bedrock` MCP server. Built from hard-won ses
 
 ## Critical facts
 
-- **Blocks only place in loaded/active chunks.** Building away from any player fails partially or fully with "0 blocks filled" / "block couldn't be placed". This is the #1 cause of broken builds, and it fails *silently* — the command often still returns.
-- **Load remote chunks with a `tickingarea`, never by moving the connected player.** `execute_command tickingarea add <x1> <y1> <z1> <x2> <y2> <z2> <name>` keeps the build box active without moving anyone; `schematic`/`batch`/`blocks` auto-load against it. Moving or re-gamemoding a player to load chunks is fragile and, in a shared/multi-agent world, *corrupts every concurrent build* — one player can't be in several places. Default to tickingarea-only and touch no player at all. Stage a real player solely when a human genuinely needs eyes on the build, and never in a shared world.
+- **Blocks only place in loaded/active chunks.** Building away from any player fails partially or fully with "0 blocks filled" / "block couldn't be placed". This is the #1 cause of broken builds, and it fails _silently_ — the command often still returns.
+- **Load remote chunks with a `tickingarea`, never by moving the connected player.** `execute_command tickingarea add <x1> <y1> <z1> <x2> <y2> <z2> <name>` keeps the build box active without moving anyone; `schematic`/`batch`/`blocks` auto-load against it. Moving or re-gamemoding a player to load chunks is fragile and, in a shared/multi-agent world, _corrupts every concurrent build_ — one player can't be in several places. Default to tickingarea-only and touch no player at all. Stage a real player solely when a human genuinely needs eyes on the build, and never in a shared world.
 - **Ticking areas are capped (~10 in this world).** Each worker must use a uniquely-named area and remove it when done, or later builds silently fail to load.
 - **Raw `execute_command`/`world run_command` rejects a stateful `setblock`/`fill`** with "Cannot place block outside of the world" when the chunk isn't active. The `blocks` tool with the state embedded in `block_id` (e.g. `minecraft:oak_stairs["weirdo_direction"=2]`) places where the raw command fails — use it.
 - **`query_block_data` is a token trap: ~50k tokens per call.** Never verify with it (a single baseline run burned ~100k tokens on two calls before giving up). Verify with cheap reads instead — see Verifying. For block ids/states (oriented stairs/logs/doors, id traps like `wooden_door`), see `mc-detail` / its `references/bedrock-states.md`; do not look states up with `minecraft_wiki` (it truncates the tables).
 
 ## Procedure
 
-1. **Resolve a player.** `execute_command list` (or `player list_all_players`) for online names. Pass `player_name` explicitly when more than one may be online — see `mc-player`. You usually don't act *on* the player; you just need to know who's there and stay away from them.
+1. **Resolve a player.** `execute_command list` (or `player list_all_players`) for online names. Pass `player_name` explicitly when more than one may be online — see `mc-player`. You usually don't act _on_ the player; you just need to know who's there and stay away from them.
 2. **Load and probe the site — not just the ceiling.** The chunk is unloaded until you load it, so this order matters:
    - `execute_command tickingarea add …` over the build box (a uniquely-named area).
    - `scan heightmap` across the footprint — this forces the chunks to load. (`get_top_solid_block` before this returns "No solid blocks under specified position", which is the unloaded-chunk lie, not real terrain.)
@@ -28,11 +28,11 @@ Reliable building on the `minecraft-bedrock` MCP server. Built from hard-won ses
    - Floor: one `/fill … <material>`.
    - Solid mass: one `/fill … <material>` for the full volume (Bedrock `/fill` cap ~32768 blocks; split larger volumes).
    - Carve / detail: batched `/fill … air` (see Batching).
-   - **Hollow box?** `/fill … hollow` fills *all six* faces — including a floor and a ceiling. For a room/tower whose interior must stay open (a staircase, a top doorway), place the four walls as explicit `/fill`s instead, so you don't seal a slab inside. (This silently blocked a staircase until a geometry probe caught it.)
-   - **Seat the build leanly.** Uneven ground tempts a full solid foundation slab — resist it. Raise the base Y to the *highest* surface point in the footprint and add support only where a gap actually opens up (pillars under corners, a thin grade strip under a wall line). A 17-block grade once ballooned into a 48k-block slab nobody asked for. Report whatever grading you do; never silently grow the requested structure into extra foundations or platforms.
+   - **Hollow box?** `/fill … hollow` fills _all six_ faces — including a floor and a ceiling. For a room/tower whose interior must stay open (a staircase, a top doorway), place the four walls as explicit `/fill`s instead, so you don't seal a slab inside. (This silently blocked a staircase until a geometry probe caught it.)
+   - **Seat the build leanly.** Uneven ground tempts a full solid foundation slab — resist it. Raise the base Y to the _highest_ surface point in the footprint and add support only where a gap actually opens up (pillars under corners, a thin grade strip under a wall line). A 17-block grade once ballooned into a 48k-block slab nobody asked for. Report whatever grading you do; never silently grow the requested structure into extra foundations or platforms.
 4. **Verify cheaply** (see Verifying) — never by re-querying with `query_block_data`.
 5. **Recover from transient disconnects.** Fills returning "World not available" mean the behavior pack lost contact with the bridge (BDS down, pack unloaded, Docker bridge stopped), not that the build finished. Poll `world get_connection_info` until `isValid:true`, wait, resume the remaining fills, and re-verify the affected region — a half-built structure looks "done" if you trust the last success message.
-6. **Restore:** place any markers, remove *your* ticking area, and only return a player to a spot if you legitimately staged one.
+6. **Restore:** place any markers, remove _your_ ticking area, and only return a player to a spot if you legitimately staged one.
 
 ## Verifying
 
@@ -40,11 +40,11 @@ Confirm state with cheap, deterministic reads — not `query_block_data`:
 
 - `scan probe` over a slice/volume against the expected block palette: gives matched/unknown counts so you see gaps and continuity in one call.
 - `testforblock` at a few decisive points (wall height, interior air for hollow, doorway gap).
-- Include one **discrimination control**: test a known-air cell *for* the solid block and confirm it correctly fails — proves your probe distinguishes air from solid rather than rubber-stamping. (See `mc-verify` for more.)
+- Include one **discrimination control**: test a known-air cell _for_ the solid block and confirm it correctly fails — proves your probe distinguishes air from solid rather than rubber-stamping. (See `mc-verify` for more.)
 
 ## Parallelize with a team of agents
 
-For large or multi-structure builds, divide the work across subagents — six independent builds ran concurrently in one shared world with zero collisions, so this is reliable *when partitioned correctly*. It's the difference between ~290s and a single agent grinding for many minutes.
+For large or multi-structure builds, divide the work across subagents — six independent builds ran concurrently in one shared world with zero collisions, so this is reliable _when partitioned correctly_. It's the difference between ~290s and a single agent grinding for many minutes.
 
 When to do it: the build is large (tens of thousands of blocks), naturally splits into sections (towers, wings, a long wall), or is several separate structures. Skip it for small builds — orchestration overhead exceeds the benefit; a single agent handled a tower / 25×25 wall / 9×9 house just fine.
 

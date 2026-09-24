@@ -763,15 +763,13 @@ export class ScanTool extends BaseTool {
     // token-bomb; schematic round-trip uses palette/voxels/regions, not this.
     const kept = points.filter((p) => p.block);
     const cellsTruncated = kept.length > ScanTool.MAX_ECHOED_CELLS;
-    const cellStates = kept
-      .slice(0, ScanTool.MAX_ECHOED_CELLS)
-      .map((p) => ({
-        x: p.x,
-        y: p.y,
-        z: p.z,
-        block: p.block,
-        states: p.states,
-      }));
+    const cellStates = kept.slice(0, ScanTool.MAX_ECHOED_CELLS).map((p) => ({
+      x: p.x,
+      y: p.y,
+      z: p.z,
+      block: p.block,
+      states: p.states,
+    }));
 
     return {
       // Feed `{ palette, size, voxels, origin }` straight to the schematic tool.

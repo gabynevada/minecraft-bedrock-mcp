@@ -20,7 +20,7 @@ testforblock <x> <y> <z> <block_id> ["state"=v,"state2"=v2,...]
 - A match means the block AND every listed state is correct. No match → "did not match expected block state".
 - **You must list every state property.** A partial state set always fails even when the block is right (Bedrock requires the full set).
 - This is non-destructive — nothing is removed. It is the right tool for verifying detailing (stair facing, door bits, log axis, slab half). See `mc-detail` / its `references/bedrock-states.md` for exact state strings.
-- Add a mismatch control: test the same block with a *wrong* state value and confirm it fails — that proves the probe actually discriminates state, not just presence.
+- Add a mismatch control: test the same block with a _wrong_ state value and confirm it fails — that proves the probe actually discriminates state, not just presence.
 - A linked-block functional check: set `open_bit=true` on a door's lower half and `testforblock` the upper — it should report open too (proves a real two-tall door).
 
 ## Destructive presence probe (fallback only)
@@ -35,13 +35,13 @@ fill <x> <y> <z> <x> <y> <z> air replace <block_id>
 
 - **This deletes the block. A wide scope deletes a whole build** — iteration-1 lost a finished house this way. Checkpoint first (`structure save`, see `mc-detail`) or probe one block at a time and immediately restore.
 - `fill … replace <same block>` is a no-op and returns "0 blocks filled" even when the block IS there — so it's an unreliable presence test when the target may already match. Use `testforblock` instead.
-- The bare `execute if block … run say MATCH` form is weak: `say` produces no status, so the wrapper just reports "Command executed successfully" and you can't read the branch result. `testforblock` *does* return a real pass/fail through `execute_command` — prefer it.
+- The bare `execute if block … run say MATCH` form is weak: `say` produces no status, so the wrapper just reports "Command executed successfully" and you can't read the branch result. `testforblock` _does_ return a real pass/fail through `execute_command` — prefer it.
 
 ## Verify a staircase is walkable (geometry)
 
 Facing-correct ≠ climbable. Check the geometry, not just the state:
 
-- Read back every step position. `scan probe` is fine here — you only need *where* the stair blocks are, and base-id-only doesn't matter for geometry.
+- Read back every step position. `scan probe` is fine here — you only need _where_ the stair blocks are, and base-id-only doesn't matter for geometry.
 - Assert each consecutive pair: `ΔY == +1` and horizontally **orthogonally adjacent** (Manhattan distance 1, not diagonal). Any `ΔY == 2` is a jump → fail.
 - Confirm the cell **two blocks above each step is air** (step + head room) so the player isn't blocked climbing.
 - Top step must land flush with the exit (landing/trapdoor at +1 Y, adjacent) — no final 2-block scramble.

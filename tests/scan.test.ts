@@ -62,7 +62,9 @@ describe("ScanTool probe/column rewrite", () => {
     expect(result["palette"]).toEqual(["", "minecraft:oak_stairs"]);
     const cells = result["cells"] as Array<Record<string, unknown>>;
     expect(cells).toHaveLength(4);
-    expect((cells[0]?.["states"] as Record<string, unknown>)["weirdo_direction"]).toBe(2);
+    expect(
+      (cells[0]?.["states"] as Record<string, unknown>)["weirdo_direction"]
+    ).toBe(2);
   });
 
   test("probe works with no palette and treats air as skip", async () => {
@@ -139,6 +141,8 @@ describe("ScanTool probe/column rewrite", () => {
     >;
     const cells = result["cells"] as Array<Record<string, unknown>>;
     expect(cells).toHaveLength(3);
-    expect((cells[0]?.["states"] as Record<string, unknown>)["pillar_axis"]).toBe("y");
+    expect(
+      (cells[0]?.["states"] as Record<string, unknown>)["pillar_axis"]
+    ).toBe("y");
   });
 });

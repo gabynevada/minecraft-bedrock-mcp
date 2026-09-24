@@ -69,7 +69,15 @@ services:
     # the IPv6 probe lands on an unbound port and the check never passes.
     healthcheck:
       test:
-        ["CMD", "mc-monitor", "status-bedrock", "--host", "127.0.0.1", "--port", "19132"]
+        [
+          "CMD",
+          "mc-monitor",
+          "status-bedrock",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "19132",
+        ]
       interval: 5s
       timeout: 5s
       retries: 60

@@ -119,9 +119,7 @@ export class PersistentDataTool extends BaseTool {
           }
           extra = { value: parsed };
           message =
-            raw === null
-              ? `Key '${args.key}' is unset`
-              : `Read '${args.key}'`;
+            raw === null ? `Key '${args.key}' is unset` : `Read '${args.key}'`;
           break;
         }
         case "set":

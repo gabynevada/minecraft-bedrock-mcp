@@ -362,7 +362,11 @@ export class PackBridge {
   blockQueryOp(
     args: Omit<TaskBlockQueryOp, "type" | "id">
   ): Promise<TaskResult> {
-    return this.enqueueTask({ type: "blockQueryOp", id: randomUUID(), ...args });
+    return this.enqueueTask({
+      type: "blockQueryOp",
+      id: randomUUID(),
+      ...args,
+    });
   }
 
   soundOp(args: Omit<TaskSoundOp, "type" | "id">): Promise<TaskResult> {
@@ -373,12 +377,24 @@ export class PackBridge {
     return this.enqueueTask({ type: "persistOp", id: randomUUID(), ...args });
   }
 
-  blockWriteOp(args: Omit<TaskBlockWriteOp, "type" | "id">): Promise<TaskResult> {
-    return this.enqueueTask({ type: "blockWriteOp", id: randomUUID(), ...args });
+  blockWriteOp(
+    args: Omit<TaskBlockWriteOp, "type" | "id">
+  ): Promise<TaskResult> {
+    return this.enqueueTask({
+      type: "blockWriteOp",
+      id: randomUUID(),
+      ...args,
+    });
   }
 
-  scoreboardOp(args: Omit<TaskScoreboardOp, "type" | "id">): Promise<TaskResult> {
-    return this.enqueueTask({ type: "scoreboardOp", id: randomUUID(), ...args });
+  scoreboardOp(
+    args: Omit<TaskScoreboardOp, "type" | "id">
+  ): Promise<TaskResult> {
+    return this.enqueueTask({
+      type: "scoreboardOp",
+      id: randomUUID(),
+      ...args,
+    });
   }
 
   // ── HTTP request routing ──────────────────────────────────────────────────
@@ -1172,7 +1188,9 @@ export class PackScoreboardAdapter {
 
   async getObjectives(): Promise<ScoreboardObjective[]> {
     const r = await this.bridge.scoreboardOp({ op: "getObjectives" });
-    const d = r.data as { objectives?: Array<{ id: string; displayName: string }> } | undefined;
+    const d = r.data as
+      | { objectives?: Array<{ id: string; displayName: string }> }
+      | undefined;
     return (d?.objectives ?? []).map((o) => ({ ...o, toJSON: () => o }));
   }
 
@@ -1192,7 +1210,11 @@ export class PackScoreboardAdapter {
   }
 
   async getScore(player: string, objectiveId: string): Promise<number> {
-    const r = await this.bridge.scoreboardOp({ op: "getScore", objectiveId, player });
+    const r = await this.bridge.scoreboardOp({
+      op: "getScore",
+      objectiveId,
+      player,
+    });
     const d = r.data as { score?: number } | undefined;
     return d?.score ?? 0;
   }
@@ -1244,7 +1266,9 @@ export class PackScoreboardAdapter {
     player: string
   ): Promise<Array<{ objective: string; score: number }>> {
     const r = await this.bridge.scoreboardOp({ op: "getScores", player });
-    const d = r.data as { scores?: Array<{ objective: string; score: number }> } | undefined;
+    const d = r.data as
+      | { scores?: Array<{ objective: string; score: number }> }
+      | undefined;
     return d?.scores ?? [];
   }
 }

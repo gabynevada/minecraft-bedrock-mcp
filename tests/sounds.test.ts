@@ -44,7 +44,10 @@ describe("SoundsTool", () => {
 
   test("play_world requires a location and forwards it", async () => {
     const { tool, calls } = makeTool();
-    const missing = await tool.execute({ op: "play_world", sound: "ambient.cave" });
+    const missing = await tool.execute({
+      op: "play_world",
+      sound: "ambient.cave",
+    });
     expect(missing.success).toBe(false);
 
     const res = await tool.execute({

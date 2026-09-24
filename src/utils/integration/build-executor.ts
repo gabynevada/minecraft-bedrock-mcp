@@ -150,7 +150,12 @@ export async function executeBuildWithOptimization(
             blockError instanceof Error ? blockError.stack : "N/A";
           console.error(`[build-executor] Block placement error: ${errorMsg}`);
           console.error(`[build-executor] Error stack: ${errorStack}`);
-          return { failure: { rect, errorMsg }, placed, rectanglesDone, countEstimated };
+          return {
+            failure: { rect, errorMsg },
+            placed,
+            rectanglesDone,
+            countEstimated,
+          };
         }
       }
       return { failure: null, placed, rectanglesDone, countEstimated };
