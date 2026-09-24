@@ -18,7 +18,13 @@
  * Wire protocol mirrors src/transport/pack-bridge.ts TaskResult/Task types.
  */
 
-import { world, system, Player, BlockPermutation, BlockVolume } from "@minecraft/server";
+import {
+  world,
+  system,
+  Player,
+  BlockPermutation,
+  BlockVolume,
+} from "@minecraft/server";
 import {
   http,
   HttpRequest,
@@ -409,7 +415,12 @@ const MAX_SCAN_LOCATIONS = 64;
 const MAX_FIND_VOLUME = 4096;
 
 function ok(id: string, data?: unknown): TaskResult {
-  return { id, statusCode: 0, statusMessage: "", ...(data !== undefined ? { data } : {}) };
+  return {
+    id,
+    statusCode: 0,
+    statusMessage: "",
+    ...(data !== undefined ? { data } : {}),
+  };
 }
 
 function fail(id: string, message: string): TaskResult {
@@ -423,7 +434,10 @@ function handleEffectOp(task: TaskEffectOp): TaskResult {
     switch (task.op) {
       case "add": {
         if (!task.effect) return fail(task.id, "effect is required for add");
-        const ticks = Math.max(1, Math.round((task.duration ?? 30) * TICKS_PER_SECOND));
+        const ticks = Math.max(
+          1,
+          Math.round((task.duration ?? 30) * TICKS_PER_SECOND)
+        );
         player.addEffect(task.effect, ticks, {
           amplifier: task.amplifier ?? 0,
           showParticles: task.showParticles !== false,
@@ -471,7 +485,10 @@ function handleEntityOp(task: TaskEntityOp): TaskResult {
     if (task.tags && task.tags.length > 0) opts.tags = task.tags;
 
     let location = task.location;
-    if (!location && (task.maxDistance !== undefined || task.closest !== undefined)) {
+    if (
+      !location &&
+      (task.maxDistance !== undefined || task.closest !== undefined)
+    ) {
       const first = world.getPlayers()[0];
       if (first) location = first.location;
     }
@@ -509,7 +526,8 @@ function handleEntityOp(task: TaskEntityOp): TaskResult {
       return ok(task.id, { removed: count });
     }
     if (task.op === "tag_add" || task.op === "tag_remove") {
-      if (!task.tagName) return fail(task.id, "tagName is required for tag ops");
+      if (!task.tagName)
+        return fail(task.id, "tagName is required for tag ops");
       let count = 0;
       for (const e of entities) {
         try {
@@ -528,9 +546,10 @@ function handleEntityOp(task: TaskEntityOp): TaskResult {
   }
 }
 
-function readBlock(
-  loc: { x: number; y: number; z: number }
-): { block: string; states: Record<string, string | number | boolean> } | null {
+function readBlock(loc: { x: number; y: number; z: number }): {
+  block: string;
+  states: Record<string, string | number | boolean>;
+} | null {
   const block = getOverworld().getBlock(loc);
   if (!block) return null;
   return { block: block.typeId, states: block.permutation.getAllStates() };
@@ -540,19 +559,32 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
   try {
     switch (task.op) {
       case "get": {
-        if (task.x === undefined || task.y === undefined || task.z === undefined) {
+        if (
+          task.x === undefined ||
+          task.y === undefined ||
+          task.z === undefined
+        ) {
           return fail(task.id, "get requires x, y, z");
         }
         const loc = { x: task.x, y: task.y, z: task.z };
         const r = readBlock(loc);
-        if (!r) return ok(task.id, { block: "minecraft:air", states: {}, location: loc, unloaded: true });
+        if (!r)
+          return ok(task.id, {
+            block: "minecraft:air",
+            states: {},
+            location: loc,
+            unloaded: true,
+          });
         return ok(task.id, { ...r, location: loc });
       }
       case "scan": {
         const locs = task.locations ?? [];
         if (locs.length === 0) return fail(task.id, "scan requires locations");
         if (locs.length > MAX_SCAN_LOCATIONS) {
-          return fail(task.id, `scan capped at ${MAX_SCAN_LOCATIONS} locations per call`);
+          return fail(
+            task.id,
+            `scan capped at ${MAX_SCAN_LOCATIONS} locations per call`
+          );
         }
         const blocks = locs.map((l) => {
           const r = readBlock(l);
@@ -579,7 +611,10 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
         const volume =
           (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
         if (volume > MAX_FIND_VOLUME) {
-          return fail(task.id, `find volume ${volume} exceeds ${MAX_FIND_VOLUME}`);
+          return fail(
+            task.id,
+            `find volume ${volume} exceeds ${MAX_FIND_VOLUME}`
+          );
         }
         const want = task.blockType;
         const matches: Array<{ x: number; y: number; z: number }> = [];
@@ -595,7 +630,8 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
       }
       case "heightmap": {
         const cols = task.columns ?? [];
-        if (cols.length === 0) return fail(task.id, "heightmap requires columns");
+        if (cols.length === 0)
+          return fail(task.id, "heightmap requires columns");
         const yMax = task.yMax ?? 320;
         const columns = cols.map(({ x, z }) => {
           try {
@@ -606,7 +642,12 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
           } catch {
             // getTopmostBlock may throw on unloaded chunks; fall through
           }
-          return { x, z, y: null as number | null, blockName: null as string | null };
+          return {
+            x,
+            z,
+            y: null as number | null,
+            blockName: null as string | null,
+          };
         });
         return ok(task.id, { columns });
       }
@@ -619,7 +660,8 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
 function handleSoundOp(task: TaskSoundOp): TaskResult {
   try {
     if (task.op === "play_player") {
-      if (!task.playerName) return fail(task.id, "playerName is required for play_player");
+      if (!task.playerName)
+        return fail(task.id, "playerName is required for play_player");
       const player = findPlayer(task.playerName);
       if (!player) return fail(task.id, `Player ${task.playerName} not found`);
       player.playSound(task.sound, {
@@ -630,7 +672,8 @@ function handleSoundOp(task: TaskSoundOp): TaskResult {
       return ok(task.id, { played: true });
     }
     if (task.op === "play_world") {
-      if (!task.location) return fail(task.id, "location is required for play_world");
+      if (!task.location)
+        return fail(task.id, "location is required for play_world");
       getOverworld().playSound(task.sound, task.location, {
         ...(task.volume !== undefined ? { volume: task.volume } : {}),
         ...(task.pitch !== undefined ? { pitch: task.pitch } : {}),
@@ -649,7 +692,8 @@ function handlePersistOp(task: TaskPersistOp): TaskResult {
     if (task.scope === "world") {
       target = world;
     } else {
-      if (!task.playerName) return fail(task.id, "playerName is required for player scope");
+      if (!task.playerName)
+        return fail(task.id, "playerName is required for player scope");
       const player = findPlayer(task.playerName);
       if (!player) return fail(task.id, `Player ${task.playerName} not found`);
       target = player;
@@ -693,7 +737,8 @@ function handleBlockWriteOp(task: TaskBlockWriteOp): TaskResult {
     }
 
     if (task.op === "fill") {
-      if (!task.from || !task.to) return fail(task.id, "from/to required for fill");
+      if (!task.from || !task.to)
+        return fail(task.id, "from/to required for fill");
       // ignoreChunkBoundErrors: fill the loaded portion instead of throwing
       // UnloadedChunksError and aborting the whole rectangle. The returned
       // ListBlockVolume contains only the blocks actually placed; count those
@@ -731,7 +776,8 @@ function handleScoreboardOp(task: TaskScoreboardOp): TaskResult {
           return fail(task.id, "objectiveId and player required");
         }
         const objective = world.scoreboard.getObjective(task.objectiveId);
-        if (!objective) return fail(task.id, `Objective ${task.objectiveId} not found`);
+        if (!objective)
+          return fail(task.id, `Objective ${task.objectiveId} not found`);
         const participant = findPlayer(task.player) ?? task.player;
         const score = objective.getScore(participant);
         return ok(task.id, { score: score ?? 0 });
@@ -874,11 +920,20 @@ world.afterEvents.playerLeave.subscribe((ev) => {
 });
 
 // chatSend is on beforeEvents in beta API but not declared in stable @minecraft/server types.
-interface ChatSendEvent { sender: { name: string }; message: string; }
-(world.beforeEvents as unknown as {
-  chatSend?: { subscribe(cb: (ev: ChatSendEvent) => void): void };
-}).chatSend?.subscribe((ev) => {
-  void post("/api/event", { type: "chat", sender: ev.sender.name, message: ev.message });
+interface ChatSendEvent {
+  sender: { name: string };
+  message: string;
+}
+(
+  world.beforeEvents as unknown as {
+    chatSend?: { subscribe(cb: (ev: ChatSendEvent) => void): void };
+  }
+).chatSend?.subscribe((ev) => {
+  void post("/api/event", {
+    type: "chat",
+    sender: ev.sender.name,
+    message: ev.message,
+  });
 });
 
 // ─── Startup ──────────────────────────────────────────────────────────────────

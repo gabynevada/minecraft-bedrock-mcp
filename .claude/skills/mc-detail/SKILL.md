@@ -5,7 +5,7 @@ description: Add architectural detailing and correctly-oriented blocks (stairs, 
 
 # mc-detail
 
-Detailing layer for the `minecraft-bedrock` MCP server. The tools are **write-rich, read-poor**: any block-state string places fine, but nothing reads states back. So states must be *authored*, never recovered. Build the shell with `mc-build` first; this skill adds the oriented/detail pass on top.
+Detailing layer for the `minecraft-bedrock` MCP server. The tools are **write-rich, read-poor**: any block-state string places fine, but nothing reads states back. So states must be _authored_, never recovered. Build the shell with `mc-build` first; this skill adds the oriented/detail pass on top.
 
 **Look up every id and state in [`references/bedrock-states.md`](references/bedrock-states.md) before building.** It has the canonical encodings, the id quirks that fail otherwise, and the verification recipe. Do **not** use the `minecraft_wiki` tool for state tables — it truncates Bedrock metadata and wasted a pass every time it was tried.
 
@@ -17,7 +17,7 @@ Detailing layer for the `minecraft-bedrock` MCP server. The tools are **write-ri
 - **Two-tall blocks auto-complete.** Placing the LOWER `wooden_door` auto-generates the upper half; explicitly setting the upper throws an error. Place only the lower (`upper_block_bit=false`), then verify both.
 - **Doors/trapdoors auto-assign a state on placement** that may not match what you intended. Place, verify, and if it mismatches, clear and re-place with a fully explicit state, then re-verify.
 - **`scan`/`query_block_data` return base ids only — never states.** You cannot copy an existing decorated build and keep orientation. Your authored payload is the only source of truth.
-- **In `schematic`, `"air"`/`""`/`"minecraft:air"`/`"skip"` mean *preserve the existing block*, not clear it.** To delete blocks use `batch` with `setblock … air` / `fill … air`.
+- **In `schematic`, `"air"`/`""`/`"minecraft:air"`/`"skip"` mean _preserve the existing block_, not clear it.** To delete blocks use `batch` with `setblock … air` / `fill … air`.
 - **No undo exists.** The only rollback is a Bedrock structure snapshot (see Checkpoint).
 
 ## Procedure
@@ -52,12 +52,12 @@ Fresh `<tag>` per pass so you can roll back to any stage. Coordinates are the bo
 
 ## Walkable stairs (climbable runs)
 
-Correct *facing* is not enough — a staircase the player has to jump up is broken. Any stair run (straight, L, or spiral) must satisfy:
+Correct _facing_ is not enough — a staircase the player has to jump up is broken. Any stair run (straight, L, or spiral) must satisfy:
 
 - **Rise exactly +1 Y per step.** Consecutive steps differ by 1 in Y, never 2 — a 2-block rise forces a jump and usually a head-bonk.
 - **Be horizontally contiguous.** Each step is orthogonally adjacent (a shared face, not diagonal) to the next, so the player walks straight onto it.
 - **≥2 blocks of clear air above every step** (the step block + head room). For a spiral, the step that sits directly above another is `≥` the player's height apart anyway; still confirm nothing (wall, the next flight, a roof) intrudes into that headroom.
-- **Facing follows travel.** Each stair's low side points the way you came from so you step *up* onto it; on a spiral the facing rotates with the wind (see the reference's `weirdo_direction` table).
+- **Facing follows travel.** Each stair's low side points the way you came from so you step _up_ onto it; on a spiral the facing rotates with the wind (see the reference's `weirdo_direction` table).
 - **Spiral specifics:** keep the centre column open as a newel, walk the perimeter cells one at a time, and make the top step land flush with the exit (trapdoor/landing at +1 Y, adjacent) — not a final 2-block scramble.
 
 Verify it as geometry, not just state: read back the step coordinates and check each `(Δhoriz=1 adjacent, ΔY=+1)` and that the cell two above each step is air. A run that passes `testforblock` for facing but fails this is still a fail.

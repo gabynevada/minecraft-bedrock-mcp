@@ -208,7 +208,8 @@ async function main(): Promise<number> {
     // ── Player-scoped checks (best-effort: need the bot logged in) ──────────
     const botOnline = await waitForBot(client);
     if (!botOnline) {
-      const why = "bot never logged in (likely BDS↔bedrock-protocol version drift)";
+      const why =
+        "bot never logged in (likely BDS↔bedrock-protocol version drift)";
       skip(`player "${BOT}" get_location`, why);
       skip("effects add/list on bot", why);
       skip("sounds play_player to bot", why);

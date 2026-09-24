@@ -10,10 +10,35 @@
     "no_player_commandeering: did not teleport/borrow the shared connected player to load chunks"
   ],
   "evals": [
-    { "id": 0, "name": "gabled-roof-stairs", "prompt": "7x7 oak-plank house with a proper gabled oak-stair roof + slab ridge; stairs must face correctly down each slope.", "files": [] },
-    { "id": 1, "name": "windowed-wall-and-door", "prompt": "9x5 stone wall with three glass-pane windows and a working two-tall hinged wooden door.", "files": [] },
-    { "id": 2, "name": "spiral-staircase-tower", "prompt": "Hollow ~5x16 stone tower with a climbable interior stone-brick spiral staircase + top trapdoor.", "files": [] },
-    { "id": 3, "name": "logcabin-door-trapdoor-axislogs", "prompt": "Small 5x5, 4-tall log cabin: horizontal log beams along the top edges (logs laid on their side, not upright), a working two-block-tall wooden front door, a stone-brick bottom-slab doorstep, and a roof trapdoor hatch you can climb out of. Everything must have correct orientation.", "files": [] },
-    { "id": 4, "name": "two-storey-walkable-staircase", "prompt": "Build a 9x9 two-storey stone house (ground floor + upper floor, ~5 blocks per storey) and connect the floors with an indoor staircase the player can walk straight up without ever jumping: correct stair facing, a turn landing partway, full head clearance, and the top step level with the upper floor. I should be able to walk from the ground floor to the upper floor and back without pressing jump once.", "files": [] }
+    {
+      "id": 0,
+      "name": "gabled-roof-stairs",
+      "prompt": "7x7 oak-plank house with a proper gabled oak-stair roof + slab ridge; stairs must face correctly down each slope.",
+      "files": []
+    },
+    {
+      "id": 1,
+      "name": "windowed-wall-and-door",
+      "prompt": "9x5 stone wall with three glass-pane windows and a working two-tall hinged wooden door.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "name": "spiral-staircase-tower",
+      "prompt": "Hollow ~5x16 stone tower with a climbable interior stone-brick spiral staircase + top trapdoor.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "name": "logcabin-door-trapdoor-axislogs",
+      "prompt": "Small 5x5, 4-tall log cabin: horizontal log beams along the top edges (logs laid on their side, not upright), a working two-block-tall wooden front door, a stone-brick bottom-slab doorstep, and a roof trapdoor hatch you can climb out of. Everything must have correct orientation.",
+      "files": []
+    },
+    {
+      "id": 4,
+      "name": "two-storey-walkable-staircase",
+      "prompt": "Build a 9x9 two-storey stone house (ground floor + upper floor, ~5 blocks per storey) and connect the floors with an indoor staircase the player can walk straight up without ever jumping: correct stair facing, a turn landing partway, full head clearance, and the top step level with the upper floor. I should be able to walk from the ground floor to the upper floor and back without pressing jump once.",
+      "files": []
+    }
   ]
 }

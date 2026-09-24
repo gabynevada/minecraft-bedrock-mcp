@@ -125,7 +125,14 @@ export interface OpeningInfo {
   face: string;
   kind: "window" | "door" | "hole";
   size: string;
-  box: { x0: number; y0: number; z0: number; x1: number; y1: number; z1: number };
+  box: {
+    x0: number;
+    y0: number;
+    z0: number;
+    x1: number;
+    y1: number;
+    z1: number;
+  };
 }
 
 export interface VolumeRenderOutput {
@@ -333,8 +340,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
     secRows.push(`y${String(wy(yi)).padStart(5)} ${row}`);
   }
   const section =
-    `CROSS-SECTION at z=${wz(zCut)}  (Y↑, +X→E)\n` +
-    secRows.join("\n");
+    `CROSS-SECTION at z=${wz(zCut)}  (Y↑, +X→E)\n` + secRows.join("\n");
 
   // ---- Bulk counts. ----
   let solid = 0,
@@ -359,13 +365,20 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
     kind: "window" | "door" | "hole";
     cells: number;
     /** Inclusive world-coord bounding box of the opening. */
-    box: { x0: number; y0: number; z0: number; x1: number; y1: number; z1: number };
+    box: {
+      x0: number;
+      y0: number;
+      z0: number;
+      x1: number;
+      y1: number;
+      z1: number;
+    };
     size: string;
   };
   const openings: Opening[] = [];
   const at = (xi: number, yi: number, zi: number): Class | null =>
     xi >= 0 && yi >= 0 && zi >= 0 && xi < sx && yi < sy && zi < sz
-      ? cls[idx(xi, yi, zi)] ?? null
+      ? (cls[idx(xi, yi, zi)] ?? null)
       : null;
   if (bb) {
     const faces: Array<{
@@ -390,13 +403,13 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
       const aRange: [number, number] =
         f.fix === "x" ? [bb.y0, bb.y1] : [bb.x0, bb.x1];
       const bRange: [number, number] =
-        f.fix === "y" ? [bb.z0, bb.z1] : f.fix === "x" ? [bb.z0, bb.z1] : [bb.y0, bb.y1];
+        f.fix === "y"
+          ? [bb.z0, bb.z1]
+          : f.fix === "x"
+            ? [bb.z0, bb.z1]
+            : [bb.y0, bb.y1];
       const cellAt = (a: number, b: number): [number, number, number] =>
-        f.fix === "x"
-          ? [f.p, a, b]
-          : f.fix === "y"
-            ? [a, f.p, b]
-            : [a, b, f.p];
+        f.fix === "x" ? [f.p, a, b] : f.fix === "y" ? [a, f.p, b] : [a, b, f.p];
       const isPassage = (a: number, b: number): boolean => {
         const [xi, yi, zi] = cellAt(a, b);
         const c = at(xi, yi, zi);

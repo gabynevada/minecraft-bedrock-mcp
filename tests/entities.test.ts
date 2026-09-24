@@ -55,7 +55,14 @@ describe("EntitiesTool", () => {
       statusCode: 0,
       statusMessage: "",
       data: {
-        entities: [{ id: "1", typeId: "minecraft:zombie", location: { x: 0, y: 0, z: 0 }, nameTag: "" }],
+        entities: [
+          {
+            id: "1",
+            typeId: "minecraft:zombie",
+            location: { x: 0, y: 0, z: 0 },
+            nameTag: "",
+          },
+        ],
         count: 70,
         truncated: true,
       },

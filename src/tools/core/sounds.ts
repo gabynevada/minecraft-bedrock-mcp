@@ -72,9 +72,7 @@ export class SoundsTool extends BaseTool {
         ? { x: args.x, y: args.y, z: args.z }
         : undefined;
     if (op === "play_world" && !location) {
-      return this.createErrorResponse(
-        "x, y, z are required for play_world"
-      );
+      return this.createErrorResponse("x, y, z are required for play_world");
     }
 
     try {
