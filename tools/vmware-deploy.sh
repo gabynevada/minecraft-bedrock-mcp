@@ -128,7 +128,6 @@ rsync -az \
   --exclude node_modules \
   --exclude dist \
   --exclude coverage \
-  --exclude typedoc-out \
   "$REPO_ROOT"/ "$SSH_TARGET:$REMOTE_ROOT"/
 
 echo "Syncing BDS data to $SSH_TARGET:$REMOTE_DATA..."

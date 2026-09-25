@@ -1,0 +1,35 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["eslint", "typescript", "unicorn", "oxc"],
+  "categories": {
+    "correctness": "error"
+  },
+  "ignorePatterns": ["dist/**", "behavior-pack/scripts/**"],
+  "rules": {
+    // Strict: no `any`. Use precise types or `unknown` + narrowing.
+    "typescript/no-explicit-any": "error",
+    // Dead code is an error (intentional unused are _-prefixed).
+    "no-unused-vars": [
+      "error",
+      { "argsIgnorePattern": "^_", "varsIgnorePattern": "^_" }
+    ],
+    "no-case-declarations": "error",
+    "no-useless-assignment": "error",
+    "no-control-regex": "error",
+    "preserve-caught-error": "error",
+    "no-var": "error",
+    "prefer-const": "error",
+    "typescript/ban-ts-comment": "error",
+    // Type-aware (oxlint-tsgolint): unhandled or misused promises.
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/await-thenable": "error"
+  },
+  "overrides": [
+    {
+      // bun:test types `.rejects.toThrow()` as void, but it must be awaited.
+      "files": ["tests/**"],
+      "rules": { "typescript/await-thenable": "off" }
+    }
+  ]
+}

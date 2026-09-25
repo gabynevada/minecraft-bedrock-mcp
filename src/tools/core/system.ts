@@ -174,7 +174,7 @@ export class SystemTool extends BaseTool {
       return { success: false, message: "World not available" };
     }
     const scoreboard = this.world.scoreboard;
-    let result: ToolCallData | undefined;
+    let result: ToolCallData;
     let message: string;
 
     switch (action) {
@@ -223,7 +223,7 @@ export class SystemTool extends BaseTool {
         if (!targetForGet)
           return { success: false, message: "No player available" };
         result = await scoreboard.getScore(targetForGet, args.objective_id);
-        message = `Score retrieved for ${targetForGet} in ${args.objective_id}: ${result}`;
+        message = `Score retrieved for ${targetForGet} in ${args.objective_id}: ${String(result)}`;
         break;
       }
 
@@ -365,7 +365,7 @@ export class SystemTool extends BaseTool {
 
     const screen = player.onScreenDisplay;
     let message: string;
-    let result: ToolCallData | undefined;
+    let result: ToolCallData;
 
     switch (action) {
       case "show_title": {
@@ -438,7 +438,7 @@ export class SystemTool extends BaseTool {
 
       case "check_screen_valid":
         result = screen.isValid;
-        message = `Screen display validity checked for ${player.name}: ${result}`;
+        message = `Screen display validity checked for ${player.name}: ${String(result)}`;
         break;
 
       default:

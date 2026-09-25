@@ -114,7 +114,7 @@ export class WorldTool extends BaseTool {
 
     try {
       const { action } = args;
-      let result: ToolCallData | undefined;
+      let result: ToolCallData;
       let message: string;
 
       switch (action) {
@@ -131,9 +131,7 @@ export class WorldTool extends BaseTool {
           // One round-trip instead of three: derive day and timeOfDay from gametime.
           const timeResult = await this.world.runCommand("time query gametime");
           const totalTicks = Number(
-            String(
-              (timeResult as Record<string, unknown>).statusMessage ?? "0"
-            ).match(/\d+/)?.[0] ?? 0
+            (timeResult.statusMessage ?? "0").match(/\d+/)?.[0] ?? 0
           );
           const timeOfDay = totalTicks % 24000;
           const day = Math.floor(totalTicks / 24000);
@@ -170,7 +168,7 @@ export class WorldTool extends BaseTool {
 
         case "get_weather": {
           result = await this.world.getWeather();
-          message = `Current weather: ${result}`;
+          message = `Current weather: ${String(result)}`;
           break;
         }
 

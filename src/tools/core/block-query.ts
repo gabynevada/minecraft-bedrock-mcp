@@ -118,7 +118,7 @@ export class BlockQueryTool extends BaseTool {
         const data = (r.data ?? {}) as Record<string, unknown>;
         return {
           success: true,
-          message: `Block at ${args.x},${args.y},${args.z}: ${data["block"]}`,
+          message: `Block at ${args.x},${args.y},${args.z}: ${String(data["block"])}`,
           data: { op, ...data, timestamp: Date.now() },
         };
       }
@@ -178,7 +178,7 @@ export class BlockQueryTool extends BaseTool {
         const data = (r.data ?? {}) as Record<string, unknown>;
         return {
           success: true,
-          message: `Found ${data["count"] ?? 0} ${args.blockType} block(s)`,
+          message: `Found ${Number(data["count"] ?? 0)} ${args.blockType} block(s)`,
           data: { op, ...data, timestamp: Date.now() },
         };
       }

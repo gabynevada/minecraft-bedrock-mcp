@@ -648,7 +648,7 @@ export class FakeWorld {
       }
       return ok(task.id, { affected: count });
     }
-    return fail(task.id, `Unknown entityOp: ${task.op}`);
+    return fail(task.id, `Unknown entityOp: ${String(task.op)}`);
   }
 
   // ── blockQueryOp (mirrors handleBlockQueryOp) ────────────────────────────
@@ -744,7 +744,7 @@ export class FakeWorld {
         return fail(task.id, "location is required for play_world");
       return ok(task.id, { played: true });
     }
-    return fail(task.id, `Unknown soundOp: ${task.op}`);
+    return fail(task.id, `Unknown soundOp: ${String(task.op)}`);
   }
 
   // ── persistOp (mirrors handlePersistOp) ──────────────────────────────────
@@ -822,7 +822,7 @@ export class FakeWorld {
           }
       return ok(task.id, { placed });
     }
-    return fail(task.id, `Unknown blockWriteOp: ${task.op}`);
+    return fail(task.id, `Unknown blockWriteOp: ${String(task.op)}`);
   }
 
   // ── scoreboardOp (mirrors handleScoreboardOp) ────────────────────────────

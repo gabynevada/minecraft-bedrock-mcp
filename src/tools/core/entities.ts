@@ -117,19 +117,19 @@ export class EntitiesTool extends BaseTool {
       let message: string;
       switch (op) {
         case "query":
-          message = `Matched ${data["count"] ?? 0} entit(y/ies)${
+          message = `Matched ${Number(data["count"] ?? 0)} entit(y/ies)${
             data["truncated"] ? " (returning first 64)" : ""
           }`;
           break;
         case "count":
-          message = `${data["count"] ?? 0} entit(y/ies) match`;
+          message = `${Number(data["count"] ?? 0)} entit(y/ies) match`;
           break;
         case "remove":
-          message = `Removed ${data["removed"] ?? 0} entit(y/ies)`;
+          message = `Removed ${Number(data["removed"] ?? 0)} entit(y/ies)`;
           break;
         case "tag_add":
         case "tag_remove":
-          message = `${op === "tag_add" ? "Tagged" : "Untagged"} ${data["affected"] ?? 0} entit(y/ies)`;
+          message = `${op === "tag_add" ? "Tagged" : "Untagged"} ${Number(data["affected"] ?? 0)} entit(y/ies)`;
           break;
       }
 

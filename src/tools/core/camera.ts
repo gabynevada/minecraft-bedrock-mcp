@@ -306,8 +306,9 @@ export class CameraTool extends BaseTool {
 
     if (auto_clear && result.success) {
       setTimeout(
-        async () => {
-          await this.executeCommand("camera @a clear");
+        () => {
+          // executeCommand never rejects; failures come back as results.
+          void this.executeCommand("camera @a clear");
         },
         (duration + 0.5) * 1000
       );
@@ -362,8 +363,9 @@ export class CameraTool extends BaseTool {
 
     if (auto_clear && result.success && duration > 0) {
       setTimeout(
-        async () => {
-          await this.executeCommand("camera @a clear");
+        () => {
+          // executeCommand never rejects; failures come back as results.
+          void this.executeCommand("camera @a clear");
         },
         (duration + 0.5) * 1000
       );

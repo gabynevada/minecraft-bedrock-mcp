@@ -105,7 +105,6 @@ rsync -az --delete \
   --exclude node_modules \
   --exclude dist \
   --exclude coverage \
-  --exclude typedoc-out \
   "$REPO_ROOT"/ "$SSH_TARGET:$REMOTE_ROOT"/
 
 echo "Writing VM .env..."
