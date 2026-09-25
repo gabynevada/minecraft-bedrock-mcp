@@ -295,7 +295,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
     levels.push({ yi, body: rows.join("\n") });
   }
   const planBlocks: string[] = [];
-  for (let i = 0; i < levels.length; ) {
+  for (let i = 0; i < levels.length;) {
     const cur = levels[i]!;
     let j = i;
     while (j + 1 < levels.length && levels[j + 1]!.body === cur.body) j++;

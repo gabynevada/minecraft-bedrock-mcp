@@ -17,7 +17,7 @@
  *
  * Wire protocol mirrors src/transport/pack-bridge.ts TaskResult/Task types.
  */
-import { world, system, BlockPermutation, BlockVolume } from "@minecraft/server";
+import { world, system, BlockPermutation, BlockVolume, } from "@minecraft/server";
 import { http, HttpRequest, HttpRequestMethod, HttpHeader, } from "@minecraft/server-net";
 // ─── Configuration ────────────────────────────────────────────────────────────
 // The bridge runs as a container on the same Docker network as BDS, joined
@@ -225,7 +225,12 @@ const MAX_ENTITIES = 64;
 const MAX_SCAN_LOCATIONS = 64;
 const MAX_FIND_VOLUME = 4096;
 function ok(id, data) {
-    return { id, statusCode: 0, statusMessage: "", ...(data !== undefined ? { data } : {}) };
+    return {
+        id,
+        statusCode: 0,
+        statusMessage: "",
+        ...(data !== undefined ? { data } : {}),
+    };
 }
 function fail(id, message) {
     return { id, statusCode: -1, statusMessage: message };
@@ -282,7 +287,8 @@ function handleEntityOp(task) {
         if (task.tags && task.tags.length > 0)
             opts.tags = task.tags;
         let location = task.location;
-        if (!location && (task.maxDistance !== undefined || task.closest !== undefined)) {
+        if (!location &&
+            (task.maxDistance !== undefined || task.closest !== undefined)) {
             const first = world.getPlayers()[0];
             if (first)
                 location = first.location;
@@ -357,13 +363,20 @@ function handleBlockQueryOp(task) {
     try {
         switch (task.op) {
             case "get": {
-                if (task.x === undefined || task.y === undefined || task.z === undefined) {
+                if (task.x === undefined ||
+                    task.y === undefined ||
+                    task.z === undefined) {
                     return fail(task.id, "get requires x, y, z");
                 }
                 const loc = { x: task.x, y: task.y, z: task.z };
                 const r = readBlock(loc);
                 if (!r)
-                    return ok(task.id, { block: "minecraft:air", states: {}, location: loc, unloaded: true });
+                    return ok(task.id, {
+                        block: "minecraft:air",
+                        states: {},
+                        location: loc,
+                        unloaded: true,
+                    });
                 return ok(task.id, { ...r, location: loc });
             }
             case "scan": {
@@ -427,7 +440,12 @@ function handleBlockQueryOp(task) {
                     catch {
                         // getTopmostBlock may throw on unloaded chunks; fall through
                     }
-                    return { x, z, y: null, blockName: null };
+                    return {
+                        x,
+                        z,
+                        y: null,
+                        blockName: null,
+                    };
                 });
                 return ok(task.id, { columns });
             }
@@ -694,7 +712,11 @@ world.afterEvents.playerLeave.subscribe((ev) => {
     });
 });
 world.beforeEvents.chatSend?.subscribe((ev) => {
-    void post("/api/event", { type: "chat", sender: ev.sender.name, message: ev.message });
+    void post("/api/event", {
+        type: "chat",
+        sender: ev.sender.name,
+        message: ev.message,
+    });
 });
 // ─── Startup ──────────────────────────────────────────────────────────────────
 // Single driver: registers, polls, and re-registers on bridge loss. Runs

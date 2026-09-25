@@ -63,7 +63,7 @@ describe("ScanTool probe/column rewrite", () => {
     const cells = result["cells"] as Array<Record<string, unknown>>;
     expect(cells).toHaveLength(4);
     expect(
-      (cells[0]?.["states"] as Record<string, unknown>)["weirdo_direction"]
+      (cells[0]!["states"] as Record<string, unknown>)["weirdo_direction"]
     ).toBe(2);
   });
 
@@ -142,7 +142,7 @@ describe("ScanTool probe/column rewrite", () => {
     const cells = result["cells"] as Array<Record<string, unknown>>;
     expect(cells).toHaveLength(3);
     expect(
-      (cells[0]?.["states"] as Record<string, unknown>)["pillar_axis"]
+      (cells[0]!["states"] as Record<string, unknown>)["pillar_axis"]
     ).toBe("y");
   });
 });
