@@ -19,6 +19,10 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      # Before lint: type-aware rules need the pack's @minecraft types.
+      - name: Build behavior pack
+        run: bun run pack:build
+
       - name: Typecheck
         run: bun run typecheck
 
@@ -36,9 +40,6 @@ jobs:
 
       - name: Build
         run: bun run build
-
-      - name: Build behavior pack
-        run: bun run pack:build
 
       - name: Check committed behavior pack output is up to date
         run: git diff --exit-code -- behavior-pack/scripts
