@@ -70,7 +70,10 @@ export async function startHarness(
   opts: StartHarnessOptions = {}
 ): Promise<Harness> {
   const packPort = await freePort();
-  const mcpPort = await freePort();
+  // freePort() releases its probe socket, so the OS may hand back the same
+  // port twice; both listeners would then collide with EADDRINUSE.
+  let mcpPort = await freePort();
+  while (mcpPort === packPort) mcpPort = await freePort();
 
   // server-pack reads MCP_BRIDGE_TOKEN from the env at start().
   process.env["MCP_BRIDGE_TOKEN"] = TEST_TOKEN;
