@@ -60,9 +60,6 @@ pids/
 # Documentation build output
 docs/
 
-# TypeDoc output
-typedoc-out/
-
 # Temporary files
 tmp/
 temp/

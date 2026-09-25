@@ -36,9 +36,7 @@
     "@typescript/native-preview": "^7.0.0-dev.20260707.2",
     "bedrock-protocol": "^3.60.1",
     "oxfmt": "^0.70.0",
-    "oxlint": "^1.85.0",
-    "typedoc": "^0.28.20",
-    "typescript": "^6.0.3"
+    "oxlint": "^1.85.0"
   },
   "keywords": [
     "minecraft",
