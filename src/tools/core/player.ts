@@ -201,7 +201,7 @@ export class PlayerTool extends BaseTool {
 
     try {
       const { action } = args;
-      let result: ToolCallData | undefined;
+      let result: ToolCallData;
       let message: string;
 
       // list_all_players is world-scoped, not player-scoped: handle it before
@@ -436,7 +436,7 @@ export class PlayerTool extends BaseTool {
 
         case "get_ping":
           result = await player.getPing();
-          message = `Ping retrieved for ${player.name}: ${result}ms`;
+          message = `Ping retrieved for ${player.name}: ${String(result)}ms`;
           break;
 
         case "sequence":

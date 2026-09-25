@@ -347,7 +347,7 @@ function handleEntityOp(task) {
             }
             return ok(task.id, { affected: count });
         }
-        return fail(task.id, `Unknown entityOp: ${task.op}`);
+        return fail(task.id, `Unknown entityOp: ${String(task.op)}`);
     }
     catch (e) {
         return fail(task.id, String(e));
@@ -479,7 +479,7 @@ function handleSoundOp(task) {
             });
             return ok(task.id, { played: true });
         }
-        return fail(task.id, `Unknown soundOp: ${task.op}`);
+        return fail(task.id, `Unknown soundOp: ${String(task.op)}`);
     }
     catch (e) {
         return fail(task.id, String(e));
@@ -553,7 +553,7 @@ function handleBlockWriteOp(task) {
                 placed++;
             return ok(task.id, { placed });
         }
-        return fail(task.id, `Unknown blockWriteOp: ${task.op}`);
+        return fail(task.id, `Unknown blockWriteOp: ${String(task.op)}`);
     }
     catch (e) {
         return fail(task.id, String(e));

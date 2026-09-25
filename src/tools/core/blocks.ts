@@ -102,7 +102,7 @@ export class BlocksTool extends BaseTool {
 
     try {
       const { action } = args;
-      let result: ToolCallData | undefined;
+      let result: ToolCallData;
       let message: string;
 
       switch (action) {
@@ -231,7 +231,7 @@ export class BlocksTool extends BaseTool {
             );
           }
 
-          message = `Filled ${result} blocks with ${args.block_id} from (${args.x},${args.y},${args.z}) to (${args.x2},${args.y2},${args.z2})`;
+          message = `Filled ${String(result)} blocks with ${args.block_id} from (${args.x},${args.y},${args.z}) to (${args.x2},${args.y2},${args.z2})`;
           if (args.mode && args.mode !== "replace") {
             message += ` with mode: ${args.mode}`;
           }

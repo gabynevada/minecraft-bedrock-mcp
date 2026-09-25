@@ -26,7 +26,7 @@ jobs:
       MCP_BRIDGE_TOKEN: e2e-token
       BDS_VERSION: ${{ github.event.inputs.bds_version || 'LATEST' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Preflight — world template present
         run: |
@@ -48,7 +48,7 @@ jobs:
 
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bds-e2e-logs
           path: bds-e2e-logs.txt

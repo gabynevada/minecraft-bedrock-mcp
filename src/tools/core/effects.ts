@@ -144,7 +144,7 @@ export class EffectsTool extends BaseTool {
             : `${args.player} did not have ${args.effect}`;
           break;
         case "clear":
-          message = `Cleared ${data["cleared"] ?? 0} effect(s) from ${args.player}`;
+          message = `Cleared ${Number(data["cleared"] ?? 0)} effect(s) from ${args.player}`;
           break;
       }
 

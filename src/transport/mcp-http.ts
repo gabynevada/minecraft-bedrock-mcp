@@ -170,6 +170,7 @@ export class McpHttpServer {
       this.sweepTimer = null;
     }
     // Snapshot: each close() mutates the sessions map.
+    // oxlint-disable-next-line unicorn/no-useless-spread
     for (const session of [...this.sessions.values()]) {
       session.close("server stopping");
     }
@@ -433,6 +434,8 @@ export class McpHttpServer {
    */
   private reapIdleSessions(): void {
     const now = Date.now();
+    // Snapshot: close() mutates the sessions map.
+    // oxlint-disable-next-line unicorn/no-useless-spread
     for (const [id, session] of [...this.sessions]) {
       const idleMs = now - session.lastActivity;
       if (idleMs <= this.idleTimeoutMs) continue;

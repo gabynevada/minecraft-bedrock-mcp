@@ -139,7 +139,7 @@ export class ScanTool extends BaseTool {
 
     try {
       const { action } = args;
-      let result: ToolCallData | undefined;
+      let result: ToolCallData;
       let message: string;
 
       switch (action) {

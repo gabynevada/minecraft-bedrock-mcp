@@ -168,7 +168,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   const wy = (i: number) => origin.y + i * SC;
   const wz = (i: number) => origin.z + i * SC;
 
-  const cls: Class[] = new Array(sx * sy * sz).fill("open");
+  const cls = Array.from({ length: sx * sy * sz }, (): Class => "open");
   for (const c of input.cells) {
     const xi = Math.round((c.x - origin.x) / SC);
     const yi = Math.round((c.y - origin.y) / SC);

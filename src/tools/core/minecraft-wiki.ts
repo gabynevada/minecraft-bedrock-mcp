@@ -340,7 +340,7 @@ export class MinecraftWikiTool extends BaseTool {
       ...params,
     };
 
-    const url = `https://minecraft.wiki/api.php?${new URLSearchParams(baseParams)}`;
+    const url = `https://minecraft.wiki/api.php?${new URLSearchParams(baseParams).toString()}`;
 
     try {
       // Use the fetch API with a timeout
