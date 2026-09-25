@@ -265,7 +265,7 @@ describe("McpHttpServer Streamable HTTP transport", () => {
       },
       { sessionId }
     );
-    expect([400, 404]).toContain(stale.res.status);
+    expect(stale.res.status).toBe(404);
     expect(stale.rpc?.error).toBeDefined();
   });
 
@@ -279,7 +279,15 @@ describe("McpHttpServer Streamable HTTP transport", () => {
       },
       { sessionId: "does-not-exist-0000" }
     );
-    expect([400, 404]).toContain(res.status);
+    expect(res.status).toBe(404);
+    expect(rpc?.error).toBeDefined();
+  });
+
+  test("unknown session id on an initialize POST is rejected", async () => {
+    const { res, rpc } = await rpcPost(INIT_BODY, {
+      sessionId: "stale-session-0000",
+    });
+    expect(res.status).toBe(404);
     expect(rpc?.error).toBeDefined();
   });
 
@@ -288,7 +296,7 @@ describe("McpHttpServer Streamable HTTP transport", () => {
       method: "GET",
       headers: headersFor({ sessionId: "ghost-session-1234" }),
     });
-    expect([400, 404]).toContain(res.status);
+    expect(res.status).toBe(404);
   });
 
   test("unknown path returns 404", async () => {
@@ -303,8 +311,8 @@ describe("McpHttpServer Streamable HTTP transport", () => {
 // ─── Idle-session reaper ──────────────────────────────────────────────────────
 //
 // A dedicated server on its own port with a tiny idle TTL so the reaper fires
-// within the test. Verifies (a) an idle session is reaped (its id is then
-// rejected) and (b) an active session is kept alive (lastActivity is touched
+// within the test. Verifies (a) an idle session is terminated (its id is then
+// rejected with 404) and (b) an active session is kept alive (lastActivity is touched
 // on every routed request, so it survives across several TTL windows).
 
 const REAP_PORT = 9932;
@@ -388,7 +396,7 @@ describe("McpHttpServer idle-session reaper", () => {
 
     const stale = await reapPing(sessionId);
     const body = await stale.text();
-    expect([400, 404]).toContain(stale.status);
+    expect(stale.status).toBe(404);
     expect(body).toContain("Unknown or expired session id");
   });
 
@@ -402,5 +410,36 @@ describe("McpHttpServer idle-session reaper", () => {
       const ping = await reapPing(sessionId);
       expect(ping.status).toBe(200);
     }
+  });
+});
+
+describe("McpHttpServer allowed host expansion", () => {
+  let lanServer: McpHttpServer;
+
+  beforeAll(() => {
+    lanServer = new McpHttpServer({
+      port: 9932,
+      token: TOKEN,
+      allowedHosts: ["192.168.1.*"],
+      registerTools: registerEchoTool,
+    });
+    lanServer.start();
+  });
+
+  afterAll(async () => {
+    await lanServer.stop();
+  });
+
+  test("accepts Host headers from a configured /24 wildcard", async () => {
+    const res = await fetch("http://127.0.0.1:9932/mcp", {
+      method: "POST",
+      headers: {
+        ...headersFor({ host: "192.168.1.13:9932" }),
+        Authorization: `Bearer ${TOKEN}`,
+      },
+      body: JSON.stringify(INIT_BODY),
+    });
+
+    expect(res.status).toBe(200);
   });
 });

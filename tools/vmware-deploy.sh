@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  tools/vmware-deploy.sh user@VM_IP
+
+Environment overrides:
+  REMOTE_ROOT=minecraft-bedrock-mcp   Repo path under the remote user's home.
+  REMOTE_DATA=minecraft-bedrock/data  BDS data path under the remote user's home.
+  INSTALL_DOCKER=1                   Install Docker if missing.
+  INSTALL_BINFMT=1                   Install amd64 emulation on non-x86_64 VMs.
+  STOP_LOCAL=1                       Stop local minecraft-bedrock before copying data.
+  START_REMOTE=1                     Start the VMware compose stack after sync.
+  SSH_KEY=~/.ssh/id_ed25519          Private SSH key (default: ssh agent/config).
+
+The VM must use VMware Fusion bridged networking, not NAT/shared networking.
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || $# -ne 1 ]]; then
+  usage
+  exit $([[ $# -eq 1 ]] && [[ "${1:-}" =~ ^(-h|--help)$ ]] && echo 0 || echo 2)
+fi
+
+SSH_TARGET="$1"
+REMOTE_ROOT="${REMOTE_ROOT:-minecraft-bedrock-mcp}"
+REMOTE_DATA="${REMOTE_DATA:-minecraft-bedrock/data}"
+INSTALL_DOCKER="${INSTALL_DOCKER:-1}"
+INSTALL_BINFMT="${INSTALL_BINFMT:-1}"
+STOP_LOCAL="${STOP_LOCAL:-1}"
+START_REMOTE="${START_REMOTE:-1}"
+SSH_KEY="${SSH_KEY:-}"
+SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
+
+if [[ -f "$SSH_KEY" ]]; then
+  SSH_OPTS+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+ENV_FILE="$REPO_ROOT/.env"
+
+if [[ ! -f "$ENV_FILE" ]]; then
+  echo "Missing $ENV_FILE. Create it before deploying." >&2
+  exit 1
+fi
+
+get_env() {
+  local key="$1"
+  awk -F= -v key="$key" '
+    $0 !~ /^[[:space:]]*#/ && $1 == key {
+      sub(/^[^=]*=/, "")
+      print
+      exit
+    }
+  ' "$ENV_FILE"
+}
+
+LOCAL_DATA="$(get_env BDS_DATA_DIR)"
+MCP_BRIDGE_TOKEN="$(get_env MCP_BRIDGE_TOKEN)"
+MCP_PORT="$(get_env MCP_PORT)"
+MCP_PORT="${MCP_PORT:-8060}"
+MCP_ALLOWED_HOSTS="$(get_env MCP_ALLOWED_HOSTS)"
+if [[ -z "$MCP_ALLOWED_HOSTS" && "${SSH_TARGET#*@}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+  # Default to the VM's LAN /24 so clients can connect through the VM IP.
+  MCP_ALLOWED_HOSTS="${BASH_REMATCH[1]}.*"
+fi
+
+if [[ -z "$LOCAL_DATA" || ! -d "$LOCAL_DATA" ]]; then
+  echo "BDS_DATA_DIR from .env does not exist: ${LOCAL_DATA:-<empty>}" >&2
+  exit 1
+fi
+
+if [[ -z "$MCP_BRIDGE_TOKEN" ]]; then
+  echo "MCP_BRIDGE_TOKEN is missing from .env." >&2
+  exit 1
+fi
+
+case "$REMOTE_ROOT" in
+  ""|"/"|".") echo "Refusing unsafe REMOTE_ROOT=$REMOTE_ROOT" >&2; exit 1 ;;
+esac
+
+case "$REMOTE_DATA" in
+  ""|"/"|".") echo "Refusing unsafe REMOTE_DATA=$REMOTE_DATA" >&2; exit 1 ;;
+esac
+
+echo "Checking SSH access to $SSH_TARGET..."
+ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "true"
+
+if [[ "$STOP_LOCAL" == "1" ]]; then
+  echo "Stopping local BDS so the world data is copied consistently..."
+  docker compose -f "$REPO_ROOT/docker-compose.yml" stop minecraft-bedrock >/dev/null
+fi
+
+if [[ "$INSTALL_DOCKER" == "1" ]]; then
+  echo "Ensuring Docker is installed on the VM..."
+  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" 'set -e
+    if ! command -v docker >/dev/null 2>&1; then
+      curl -fsSL https://get.docker.com | sudo sh
+      sudo usermod -aG docker "$USER" || true
+    fi
+  '
+fi
+
+if [[ "$INSTALL_BINFMT" == "1" ]]; then
+  echo "Ensuring amd64 container emulation is available when needed..."
+  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" 'set -e
+    arch="$(uname -m)"
+    docker_cmd="docker"
+    if ! docker info >/dev/null 2>&1; then docker_cmd="sudo docker"; fi
+    if [ "$arch" != "x86_64" ] && [ "$arch" != "amd64" ]; then
+      $docker_cmd run --privileged --rm tonistiigi/binfmt --install amd64
+    fi
+  '
+fi
+
+echo "Creating remote directories..."
+ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "mkdir -p '$REMOTE_ROOT' '$REMOTE_DATA'"
+REMOTE_HOME="$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" 'printf %s "$HOME"')"
+
+echo "Syncing repo to $SSH_TARGET:$REMOTE_ROOT..."
+rsync -az \
+  -e "ssh ${SSH_OPTS[*]}" \
+  --exclude .git \
+  --exclude .env \
+  --exclude node_modules \
+  --exclude dist \
+  --exclude coverage \
+  --exclude typedoc-out \
+  "$REPO_ROOT"/ "$SSH_TARGET:$REMOTE_ROOT"/
+
+echo "Syncing BDS data to $SSH_TARGET:$REMOTE_DATA..."
+rsync -az -e "ssh ${SSH_OPTS[*]}" --delete "$LOCAL_DATA"/ "$SSH_TARGET:$REMOTE_DATA"/
+
+echo "Writing VM .env..."
+ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "cat > '$REMOTE_ROOT/.env'" <<EOF
+BDS_DATA_DIR=$REMOTE_HOME/$REMOTE_DATA
+MCP_BRIDGE_TOKEN=$MCP_BRIDGE_TOKEN
+MCP_PORT=$MCP_PORT
+MCP_ALLOWED_HOSTS=$MCP_ALLOWED_HOSTS
+EOF
+
+if [[ "$START_REMOTE" == "1" ]]; then
+  echo "Starting BDS and MCP bridge on the VM..."
+  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "set -e
+    cd '$REMOTE_ROOT'
+    docker_cmd='docker'
+    if ! docker info >/dev/null 2>&1; then docker_cmd='sudo docker'; fi
+    \$docker_cmd compose -f docker-compose.vmware.yml up -d --build
+    \$docker_cmd compose -f docker-compose.vmware.yml ps
+  "
+fi
+
+echo
+echo "Done. Test Minecraft direct connect against the VM's LAN IP on port 19132."
+echo "If direct connect works, check Play -> Friends -> LAN Games for Escorial."

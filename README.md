@@ -19,7 +19,6 @@ git clone https://github.com/Mming-Lab/minecraft-bedrock-education-mcp.git
 cd minecraft-bedrock-education-mcp
 bun install
 bun run build
-bun start
 ```
 
 ### 2. Minecraft Connection
@@ -27,25 +26,44 @@ bun start
 This server uses a **behavior pack** as its Minecraft transport — there is no
 `/connect` step. Install the included behavior pack into your world (cheats
 enabled) and run the bridge so the pack can reach it. The pack polls the bridge
-over HTTP; see `.mcp.json` and the deployment docs for the containerized setup.
+over HTTP.
+
+Run it locally with `docker compose up -d` (MCP at `http://localhost:8060/mcp`),
+or, for console LAN discovery, on the bridged VMware Fusion VM described below,
+which exposes:
+
+- Minecraft Bedrock: `<VM_IP>:19132`
+- MCP Streamable HTTP: `http://<VM_IP>:8060/mcp`
 
 ### 3. AI Assistant Setup
 
-Add to your MCP client configuration (e.g., Claude Desktop):
+Use the repo `.mcp.json` from an MCP client that supports project MCP config.
+The client environment must include `MCP_BRIDGE_TOKEN` matching `.env`. It
+connects to `http://localhost:8060/mcp` by default; set `MCP_URL` (e.g.
+`http://<VM_IP>:8060/mcp`) in the client environment to use a remote bridge.
+For Codex, copy `.codex/config.example.toml` to `.codex/config.toml` and edit
+the `url`. A remote bridge must allow the client's Host header via
+`MCP_ALLOWED_HOSTS` (the VMware scripts default it to the VM's LAN /24).
+
+For manual MCP client configuration:
 
 ```json
 {
   "mcpServers": {
     "minecraft-bedrock": {
-      "command": "bun",
-      "args": ["C:/path/to/minecraft-bedrock-education-mcp/dist/server-pack.js"]
+      "type": "http",
+      "url": "http://localhost:8060/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_BRIDGE_TOKEN}"
+      }
     }
   }
 }
 ```
 
 **Claude Desktop**: `%APPDATA%\Claude\claude_desktop_config.json` (Windows)
-For other MCP clients, refer to their respective documentation.
+For other MCP clients, refer to their respective documentation for Streamable
+HTTP MCP server configuration.
 
 ## Available Tools
 
@@ -138,6 +156,56 @@ bun run build    # type-check + emit ESM to dist/ via tsc
 bun start        # run the compiled dist/server-pack.js
 bun test         # run the test suite
 ```
+
+## VMware Fusion Bedrock Host
+
+For console LAN discovery, run BDS inside a bridged Linux VM instead of
+macOS/OrbStack NAT. The VM deployment uses `docker-compose.vmware.yml` with host
+networking so BDS owns the VM's LAN `19132/udp` directly.
+
+1. Create an Ubuntu VM in VMware Fusion.
+2. Set the VM network adapter to **Bridged**, not NAT/shared.
+3. Enable SSH in the VM. The scripts use your ssh agent/config; set `SSH_KEY`
+   to use a specific private key.
+4. From this Mac, deploy and start the stack:
+
+```bash
+tools/vmware-deploy.sh user@VM_IP
+```
+
+To create the bridged Ubuntu VM automatically first:
+
+```bash
+tools/vmware-create-vm.sh
+tools/vmware-deploy.sh ubuntu@VM_IP
+```
+
+The script stops the local BDS container, copies the repo and world data, writes
+the VM `.env`, installs Docker if needed, installs amd64 emulation on ARM Linux
+VMs if needed, and starts:
+
+```bash
+docker compose -f docker-compose.vmware.yml up -d --build
+```
+
+After deployment, direct-connect Minecraft clients to `VM_IP:19132`. Consoles
+should discover `Escorial` under Play -> Friends -> LAN Games when the VM is on
+the same LAN.
+
+For routine code/config updates after the VM exists:
+
+```bash
+tools/vmware-update.sh user@VM_IP   # or set VM_TARGET in .env
+```
+
+Use this when behavior-pack files changed so BDS reloads the pack:
+
+```bash
+RESTART_BDS=1 tools/vmware-update.sh user@VM_IP
+```
+
+Use the heavier `tools/vmware-deploy.sh` only for first-time setup or when
+intentionally re-syncing world data from the Mac to the VM.
 
 ### Module conventions
 

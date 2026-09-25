@@ -79,3 +79,6 @@ doc/
 
 # Tier 2 runtime MC_PACK staging (assembled by run-bds-e2e.sh)
 .bds-e2e/
+
+# Local Codex MCP config (copy from .codex/config.example.toml)
+.codex/config.toml

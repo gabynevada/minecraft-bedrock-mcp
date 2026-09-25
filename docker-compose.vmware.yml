@@ -1,0 +1,58 @@
+# VMware/Linux VM deployment.
+#
+# Use this compose file inside a bridged Linux VM. The important difference
+# from the macOS/OrbStack compose is host networking: BDS binds directly to the
+# VM's LAN interface, so Bedrock LAN discovery broadcasts can reach it.
+#
+# Run from the repo root in the VM:
+#   docker compose -f docker-compose.vmware.yml up -d --build
+
+name: minecraft-bedrock
+
+services:
+  minecraft-bedrock:
+    image: itzg/minecraft-bedrock-server
+    container_name: minecraft-bedrock
+    # BDS is x86_64-only. On an ARM Linux VM this requires binfmt/qemu
+    # emulation to be installed on the VM host.
+    platform: linux/amd64
+    network_mode: host
+    extra_hosts:
+      # behavior-pack/src/main.ts polls http://bridge:8059. With host
+      # networking, the bridge service also listens on the VM loopback.
+      - "bridge:127.0.0.1"
+    environment:
+      EULA: "TRUE"
+      GAMEMODE: survival
+      DIFFICULTY: normal
+      ALLOW_CHEATS: "true"
+      SERVER_NAME: "Escorial"
+      LEVEL_NAME: "Escorial"
+      MEMORY_LIMIT: 4G
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+    volumes:
+      - "${BDS_DATA_DIR:?set BDS_DATA_DIR in .env}:/data"
+      - ./behavior-pack/manifest.json:/data/behavior_packs/mcp-bridge/manifest.json:ro
+      - ./behavior-pack/permissions.json:/data/behavior_packs/mcp-bridge/permissions.json:ro
+      - ./behavior-pack/scripts:/data/behavior_packs/mcp-bridge/scripts:ro
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+
+  bridge:
+    image: mcp-bridge:local
+    container_name: mcp-bridge
+    build:
+      context: .
+      dockerfile: Dockerfile.bridge
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:?set MCP_BRIDGE_TOKEN in .env}"
+      MCP_PORT: "${MCP_PORT:-8060}"
+      MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-}"
+    restart: unless-stopped
