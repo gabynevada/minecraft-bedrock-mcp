@@ -2,12 +2,12 @@
   "mcpServers": {
     "minecraft-bedrock": {
       "type": "http",
-      "url": "http://localhost:8060/mcp",
+      "url": "${MCP_URL:-http://localhost:8060/mcp}",
       "headers": {
         "Authorization": "Bearer ${MCP_BRIDGE_TOKEN}"
       },
-      "_comment": "behavior-pack mode over Streamable HTTP. The bridge runs as a persistent container (docker-compose service 'bridge') on the BDS Docker network; the pack polls http://bridge:8059 internally while agents connect to the MCP listener published on :8060. MCP_BRIDGE_TOKEN must be set in the environment (see .env / .env.example) and match the token the bridge was started with. Rebuild after bridge code changes: docker build -f Dockerfile.bridge -t mcp-bridge:local . && docker compose up -d bridge"
+      "_comment": "behavior-pack mode over Streamable HTTP. Defaults to a bridge on this machine (docker compose up -d bridge). To use a remote bridge (e.g. the VMware VM), export MCP_URL=http://<VM_IP>:8060/mcp in the client environment. MCP_BRIDGE_TOKEN must also be set there and match the token the bridge was started with (see .env / .env.example)."
     }
   },
-  "_switch_instructions": "Only the behavior-pack bridge transport is supported, exposed as Streamable HTTP on :8060. Start the bridge with `docker compose up -d bridge` (requires the mcp-bridge:local image, the BDS network 'minecraft-bedrock_default', and MCP_BRIDGE_TOKEN in .env). Multiple agents may connect concurrently to the same URL; they share one Minecraft world."
+  "_switch_instructions": "Only the behavior-pack bridge transport is supported, exposed as Streamable HTTP on :8060. Start it locally with `docker compose up -d bridge`, or on a bridged VMware VM with `tools/vmware-deploy.sh user@VM_IP`. Multiple agents may connect concurrently to the same URL; they share one Minecraft world."
 }

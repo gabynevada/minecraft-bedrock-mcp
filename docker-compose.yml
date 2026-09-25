@@ -2,8 +2,6 @@
 #
 #   minecraft-bedrock  itzg BDS; runs the mcp-bridge behavior pack
 #   bridge             long-lived MCP bridge (Streamable HTTP transport)
-#   bedrock-connect    console portal (PS5 etc.) -> our server
-#   coredns            DNS hijack so consoles land in bedrock-connect
 #
 # The MCP bridge is now a persistent service (network alias "bridge"). It
 # serves two ports:
@@ -33,9 +31,11 @@ services:
     # so run under emulation (OrbStack/Docker Desktop provide it).
     platform: linux/amd64
     ports:
-      # Moved off 19132 so BedrockConnect can take it. The PS5 is
-      # transferred here (port 19133) by BedrockConnect.
-      - "19133:19132/udp"
+      # Keep the gameplay/LAN discovery endpoint on the standard Bedrock port.
+      # Consoles discovered through the Friends/LAN tab connect back to the
+      # source IP and source port of the LAN pong, so host 19132 must be BDS.
+      - "19132:19132/udp"
+      - "19133:19133/udp"
     environment:
       EULA: "TRUE"
       GAMEMODE: survival
@@ -44,7 +44,7 @@ services:
       SERVER_NAME: "Escorial"
       # World generated with the Beta APIs experiment enabled (required by
       # the mcp-bridge pack's @minecraft/server-net import).
-      LEVEL_NAME: "mcpworld"
+      LEVEL_NAME: "Escorial"
       # Set CONTENT_LOG_CONSOLE_OUTPUT_ENABLED=true to surface
       # behavior-pack script errors on the console when debugging.
       MEMORY_LIMIT: 4G
@@ -85,34 +85,4 @@ services:
       # MCP_BRIDGE_TOKEN is mandatory (server-pack.ts fails fast without it).
       MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:?set MCP_BRIDGE_TOKEN in .env}"
       MCP_PORT: "${MCP_PORT:-8060}"
-    restart: unless-stopped
-
-  bedrock-connect:
-    image: pugmatt/bedrock-connect
-    container_name: bedrock-connect
-    ports:
-      - "19132:19132/udp"
-    environment:
-      # Show only our local server in the menu (no public featured list).
-      BC_CUSTOM_SERVERS: /config/servers.json
-      BC_FETCH_FEATURED_IPS: "false"
-      # Portal-only: skip Xbox chain validation here (older build fails it
-      # with "Chain not signed"). The target world still authenticates
-      # players on transfer, so world security is unaffected.
-      BC_ONLINE_MODE: "false"
-      BC_MOTD: /config/motd.txt
-    volumes:
-      - ./bedrockconnect/servers.json:/config/servers.json:ro
-      - ./bedrockconnect/motd.txt:/config/motd.txt:ro
-    restart: unless-stopped
-
-  coredns:
-    image: coredns/coredns
-    container_name: bedrock-dns
-    command: -conf /Corefile
-    ports:
-      - "53:53/udp"
-      - "53:53/tcp"
-    volumes:
-      - ./bedrockconnect/Corefile:/Corefile:ro
     restart: unless-stopped

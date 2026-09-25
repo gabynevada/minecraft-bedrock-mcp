@@ -1,0 +1,6 @@
+# Copy to .codex/config.toml (gitignored) and point url at your bridge,
+# e.g. http://<VM_IP>:8060/mcp when running on the VMware VM.
+[mcp_servers.minecraft-bedrock]
+url = "http://localhost:8060/mcp"
+bearer_token_env_var = "MCP_BRIDGE_TOKEN"
+enabled = true
