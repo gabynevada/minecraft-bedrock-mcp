@@ -38,15 +38,15 @@ prefix each command with `cd <repo> &&` when in doubt.
 
 ```sh
 # 1. Is it already up? Prints container state and "pack: answering" or not.
-.claude/skills/local-test-world/scripts/bds.sh status
+.agents/skills/local-test-world/scripts/bds.sh status
 
 # 2. If not: compile the pack, boot BDS + bridge, wait for the pack, build the scene.
-.claude/skills/local-test-world/scripts/bds.sh up --scene
+.agents/skills/local-test-world/scripts/bds.sh up --scene
 
 # 3. Call tools. Images land in /tmp/mc-local/<label>-<n>.png
-bun .claude/skills/local-test-world/scripts/call.ts scan '{"action":"heightmap","x":11,"z":-1,"x2":22,"z2":10}' --label pond
-bun .claude/skills/local-test-world/scripts/call.ts scan '{"action":"structure","x":4,"y":-58,"z":3,"radius":7}' --label house
-bun .claude/skills/local-test-world/scripts/call.ts look '{"x":15.5,"y":-58.4,"z":15.5,"look_at_x":4,"look_at_y":-58,"look_at_z":3}' --label yard
+bun .agents/skills/local-test-world/scripts/call.ts scan '{"action":"heightmap","x":11,"z":-1,"x2":22,"z2":10}' --label pond
+bun .agents/skills/local-test-world/scripts/call.ts scan '{"action":"structure","x":4,"y":-58,"z":3,"radius":7}' --label house
+bun .agents/skills/local-test-world/scripts/call.ts look '{"x":15.5,"y":-58.4,"z":15.5,"look_at_x":4,"look_at_y":-58,"look_at_z":3}' --label yard
 ```
 
 `call.ts` prints the tool's text and saves every image (override the folder
@@ -90,8 +90,8 @@ Why these steps are needed:
 ## Calling tools
 
 ```sh
-bun .claude/skills/local-test-world/scripts/call.ts --list      # registered tool names
-bun .claude/skills/local-test-world/scripts/call.ts <tool> '<json args>' [--label name] [--timeout secs]
+bun .agents/skills/local-test-world/scripts/call.ts --list      # registered tool names
+bun .agents/skills/local-test-world/scripts/call.ts <tool> '<json args>' [--label name] [--timeout secs]
 ```
 
 - Exit codes: `0` ok, `1` tool error or timeout, `2` bridge unreachable.
@@ -153,7 +153,7 @@ bun .claude/skills/local-test-world/scripts/call.ts <tool> '<json args>' [--labe
 ## Teardown
 
 ```sh
-.claude/skills/local-test-world/scripts/bds.sh down   # containers, world volume, .bds-e2e/
+.agents/skills/local-test-world/scripts/bds.sh down   # containers, world volume, .bds-e2e/
 ```
 
 Leave the stack up while more testing is likely, and tell the user it is still

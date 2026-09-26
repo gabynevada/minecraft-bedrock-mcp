@@ -65,6 +65,22 @@ For manual MCP client configuration:
 For other MCP clients, refer to their respective documentation for Streamable
 HTTP MCP server configuration.
 
+## Agent development setup
+
+Shared repository instructions live in [AGENTS.md](AGENTS.md). Project skills
+live in [`.agents/skills/`](.agents/skills/), which Codex discovers automatically.
+Claude Code uses the same files through the relative `.claude/skills` symlink.
+Edit skills at their canonical `.agents/skills/` paths. Archived evaluation runs
+and skill snapshots live in `.agents/skill-evals/`, outside skill discovery.
+
+Start your harness from this repository. If you use the local `codex-work`
+wrapper, a read-only discovery smoke test is:
+
+```bash
+codex-work exec --ephemeral --sandbox read-only \
+  'Without using tools, list the project skills available in your startup context and summarize the repository instructions from AGENTS.md.'
+```
+
 ## Available Tools
 
 ### Core Tools
