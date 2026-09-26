@@ -12,7 +12,7 @@ The `player` tools take an **optional** `player_name`. With a single player onli
 1. `execute_command list` → names of online players (also `player list_all_players` or `world get_players`).
 2. Pass `player_name` explicitly whenever you act on a specific player, or whenever more than one player may be online. Relying on auto-resolution is only safe for a known single-player world.
 
-`get_location` returns head-converted coords; floor them for block math.
+`get_location` returns the feet position: `y` is already the block the feet occupy; `x`/`z` are exact, so floor them for block math.
 
 ## Chat language
 

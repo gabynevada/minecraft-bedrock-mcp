@@ -17,7 +17,7 @@ function makeTool(
     },
   } as unknown as World;
   const tool = new PersistentDataTool();
-  tool.setSocketBEInstances(world, null);
+  tool.setSocketBEInstances(world);
   return { tool, calls };
 }
 

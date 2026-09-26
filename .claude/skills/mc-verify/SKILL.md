@@ -1,13 +1,9 @@
 ---
 name: mc-verify
-description: Cheaply verify block state and command results with the minecraft-bedrock MCP tools. Use whenever you need to confirm a block was placed, confirm its orientation/state, find a build ceiling, or check terrain — instead of the expensive query_block_data.
+description: Cheaply verify block state and command results with the minecraft-bedrock MCP tools. Use whenever you need to confirm a block was placed, confirm its orientation/state, find a build ceiling, check terrain, or visually check a finished build.
 ---
 
 # mc-verify
-
-## Never use `blocks query_block_data` for verification
-
-It returns ~60k tokens per call. It also returns only the **base block id — no states**. Use the cheap methods below.
 
 ## Confirm a block AND its state — non-destructively (preferred)
 
@@ -36,6 +32,17 @@ fill <x> <y> <z> <x> <y> <z> air replace <block_id>
 - **This deletes the block. A wide scope deletes a whole build** — iteration-1 lost a finished house this way. Checkpoint first (`structure save`, see `mc-detail`) or probe one block at a time and immediately restore.
 - `fill … replace <same block>` is a no-op and returns "0 blocks filled" even when the block IS there — so it's an unreliable presence test when the target may already match. Use `testforblock` instead.
 - The bare `execute if block … run say MATCH` form is weak: `say` produces no status, so the wrapper just reports "Command executed successfully" and you can't read the branch result. `testforblock` _does_ return a real pass/fail through `execute_command` — prefer it.
+
+## See the build (visual check)
+
+`scan structure` returns PNG renders by default — use them to judge shape, symmetry and "does it look right", which no block count can:
+
+- `views` (up to 4, all from one probe — no re-scan): `iso` (3D, camera SE) / `iso_sw|iso_ne|iso_nw`, `top` (roof), `north|south|east|west` (orthographic facade; darker = set further back, glass shows what's behind it).
+- `cut_y: <floor-block Y + 2>` removes everything above that level: the `iso` becomes a cutaway and `top` a floor plan (rooms, doorways, furniture).
+- Axis labels on `top`/elevations are world coordinates — read a defect's position straight off the image, then confirm the exact block with `testforblock`.
+- Large builds: `coarse: 2` for the whole thing first, then re-scan a wing at full resolution.
+- `scan heightmap` gives the same kind of top-down map for terrain (plus `views:["iso"]` for 3D).
+- **`look`** is the first-person counterpart: stand the camera where a player will be (`x y z` = eye position, floor Y + 2.62) and aim with `yaw`/`pitch` or `look_at_*`. Use it to check a room from inside, what's visible through a window (rays pass through glass), or whether a doorway/stair is visually obvious. The text names the block under the crosshair with its coordinates, and lists mobs in view and those hidden behind blocks.
 
 ## Verify a staircase is walkable (geometry)
 
@@ -66,5 +73,6 @@ Binary-search with `blocks set_block` (returns real errors) at descending Y unti
 - `blocks set_block` → real success/error. Good for ceiling probing.
 - `/fill` → trustworthy "N blocks filled" count.
 - `fill … air replace` → destructive; deletes what it finds; checkpoint first.
-- `scan` / `query_block_data` → base id only, never states; avoid query (token bomb).
+- `scan` images → shape, layout, openings and "does it look right" at a glance; they don't show orientation.
+- `block_query get` → exact block id + every state for one block, non-destructive (use it to find the right state string for `testforblock`).
 - `execute_command` running `fill`/`setblock`/`summon`/`execute if … run say` → generic "success" is meaningless; ignore it. But `testforblock` (and `list`) return a real pass/fail through `execute_command` — those you can trust.

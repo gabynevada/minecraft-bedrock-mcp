@@ -25,6 +25,9 @@ export interface HeightmapColumn {
   z: number;
   y: number | null;
   blockName: string | null;
+  /** Solid ground under a water/lava/leaves surface, when the pack knows it. */
+  groundY?: number;
+  groundBlock?: string;
 }
 
 export interface HeightmapRenderInput {
@@ -208,111 +211,6 @@ export function renderHeightmap(
       frame("MATERIAL", materialRows, minX, minZ, maxX, maxZ) +
       `\nlegend: ${legendParts.join("  ")}  @=player  (blank)=no data`,
     legend: legendParts.join("  "),
-    yRange: hasY ? { min: yMin, max: yMax } : null,
-  };
-}
-
-/**
- * Oblique 3D projection of the same heightmap grid.
- *
- * Each column is drawn as a vertical bar whose cap height tracks surface-Y.
- * Rows are sheared right + dropped down with depth (camera looking N from
- * the SE), and columns are painted far→near so nearer terrain occludes
- * what's behind it — giving a real 3D landform silhouette from the cheap
- * surface-only data. Still surface-only: it shows shape, not interiors.
- */
-export function renderHeightmapIso(input: HeightmapRenderInput): {
-  view: string;
-  yRange: { min: number; max: number } | null;
-} {
-  const { bounds, columns } = input;
-  const minX = Math.min(bounds.x, bounds.x2);
-  const maxX = Math.max(bounds.x, bounds.x2);
-  const minZ = Math.min(bounds.z, bounds.z2);
-  const maxZ = Math.max(bounds.z, bounds.z2);
-
-  const grid = new Map<string, HeightmapColumn>();
-  let yMin = Infinity;
-  let yMax = -Infinity;
-  for (const c of columns) {
-    grid.set(`${c.x},${c.z}`, c);
-    if (c.y !== null) {
-      if (c.y < yMin) yMin = c.y;
-      if (c.y > yMax) yMax = c.y;
-    }
-  }
-  const hasY = yMin !== Infinity;
-  const span = hasY ? Math.max(1, yMax - yMin) : 1;
-
-  const maxEdge = input.maxEdge ?? 48;
-  const wCols = maxX - minX + 1;
-  const hCols = maxZ - minZ + 1;
-  const step = Math.max(1, Math.ceil(Math.max(wCols, hCols) / maxEdge));
-
-  const xs: number[] = [];
-  for (let x = minX; x <= maxX; x += step) xs.push(x);
-  const zs: number[] = [];
-  for (let z = minZ; z <= maxZ; z += step) zs.push(z);
-
-  const SHEAR = 1; // screen cols shifted right per depth row
-  const DEPTH_DROP = 1; // screen rows dropped per depth row
-  const MAX_H = 14; // tallest cap lift, in screen rows
-
-  const totalCols = xs.length + (zs.length - 1) * SHEAR;
-  const totalRows = MAX_H + (zs.length - 1) * DEPTH_DROP + 1;
-  const buf: string[][] = Array.from({ length: totalRows }, () =>
-    Array(totalCols).fill(" ")
-  );
-
-  const put = (r: number, c: number, ch: string) => {
-    if (r >= 0 && r < totalRows && c >= 0 && c < totalCols) buf[r]![c] = ch;
-  };
-
-  // Far→near: later (nearer) bars overwrite, producing occlusion.
-  for (let zi = 0; zi < zs.length; zi++) {
-    const z = zs[zi]!;
-    for (let xi = 0; xi < xs.length; xi++) {
-      const x = xs[xi]!;
-      let best: HeightmapColumn | undefined;
-      for (let dz = 0; dz < step && z + dz <= maxZ; dz++) {
-        for (let dx = 0; dx < step && x + dx <= maxX; dx++) {
-          const cc = grid.get(`${x + dx},${z + dz}`);
-          if (!cc) continue;
-          if (!best || (cc.y ?? -Infinity) > (best.y ?? -Infinity)) best = cc;
-        }
-      }
-      if (!best || best.y === null) continue;
-
-      const norm = hasY ? (best.y - yMin) / span : 0;
-      const hRows = Math.round(norm * MAX_H);
-      const screenCol = xi + zi * SHEAR;
-      const baseRow = MAX_H + zi * DEPTH_DROP;
-      const topRow = baseRow - hRows;
-
-      const ri = Math.min(
-        RELIEF_RAMP.length - 1,
-        Math.round(norm * (RELIEF_RAMP.length - 1))
-      );
-      const isPlayer =
-        input.player !== undefined &&
-        Math.abs(input.player.x - x) < step &&
-        Math.abs(input.player.z - z) < step;
-
-      for (let r = topRow + 1; r <= baseRow; r++) put(r, screenCol, ":");
-      put(topRow, screenCol, isPlayer ? "&" : RELIEF_RAMP[ri] || ".");
-    }
-  }
-
-  const rows = buf.map((r) => r.join("").replace(/\s+$/, ""));
-  const head = `ISO 3D  camera looking N from SE  +X→right  far=N(top)  near=S(bottom)`;
-  const scale = hasY
-    ? `cap ramp "${RELIEF_RAMP.trim()}" low=y${yMin} high=y${yMax}  ":"=column face  &=player`
-    : "no surface found";
-  const note =
-    step > 1 ? `  (downsampled ${step}× — 1 bar ≈ ${step}×${step} blocks)` : "";
-
-  return {
-    view: `${head}\n${rows.join("\n")}\n${scale}${note}`,
     yRange: hasY ? { min: yMin, max: yMax } : null,
   };
 }

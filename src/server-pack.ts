@@ -40,12 +40,9 @@ import { BuildCylinderTool } from "./tools/advanced/building/build-cylinder.js";
 import { BuildTorusTool } from "./tools/advanced/building/build-torus.js";
 import { BuildHelixTool } from "./tools/advanced/building/build-helix.js";
 import { BuildEllipsoidTool } from "./tools/advanced/building/build-ellipsoid.js";
-import { BuildRotateTool } from "./tools/advanced/building/build-rotate.js";
-import { BuildTransformTool } from "./tools/advanced/building/build-transform.js";
 import { BuildBezierTool } from "./tools/advanced/building/build-bezier.js";
 
 // Core tools
-import { AgentTool } from "./tools/core/agent.js";
 import { WorldTool } from "./tools/core/world.js";
 import { PlayerTool } from "./tools/core/player.js";
 import { BlocksTool } from "./tools/core/blocks.js";
@@ -56,6 +53,7 @@ import { SpawnTool } from "./tools/core/spawn.js";
 import { BatchTool } from "./tools/core/batch.js";
 import { SchematicTool } from "./tools/core/schematic.js";
 import { ScanTool } from "./tools/core/scan.js";
+import { LookTool } from "./tools/core/look.js";
 import { MinecraftWikiTool } from "./tools/core/minecraft-wiki.js";
 import { EffectsTool } from "./tools/core/effects.js";
 import { EntitiesTool } from "./tools/core/entities.js";
@@ -78,7 +76,7 @@ import { enrichErrorWithHints } from "./utils/error-hints.js";
 
 // Local Minecraft type surface (replaces the removed `socket-be` package).
 // Used only for the structural cast in updateToolsWithBridgeAdapters.
-import type { World, Agent } from "./types/minecraft.js";
+import type { World } from "./types/minecraft.js";
 
 function asDataRecord(
   data: ToolCallResult["data"]
@@ -144,7 +142,7 @@ export class MinecraftPackMCPServer {
     this.bridge.onConnect(() => {
       console.error("Behavior pack connected — AI tools are now available.");
 
-      // Update all (shared) tools with the bridge's world/agent adapters.
+      // Update all (shared) tools with the bridge's world adapter.
       this.updateToolsWithBridgeAdapters();
 
       void this.bridge.world
@@ -154,7 +152,7 @@ export class MinecraftPackMCPServer {
 
     this.bridge.onDisconnect(() => {
       console.error("Behavior pack disconnected.");
-      this.tools.forEach((t) => t.setSocketBEInstances(null, null));
+      this.tools.forEach((t) => t.setSocketBEInstances(null));
     });
 
     this.bridge.onPlayerJoin((name: string) => {
@@ -178,17 +176,15 @@ export class MinecraftPackMCPServer {
   }
 
   private updateToolsWithBridgeAdapters(): void {
-    // The adapters are duck-type compatible with the local World and Agent
-    // type surface. The cast is safe because all methods the tools call are
-    // implemented by the pack adapters.
+    // The adapter is duck-type compatible with the local World type
+    // surface. The cast is safe because all methods the tools call are
+    // implemented by the pack adapter.
     const world = this.bridge.world as unknown as World;
-    const agent = this.bridge.agent as unknown as Agent;
-    this.tools.forEach((t) => t.setSocketBEInstances(world, agent));
+    this.tools.forEach((t) => t.setSocketBEInstances(world));
   }
 
   private initializeTools(): void {
     this.tools = [
-      new AgentTool(),
       new WorldTool(),
       new PlayerTool(),
       new BlocksTool(),
@@ -199,6 +195,7 @@ export class MinecraftPackMCPServer {
       new BatchTool(),
       new SchematicTool(),
       new ScanTool(),
+      new LookTool(),
       new MinecraftWikiTool(),
       new EffectsTool(),
       new EntitiesTool(),
@@ -211,8 +208,6 @@ export class MinecraftPackMCPServer {
       new BuildCylinderTool(),
       new BuildParaboloidTool(),
       new BuildHyperboloidTool(),
-      new BuildRotateTool(),
-      new BuildTransformTool(),
       new BuildTorusTool(),
       new BuildHelixTool(),
       new BuildEllipsoidTool(),
@@ -224,7 +219,7 @@ export class MinecraftPackMCPServer {
 
     this.tools.forEach((t) => {
       t.setCommandExecutor(commandExecutor);
-      t.setSocketBEInstances(null, null); // will be set when pack connects
+      t.setSocketBEInstances(null); // will be set when pack connects
     });
 
     const sequenceTool = this.tools.find((t) => t.name === "sequence") as
@@ -404,7 +399,17 @@ export class MinecraftPackMCPServer {
               }
             }
 
-            return this.mcpText(text);
+            const images = result.success ? (result.images ?? []) : [];
+            return {
+              content: [
+                { type: "text" as const, text },
+                ...images.map((img) => ({
+                  type: "image" as const,
+                  data: img.data,
+                  mimeType: img.mimeType,
+                })),
+              ],
+            };
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
             const stack = error instanceof Error ? error.stack : undefined;

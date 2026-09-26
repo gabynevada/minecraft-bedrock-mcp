@@ -27,6 +27,10 @@ services:
       # OFFLINE so the headless bot can join without Xbox auth. This stack is
       # ephemeral, isolated, and never exposed — safe here, never in prod.
       ONLINE_MODE: "false"
+      # Newer itzg images default allow-list=true, and BDS refuses to start
+      # with an allow-list while online-mode is off ("Using an allowlist
+      # without online authentication … is not allowed") — it hangs forever.
+      ALLOW_LIST: "false"
       ALLOW_CHEATS: "true"
       SERVER_NAME: "mcp-e2e"
       LEVEL_NAME: "mcpworld"

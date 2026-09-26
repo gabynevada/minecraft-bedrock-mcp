@@ -8,7 +8,7 @@
  * arrive via POST /api/event.  The pack registers on startup via POST /api/hello.
  *
  * This module also exports adapter classes (PackWorldAdapter, PackPlayerAdapter,
- * PackAgentAdapter, PackScoreboardAdapter) whose shapes are duck-type-compatible
+ * PackScoreboardAdapter) whose shapes are duck-type-compatible
  * with the interfaces socket-be exposes, so all existing tools work without
  * modification — server-pack.ts passes them in with an `as unknown as World` cast.
  */
@@ -85,7 +85,7 @@ export interface TaskEntityOp {
 export interface TaskBlockQueryOp {
   type: "blockQueryOp";
   id: string;
-  op: "get" | "scan" | "find" | "heightmap";
+  op: "get" | "scan" | "find" | "heightmap" | "view";
   x?: number;
   y?: number;
   z?: number;
@@ -95,6 +95,20 @@ export interface TaskBlockQueryOp {
   blockType?: string;
   columns?: Array<{ x: number; z: number }>;
   yMax?: number;
+  /** view: camera eye + orthonormal basis and frustum, one ray per pixel. */
+  eye?: Vec3;
+  forward?: Vec3;
+  right?: Vec3;
+  up?: Vec3;
+  /** view: tan(half FOV) horizontally / vertically. */
+  tanX?: number;
+  tanY?: number;
+  /** view: full frame size in rays; this task casts rows [rowStart, rowEnd). */
+  width?: number;
+  height?: number;
+  rowStart?: number;
+  rowEnd?: number;
+  maxDistance?: number;
 }
 
 export interface TaskSoundOp {
@@ -232,7 +246,6 @@ export class PackBridge {
 
   // Adapters are created once and reused; their behaviour reflects _connected.
   readonly world: PackWorldAdapter;
-  readonly agent: PackAgentAdapter;
 
   private httpServer: ReturnType<typeof createServer> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -250,7 +263,6 @@ export class PackBridge {
     private readonly pollTimeoutSec = 15
   ) {
     this.world = new PackWorldAdapter(this);
-    this.agent = new PackAgentAdapter(this);
   }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -720,15 +732,6 @@ export class PackWorldAdapter {
     return d?.placed ?? 0;
   }
 
-  /** queryData is Education-Edition specific; return empty in pack mode. */
-  async queryData(_type: "block" | "item" | "mob"): Promise<unknown[]> {
-    return [];
-  }
-
-  async getOrCreateAgent(): Promise<PackAgentAdapter> {
-    return this.bridge.agent;
-  }
-
   // ── Rich scripting-API operations (delegate to the bridge) ────────────────
 
   effectOp(args: Omit<TaskEffectOp, "type" | "id">): Promise<TaskResult> {
@@ -1060,114 +1063,6 @@ export class PackScreenDisplayAdapter {
 
   async resetTitle(): Promise<void> {
     await this.bridge.runCommand(`title ${this.target} reset`);
-  }
-}
-
-// ─── PackAgentAdapter ─────────────────────────────────────────────────────────
-
-export class PackAgentAdapter {
-  constructor(private readonly bridge: PackBridge) {}
-
-  private async cmd(agentCmd: string): Promise<TaskResult> {
-    return this.bridge.runCommand(`agent ${agentCmd}`);
-  }
-
-  async move(direction: { toString(): string }): Promise<void> {
-    await this.cmd(`move ${String(direction)}`);
-  }
-
-  async turn(direction: { toString(): string }): Promise<void> {
-    await this.cmd(`turn ${String(direction)}`);
-  }
-
-  async teleport(coords?: { x: number; y: number; z: number }): Promise<void> {
-    if (coords !== undefined) {
-      await this.cmd(`teleport ${coords.x} ${coords.y} ${coords.z}`);
-    } else {
-      await this.cmd("teleport");
-    }
-  }
-
-  async attack(direction: { toString(): string }): Promise<void> {
-    await this.cmd(`attack ${String(direction)}`);
-  }
-
-  async destroyBlock(direction: { toString(): string }): Promise<void> {
-    await this.cmd(`destroy ${String(direction)}`);
-  }
-
-  async placeBlock(
-    direction: { toString(): string },
-    slot: number
-  ): Promise<void> {
-    await this.cmd(`place ${slot} ${String(direction)}`);
-  }
-
-  async inspect(direction: {
-    toString(): string;
-  }): Promise<Record<string, unknown>> {
-    const r = await this.cmd(`inspect ${String(direction)}`);
-    return { block: r.statusMessage || "unknown", statusCode: r.statusCode };
-  }
-
-  async detect(direction: { toString(): string }): Promise<boolean> {
-    const r = await this.cmd(`detect ${String(direction)}`);
-    return r.statusCode === 0;
-  }
-
-  async getLocation(): Promise<{ x: number; y: number; z: number }> {
-    const r = await this.cmd("getposition");
-    const nums = r.statusMessage.match(/-?\d+(\.\d+)?/g);
-    if (nums !== null && nums.length >= 3) {
-      return {
-        x: parseFloat(nums[0] ?? "0"),
-        y: parseFloat(nums[1] ?? "0"),
-        z: parseFloat(nums[2] ?? "0"),
-      };
-    }
-    return { x: 0, y: 64, z: 0 };
-  }
-
-  async collect(itemId: string): Promise<void> {
-    await this.cmd(`collect ${itemId}`);
-  }
-
-  async dropItem(
-    direction: { toString(): string },
-    slot: number,
-    amount: number
-  ): Promise<void> {
-    await this.cmd(`drop ${slot} ${amount} ${String(direction)}`);
-  }
-
-  async dropAllItems(direction: { toString(): string }): Promise<void> {
-    await this.cmd(`dropall ${String(direction)}`);
-  }
-
-  async getItemDetail(slot: number): Promise<Record<string, unknown>> {
-    const r = await this.cmd(`getitemdetail ${slot}`);
-    return { item: r.statusMessage || "air", statusCode: r.statusCode };
-  }
-
-  async getItemCount(slot: number): Promise<number> {
-    const r = await this.cmd(`getitemcount ${slot}`);
-    const match = r.statusMessage.match(/\d+/);
-    return match?.[0] !== undefined ? parseInt(match[0], 10) : 0;
-  }
-
-  async getItemSpace(slot: number): Promise<number> {
-    const r = await this.cmd(`getitemspace ${slot}`);
-    const match = r.statusMessage.match(/\d+/);
-    return match?.[0] !== undefined ? parseInt(match[0], 10) : 64;
-  }
-
-  async setItem(
-    slot: number,
-    itemId: string,
-    amount: number,
-    data: number
-  ): Promise<void> {
-    await this.cmd(`setitem ${slot} ${itemId} ${amount} ${data}`);
   }
 }
 

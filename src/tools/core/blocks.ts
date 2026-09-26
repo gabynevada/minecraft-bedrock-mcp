@@ -14,7 +14,7 @@ import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
 export class BlocksTool extends BaseTool {
   readonly name = "blocks";
   readonly description =
-    "Block operations: single block placement, area filling, terrain analysis. Actions: set_block(single), fill_area(large_regions), get_top_solid_block(surface_level), query_block_data(block_info). Perfect for construction, terraforming, or analyzing terrain. Examples: set_block(x,y,z,stone), fill_area(x1,y1,z1 to x2,y2,z2,dirt), supports replace/keep/destroy modes";
+    "Block operations: single block placement, area filling, terrain analysis. Actions: set_block(single), fill_area(large_regions), get_top_solid_block(surface_level). Perfect for construction and terraforming — to read or see what is already there, use `scan` / `block_query`. Examples: set_block(x,y,z,stone), fill_area(x1,y1,z1 to x2,y2,z2,dirt), supports replace/keep/destroy modes";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -22,15 +22,7 @@ export class BlocksTool extends BaseTool {
       action: {
         type: "string",
         description: "Block operation to perform",
-        enum: [
-          "set_block",
-          "fill_area",
-          "get_top_solid_block",
-          "query_block_data",
-          "query_item_data",
-          "query_mob_data",
-          "sequence",
-        ],
+        enum: ["set_block", "fill_area", "get_top_solid_block", "sequence"],
       },
       x: { type: "number", description: "X coordinate" },
       y: { type: "number", description: "Y coordinate" },
@@ -253,31 +245,6 @@ export class BlocksTool extends BaseTool {
           } else {
             message = "Top solid block found at current location";
           }
-          break;
-        }
-
-        case "query_block_data": {
-          // Query results are JSON-serializable arrays of block records.
-          result = (await this.world.queryData(
-            "block"
-          )) as unknown as ToolCallData;
-          message = "Block data retrieved";
-          break;
-        }
-
-        case "query_item_data": {
-          result = (await this.world.queryData(
-            "item"
-          )) as unknown as ToolCallData;
-          message = "Item data retrieved";
-          break;
-        }
-
-        case "query_mob_data": {
-          result = (await this.world.queryData(
-            "mob"
-          )) as unknown as ToolCallData;
-          message = "Mob data retrieved";
           break;
         }
 

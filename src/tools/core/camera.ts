@@ -36,7 +36,7 @@ interface CameraArgs {
  */
 export class CameraTool extends BaseTool {
   readonly name = "camera";
-  readonly description = `CAMERA control: move_to (position camera), smooth_move (animated movement), track_entity (follow targets), fade (screen effects), reset (clear camera), set_mode (view presets). Supports both individual actions and cinematic sequences. Perfect for filming, showcasing builds, or creating camera movements. Requires cheats enabled.`;
+  readonly description = `Moves a PLAYER's in-game camera — what the human sees on their screen — for cinematics: move_to (position camera), smooth_move (animated movement), track_entity (follow targets), fade (screen effects), reset (clear camera), set_mode (view presets), plus sequences. It does NOT show you, the agent, anything: to see the world yourself, use \`scan\` (images). Needs a player online and cheats enabled.`;
 
   readonly inputSchema: InputSchema = {
     type: "object",

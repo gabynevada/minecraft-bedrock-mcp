@@ -36,7 +36,12 @@ describe("MCP transport surface", () => {
     expect(names).toContain("execute_command");
     expect(names).toContain("block_query");
     expect(names).toContain("scan");
-    expect(names.length).toBeGreaterThan(25);
+    expect(names.length).toBe(29);
+    expect(names).toContain("look");
+    // Removed: broken on BDS (agent), or wrote a solid box instead of
+    // copying what was there (build_rotate / build_transform).
+    for (const gone of ["agent", "build_rotate", "build_transform"])
+      expect(names).not.toContain(gone);
   });
 });
 
@@ -72,7 +77,7 @@ describe("basic tools", () => {
 });
 
 describe("query tools", () => {
-  test("block_query scan reads back a filled region", async () => {
+  test("block_query get reads back a filled block", async () => {
     h.pack.clearLog();
     await h.client.callTool("execute_command", {
       command: "fill 0 70 0 2 70 2 minecraft:glass",
@@ -80,15 +85,14 @@ describe("query tools", () => {
     await h.pack.drain();
     expect(h.world.getBlockDirect(1, 70, 1).block).toBe("minecraft:glass");
 
-    const locations = [];
-    for (let x = 0; x <= 2; x++)
-      for (let z = 0; z <= 2; z++) locations.push({ x, y: 70, z });
-    const scan = await h.client.callTool("block_query", {
-      op: "scan",
-      locations,
+    const got = await h.client.callTool("block_query", {
+      op: "get",
+      x: 1,
+      y: 70,
+      z: 1,
     });
-    expect(scan.isError).toBe(false);
-    expect(scan.text.toLowerCase()).toContain("glass");
+    expect(got.isError).toBe(false);
+    expect(got.text.toLowerCase()).toContain("glass");
   });
 
   test("scan probe reads back a non-air box", async () => {
@@ -124,6 +128,56 @@ describe("query tools", () => {
       z2: 300,
     });
     expect(hm.isError).toBe(false);
+    expect(hm.text).toContain("gold_block");
+  });
+
+  test("scan heightmap sees water as the surface and reports its depth", async () => {
+    h.pack.clearLog();
+    await h.client.callTool("execute_command", {
+      command: "fill 500 60 500 501 60 501 minecraft:sand",
+    });
+    await h.client.callTool("execute_command", {
+      command: "fill 500 61 500 501 63 501 minecraft:water",
+    });
+    await h.pack.drain();
+    const hm = await h.client.callTool("scan", {
+      action: "heightmap",
+      x: 500,
+      z: 500,
+      x2: 501,
+      z2: 501,
+    });
+    expect(hm.isError).toBe(false);
+    expect(hm.text).toContain("Surface: water 100% (water up to 3 deep)");
+    expect(hm.images).toHaveLength(1);
+  });
+
+  test("scan structure returns PNG image content blocks over MCP", async () => {
+    h.pack.clearLog();
+    await h.client.callTool("execute_command", {
+      command: "fill 400 64 400 404 67 404 minecraft:stone_bricks hollow",
+    });
+    await h.pack.drain();
+    const out = await h.client.callTool("scan", {
+      action: "structure",
+      x: 402,
+      y: 65,
+      z: 402,
+      radius: 4,
+      up: 4,
+      down: 2,
+      views: ["iso", "north"],
+    });
+    expect(out.isError).toBe(false);
+    expect(out.images).toHaveLength(2);
+    for (const img of out.images) {
+      expect(img.mimeType).toBe("image/png");
+      const bytes = Buffer.from(img.data, "base64");
+      expect(bytes.subarray(1, 4).toString()).toBe("PNG");
+    }
+    // Rendered text arrives readable (real newlines), not JSON-escaped.
+    expect(out.text).toContain("CROSS-SECTION at z=");
+    expect(out.text).not.toContain('"section"');
   });
 
   test("block_query find locates placed blocks", async () => {
@@ -143,6 +197,53 @@ describe("query tools", () => {
   });
 });
 
+describe("look (first-person view)", () => {
+  test("looks through a player's eyes by default", async () => {
+    // Gaby stands at (0,64,0) facing south (yaw 0); eyes at y≈65.6.
+    await h.client.callTool("execute_command", {
+      command: "fill -1 64 6 1 66 6 minecraft:diamond_block",
+    });
+    await h.pack.drain();
+    const out = await h.client.callTool("look", { player_name: "Gaby" });
+    expect(out.isError).toBe(false);
+    expect(out.text).toContain("Gaby's eyes");
+    expect(out.text).toMatch(/Crosshair: diamond_block at \(-?[01], 65, 6\)/);
+    expect(out.images).toHaveLength(1);
+    expect(
+      Buffer.from(out.images[0]!.data, "base64").subarray(1, 4).toString()
+    ).toBe("PNG");
+  });
+
+  test("sees through glass and flags what's behind a wall", async () => {
+    await h.client.callTool("execute_command", {
+      command: "fill 600 64 605 604 68 605 minecraft:stone_bricks",
+    });
+    await h.client.callTool("execute_command", {
+      command: "setblock 602 66 605 minecraft:glass",
+    });
+    await h.client.callTool("execute_command", {
+      command: "setblock 602 66 609 minecraft:gold_block",
+    });
+    await h.client.callTool("execute_command", {
+      command: "summon minecraft:cow 600.5 65 608.5",
+    });
+    await h.pack.drain();
+    const out = await h.client.callTool("look", {
+      x: 602.5,
+      y: 66.5,
+      z: 601.5,
+      look_at_x: 602.5,
+      look_at_y: 66.5,
+      look_at_z: 609.5,
+      quality: "low",
+    });
+    expect(out.isError).toBe(false);
+    expect(out.text).toContain("Crosshair: gold_block at (602, 66, 609)");
+    expect(out.text).toContain("(seen through glass)");
+    expect(out.text).toMatch(/Behind blocks \(not drawn\): cow/);
+  });
+});
+
 describe("player tools", () => {
   test("player get_location returns the targeted player's position", async () => {
     const out = await h.client.callTool("player", {
@@ -151,6 +252,8 @@ describe("player tools", () => {
     });
     expect(out.isError).toBe(false);
     expect(out.text).toContain('"x": 10');
+    // The pack reports feet position; y is that block, not 1.63 below it.
+    expect(out.text).toContain('"y": 64');
   });
 
   test("player get_tags round-trips a tag set via command", async () => {

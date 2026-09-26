@@ -434,24 +434,6 @@ describe("PackBridge HTTP transport", () => {
     expect(items[1]?.slot).toBe(1);
   });
 
-  test("PackAgentAdapter.move issues agent move command", async () => {
-    const p = bridge.agent.move({ toString: () => "forward" });
-    await new Promise((r) => setTimeout(r, 10));
-    const { tasks } = await packPoll();
-    const task = tasks.find((t) =>
-      (t["cmd"] as string | undefined)?.startsWith("agent move")
-    );
-    expect(task).toBeDefined();
-    await packResults(
-      tasks.map((t) => ({
-        id: t["id"] as string,
-        statusCode: 0,
-        statusMessage: "",
-      }))
-    );
-    await p;
-  });
-
   test("POST /api/event playerJoin adds player to state cache", async () => {
     let joinedName = "";
     bridge.onPlayerJoin((n) => {

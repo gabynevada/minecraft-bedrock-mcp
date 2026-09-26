@@ -260,21 +260,22 @@ export class PlayerTool extends BaseTool {
           break;
 
         case "get_location": {
-          const headLocation = await player.getLocation();
+          // The pack reports the entity location, which for a player is
+          // the feet (the scripting API has a separate getHeadLocation).
+          const feet = await player.getLocation();
           const queryResult = await player.query();
           // Convert Minecraft yaw to the compass coordinate system
           const compassBearing = this.minecraftYawToCompass(queryResult.yRot);
-          // Convert from head coordinates to foot coordinates (adjust Y coordinate by -1.63)
           result = {
-            x: headLocation.x,
-            y: Math.floor(headLocation.y - 1.63), // Integer coordinate at the feet
-            z: headLocation.z,
+            x: feet.x,
+            y: Math.floor(feet.y), // Y of the block the feet occupy
+            z: feet.z,
             rotation: {
               minecraft_yaw: queryResult.yRot, // Minecraft coordinate system: 0°=South, -90°=East, +90°=West, ±180°=North
               compass_bearing: compassBearing, // Compass coordinate system: 0°=North, 90°=East, 180°=South, 270°=West
             },
           };
-          message = `Location and rotation retrieved for ${player.name} (converted from head position)`;
+          message = `Location and rotation retrieved for ${player.name} (y = feet block)`;
           break;
         }
 

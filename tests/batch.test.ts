@@ -35,7 +35,7 @@ function makeTool(executor: (command: string) => Promise<ToolCallResult>): {
 } {
   const tool = new BatchTool();
   const { world, calls } = makeFakeWorld();
-  tool.setSocketBEInstances(world, null);
+  tool.setSocketBEInstances(world);
   tool.setCommandExecutor(executor);
   return { tool, calls };
 }

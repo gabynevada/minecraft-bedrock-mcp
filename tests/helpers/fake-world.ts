@@ -711,22 +711,133 @@ export class FakeWorld {
                 matches.push({ x, y, z });
         return ok(task.id, { matches, count: matches.length });
       }
+      case "view":
+        return this.castView(task);
       case "heightmap": {
         const cols = task.columns ?? [];
         if (cols.length === 0)
           return fail(task.id, "heightmap requires columns");
         const yMax = task.yMax ?? 320;
+        // Mirrors surfaceColumn: water/lava/leaves count as the surface,
+        // and the solid ground under them is reported alongside.
+        const seeThrough = /water|lava|leaves/;
         const columns = cols.map(({ x, z }: { x: number; z: number }) => {
           const top = this.topmost(x, z, yMax);
-          return top
-            ? { x, z, y: top.y, blockName: top.block }
-            : { x, z, y: null, blockName: null };
+          if (!top) return { x, z, y: null, blockName: null };
+          const col: Record<string, unknown> = {
+            x,
+            z,
+            y: top.y,
+            blockName: top.block,
+          };
+          if (seeThrough.test(top.block)) {
+            for (let y = top.y - 1; y >= -64; y--) {
+              const b = this.blocks.get(`${x},${y},${z}`)?.block;
+              if (!b || b === "minecraft:air" || seeThrough.test(b)) continue;
+              col["groundY"] = y;
+              col["groundBlock"] = b;
+              break;
+            }
+          }
+          return col;
         });
         return ok(task.id, { columns });
       }
       default:
         return fail(task.id, "Unknown blockQueryOp");
     }
+  }
+
+  /**
+   * Mirrors castView: one ray per pixel, voxel-marched through the block
+   * map (every block a full cube), continuing through glass up to 3 times.
+   */
+  private castView(task: Extract<Task, { type: "blockQueryOp" }>): TaskResult {
+    const { eye, forward: f, right: r, up: u } = task;
+    const width = task.width ?? 0;
+    const height = task.height ?? 0;
+    const rowStart = task.rowStart ?? 0;
+    const rowEnd = Math.min(task.rowEnd ?? height, height);
+    if (!eye || !f || !r || !u || !width || !height)
+      return fail(
+        task.id,
+        "view requires eye, forward, right, up, width, height"
+      );
+    if (width * (rowEnd - rowStart) > 4096)
+      return fail(task.id, "view capped at 4096 rays per call");
+    const tanX = task.tanX ?? 1;
+    const tanY = task.tanY ?? 0.5625;
+    const maxDistance = task.maxDistance ?? 64;
+    const seeThrough = /glass|^minecraft:ice$|iron_bars/;
+    const palette: string[] = [];
+    const rays: number[] = [];
+    for (let j = rowStart; j < rowEnd; j++) {
+      for (let i = 0; i < width; i++) {
+        const sx = ((2 * (i + 0.5)) / width - 1) * tanX;
+        const sy = (1 - (2 * (j + 0.5)) / height) * tanY;
+        let dx = f.x + sx * r.x + sy * u.x;
+        let dy = f.y + sx * r.y + sy * u.y;
+        let dz = f.z + sx * r.z + sy * u.z;
+        const len = Math.hypot(dx, dy, dz) || 1;
+        dx /= len;
+        dy /= len;
+        dz /= len;
+        // Amanatides–Woo voxel traversal.
+        let cx = Math.floor(eye.x);
+        let cy = Math.floor(eye.y);
+        let cz = Math.floor(eye.z);
+        const step = (d: number) => (d > 0 ? 1 : d < 0 ? -1 : 0);
+        const sxs = step(dx);
+        const sys = step(dy);
+        const szs = step(dz);
+        const next = (p: number, c: number, d: number) =>
+          d > 0 ? (c + 1 - p) / d : d < 0 ? (c - p) / d : Infinity;
+        let tx = next(eye.x, cx, dx);
+        let ty = next(eye.y, cy, dy);
+        let tz = next(eye.z, cz, dz);
+        const ddx = dx !== 0 ? Math.abs(1 / dx) : Infinity;
+        const ddy = dy !== 0 ? Math.abs(1 / dy) : Infinity;
+        const ddz = dz !== 0 ? Math.abs(1 / dz) : Infinity;
+        let t = 0;
+        let face: number;
+        let glass = 0;
+        let passes = 0;
+        let result = [0, 0, 0, 0, 0, 0];
+        while (t <= maxDistance) {
+          if (tx < ty && tx < tz) {
+            cx += sxs;
+            t = tx;
+            tx += ddx;
+            face = sxs > 0 ? 5 : 4; // entered through West / East face
+          } else if (ty < tz) {
+            cy += sys;
+            t = ty;
+            ty += ddy;
+            face = sys > 0 ? 1 : 0; // Down / Up
+          } else {
+            cz += szs;
+            t = tz;
+            tz += ddz;
+            face = szs > 0 ? 2 : 3; // North / South
+          }
+          if (t > maxDistance || cy < -64 || cy > 320) break;
+          const b = this.blocks.get(`${cx},${cy},${cz}`)?.block;
+          if (!b || b === "minecraft:air") continue;
+          if (seeThrough.test(b) && !b.includes("tinted") && passes < 3) {
+            passes++;
+            glass = 8;
+            continue;
+          }
+          let pi = palette.indexOf(b);
+          if (pi < 0) pi = palette.push(b) - 1;
+          result = [pi + 1, face + glass, cx, cy, cz, Math.round(t * 10)];
+          break;
+        }
+        if (result[0] === 0 && glass) result[1] = glass;
+        rays.push(...result);
+      }
+    }
+    return ok(task.id, { palette, rays, stride: 6, rowStart, rowEnd });
   }
 
   // ── soundOp (mirrors handleSoundOp) ──────────────────────────────────────

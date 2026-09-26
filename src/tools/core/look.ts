@@ -1,0 +1,388 @@
+import { BaseTool } from "../base/tool.js";
+import { ToolCallResult, InputSchema } from "../../types.js";
+import type { Player } from "../../types/minecraft.js";
+import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
+import {
+  cameraBasis,
+  lookAngles,
+  renderFirstPerson,
+  VIEW_STRIDE,
+  Vec3,
+} from "../../utils/render/first-person.js";
+import {
+  facingName,
+  markerLegend,
+  toToolImages,
+  entityKind,
+  SceneEntity,
+} from "../../utils/render/views.js";
+
+/** Player eye height above the feet (standing). */
+const EYE_HEIGHT = 1.62;
+/** Most rays the pack casts per task — rows are batched under this. */
+const MAX_RAYS_PER_CALL = 4000;
+/** Ticking-area half-width used when the camera isn't at a player. */
+const LOAD_RADIUS = 48;
+
+const QUALITY = {
+  low: { width: 96, height: 54 },
+  medium: { width: 160, height: 90 },
+  high: { width: 240, height: 135 },
+} as const;
+type Quality = keyof typeof QUALITY;
+
+interface LookArgs {
+  player_name?: string;
+  x?: number;
+  y?: number;
+  z?: number;
+  yaw?: number;
+  pitch?: number;
+  look_at_x?: number;
+  look_at_y?: number;
+  look_at_z?: number;
+  fov?: number;
+  distance?: number;
+  quality?: string;
+}
+
+/**
+ * First-person view: what a player standing somewhere would actually see.
+ *
+ * The pack casts one block ray per pixel from the camera (real collision
+ * shapes, continuing through glass); this tool batches those rays by rows,
+ * renders the result, and overlays visible entities. The camera defaults to
+ * a player's eyes and facing, or can be placed anywhere and aimed with
+ * yaw/pitch or a look-at point — e.g. to peek through a window from outside.
+ */
+export class LookTool extends BaseTool {
+  readonly name = "look";
+  readonly description =
+    "See the world FIRST-PERSON, as a player standing there would: returns an image from the camera's eye (real block shapes, edges outlined, distant blocks fogged, rays see through glass so you can look into rooms through windows) plus what's under the crosshair, which blocks fill the view, and which mobs are visible or hidden behind blocks. Camera defaults to a player's eyes and facing; or pass x,y,z (EYE position) and aim with yaw/pitch or look_at_x/y/z. Use it to check a room from inside, a view from a window, or how a build looks from where someone will stand. For overhead/plan/elevation views use `scan`.";
+
+  readonly inputSchema: InputSchema = {
+    type: "object",
+    properties: {
+      player_name: {
+        type: "string",
+        description:
+          "Look through this player's eyes (default: the local/first player)",
+      },
+      x: {
+        type: "number",
+        description: "Camera EYE X (overrides the player's position)",
+      },
+      y: {
+        type: "number",
+        description:
+          "Camera EYE Y — standing on a floor at Y=f, eyes are at f+2.62 (feet f+1 plus 1.62)",
+      },
+      z: { type: "number", description: "Camera EYE Z" },
+      yaw: {
+        type: "number",
+        description:
+          "Facing in degrees, Minecraft convention: 0=south(+Z), 90=west, 180=north, -90=east",
+      },
+      pitch: {
+        type: "number",
+        description: "Degrees; positive looks down, negative up (-89..89)",
+        minimum: -89,
+        maximum: 89,
+      },
+      look_at_x: {
+        type: "number",
+        description: "Aim at this point instead of yaw/pitch (X)",
+      },
+      look_at_y: { type: "number", description: "Aim point Y" },
+      look_at_z: { type: "number", description: "Aim point Z" },
+      fov: {
+        type: "number",
+        description: "Horizontal field of view in degrees (default 80)",
+        minimum: 30,
+        maximum: 120,
+      },
+      distance: {
+        type: "number",
+        description: "How far rays travel, in blocks (default 64)",
+        minimum: 8,
+        maximum: 128,
+      },
+      quality: {
+        type: "string",
+        description:
+          "Ray grid: low 96×54 (fastest), medium 160×90 (default), high 240×135",
+        enum: ["low", "medium", "high"],
+      },
+    },
+  };
+
+  async execute(args: LookArgs): Promise<ToolCallResult> {
+    if (!this.world) {
+      return {
+        success: false,
+        message: "World not available. Ensure Minecraft is connected.",
+      };
+    }
+    try {
+      const player = await this.resolvePlayer(args.player_name);
+      if (args.player_name && !player) {
+        return this.createErrorResponse(`Player ${args.player_name} not found`);
+      }
+      const explicitEye =
+        args.x !== undefined && args.y !== undefined && args.z !== undefined;
+      if (!explicitEye && !player) {
+        return this.createErrorResponse(
+          "No player online to look through. Pass x, y, z (the camera's eye position) and aim with yaw/pitch or look_at_x/y/z."
+        );
+      }
+
+      // Camera position + orientation.
+      let eye: Vec3;
+      let yaw = 0;
+      let pitch = 0;
+      let fromPlayer = false;
+      if (explicitEye) {
+        eye = { x: args.x!, y: args.y!, z: args.z! };
+      } else {
+        const feet = await player!.getLocation();
+        eye = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
+        fromPlayer = true;
+      }
+      if (player && !explicitEye) {
+        try {
+          const rot = await player.query();
+          yaw = rot.yRot;
+          pitch = rot.xRot;
+        } catch {
+          /* keep defaults */
+        }
+      }
+      const lookAt =
+        args.look_at_x !== undefined &&
+        args.look_at_y !== undefined &&
+        args.look_at_z !== undefined
+          ? { x: args.look_at_x, y: args.look_at_y, z: args.look_at_z }
+          : null;
+      if (lookAt) {
+        ({ yaw, pitch } = lookAngles(eye, lookAt));
+      } else {
+        if (args.yaw !== undefined) yaw = args.yaw;
+        if (args.pitch !== undefined) pitch = args.pitch;
+      }
+      pitch = Math.max(-89, Math.min(89, pitch));
+
+      const quality: Quality =
+        args.quality === "low" || args.quality === "high"
+          ? args.quality
+          : "medium";
+      const { width, height } = QUALITY[quality];
+      const fov = Math.max(30, Math.min(120, args.fov ?? 80));
+      const maxDistance = Math.max(8, Math.min(128, args.distance ?? 64));
+      const tanX = Math.tan(((fov / 2) * Math.PI) / 180);
+      const tanY = (tanX * height) / width;
+      const basis = cameraBasis(yaw, pitch);
+
+      // Cast rows in batches so no single game tick does too much work.
+      const rows = Math.max(1, Math.floor(MAX_RAYS_PER_CALL / width));
+      const palette: string[] = [];
+      const paletteIndex = new Map<string, number>();
+      const rays = new Int32Array(width * height * VIEW_STRIDE);
+      const cast = async () => {
+        for (let rowStart = 0; rowStart < height; rowStart += rows) {
+          const rowEnd = Math.min(height, rowStart + rows);
+          const res = await this.world!.blockQueryOp({
+            op: "view",
+            eye,
+            ...basis,
+            tanX,
+            tanY,
+            width,
+            height,
+            rowStart,
+            rowEnd,
+            maxDistance,
+          });
+          if (res.statusCode < 0) {
+            throw new Error(res.statusMessage || "view raycast failed");
+          }
+          const data = (res.data ?? {}) as {
+            palette?: string[];
+            rays?: number[];
+          };
+          // Remap this batch's palette into the frame's.
+          const remap = (data.palette ?? []).map((id) => {
+            let pi = paletteIndex.get(id);
+            if (pi === undefined) {
+              pi = palette.length;
+              palette.push(id);
+              paletteIndex.set(id, pi);
+            }
+            return pi + 1;
+          });
+          const src = data.rays ?? [];
+          const base = rowStart * width * VIEW_STRIDE;
+          for (let k = 0; k < src.length; k++) {
+            const v = src[k] ?? 0;
+            rays[base + k] =
+              k % VIEW_STRIDE === 0 && v > 0 ? (remap[v - 1] ?? 0) : v;
+          }
+        }
+      };
+      if (fromPlayer) {
+        // A player keeps the chunks around them loaded already.
+        await cast();
+      } else {
+        const r = Math.min(maxDistance, LOAD_RADIUS);
+        await withLoadedRegion(
+          this.world,
+          {
+            minX: eye.x - r,
+            minY: Math.max(-64, eye.y - 32),
+            minZ: eye.z - r,
+            maxX: eye.x + r,
+            maxY: Math.min(319, eye.y + 32),
+            maxZ: eye.z + r,
+          },
+          cast
+        );
+      }
+
+      const entities = await this.nearbyEntities(eye, maxDistance, fromPlayer);
+      const heading = facingName(yaw);
+      const tilt = Math.round(pitch);
+      const title =
+        `FIRST-PERSON  FACING ${heading}` +
+        (tilt ? `  LOOKING ${tilt > 0 ? "DOWN" : "UP"} ${Math.abs(tilt)}` : "");
+      const out = renderFirstPerson({
+        eye,
+        yaw,
+        pitch,
+        tanX,
+        tanY,
+        maxDistance,
+        frame: { width, height, palette, rays },
+        entities,
+        title,
+      });
+
+      const r1 = (n: number) => Math.round(n * 10) / 10;
+      const c = out.center;
+      const listSeen = (list: typeof out.visible) =>
+        list
+          .slice(0, 12)
+          .map(
+            (s) =>
+              `${s.entity.name || s.entity.typeId.replace(/^minecraft:/, "")} ${s.distance}m`
+          )
+          .join(", ");
+      const kinds = new Set(
+        out.visible.map((s) => entityKind(s.entity.typeId))
+      );
+      const legend = markerLegend(kinds);
+      const message =
+        `First-person view from (${r1(eye.x)}, ${r1(eye.y)}, ${r1(eye.z)})` +
+        `${fromPlayer ? ` — ${player!.name}'s eyes` : ""}, facing ${heading} ` +
+        `(yaw ${Math.round(yaw)}°), pitch ${Math.round(pitch)}°${pitch > 0 ? " (down)" : pitch < 0 ? " (up)" : ""}, ` +
+        `FOV ${fov}°, ${width}×${height} rays, range ${maxDistance}\n` +
+        (c
+          ? `Crosshair: ${c.block.replace(/^minecraft:/, "")} at (${c.x}, ${c.y}, ${c.z}), ${c.face.toLowerCase()} face, ${c.distance} blocks away${c.throughGlass ? " (seen through glass)" : ""}\n`
+          : "Crosshair: nothing within range\n") +
+        `In view: ${out.blocks.map((b) => `${b.block} ${b.pct}%`).join(", ") || "no blocks"}` +
+        ` · sky ${out.skyPct}%` +
+        (out.nearest !== null ? ` · nearest block ${out.nearest}m` : "") +
+        `\nVisible mobs: ${out.visible.length ? listSeen(out.visible) : "none"}` +
+        (out.hidden.length
+          ? `\nBehind blocks (not drawn): ${listSeen(out.hidden)}`
+          : "") +
+        `\nImage (attached below): ${out.image.title} (${out.image.width}×${out.image.height}) — ` +
+        "crosshair = screen centre; compass letters mark headings; darker faces point east/west, brightest are tops; outlines = block edges; faded = far; blue-tinted = seen through glass" +
+        (legend ? `\n  Markers: ${legend}` : "");
+
+      return {
+        success: true,
+        message,
+        data: {
+          camera: {
+            eye: { x: r1(eye.x), y: r1(eye.y), z: r1(eye.z) },
+            yaw: r1(yaw),
+            pitch: r1(pitch),
+            fov,
+            maxDistance,
+          },
+          ...(c
+            ? {
+                crosshair: {
+                  block: c.block,
+                  x: c.x,
+                  y: c.y,
+                  z: c.z,
+                  face: c.face,
+                  distance: c.distance,
+                },
+              }
+            : {}),
+          visible: out.visible.map((s) => ({
+            type: s.entity.typeId.replace(/^minecraft:/, ""),
+            ...(s.entity.name ? { name: s.entity.name } : {}),
+            distance: s.distance,
+          })),
+        },
+        images: toToolImages([out.image]),
+      };
+    } catch (error) {
+      return {
+        success: false,
+        message: `Look error: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  private async resolvePlayer(name?: string): Promise<Player | null> {
+    const players = await this.world!.getPlayers();
+    if (name) return players.find((p) => p.name === name) ?? null;
+    return this.world!.localPlayer ?? players[0] ?? null;
+  }
+
+  /** Entities within range of the eye, minus the camera's own player. */
+  private async nearbyEntities(
+    eye: Vec3,
+    maxDistance: number,
+    fromPlayer: boolean
+  ): Promise<SceneEntity[]> {
+    if (typeof this.world?.entityOp !== "function") return [];
+    try {
+      const res = await this.world.entityOp({
+        op: "query",
+        location: eye,
+        maxDistance: Math.ceil(maxDistance),
+      });
+      if (res.statusCode < 0) return [];
+      const data = (res.data ?? {}) as {
+        entities?: Array<{
+          typeId: string;
+          location: Vec3;
+          nameTag?: string;
+        }>;
+      };
+      return (data.entities ?? [])
+        .filter(
+          (e) =>
+            !(
+              fromPlayer &&
+              e.typeId === "minecraft:player" &&
+              Math.hypot(e.location.x - eye.x, e.location.z - eye.z) < 0.5 &&
+              Math.abs(e.location.y + EYE_HEIGHT - eye.y) < 0.5
+            )
+        )
+        .map((e) => ({
+          typeId: e.typeId,
+          x: e.location.x,
+          y: e.location.y,
+          z: e.location.z,
+          ...(e.nameTag ? { name: e.nameTag } : {}),
+        }));
+    } catch {
+      return [];
+    }
+  }
+}

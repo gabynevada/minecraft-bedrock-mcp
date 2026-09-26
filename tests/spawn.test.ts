@@ -22,7 +22,7 @@ function makeTool(executor: (command: string) => Promise<ToolCallResult>): {
   const tool = new SpawnTool();
   const { world, calls: worldCalls } = makeFakeWorld();
   const execCalls: string[] = [];
-  tool.setSocketBEInstances(world, null);
+  tool.setSocketBEInstances(world);
   tool.setCommandExecutor((command) => {
     execCalls.push(command);
     return executor(command);
