@@ -68,9 +68,6 @@ nul
 # Claude Desktop config (contains sensitive paths)
 claude_desktop_config.json
 
-# Claude Code files (development only)
-CLAUDE.md
-
 # Documentation (development only)
 doc/
 
