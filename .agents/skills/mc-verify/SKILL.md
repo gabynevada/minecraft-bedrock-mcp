@@ -48,9 +48,9 @@ fill <x> <y> <z> <x> <y> <z> air replace <block_id>
 
 Facing-correct ≠ climbable. Check the geometry, not just the state:
 
-- Read back every step position. `scan probe` is fine here — you only need _where_ the stair blocks are, and base-id-only doesn't matter for geometry.
+- Read back every step position with `scan probe`; its `cells` include full block states, and `paletteStates` preserves them in schematic exports. Check both positions and stair orientation.
 - Assert each consecutive pair: `ΔY == +1` and horizontally **orthogonally adjacent** (Manhattan distance 1, not diagonal). Any `ΔY == 2` is a jump → fail.
-- Confirm the cell **two blocks above each step is air** (step + head room) so the player isn't blocked climbing.
+- Confirm the cell **two blocks above each step is loaded air** (step + head room) so the player isn't blocked climbing. Unloaded cells (`loaded:false`, `block:null`) are unknown, not empty.
 - Top step must land flush with the exit (landing/trapdoor at +1 Y, adjacent) — no final 2-block scramble.
 
 A staircase that passes `testforblock` for facing but fails any of these is still a fail.
@@ -74,5 +74,5 @@ Binary-search with `blocks set_block` (returns real errors) at descending Y unti
 - `/fill` → trustworthy "N blocks filled" count.
 - `fill … air replace` → destructive; deletes what it finds; checkpoint first.
 - `scan` images → shape, layout, openings and "does it look right" at a glance; they don't show orientation.
-- `block_query get` → exact block id + every state for one block, non-destructive (use it to find the right state string for `testforblock`).
+- `block_query get` → exact block id + every state for a loaded block, non-destructive (use it to find the right state string for `testforblock`). `loaded:false` means unknown; load the chunk before judging its contents.
 - `execute_command` running `fill`/`setblock`/`summon`/`execute if … run say` → generic "success" is meaningless; ignore it. But `testforblock` (and `list`) return a real pass/fail through `execute_command` — those you can trust.

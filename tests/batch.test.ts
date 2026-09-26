@@ -17,11 +17,19 @@ const Statics = BatchTool as unknown as BatchStatics;
  * Minimal fake socket-be World. Records every runCommand (used by both the
  * tool and the ticking-area guard) and returns a non-negative statusCode.
  */
-function makeFakeWorld(): { world: World; calls: string[] } {
+function makeFakeWorld(tickingArea: "ok" | "refused" | "throws" = "ok"): {
+  world: World;
+  calls: string[];
+} {
   const calls: string[] = [];
   const world = {
     runCommand: async (command: string) => {
       calls.push(command);
+      if (command.startsWith("tickingarea add") && tickingArea !== "ok") {
+        if (tickingArea === "throws")
+          throw new Error("Ticking area limit reached");
+        return { statusCode: -1, statusMessage: "Ticking area limit reached" };
+      }
       return { statusCode: 0, statusMessage: "ok" };
     },
   } as unknown as World;
@@ -29,12 +37,15 @@ function makeFakeWorld(): { world: World; calls: string[] } {
 }
 
 /** Build a BatchTool wired to a fake world and a scripted command executor. */
-function makeTool(executor: (command: string) => Promise<ToolCallResult>): {
+function makeTool(
+  executor: (command: string) => Promise<ToolCallResult>,
+  tickingArea: "ok" | "refused" | "throws" = "ok"
+): {
   tool: BatchTool;
   calls: string[];
 } {
   const tool = new BatchTool();
-  const { world, calls } = makeFakeWorld();
+  const { world, calls } = makeFakeWorld(tickingArea);
   tool.setSocketBEInstances(world);
   tool.setCommandExecutor(executor);
   return { tool, calls };
@@ -164,6 +175,28 @@ describe("BatchTool.execute", () => {
     // Bounding box of both commands: (0,64,0) -> (10,72,10).
     expect(add).toContain("tickingarea add 0 64 0 10 72 10");
   });
+
+  test.each(["refused", "throws"] as const)(
+    "reports chunkLoaded false when acquiring the ticking area %s",
+    async (tickingArea) => {
+      const executed: string[] = [];
+      const { tool, calls } = makeTool(async (command) => {
+        executed.push(command);
+        return { success: true, message: "ok" };
+      }, tickingArea);
+      const commands = ["setblock 10 64 10 stone", "fill 0 70 0 5 72 5 dirt"];
+      const result = await tool.execute({ commands });
+
+      expect(result.success).toBe(true);
+      expect(asData(result).chunkLoaded).toBe(false);
+      expect(asData(result).succeeded).toBe(2);
+      expect(executed).toEqual(commands);
+      expect(calls.filter((c) => c.startsWith("tickingarea add"))).toHaveLength(
+        1
+      );
+      expect(calls.some((c) => c.startsWith("tickingarea remove"))).toBe(false);
+    }
+  );
 
   test("aborts immediately when the connection drops mid-batch", async () => {
     const { tool } = makeTool(async (command) =>

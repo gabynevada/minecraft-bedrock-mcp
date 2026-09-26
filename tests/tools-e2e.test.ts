@@ -175,8 +175,9 @@ describe("query tools", () => {
       const bytes = Buffer.from(img.data, "base64");
       expect(bytes.subarray(1, 4).toString()).toBe("PNG");
     }
-    // Rendered text arrives readable (real newlines), not JSON-escaped.
-    expect(out.text).toContain("CROSS-SECTION at z=");
+    expect(out.text).toContain("Samples:");
+    expect(out.text).not.toContain("CROSS-SECTION");
+    expect(out.text).not.toContain("windows:");
     expect(out.text).not.toContain('"section"');
   });
 

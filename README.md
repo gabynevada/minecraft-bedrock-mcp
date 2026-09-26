@@ -93,6 +93,7 @@ codex-work exec --ephemeral --sandbox read-only \
 - `minecraft_wiki` - Wiki search
 - `sequence` - Multi-tool chaining execution
 - `scan` - Non-destructive area readback that the model can _see_: heightmap and structure scans return PNG renders (top-down map, 3D isometric, floor-plan cutaways, facade elevations) with real block colors and players/mobs marked, plus column/probe readback with full block states
+  Structure scans default to images plus sample counts, coordinates, and bounds warnings. Add `analysis:true` for heuristic window/door/hole estimates, `ascii:true` for an ASCII cross-section, or `detail:true` for the cross-section and floor plans. `image:false` suppresses structure images without enabling other output; use `image:false,ascii:true` for text maps. Views and `cut_y` cutaways remain available without analysis.
 - `look` - First-person view: what a player standing somewhere would see (from a player's eyes or any point; sees through glass, marks visible mobs)
 - `effects` - Apply/query/remove status effects on a player
 - `entities` - Query/filter/remove/tag entities (mobs, items, projectiles)

@@ -5,32 +5,32 @@ description: Add architectural detailing and correctly-oriented blocks (stairs, 
 
 # mc-detail
 
-Detailing layer for the `minecraft-bedrock` MCP server. The tools are **write-rich, read-poor**: any block-state string places fine, but nothing reads states back. So states must be _authored_, never recovered. Build the shell with `mc-build` first; this skill adds the oriented/detail pass on top.
+Detailing layer for the `minecraft-bedrock` MCP server. Read existing block states with `block_query get` or `scan probe`; author new states through typed `schematic` fields or Bedrock command syntax. Build the shell with `mc-build` first; this skill adds the oriented/detail pass on top.
 
 **Look up every id and state in [`references/bedrock-states.md`](references/bedrock-states.md) before building.** It has the canonical encodings, the id quirks that fail otherwise, and the verification recipe. Do **not** use the `minecraft_wiki` tool for state tables — it truncates Bedrock metadata and wasted a pass every time it was tried.
 
 ## Critical facts
 
-- **Block strings pass through verbatim.** `set_block`, `fill_area`, `schematic` (region `block` and `palette` entries), `batch` commands, and `build_*` `material` all forward the full string unchanged (only a `minecraft:` prefix is added and it is lowercased). A wrong id/state errors back from Minecraft itself, not the tools.
-- **Bedrock syntax, not Java.** `minecraft:oak_stairs["weirdo_direction"=2,"upside_down_bit"=false]`, never `oak_stairs[facing=north]` and never numeric data values (`… trapdoor 0` fails). See the reference.
+- **Use the state format supported by the tool.** For `schematic`, keep plain block ids in `block`/`palette` and supply region `states` or the parallel `paletteStates` array. Example region: `{"x":0,"y":64,"z":0,"block":"minecraft:oak_stairs","states":{"weirdo_direction":2,"upside_down_bit":false}}`. Inline command-state strings belong in `execute_command` or `batch` commands; typed `blocks`, `schematic`, and `build_*` block-id/material fields do not parse them.
+- **For raw commands, use Bedrock syntax, not Java.** `minecraft:oak_stairs["weirdo_direction"=2,"upside_down_bit"=false]`, never `oak_stairs[facing=north]` and never numeric data values (`… trapdoor 0` fails). See the reference.
 - **Id traps:** oak door is `wooden_door` (not `oak_door`); oak trapdoor is `trapdoor` (not `wooden_trapdoor`). These fail outright. Reference has the full table — check it.
-- **Two-tall blocks auto-complete.** Placing the LOWER `wooden_door` auto-generates the upper half; explicitly setting the upper throws an error. Place only the lower (`upper_block_bit=false`), then verify both.
+- **Raw door commands auto-complete.** A raw `setblock` of the LOWER `wooden_door` generates the upper half; explicitly commanding an upper half can fail. For `scan` → typed `schematic` copies, retain both exported halves and their states. Verify both halves after placement.
 - **Doors/trapdoors auto-assign a state on placement** that may not match what you intended. Place, verify, and if it mismatches, clear and re-place with a fully explicit state, then re-verify.
-- **Images don't show orientation, and `scan probe`'s palette/voxels (what `schematic` takes) carry block ids only** — re-placing a probed build loses stair facing, log axis, door hinges. Your authored payload is the source of truth. States _are_ readable per block (`block_query get`, or `scan probe`'s `cells`), and `clone` / `structure load` copy a build with states intact (see `mc-build`).
-- **In `schematic`, `"air"`/`""`/`"minecraft:air"`/`"skip"` mean _preserve the existing block_, not clear it.** To delete blocks use `batch` with `setblock … air` / `fill … air`.
+- **Copy every state-bearing export field.** `scan probe` exports `palette`, `paletteStates`, `size`, `voxels`, `origin`, and `air_mode`. Pass all of these to `schematic`; the same block id can occur at several palette indices with different states. Alternatively, use exported `regions` with each region's `states`, plus `origin` and `air_mode`. Exported regions are relative to `origin`, so changing `origin` moves either representation consistently. Preserve the complete export when passing it directly; `schematic` prefers `regions` when both forms are present. Images are useful for shape, while `block_query get` and scan `cells` verify exact states. `clone` / `structure load` are also options for copying (see `mc-build`).
+- **Distinguish known air from skipped cells.** In voxel palettes, `""`/`"skip"` always preserve existing blocks. Air ids preserve blocks by default for compatibility; `air_mode:"place"` clears known air. Scans export `air_mode:"place"` so empty interiors copy correctly, while unloaded or filtered cells remain skip. Region air entries explicitly clear their boxes. Use `batch` air commands for direct deletions as well.
 - **No undo exists.** The only rollback is a Bedrock structure snapshot (see Checkpoint).
 
 ## Procedure
 
 1. **Separate the layers.** Shell/massing → `mc-build` primitives (single material, fast fills). Detail → this pass. `build_cube` can't produce mixed states (one material, one state per volume).
-2. **Resolve ids + states from the reference**, not the wiki. Write down the exact Bedrock string per orientation you need.
-3. **Load the chunks without commandeering the connected player.** The `schematic`/`batch`/`blocks` tools auto-load via a ticking area, and you can add a `tickingarea` explicitly — prefer this. Raw `execute_command`/`world run_command` may reject a stateful `setblock` with "Cannot place block outside of the world" when the chunk isn't active; the `blocks` tool with the state embedded in `block_id` works where raw commands fail. Only stage a real player (see `mc-build`) if you actually need eyes on it — never in a shared/multi-agent world.
+2. **Resolve ids + states from the reference**, not the wiki. Record a typed state map for each orientation; use Bedrock state strings when issuing raw commands.
+3. **Load the chunks without commandeering the connected player.** The `schematic`/`batch`/`blocks` tools auto-load via a ticking area, and you can add a `tickingarea` explicitly — prefer this. Raw `execute_command`/`world run_command` may reject a stateful `setblock` with "Cannot place block outside of the world" when the chunk isn't active; use typed `schematic` states with its automatic chunk loading, or load the area before raw commands. Only stage a real player (see `mc-build`) if you actually need eyes on it — never in a shared/multi-agent world.
 4. **Checkpoint** (see below) — before each detail pass, because there is no undo.
 5. **Apply detail with the right tool:**
-   - **Long uniform oriented runs** (an eave of stairs all facing one way, a `pillar_axis=y` log column): `schematic` `regions` form — one box per run, collapses to one `/fill`.
-   - **Mixed-state fields** (window grid, trim band, checker): `schematic` `palette` form. Put `"skip"` at every cell you are NOT touching so the shell shows through.
+   - **Long uniform oriented runs** (an eave of stairs all facing one way, a `pillar_axis=y` log column): `schematic` `regions` form — one box with a `states` map per run, optimized into fills.
+   - **Mixed-state fields** (window grid, trim band, checker): `schematic` `palette` plus `paletteStates` form; each orientation needs its own index. Put `"skip"` at every cell you are NOT touching so the shell shows through.
    - **Per-block unique orientation** (spiral staircase, redstone lines): `batch` raw `setblock x y z <block["state"=v]>` — ≤1000/call. Coordinates are read positionally, so the bracketed state never interferes with chunk-load bounds.
-   - **Two-tall / paired blocks** (doors, beds, tall flowers): place the LOWER half only and let the engine generate the rest. Do not setblock the upper half.
+   - **Linked blocks:** for raw door commands, place the lower half and verify the generated upper half. For typed schematic copies, preserve both scanned halves. Check both state and linked behavior; do not assume every paired block behaves like a door.
 6. **Verify non-destructively with full-state `testforblock`** (see reference): `testforblock x y z <id> [<every state>]`. Partial state always fails — list every property. This confirms block AND state without touching the build. Use `mc-verify`'s destructive `fill … air replace` probe only when you cannot form the full state string, and only checkpointed (it deletes the block; a wide scope wipes the build — this is exactly how iteration-1 lost a finished house).
 7. **Restore from checkpoint** if a pass came out wrong, then re-author and retry.
 
@@ -73,10 +73,10 @@ Verify it as geometry, not just state: read back the step coordinates and check 
 ## Anti-patterns
 
 - Don't use `minecraft_wiki` for state tables — truncated; use the reference.
-- Don't `setblock` the upper half of a door — the engine makes it; explicit upper errors.
+- Don't issue a raw `setblock` for an isolated upper door half; preserve both halves when copying through typed `schematic`.
 - Don't verify detailing with the destructive `fill … air replace` probe unscoped — it wiped a build. Use `testforblock`.
 - Don't ship a staircase you only state-verified — confirm it's walkable (+1 Y, adjacent, headroom). Correct facing on un-climbable steps is still broken.
 - Don't judge orientation from `scan` images — check it with `testforblock` or `block_query get`.
-- Don't use `"air"` in a `schematic` palette to clear blocks — it preserves them. Use `batch` air fills.
+- Don't drop `paletteStates` or `air_mode` from a scan export: doing so loses orientations or preserves destination blocks where the source had air.
 - Don't commandeer the shared player just to load chunks — use a `tickingarea` / the `blocks` tool path.
 - Don't run a detail pass without a `structure save` checkpoint.

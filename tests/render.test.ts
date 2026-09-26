@@ -14,6 +14,11 @@ import {
   facingName,
 } from "../src/utils/render/views.js";
 
+import {
+  renderVolume,
+  type VoxelCell,
+} from "../src/utils/render/volume-ascii.js";
+
 /** Decode the PNGs our encoder writes (8-bit RGB, filter 0/1 rows). */
 function decodePng(png: Uint8Array): {
   width: number;
@@ -349,5 +354,185 @@ describe("views", () => {
     const d = decodePng(img!.png);
     // Only stone visible from above once the gold is cut away.
     expect(countPx(d, (c) => near(c, blockColor("gold_block"), 60))).toBe(0);
+  });
+});
+
+describe("volume structure interpretation", () => {
+  function house(): VoxelCell[] {
+    const cells = new Map<string, VoxelCell>();
+    const put = (x: number, y: number, z: number, block = "oak_planks") =>
+      cells.set(`${x},${y},${z}`, { x, y, z, block: `minecraft:${block}` });
+    for (let x = 0; x <= 8; x++)
+      for (let z = 0; z <= 6; z++) {
+        put(x, -61, z, "cobblestone");
+        if (x === 0 || x === 8 || z === 0 || z === 6)
+          for (let y = -60; y <= -57; y++) put(x, y, z);
+      }
+    for (const [x, z] of [
+      [2, 0],
+      [6, 0],
+      [2, 6],
+      [6, 6],
+      [0, 3],
+      [8, 3],
+    ])
+      for (const y of [-59, -58]) put(x!, y, z!, "glass_pane");
+    for (const y of [-60, -59]) put(4, y, 6, "wooden_door");
+    for (let i = 0; i <= 3; i++) {
+      for (let x = -1; x <= 9; x++) {
+        put(x, -56 + i, i - 1, "dark_oak_stairs");
+        put(x, -56 + i, 7 - i, "dark_oak_stairs");
+      }
+      if (i < 3)
+        for (let z = i; z <= 6 - i; z++) {
+          put(0, -56 + i, z);
+          put(8, -56 + i, z);
+        }
+    }
+    for (let x = -1; x <= 9; x++) put(x, -53, 3, "dark_oak_slab");
+    return [...cells.values()];
+  }
+
+  test("bounds-only rendering skips architectural analysis and ASCII work", () => {
+    const input = {
+      origin: { x: -3, y: -61, z: -4 },
+      size: [15, 14, 15] as [number, number, number],
+      cells: house(),
+    };
+    const full = renderVolume(input);
+    const compact = renderVolume({
+      ...input,
+      includeAnalysis: false,
+      includeSection: false,
+      includePlans: false,
+    });
+    expect(compact.summary).toBe("");
+    expect(compact.section).toBe("");
+    expect(compact.plans).toBe("");
+    expect(compact.openings).toEqual([]);
+    expect(compact.bbox).toEqual(full.bbox);
+    expect(compact.clipped).toEqual(full.clipped);
+    expect(compact.nextScan).toEqual(full.nextScan);
+    expect(compact.boundsWarning).toContain("touch the scan boundary");
+    expect(compact.boundsWarning).not.toContain("openings");
+  });
+
+  test("finds all wall windows and the door below overhanging gable eaves", () => {
+    const result = renderVolume({
+      origin: { x: -2, y: -62, z: -3 },
+      size: [13, 12, 13],
+      cells: house(),
+    });
+    const windows = result.openings.filter((o) => o.kind === "window");
+    expect(windows).toHaveLength(6);
+    expect(windows.map((o) => o.face).sort()).toEqual([
+      "E",
+      "N",
+      "N",
+      "S",
+      "S",
+      "W",
+    ]);
+    expect(windows.every((o) => o.box.y0 === -59 && o.box.y1 === -58)).toBe(
+      true
+    );
+    expect(result.openings.filter((o) => o.kind === "door")).toEqual([
+      {
+        face: "S",
+        kind: "door",
+        size: "1×2×1",
+        box: { x0: 4, y0: -60, z0: 6, x1: 4, y1: -59, z1: 6 },
+      },
+    ]);
+    expect(result.summary).toContain("glass:12  doors:2");
+    expect(result.clipped).toEqual([]);
+  });
+
+  function assertValidNext(result: ReturnType<typeof renderVolume>) {
+    const next = result.nextScan;
+    expect(next).not.toBeNull();
+    if (!next) throw new Error("Expected an expanding scan suggestion");
+    expect(next.y - next.down).toBeGreaterThanOrEqual(-64);
+    expect(next.y + next.up).toBeLessThanOrEqual(319);
+    expect(next.radius).toBeGreaterThanOrEqual(2);
+    expect(next.radius).toBeLessThanOrEqual(24);
+    expect(next.up).toBeGreaterThanOrEqual(1);
+    expect(next.up).toBeLessThanOrEqual(40);
+    expect(next.down).toBeGreaterThanOrEqual(0);
+    expect(next.down).toBeLessThanOrEqual(40);
+    const coarse = next.coarse ?? 1;
+    expect(coarse).toBeGreaterThanOrEqual(1);
+    expect(coarse).toBeLessThanOrEqual(4);
+    expect(
+      Math.ceil((next.radius * 2 + 1) / coarse) ** 2 *
+        Math.ceil((next.up + next.down + 1) / coarse)
+    ).toBeLessThanOrEqual(8000);
+    return next;
+  }
+
+  test("floor-clipped house recovery stays above bedrock", () => {
+    const result = renderVolume({
+      origin: { x: -3, y: -61, z: -4 },
+      size: [15, 14, 15],
+      cells: house(),
+    });
+    const next = assertValidNext(result);
+    expect(result.clipped).toContain("floor");
+    expect(next.y - next.down).toBe(-64);
+  });
+
+  test("recovery near the world ceiling remains executable", () => {
+    const result = renderVolume({
+      origin: { x: -3, y: 310, z: -3 },
+      size: [7, 7, 7],
+      cells: [{ x: 0, y: 316, z: 0, block: "oak_planks" }],
+    });
+    const next = assertValidNext(result);
+    expect(next.y + next.up).toBe(319);
+  });
+
+  test("expanded volume selects a stride that satisfies the cell budget", () => {
+    const result = renderVolume({
+      origin: { x: 0, y: 60, z: 0 },
+      size: [19, 20, 19],
+      cells: [
+        { x: 0, y: 60, z: 0, block: "oak_planks" },
+        { x: 18, y: 79, z: 18, block: "oak_planks" },
+      ],
+    });
+    const next = assertValidNext(result);
+    expect(next.coarse).toBeGreaterThan(1);
+    expect(result.summary).toContain(`coarse=${next.coarse}`);
+    expect(next.x - next.radius).toBeLessThan(0);
+    expect(next.x + next.radius).toBeGreaterThan(18);
+  });
+
+  test.each([-64, 319])(
+    "suppresses a vertical retry blocked by world boundary %s",
+    (y) => {
+      const atFloor = y === -64;
+      const result = renderVolume({
+        origin: { x: -2, y: atFloor ? y : y - 4, z: -2 },
+        size: [5, 5, 5],
+        cells: [{ x: 0, y, z: 0, block: "oak_planks" }],
+      });
+      expect(result.nextScan).toBeNull();
+      expect(result.summary).not.toContain("Next:");
+      expect(result.summary).toContain("world/tool limits");
+    }
+  );
+
+  test("suppresses a retry already at the horizontal and vertical caps", () => {
+    const result = renderVolume({
+      origin: { x: 0, y: 0, z: 0 },
+      size: [13, 21, 13],
+      scale: 4,
+      cells: [
+        { x: 0, y: 0, z: 0, block: "oak_planks" },
+        { x: 48, y: 80, z: 48, block: "oak_planks" },
+      ],
+    });
+    expect(result.nextScan).toBeNull();
+    expect(result.summary).not.toContain("Next:");
   });
 });

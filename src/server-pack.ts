@@ -24,6 +24,7 @@
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 import { PackBridge } from "./transport/pack-bridge.js";
@@ -232,8 +233,24 @@ export class MinecraftPackMCPServer {
     }
   }
 
-  private mcpText(text: string): { content: { type: "text"; text: string }[] } {
-    return { content: [{ type: "text", text }] };
+  private mcpResult(text: string, result: ToolCallResult): CallToolResult {
+    return {
+      isError: !result.success,
+      structuredContent: {
+        success: result.success,
+        ...(result.message !== undefined ? { message: result.message } : {}),
+        ...(result.data !== undefined ? { data: result.data } : {}),
+        ...(result.error !== undefined ? { error: result.error } : {}),
+      },
+      content: [
+        { type: "text", text },
+        ...(result.success ? (result.images ?? []) : []).map((img) => ({
+          type: "image" as const,
+          data: img.data,
+          mimeType: img.mimeType,
+        })),
+      ],
+    };
   }
 
   private disconnectedMessage(): string {
@@ -264,17 +281,15 @@ export class MinecraftPackMCPServer {
         },
       },
       async ({ message }: { message: string }) => {
-        if (!this.bridge.isConnected) {
-          return this.mcpText(`❌ ${this.disconnectedMessage()}`);
-        }
-        try {
-          await this.bridge.world.sendMessage(
-            message || "Hello from MCP server!"
-          );
-          return this.mcpText("Message sent successfully");
-        } catch (err) {
-          return this.mcpText(`❌ ${enrichErrorWithHints(String(err))}`);
-        }
+        const result = await this.executeCommand(
+          `say ${message || "Hello from MCP server!"}`
+        );
+        return this.mcpResult(
+          result.success
+            ? "Message sent successfully"
+            : `❌ ${enrichErrorWithHints(result.message ?? "Message failed")}`,
+          result
+        );
       }
     );
 
@@ -314,7 +329,7 @@ export class MinecraftPackMCPServer {
         }
         const sizeWarn = checkResponseSize(text);
         if (sizeWarn) text += `\n\n${sizeWarn}`;
-        return this.mcpText(text);
+        return this.mcpResult(text, result);
       }
     );
   }
@@ -399,22 +414,13 @@ export class MinecraftPackMCPServer {
               }
             }
 
-            const images = result.success ? (result.images ?? []) : [];
-            return {
-              content: [
-                { type: "text" as const, text },
-                ...images.map((img) => ({
-                  type: "image" as const,
-                  data: img.data,
-                  mimeType: img.mimeType,
-                })),
-              ],
-            };
+            return this.mcpResult(text, result);
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
             const stack = error instanceof Error ? error.stack : undefined;
-            return this.mcpText(
-              `❌ Tool execution exception: ${msg}${stack ? `\n\nStack:\n${stack}` : ""}`
+            return this.mcpResult(
+              `❌ Tool execution exception: ${msg}${stack ? `\n\nStack:\n${stack}` : ""}`,
+              { success: false, message: `Tool execution exception: ${msg}` }
             );
           }
         }
@@ -428,13 +434,21 @@ export class MinecraftPackMCPServer {
     }
     try {
       const result = await this.bridge.runCommand(command);
-      const failed = result.statusCode < 0;
+      const successCount = readNumber(
+        asDataRecord(result.data),
+        "successCount"
+      );
+      const failed = result.statusCode < 0 || successCount === 0;
       return {
         success: !failed,
         message: failed
-          ? `Command failed (status ${result.statusCode}): ${result.statusMessage || "unknown error"}`
+          ? `Command failed (status ${result.statusCode}${successCount !== undefined ? `, successCount ${successCount}` : ""}): ${result.statusMessage || "unknown error"}`
           : result.statusMessage || "Command executed successfully",
-        data: result,
+        data: {
+          ...result,
+          command,
+          ...(successCount !== undefined ? { successCount } : {}),
+        },
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

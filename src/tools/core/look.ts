@@ -124,6 +124,16 @@ export class LookTool extends BaseTool {
       };
     }
     try {
+      for (const [label, values] of [
+        ["Camera position", [args.x, args.y, args.z]],
+        ["Look-at target", [args.look_at_x, args.look_at_y, args.look_at_z]],
+      ] as const) {
+        const count = values.filter((v) => v !== undefined).length;
+        if (count > 0 && count < 3)
+          return this.createErrorResponse(
+            `${label} requires all three coordinates.`
+          );
+      }
       const player = await this.resolvePlayer(args.player_name);
       if (args.player_name && !player) {
         return this.createErrorResponse(`Player ${args.player_name} not found`);

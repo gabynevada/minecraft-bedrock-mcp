@@ -12,7 +12,7 @@ const MAX_FIND_VOLUME = 4096;
 export class BlockQueryTool extends BaseTool {
   readonly name = "block_query";
   readonly description =
-    "Read the real block type and state at coordinates (scripting API). Ops: get(one block: type id + all permutation states at x,y,z — use it to confirm orientation/state, which images can't show), find(search a from→to box, volume ≤4096, for a blockType; returns all matching coordinates). To read or see a whole area use `scan`. Unloaded chunks read as air.";
+    "Read the real block type and state at coordinates (scripting API). Ops: get(one block: type id + all permutation states at x,y,z — use it to confirm orientation/state, which images can't show), find(search a from→to box, volume ≤4096, for a blockType; returns matching coordinates and whether the search is complete). To read or see a whole area use `scan`. Unloaded chunks are unknown, never air; load the region before retrying.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -92,10 +92,22 @@ export class BlockQueryTool extends BaseTool {
           );
         }
         const data = (r.data ?? {}) as Record<string, unknown>;
+        const loaded =
+          data["loaded"] !== false &&
+          data["unloaded"] !== true &&
+          typeof data["block"] === "string";
         return {
-          success: true,
-          message: `Block at ${args.x},${args.y},${args.z}: ${String(data["block"])}`,
-          data: { op, ...data, timestamp: Date.now() },
+          success: loaded,
+          message: loaded
+            ? `Block at ${args.x},${args.y},${args.z}: ${String(data["block"])}`
+            : `Block at ${args.x},${args.y},${args.z}: unknown (chunk unloaded). Load this region and retry.`,
+          data: {
+            op,
+            ...data,
+            block: loaded ? data["block"] : null,
+            loaded,
+            timestamp: Date.now(),
+          },
         };
       }
 
@@ -118,7 +130,7 @@ export class BlockQueryTool extends BaseTool {
           op: "find",
           from: args.from,
           to: args.to,
-          blockType: args.blockType,
+          blockType: this.normalizeBlockId(args.blockType),
         });
         if (r.statusCode < 0) {
           return this.createErrorResponse(
@@ -126,9 +138,14 @@ export class BlockQueryTool extends BaseTool {
           );
         }
         const data = (r.data ?? {}) as Record<string, unknown>;
+        const unknown = Number(data["unknown"] ?? 0);
         return {
-          success: true,
-          message: `Found ${Number(data["count"] ?? 0)} ${args.blockType} block(s)`,
+          success: unknown === 0,
+          message:
+            `Found ${Number(data["count"] ?? 0)} ${args.blockType} block(s)` +
+            (unknown > 0
+              ? `; incomplete search: ${unknown} unloaded blocks are unknown. Load the region and retry.`
+              : ""),
           data: { op, ...data, timestamp: Date.now() },
         };
       }

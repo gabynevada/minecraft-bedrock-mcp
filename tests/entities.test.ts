@@ -20,6 +20,13 @@ function makeTool(result: {
 }
 
 describe("EntitiesTool", () => {
+  test("rejects a partial search origin instead of silently defaulting", async () => {
+    const { tool, calls } = makeTool({ statusCode: 0, statusMessage: "" });
+    const res = await tool.execute({ op: "query", x: 100, maxDistance: 5 });
+    expect(res.success).toBe(false);
+    expect(res.message).toContain("all of x, y, z");
+    expect(calls).toHaveLength(0);
+  });
   test("requires at least one filter", async () => {
     const { tool, calls } = makeTool({ statusCode: 0, statusMessage: "" });
     const res = await tool.execute({ op: "count" });

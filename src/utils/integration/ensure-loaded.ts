@@ -23,6 +23,11 @@ export interface RegionBounds {
   maxZ: number;
 }
 
+export interface LoadedRegionContext {
+  /** Whether this operation successfully acquired its temporary ticking area. */
+  chunkLoaded: boolean;
+}
+
 let areaSeq = 0;
 
 /**
@@ -60,7 +65,7 @@ export async function removeTrackedTickingAreas(world: World): Promise<void> {
  *
  * @param world  socket-be World (has runCommand)
  * @param region target bounds (any corner order)
- * @param fn     the write operation to perform while the region is loaded
+ * @param fn     write operation; context reports whether the guard was acquired
  * @param settleMs ms to wait after adding the area before writing (chunk gen)
  * @param isComplete optional predicate; when it returns false the write is
  *   retried with backoff while the ticking area is still held. This covers
@@ -72,7 +77,7 @@ export async function removeTrackedTickingAreas(world: World): Promise<void> {
 export async function withLoadedRegion<T>(
   world: World,
   region: RegionBounds,
-  fn: () => Promise<T>,
+  fn: (context: LoadedRegionContext) => Promise<T>,
   settleMs: number = 800,
   isComplete?: (result: T) => boolean
 ): Promise<T> {
@@ -94,7 +99,7 @@ export async function withLoadedRegion<T>(
       );
       // socket-be: statusCode < 0 means failure.
       const statusCode: number = res.statusCode;
-      added = !(statusCode < 0);
+      added = statusCode >= 0;
       if (added) {
         activeTickingAreas.add(name);
       }
@@ -111,7 +116,7 @@ export async function withLoadedRegion<T>(
     // on setblock/fill failure), retry while the area is still held, with
     // increasing backoff, before giving up.
     if (!added) {
-      return await fn();
+      return await fn({ chunkLoaded: false });
     }
     const backoffsMs = [0, 800, 1500, 2500, 4000];
     let lastErr: unknown;
@@ -123,7 +128,7 @@ export async function withLoadedRegion<T>(
         await new Promise((r) => setTimeout(r, backoff));
       }
       try {
-        const result = await fn();
+        const result = await fn({ chunkLoaded: true });
         lastResult = result;
         haveResult = true;
         // No predicate, or the write is complete: done. Otherwise keep the

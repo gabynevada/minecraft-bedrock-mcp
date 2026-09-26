@@ -60,7 +60,7 @@ export interface FakeEntityState {
 
 const TICKS_PER_SECOND = 20;
 const MAX_ENTITIES = 64;
-const MAX_SCAN_LOCATIONS = 64;
+const MAX_SCAN_LOCATIONS = 512;
 const MAX_FIND_VOLUME = 4096;
 
 function key(x: number, y: number, z: number): string {
@@ -236,7 +236,15 @@ export class FakeWorld {
     this.commandLog.push(cmd);
     try {
       const successCount = this.applyCommand(cmd);
-      return { id, statusCode: successCount > 0 ? 0 : -1, statusMessage: "" };
+      return {
+        id,
+        statusCode: successCount > 0 ? 0 : -1,
+        statusMessage:
+          successCount > 0
+            ? `Command succeeded (${successCount} result(s)).`
+            : "Command reported zero successful results; its condition may not match or the requested blocks may already be present.",
+        data: { command: cmd, successCount },
+      };
     } catch (e) {
       return fail(id, String(e));
     }
@@ -607,6 +615,16 @@ export class FakeWorld {
         (task.tags as string[]).every((t) => e.tags.includes(t))
       );
     }
+    if (
+      !task.location &&
+      !this.players[0] &&
+      (task.maxDistance !== undefined || task.closest !== undefined)
+    ) {
+      return fail(
+        task.id,
+        "No player online to resolve the entity search origin. Pass x, y, z."
+      );
+    }
     const origin = task.location ??
       this.players[0]?.location ?? { x: 0, y: 0, z: 0 };
     if (task.maxDistance !== undefined) {
@@ -666,7 +684,7 @@ export class FakeWorld {
           return fail(task.id, "get requires x, y, z");
         const loc = { x: task.x, y: task.y, z: task.z };
         const b = this.getBlockDirect(task.x, task.y, task.z);
-        return ok(task.id, { ...b, location: loc });
+        return ok(task.id, { ...b, location: loc, loaded: true });
       }
       case "scan": {
         const locs = task.locations ?? [];
@@ -678,7 +696,14 @@ export class FakeWorld {
           );
         const blocks = locs.map((l) => {
           const b = this.getBlockDirect(l.x, l.y, l.z);
-          return { x: l.x, y: l.y, z: l.z, block: b.block, states: b.states };
+          return {
+            x: l.x,
+            y: l.y,
+            z: l.z,
+            block: b.block,
+            states: b.states,
+            loaded: true,
+          };
         });
         return ok(task.id, { blocks });
       }
@@ -709,7 +734,12 @@ export class FakeWorld {
             for (let x = lo.x; x <= hi.x; x++)
               if (this.getBlockDirect(x, y, z).block === want)
                 matches.push({ x, y, z });
-        return ok(task.id, { matches, count: matches.length });
+        return ok(task.id, {
+          matches,
+          count: matches.length,
+          unknown: 0,
+          complete: true,
+        });
       }
       case "view":
         return this.castView(task);

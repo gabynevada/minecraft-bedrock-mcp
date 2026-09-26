@@ -89,6 +89,14 @@ export class EntitiesTool extends BaseTool {
       return this.createErrorResponse(`tagName is required for op '${op}'`);
     }
 
+    const providedCoordinates = [args.x, args.y, args.z].filter(
+      (v) => v !== undefined
+    ).length;
+    if (providedCoordinates > 0 && providedCoordinates < 3) {
+      return this.createErrorResponse(
+        "Provide all of x, y, z for the entity search origin."
+      );
+    }
     const location =
       args.x !== undefined && args.y !== undefined && args.z !== undefined
         ? { x: args.x, y: args.y, z: args.z }

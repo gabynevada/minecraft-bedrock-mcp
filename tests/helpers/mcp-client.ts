@@ -33,7 +33,7 @@ function parseRpc(raw: string): JsonRpcResponse {
 export interface ToolCallOutcome {
   /** Concatenated text content of the tool response. */
   text: string;
-  /** True when the MCP result is flagged isError, or text starts with ❌. */
+  /** True when the MCP result is flagged isError (or the RPC itself failed). */
   isError: boolean;
   /** Image content blocks (base64 data + mime type), in order. */
   images: Array<{ data: string; mimeType: string }>;
@@ -139,7 +139,7 @@ export class McpTestClient {
       .map((c) => ({ data: c.data ?? "", mimeType: c.mimeType ?? "" }));
     return {
       text,
-      isError: flagged || text.trimStart().startsWith("❌"),
+      isError: flagged,
       images,
       raw: rpc,
     };

@@ -5,7 +5,8 @@ import { ScanTool } from "../src/tools/core/scan.js";
 /** Fake world: records blockQueryOp scans, returns a fixed block per coord. */
 function makeTool(
   blockAt: (l: { x: number; y: number; z: number }) => {
-    block: string;
+    block: string | null;
+    loaded?: boolean;
     states: Record<string, string | number | boolean>;
   }
 ): { tool: ScanTool; scanCalls: BlockQueryOpArgs[] } {
@@ -60,6 +61,10 @@ describe("ScanTool probe/column rewrite", () => {
     >;
     // 4 cells, all oak_stairs → palette has skip + oak_stairs.
     expect(result["palette"]).toEqual(["", "minecraft:oak_stairs"]);
+    expect(result["paletteStates"]).toEqual([
+      {},
+      { weirdo_direction: 2, upside_down_bit: false },
+    ]);
     const cells = result["cells"] as Array<Record<string, unknown>>;
     expect(cells).toHaveLength(4);
     expect(
@@ -67,7 +72,7 @@ describe("ScanTool probe/column rewrite", () => {
     ).toBe(2);
   });
 
-  test("probe works with no palette and treats air as skip", async () => {
+  test("probe separates loaded air from unknown and exports explicit air", async () => {
     const { tool } = makeTool((l) => ({
       block: l.x === 0 ? "minecraft:stone" : "minecraft:air",
       states: {},
@@ -92,7 +97,11 @@ describe("ScanTool probe/column rewrite", () => {
     expect(stats["cells"]).toBe(2);
     expect(stats["matched"]).toBe(1); // only the stone cell
     const cells = result["cells"] as unknown[];
-    expect(cells).toHaveLength(1);
+    expect(cells).toHaveLength(2);
+    expect(stats["air"]).toBe(1);
+    expect(stats["unknown"]).toBe(0);
+    expect(result["air_mode"]).toBe("place");
+    expect(result["palette"]).toContain("minecraft:air");
   });
 
   test("palette acts as an advisory filter (non-palette blocks become skip)", async () => {
@@ -118,8 +127,61 @@ describe("ScanTool probe/column rewrite", () => {
     >;
     const stats = result["stats"] as Record<string, number>;
     expect(stats["matched"]).toBe(0); // dirt not in palette → skip
+    expect(stats["filtered"]).toBe(1);
+    expect(stats["unknown"]).toBe(0);
   });
 
+  test("unloaded cells preserve destination blocks and are not known air", async () => {
+    const { tool } = makeTool((l) => ({
+      block: l.x ? "minecraft:air" : null,
+      loaded: l.x !== 0,
+      states: {},
+    }));
+    const res = await tool.execute({
+      action: "probe",
+      x: 0,
+      y: 64,
+      z: 0,
+      x2: 1,
+      y2: 64,
+      z2: 0,
+    });
+    const result = (res.data as { result: Record<string, unknown> }).result;
+    expect(result.stats).toMatchObject({
+      cells: 2,
+      matched: 0,
+      air: 1,
+      filtered: 0,
+      unknown: 1,
+    });
+    expect(result.voxels).toEqual([
+      [1, 0],
+      [1, 1],
+    ]);
+    expect(result.palette).toEqual(["", "minecraft:air"]);
+  });
+
+  test("scan uses bounded 512-cell batches", async () => {
+    const { tool, scanCalls } = makeTool(() => ({
+      block: "minecraft:stone",
+      states: {},
+    }));
+    const res = await tool.execute({
+      action: "probe",
+      x: 0,
+      y: 64,
+      z: 0,
+      x2: 29,
+      y2: 64,
+      z2: 19,
+    });
+    expect(res.success).toBe(true);
+    expect(scanCalls.map((c) => c.locations?.length)).toEqual([512, 88]);
+    expect(
+      (res.data as { result: { stats: { scanCalls: number } } }).result.stats
+        .scanCalls
+    ).toBe(2);
+  });
   test("column returns per-Y cells with states and needs no palette", async () => {
     const { tool } = makeTool(() => ({
       block: "minecraft:oak_log",
@@ -274,7 +336,7 @@ describe("ScanTool images", () => {
     expect(res.message).toContain("MATERIAL");
   });
 
-  test("structure puts the cross-section in the message, not the data", async () => {
+  test("structure defaults to images and factual counts without heuristic or ASCII text", async () => {
     const res = await makeSceneTool().execute({
       action: "structure",
       radius: 4,
@@ -284,15 +346,94 @@ describe("ScanTool images", () => {
     });
     expect(res.success).toBe(true);
     expect(res.images).toHaveLength(3);
-    expect(res.message).toContain("CROSS-SECTION");
+    expect(res.message).toContain("Samples:");
+    expect(res.message).not.toContain("CROSS-SECTION");
+    expect(res.message).not.toContain("windows:");
+    expect(res.message).not.toContain("SUMMARY");
+    expect(res.message).not.toContain("FLOOR PLANS");
     expect(res.message).toContain("Ignored unknown views: bogus");
     const result = (res.data as Record<string, unknown>)["result"] as Record<
       string,
       unknown
     >;
+    expect(result["analysis"]).toBeUndefined();
+    expect(result["bounds"]).toBeDefined();
     expect(result["section"]).toBeUndefined();
     expect(result["summary"]).toBeUndefined();
     expect(result["bbox"]).toBeDefined();
+  });
+
+  test("structure options independently enable analysis, ASCII, and detailed plans", async () => {
+    for (const options of [
+      { analysis: true },
+      { ascii: true },
+      { detail: true },
+      { analysis: true, ascii: true, detail: true },
+      {},
+    ]) {
+      const res = await makeSceneTool().execute({
+        action: "structure",
+        radius: 4,
+        up: 4,
+        down: 2,
+        image: false,
+        ...options,
+      });
+      expect(res.success).toBe(true);
+      expect(res.images).toBeUndefined();
+      expect(res.message?.includes("windows:")).toBe(options.analysis === true);
+      expect(res.message?.includes("Architectural analysis (heuristic")).toBe(
+        options.analysis === true
+      );
+      expect(res.message?.includes("CROSS-SECTION")).toBe(
+        options.ascii === true || options.detail === true
+      );
+      expect(res.message?.includes("FLOOR PLANS")).toBe(
+        options.detail === true
+      );
+      const result = (res.data as Record<string, unknown>)["result"] as Record<
+        string,
+        unknown
+      >;
+      expect(result["analysis"] !== undefined).toBe(options.analysis === true);
+      expect(result["section"]).toBeUndefined();
+    }
+  });
+
+  test("structure cutaways retain image output without enabling analysis", async () => {
+    const res = await makeSceneTool().execute({
+      action: "structure",
+      radius: 4,
+      up: 4,
+      down: 2,
+      cut_y: 65,
+      views: ["iso", "top"],
+    });
+    expect(res.images).toHaveLength(2);
+    expect(res.message).toContain("CUT Y<=65");
+    expect(res.message).not.toContain("windows:");
+    expect(res.message).not.toContain("CROSS-SECTION");
+  });
+
+  test("scan sequences forward explicit structure output options", async () => {
+    const res = await makeSceneTool().execute({
+      action: "sequence",
+      steps: [
+        {
+          type: "structure",
+          radius: 4,
+          up: 4,
+          down: 2,
+          image: false,
+          analysis: true,
+          ascii: true,
+        },
+      ],
+    });
+    expect(res.success).toBe(true);
+    expect(res.message).toContain("Architectural analysis (heuristic");
+    expect(res.message).toContain("CROSS-SECTION");
+    expect(res.message).not.toContain("FLOOR PLANS");
   });
 
   test("structure with no coordinates centers on the player's feet block", async () => {
