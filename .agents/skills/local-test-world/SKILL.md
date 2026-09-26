@@ -128,7 +128,7 @@ bun .agents/skills/local-test-world/scripts/call.ts <tool> '<json args>' [--labe
 | Tree           | Oak trunk at (10, -60..-55, 14). Leaves cover x 8..12, z 12..16, y -56..-54.                                                                   |
 | Mobs           | Cows at (-4,3) and (-5,5), a sheep at (12,-4). They wander.                                                                                    |
 
-- **Good `look` cameras** (eye height is feet + 1.62):
+- **Good `look` cameras** (`x/y/z` specify the eye position directly; standing eye height is feet + 1.62, or floor-block Y + 2.62):
   - Yard view: `x 15.5, y -58.4, z 15.5` looking at `(4, -58, 3)`.
   - Through the SE window: `x 6.5, y -58.4, z 8.2`, `yaw 180, pitch 10`.
   - Inside: `x 4.5, y -58.4, z 4.8`, `yaw 180, pitch 15, fov 90`.

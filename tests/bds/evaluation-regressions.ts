@@ -1,0 +1,386 @@
+/** Live regressions for the six findings in the September 2026 evaluation.
+ * Requires the local-test-world standard scene. Run after bds.sh pack --scene
+ * and bds.sh bridge: MCP_BRIDGE_TOKEN=e2e-token bun tests/bds/evaluation-regressions.ts
+ * Temporary copy destinations are checkpointed and restored, including on failure.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { McpTestClient, type ToolCallOutcome } from "../helpers/mcp-client.js";
+
+type RecordData = Record<string, unknown>;
+const outDir = process.env["MC_SHOTS"] ?? "/tmp/mcp-regressions";
+mkdirSync(outDir, { recursive: true });
+const client = new McpTestClient(
+  process.env["MCP_URL"] ?? "http://localhost:8060",
+  process.env["MCP_BRIDGE_TOKEN"] ?? "e2e-token"
+);
+const results: Array<{ name: string; passed: boolean; error?: string }> = [];
+const measurements: Array<{ label: string; ms: number }> = [];
+let callIndex = 0;
+function object(value: unknown): RecordData {
+  assert(value !== null && typeof value === "object" && !Array.isArray(value));
+  return value as RecordData;
+}
+function data(r: ToolCallOutcome): RecordData {
+  return object(object(r.raw.result?.["structuredContent"])["data"]);
+}
+async function call(
+  name: string,
+  args: RecordData,
+  allowError = false
+): Promise<ToolCallOutcome> {
+  const label = `${++callIndex}-${name}`;
+  const start = performance.now();
+  const r = await client.callTool(name, args);
+  const ms = Math.round(performance.now() - start);
+  measurements.push({ label, ms });
+  writeFileSync(
+    join(outDir, `${label}.json`),
+    JSON.stringify(
+      {
+        args,
+        ms,
+        text: r.text,
+        result: { ...r.raw.result, content: undefined },
+      },
+      null,
+      2
+    )
+  );
+  r.images.forEach((im, i) =>
+    writeFileSync(
+      join(outDir, `${label}-${i}.png`),
+      Buffer.from(im.data, "base64")
+    )
+  );
+  if (!allowError) assert(!r.isError, `${name}: ${r.text}`);
+  return r;
+}
+async function check(name: string, fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+    results.push({ name, passed: true });
+    console.log(`PASS ${name}`);
+  } catch (error) {
+    const message = String(error);
+    results.push({ name, passed: false, error: message });
+    console.error(`FAIL ${name}: ${message}`);
+  }
+}
+await client.initialize();
+try {
+  await check(
+    "MCP failures carry isError and structured error data",
+    async () => {
+      for (const [name, args] of [
+        ["execute_command", { command: "testforblock 0 -61 0 diamond_block" }],
+        ["block_query", { op: "get", x: 0, y: 400, z: 0 }],
+        [
+          "batch",
+          {
+            commands: [
+              "testforblock 0 -61 0 cobblestone",
+              "testforblock 0 -61 0 diamond_block",
+              "testforblock 0 -61 0 cobblestone",
+            ],
+            stop_on_error: true,
+          },
+        ],
+      ] as Array<[string, RecordData]>) {
+        const r = await call(name, args, true);
+        assert.equal(r.raw.result?.["isError"], true);
+        assert.equal(
+          object(r.raw.result?.["structuredContent"])["success"],
+          false
+        );
+        if (name === "batch") assert.equal(data(r)["skipped"], 1);
+      }
+      const success = await call("execute_command", {
+        command: "testforblock 0 -61 0 cobblestone",
+      });
+      assert.equal(success.raw.result?.["isError"], false);
+      assert.equal(data(success)["successCount"], 1);
+    }
+  );
+  await check(
+    "Unloaded block is unknown; loaded air remains known",
+    async () => {
+      const missing = await call(
+        "block_query",
+        { op: "get", x: 100000, y: -61, z: 100000 },
+        true
+      );
+      assert.equal(missing.raw.result?.["isError"], true);
+      assert.equal(data(missing)["block"], null);
+      assert.equal(data(missing)["loaded"], false);
+      assert.match(missing.text, /unknown.*unloaded/i);
+      const air = await call("block_query", {
+        op: "get",
+        x: 24,
+        y: -55,
+        z: 20,
+      });
+      assert.equal(data(air)["block"], "minecraft:air");
+      assert.equal(data(air)["loaded"], true);
+      const find = await call(
+        "block_query",
+        {
+          op: "find",
+          from: { x: 100000, y: -61, z: 100000 },
+          to: { x: 100001, y: -61, z: 100000 },
+          blockType: "stone",
+        },
+        true
+      );
+      assert.equal(data(find)["complete"], false);
+      assert.equal(data(find)["unknown"], 2);
+    }
+  );
+  await check(
+    "Scan-to-schematic preserves stairs, logs, slabs, doors and air",
+    async () => {
+      const checkpoint = `eval_copy_${Date.now()}`;
+      await call("execute_command", {
+        command: `structure save ${checkpoint} 24 -61 19 30 -55 23 disk`,
+      });
+      try {
+        const fixtures = [
+          { name: "stairs", x: 0, y: -56, z: -1, height: 1, target: 24 },
+          { name: "log", x: 0, y: -60, z: 0, height: 1, target: 26 },
+          { name: "slab", x: 0, y: -53, z: 3, height: 1, target: 28 },
+          { name: "door", x: 4, y: -60, z: 6, height: 2, target: 30 },
+        ];
+        for (const f of fixtures) {
+          const scan = await call("scan", {
+            action: "probe",
+            x: f.x,
+            y: f.y,
+            z: f.z,
+            x2: f.x,
+            y2: f.y + f.height - 1,
+            z2: f.z,
+          });
+          const exported = object(data(scan)["result"]);
+          // Exercise both exported forms, including a nonzero source origin.
+          const payload: RecordData = {
+            ...exported,
+            origin: { x: f.target, y: -60, z: 20 },
+          };
+          if (f.name === "stairs" || f.name === "door")
+            delete payload["regions"];
+          await call("schematic", payload);
+          for (let dy = 0; dy < f.height; dy++) {
+            const original = data(
+              await call("block_query", {
+                op: "get",
+                x: f.x,
+                y: f.y + dy,
+                z: f.z,
+              })
+            );
+            const copy = data(
+              await call("block_query", {
+                op: "get",
+                x: f.target,
+                y: -60 + dy,
+                z: 20,
+              })
+            );
+            assert.equal(copy["block"], original["block"], f.name);
+            assert.deepEqual(copy["states"], original["states"], f.name);
+          }
+        }
+        const airProbe = object(
+          data(
+            await call("scan", {
+              action: "probe",
+              x: 24,
+              y: -55,
+              z: 20,
+              x2: 24,
+              y2: -55,
+              z2: 20,
+            })
+          )["result"]
+        );
+        await call("schematic", {
+          ...airProbe,
+          origin: { x: 24, y: -60, z: 20 },
+        });
+        assert.equal(
+          data(await call("block_query", { op: "get", x: 24, y: -60, z: 20 }))[
+            "block"
+          ],
+          "minecraft:air"
+        );
+      } finally {
+        await call("execute_command", {
+          command: `structure load ${checkpoint} 24 -61 19`,
+        });
+        await call("execute_command", {
+          command: `structure delete ${checkpoint}`,
+        });
+      }
+    }
+  );
+  await check(
+    "Structure defaults to factual image output with independent optional modes",
+    async () => {
+      const base = {
+        action: "structure",
+        x: 4,
+        y: -57,
+        z: 3,
+        radius: 6,
+        down: 5,
+        up: 6,
+      };
+      const plain = await call("scan", { ...base, views: ["iso", "south"] });
+      assert.equal(plain.images.length, 2);
+      assert.match(plain.text, /Samples: \d+ non-air, \d+ air, 0 unknown/);
+      assert(
+        !/windows:|doorways:|open holes:|CROSS-SECTION|FLOOR PLANS|SUMMARY/.test(
+          plain.text
+        )
+      );
+      assert.equal(object(data(plain)["result"])["analysis"], undefined);
+      for (const options of [
+        { image: false },
+        { image: false, ascii: true },
+        { image: false, analysis: true },
+        { image: false, detail: true },
+      ]) {
+        const r = await call("scan", { ...base, ...options });
+        assert.equal(r.images.length, 0);
+        assert.equal(r.text.includes("windows:"), options.analysis === true);
+        assert.equal(
+          r.text.includes("CROSS-SECTION"),
+          options.ascii === true || options.detail === true
+        );
+        assert.equal(r.text.includes("FLOOR PLANS"), options.detail === true);
+      }
+      const cut = await call("scan", {
+        ...base,
+        views: ["iso", "top"],
+        cut_y: -59,
+      });
+      assert.equal(cut.images.length, 2);
+      assert.match(cut.text, /CUT Y<=-59/);
+      assert(!/windows:|CROSS-SECTION|FLOOR PLANS/.test(cut.text));
+      assert.deepEqual(
+        object(data(cut)["result"])["bounds"],
+        object(data(plain)["result"])["bounds"]
+      );
+    }
+  );
+  await check(
+    "Optional structure analysis recognizes six inset windows and one doorway",
+    async () => {
+      const r = await call("scan", {
+        action: "structure",
+        x: 4,
+        y: -57,
+        z: 3,
+        radius: 6,
+        down: 5,
+        up: 6,
+        views: ["iso", "south"],
+        analysis: true,
+      });
+      assert.match(r.text, /windows:.*2×N/);
+      assert.match(r.text, /windows:.*2×S/);
+      assert.match(r.text, /windows:.*1×W/);
+      assert.match(r.text, /windows:.*1×E/);
+      assert.match(r.text, /doorways:.*1×S/);
+      const short = await call("block_query", {
+        op: "find",
+        from: { x: 0, y: -60, z: 0 },
+        to: { x: 8, y: -57, z: 6 },
+        blockType: "glass_pane",
+      });
+      assert.equal(data(short)["count"], 12);
+    }
+  );
+  await check(
+    "Recovery suggestion executes and structure uses at most seven scan batches",
+    async () => {
+      const started = performance.now();
+      const r = await call("scan", {
+        action: "structure",
+        x: 4,
+        y: -58,
+        z: 3,
+        radius: 7,
+        views: ["iso", "south", "top"],
+      });
+      console.log(
+        `3150-cell scan: ${Math.round(performance.now() - started)} ms (evaluation baseline: 15808 ms)`
+      );
+      const result = object(data(r)["result"]);
+      assert(Number(object(result["stats"])["scanCalls"]) <= 7);
+      const next = result["nextScan"];
+      if (next)
+        await call("scan", {
+          action: "structure",
+          ...object(next),
+          image: false,
+        });
+      else
+        assert(
+          !r.text.includes("Next: scan"),
+          "no unusable prose-only suggestion"
+        );
+    }
+  );
+  await check(
+    "Invalid search origins and partial camera coordinates are rejected",
+    async () => {
+      const origin = await call(
+        "entities",
+        { op: "query", maxDistance: 5 },
+        true
+      );
+      assert.equal(origin.raw.result?.["isError"], true);
+      assert.match(origin.text, /search origin/);
+      const camera = await call("look", { x: 4, y: -58.4 }, true);
+      assert.equal(camera.raw.result?.["isError"], true);
+      assert.match(camera.text, /all three coordinates/);
+    }
+  );
+  await check("Batch loading status reflects actual acquisition", async () => {
+    // Both the ticking area and fill exceed engine limits, so this cannot write.
+    const refused = await call(
+      "batch",
+      { commands: ["fill 100000 -60 100000 110000 -60 110000 air"] },
+      true
+    );
+    assert.equal(data(refused)["chunkLoaded"], false);
+    assert.equal(refused.raw.result?.["isError"], true);
+    // This destination was restored above and is already air; the command may
+    // report a no-op, but its temporary ticking area must have been acquired.
+    const acquired = await call(
+      "batch",
+      { commands: ["fill 24 -60 20 24 -60 20 air"] },
+      true
+    );
+    assert.equal(data(acquired)["chunkLoaded"], true);
+  });
+  await check("Repeatable scene has exactly four owned entities", async () => {
+    const owned = await call("entities", {
+      op: "count",
+      tags: ["mcp_local_test_scene"],
+    });
+    assert.equal(data(owned)["count"], 4);
+  });
+} finally {
+  await client.close();
+  writeFileSync(
+    join(outDir, "summary.json"),
+    JSON.stringify({ results, measurements }, null, 2)
+  );
+}
+console.log(
+  `${results.filter((r) => r.passed).length}/${results.length} regression groups passed; artifacts: ${outDir}`
+);
+process.exitCode = results.every((r) => r.passed) ? 0 : 1;

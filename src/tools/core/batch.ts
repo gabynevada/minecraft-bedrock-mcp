@@ -240,8 +240,10 @@ export class BatchTool extends BaseTool {
     // coords, selectors, non-block commands) the batch runs without the guard
     // — behavior is then no worse than issuing the commands individually.
     const bounds = BatchTool.boundsOf(commands);
+    let chunkLoaded = false;
     if (bounds) {
-      await withLoadedRegion(this.world, bounds, async () => {
+      await withLoadedRegion(this.world, bounds, async (context) => {
+        chunkLoaded = context.chunkLoaded;
         await runAll();
       });
     } else {
@@ -280,7 +282,7 @@ export class BatchTool extends BaseTool {
         skipped,
         stoppedEarly,
         connectionLost,
-        chunkLoaded: bounds !== null,
+        chunkLoaded,
         failures,
         // Full detail only for small batches to keep responses bounded.
         ...(total <= BatchTool.DETAIL_LIMIT ? { results } : {}),

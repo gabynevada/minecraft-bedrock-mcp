@@ -11,6 +11,24 @@ import {
   isBenignZeroFill,
 } from "../../utils/integration/ensure-loaded.js";
 
+type BlockStates = Record<string, string | number | boolean>;
+interface BlockSpec {
+  block: string;
+  states: BlockStates;
+}
+const AIR_IDS = new Set([
+  "air",
+  "minecraft:air",
+  "minecraft:cave_air",
+  "minecraft:void_air",
+]);
+function permutationKey(spec: BlockSpec): string {
+  return JSON.stringify([
+    spec.block,
+    Object.entries(spec.states).sort(([a], [b]) => a.localeCompare(b)),
+  ]);
+}
+
 /** A single axis-aligned box in the `regions` input form. */
 interface SchematicRegion {
   x: number;
@@ -20,6 +38,7 @@ interface SchematicRegion {
   y2?: number;
   z2?: number;
   block: string;
+  states?: BlockStates;
 }
 
 /** Accepted input shape for the schematic tool. */
@@ -27,6 +46,8 @@ interface SchematicArgs {
   origin?: { x?: number; y?: number; z?: number };
   regions?: SchematicRegion[];
   palette?: string[];
+  paletteStates?: BlockStates[];
+  air_mode?: "skip" | "place";
   size?: number[];
   /** RLE pairs [count, paletteIndex]. */
   voxels?: number[][];
@@ -41,10 +62,10 @@ interface SchematicArgs {
  *      `{ x,y,z, x2,y2,z2, block }` (x2/y2/z2 optional → single block)
  *
  *  - palette + RLE voxels (compact, for dense structures):
- *      `palette` (string[]), `size` [sx,sy,sz],
+ *      `palette` (string[]) plus optional `paletteStates` (state maps), `size` [sx,sy,sz],
  *      `voxels` = RLE pairs `[count, paletteIndex]` in x-fastest, then z,
- *      then y order. A palette entry of "" / "air" / "skip" leaves the
- *      existing block untouched.
+ *      then y order. Empty string / "skip" always preserve existing blocks;
+ *      air also preserves by default, but `air_mode: "place"` clears it.
  *
  * All coordinates are world coordinates; an optional `origin` {x,y,z} is
  * added to every coordinate. Voxels are grouped by block, each group is run
@@ -56,7 +77,7 @@ interface SchematicArgs {
 export class SchematicTool extends BaseTool {
   readonly name = "schematic";
   readonly description =
-    "Place a whole multi-block structure in ONE call. Provide `regions` (array of {x,y,z,x2,y2,z2,block} boxes) or a `palette`+`size`+`voxels` RLE grid. Coordinates are world coords plus optional `origin`. Self-loads chunks and returns a per-block placement summary. Use this instead of hundreds of fill/setblock calls.";
+    "Place a whole multi-block structure in ONE call. Provide `regions` (boxes with block and optional states) or `palette`+`paletteStates`+`size`+`voxels` RLE. Keep paletteStates and air_mode from scan output to copy orientations and known air correctly. Coordinates are relative to optional origin (default 0,0,0). Self-loads chunks and returns placement results. Use this instead of hundreds of fill/setblock calls.";
 
   private static readonly MAX_FILL = 32768; // Bedrock /fill cap
   private static readonly MAX_REGIONS = 8000;
@@ -92,6 +113,11 @@ export class SchematicTool extends BaseTool {
               type: "string",
               description: "Block id to fill the box with",
             },
+            states: {
+              type: "object",
+              description:
+                "Block permutation states (preserves orientation, axis, slab half, etc.)",
+            },
           },
           required: ["x", "y", "z", "block"],
         },
@@ -99,8 +125,23 @@ export class SchematicTool extends BaseTool {
       palette: {
         type: "array",
         description:
-          'Block id per index for the voxel form. "" / "air" / "skip" means leave existing block.',
+          "Block id per index for voxels. Empty string / skip always preserve; air preserves unless air_mode is place.",
         items: { type: "string", description: "Block id or skip marker" },
+      },
+      paletteStates: {
+        type: "array",
+        description:
+          "Permutation states per palette index; same block id may occupy several indices with different states.",
+        items: {
+          type: "object",
+          description: "Block permutation state names and values",
+        },
+      },
+      air_mode: {
+        type: "string",
+        enum: ["skip", "place"],
+        description:
+          "Voxel air handling: skip (legacy default) preserves existing blocks; place clears known air. Empty string and skip always preserve. Scan exports place for exact copies.",
       },
       size: {
         type: "array",
@@ -134,16 +175,24 @@ export class SchematicTool extends BaseTool {
     const oy = Number(origin?.y ?? 0);
     const oz = Number(origin?.z ?? 0);
 
-    // block id -> list of absolute points to set
-    const byBlock = new Map<string, Position[]>();
-    const add = (bx: number, by: number, bz: number, block: string) => {
-      const arr = byBlock.get(block);
+    // Canonical block permutation -> absolute points to set
+    const byBlock = new Map<string, { spec: BlockSpec; points: Position[] }>();
+    const add = (
+      bx: number,
+      by: number,
+      bz: number,
+      block: string,
+      states: BlockStates = {}
+    ) => {
+      const spec = { block, states };
+      const key = permutationKey(spec);
+      const group = byBlock.get(key);
       const p = { x: Math.floor(bx), y: Math.floor(by), z: Math.floor(bz) };
-      if (arr) arr.push(p);
-      else byBlock.set(block, [p]);
+      if (group) group.points.push(p);
+      else byBlock.set(key, { spec, points: [p] });
     };
     const isSkip = (b: string) =>
-      !b || b === "air" || b === "minecraft:air" || b === "skip";
+      !b || b === "skip" || (args.air_mode !== "place" && AIR_IDS.has(b));
 
     // ---- Parse input ----
     try {
@@ -165,7 +214,7 @@ export class SchematicTool extends BaseTool {
           for (let x = Math.min(x1, x2); x <= Math.max(x1, x2); x++)
             for (let y = Math.min(y1, y2); y <= Math.max(y1, y2); y++)
               for (let z = Math.min(z1, z2); z <= Math.max(z1, z2); z++)
-                add(x, y, z, block);
+                add(x, y, z, block, r.states);
         }
       } else if (
         Array.isArray(args?.palette) &&
@@ -198,7 +247,13 @@ export class SchematicTool extends BaseTool {
             const x = idx % sx;
             const z = Math.floor(idx / sx) % sz;
             const y = Math.floor(idx / (sx * sz));
-            add(ox + x, oy + y, oz + z, this.normalizeBlockId(raw));
+            add(
+              ox + x,
+              oy + y,
+              oz + z,
+              this.normalizeBlockId(raw),
+              args.paletteStates?.[pi]
+            );
           }
           if (idx >= total) break;
         }
@@ -218,22 +273,49 @@ export class SchematicTool extends BaseTool {
     }
 
     // ---- Optimize each block group, split oversized boxes ----
-    const jobs: Array<{ block: string; rect: Rectangle }> = [];
+    const jobs: Array<{ key: string; spec: BlockSpec; rect: Rectangle }> = [];
     const perBlock: Array<{
+      key: string;
       block: string;
+      states: BlockStates;
       requested: number;
       fillOps: number;
     }> = [];
-    for (const [block, points] of byBlock) {
+    for (const [key, { spec, points }] of byBlock) {
       const opt = optimizeBlocks(points);
       let ops = 0;
       for (const rect of opt.rectangles) {
         for (const piece of this.splitRect(rect)) {
-          jobs.push({ block, rect: piece });
+          jobs.push({ key, spec, rect: piece });
           ops++;
         }
       }
-      perBlock.push({ block, requested: opt.originalBlockCount, fillOps: ops });
+      perBlock.push({
+        key,
+        ...spec,
+        requested: opt.originalBlockCount,
+        fillOps: ops,
+      });
+    }
+
+    // Clear known air first, place supporting solids bottom-up, then linked
+    // two-high blocks lower-before-upper. Per-state groups must not reorder
+    // upper halves ahead of their supporting lower halves.
+    const phase = (spec: BlockSpec) =>
+      AIR_IDS.has(spec.block)
+        ? 0
+        : "upper_block_bit" in spec.states
+          ? spec.states["upper_block_bit"]
+            ? 3
+            : 2
+          : 1;
+    if (
+      args.air_mode === "place" ||
+      jobs.some((job) => "upper_block_bit" in job.spec.states)
+    ) {
+      jobs.sort(
+        (a, b) => phase(a.spec) - phase(b.spec) || a.rect.from.y - b.rect.from.y
+      );
     }
 
     const allRects = jobs.map((j) => j.rect);
@@ -244,24 +326,30 @@ export class SchematicTool extends BaseTool {
     const failures: Array<{ block: string; at: string; error: string }> = [];
 
     const placeAll = async () => {
-      for (const { block, rect } of jobs) {
+      for (const {
+        key,
+        spec: { block, states },
+        rect,
+      } of jobs) {
         try {
           const single =
             rect.from.x === rect.to.x &&
             rect.from.y === rect.to.y &&
             rect.from.z === rect.to.z;
           if (single) {
-            await this.world!.setBlock(rect.from, block);
-            placed.set(block, (placed.get(block) ?? 0) + 1);
+            await this.world!.setBlock(rect.from, block, { states });
+            placed.set(key, (placed.get(key) ?? 0) + 1);
           } else {
-            const n = await this.world!.fillBlocks(rect.from, rect.to, block);
+            const n = await this.world!.fillBlocks(rect.from, rect.to, block, {
+              states,
+            });
             const vol =
               (Math.abs(rect.to.x - rect.from.x) + 1) *
               (Math.abs(rect.to.y - rect.from.y) + 1) *
               (Math.abs(rect.to.z - rect.from.z) + 1);
             placed.set(
-              block,
-              (placed.get(block) ?? 0) + (typeof n === "number" ? n : vol)
+              key,
+              (placed.get(key) ?? 0) + (typeof n === "number" ? n : vol)
             );
           }
         } catch (err) {
@@ -310,8 +398,9 @@ export class SchematicTool extends BaseTool {
         bounds: bounds ? { ...bounds } : null,
         perBlock: perBlock.map((b) => ({
           block: b.block,
+          states: b.states,
           requested: b.requested,
-          placed: placed.get(b.block) ?? 0,
+          placed: placed.get(b.key) ?? 0,
           fillOps: b.fillOps,
         })),
         failures,

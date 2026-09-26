@@ -245,7 +245,11 @@ function handleCmd(task: TaskCmd): TaskResult {
     return {
       id: task.id,
       statusCode: result.successCount > 0 ? 0 : -1,
-      statusMessage: "",
+      statusMessage:
+        result.successCount > 0
+          ? `Command succeeded (${result.successCount} result(s)).`
+          : "Command reported zero successful results; its condition may not match or the requested blocks may already be present.",
+      data: { command: task.cmd, successCount: result.successCount },
     };
   } catch (e) {
     return {
@@ -427,7 +431,8 @@ function handleWorldOp(task: TaskWorldOp): TaskResult {
 
 const TICKS_PER_SECOND = 20;
 const MAX_ENTITIES = 64;
-const MAX_SCAN_LOCATIONS = 64;
+// A bounded block-read batch; the bridge awaits each batch before sending more.
+const MAX_SCAN_LOCATIONS = 512;
 const MAX_FIND_VOLUME = 4096;
 
 function ok(id: string, data?: unknown): TaskResult {
@@ -506,7 +511,12 @@ function handleEntityOp(task: TaskEntityOp): TaskResult {
       (task.maxDistance !== undefined || task.closest !== undefined)
     ) {
       const first = world.getPlayers()[0];
-      if (first) location = first.location;
+      if (!first)
+        return fail(
+          task.id,
+          "No player online to resolve the entity search origin. Pass x, y, z."
+        );
+      location = first.location;
     }
     if (location) opts.location = location;
     if (task.maxDistance !== undefined) opts.maxDistance = task.maxDistance;
@@ -566,7 +576,14 @@ function readBlock(loc: { x: number; y: number; z: number }): {
   block: string;
   states: Record<string, string | number | boolean>;
 } | null {
-  const block = getOverworld().getBlock(loc);
+  let block: Block | undefined;
+  try {
+    block = getOverworld().getBlock(loc);
+  } catch (error) {
+    if (error instanceof Error && error.name === "LocationInUnloadedChunkError")
+      return null;
+    throw error;
+  }
   if (!block) return null;
   return { block: block.typeId, states: block.permutation.getAllStates() };
 }
@@ -804,12 +821,13 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
         const r = readBlock(loc);
         if (!r)
           return ok(task.id, {
-            block: "minecraft:air",
+            block: null,
             states: {},
             location: loc,
+            loaded: false,
             unloaded: true,
           });
-        return ok(task.id, { ...r, location: loc });
+        return ok(task.id, { ...r, location: loc, loaded: true });
       }
       case "scan": {
         const locs = task.locations ?? [];
@@ -826,8 +844,9 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
             x: l.x,
             y: l.y,
             z: l.z,
-            block: r ? r.block : "minecraft:air",
+            block: r ? r.block : null,
             states: r ? r.states : {},
+            loaded: r !== null,
           };
         });
         return ok(task.id, { blocks });
@@ -850,17 +869,26 @@ function handleBlockQueryOp(task: TaskBlockQueryOp): TaskResult {
             `find volume ${volume} exceeds ${MAX_FIND_VOLUME}`
           );
         }
-        const want = task.blockType;
+        const want = task.blockType.includes(":")
+          ? task.blockType
+          : `minecraft:${task.blockType}`;
         const matches: Array<{ x: number; y: number; z: number }> = [];
+        let unknown = 0;
         for (let y = minY; y <= maxY; y++) {
           for (let z = minZ; z <= maxZ; z++) {
             for (let x = minX; x <= maxX; x++) {
               const r = readBlock({ x, y, z });
+              if (!r) unknown++;
               if (r && r.block === want) matches.push({ x, y, z });
             }
           }
         }
-        return ok(task.id, { matches, count: matches.length });
+        return ok(task.id, {
+          matches,
+          count: matches.length,
+          unknown,
+          complete: unknown === 0,
+        });
       }
       case "view":
         return castView(task);

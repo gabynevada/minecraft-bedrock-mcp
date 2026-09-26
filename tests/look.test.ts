@@ -11,6 +11,16 @@ import type { World } from "../src/types/minecraft.js";
 const close = (a: number, b: number) =>
   expect(Math.abs(a - b)).toBeLessThan(1e-6);
 
+test("look rejects partial camera and aim coordinates before resolving a player", async () => {
+  const tool = new LookTool();
+  tool.setSocketBEInstances({} as World);
+  for (const args of [{ x: 1, y: 2 }, { look_at_x: 1 }]) {
+    const result = await tool.execute(args);
+    expect(result.success).toBe(false);
+    expect(result.message).toContain("requires all three coordinates");
+  }
+});
+
 describe("camera math (Minecraft yaw/pitch)", () => {
   test("yaw 0 faces south with west on the right", () => {
     const b = cameraBasis(0, 0);

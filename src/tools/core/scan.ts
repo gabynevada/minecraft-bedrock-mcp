@@ -26,6 +26,26 @@ import type { MarkerKind } from "../../utils/render/grid-image.js";
 
 /** Most images one scan call may return (each costs ~0.5–1k tokens). */
 const MAX_VIEWS = 4;
+type BlockStates = Record<string, string | number | boolean>;
+type ScanPoint = Position & {
+  block: string | null;
+  states: BlockStates;
+  loaded: boolean;
+};
+interface ScanStats {
+  cells: number;
+  scanCalls: number;
+  matched: number;
+  air: number;
+  filtered: number;
+  unknown: number;
+}
+function permutationKey(block: string, states: BlockStates): string {
+  return JSON.stringify([
+    block,
+    Object.entries(states).sort(([a], [b]) => a.localeCompare(b)),
+  ]);
+}
 
 /** Keep only known view names (deduped, capped); fall back to `def`. */
 function pickViews<T extends string>(
@@ -98,7 +118,7 @@ function summarizeEntities(
  *    Returns the surface-Y grid: footprint, extent, roofline. RUN THIS FIRST.
  *  - `column`    — non-destructive vertical readback of one x/z column.
  *  - `probe`     — non-destructive voxel readback of a bounded box. Output is
- *    schematic-compatible (palette+size+voxels and an optimized regions form)
+ *    schematic-compatible (palette+paletteStates+size+voxels and a regions form)
  *    so it round-trips straight back into the `schematic` tool, plus a rich
  *    `cells` list carrying each block's permutation states.
  *
@@ -107,13 +127,13 @@ function summarizeEntities(
  * NON-DESTRUCTIVE (never writes).
  *
  * `palette` is optional and advisory: if supplied it filters the output to
- * blocks of interest (cells outside it are treated as skip/unknown); if
- * omitted, every non-air cell is reported with its real block id and states.
+ * blocks of interest (cells outside it are filtered/skip, not unknown); if
+ * omitted, every loaded cell (including explicit air) retains its block id and states.
  */
 export class ScanTool extends BaseTool {
   readonly name = "scan";
   readonly description =
-    "See and understand an existing area. heightmap and structure return rendered PNG IMAGES by default (real block colors, you + nearby mobs marked, world-coordinate axis labels) plus a compact text summary. Actions: heightmap(cheap surface sweep — run first: top-down hillshaded color map; views:['iso'] for a 3D terrain view; lists surface materials and entities), column(non-destructive vertical readback of one x/z column), probe(bounded non-destructive voxel readback; output feeds straight into the `schematic` tool and includes per-cell block states; image:true adds a render), structure(probe a box around the player or a point and 'see' a building: 3D ISO image + SUMMARY + ASCII CROSS-SECTION — flags windows/doors/holes by wall and warns when the build exceeds the probe box; views adds top/plan and north/south/east/west elevations from the SAME probe (up to 4 images, no re-scan), cut_y slices the build to show a floor plan / interior; detail:true adds ASCII per-level FLOOR PLANS; coarse:2-3 for a low-res whole-building pass). Use images to check shape, symmetry, orientation and 'does it look right' after building. If you can't see images, pass image:false for ASCII maps. Uses the scripting block-query path (no commands); captures full block state. palette is optional — supply it to filter to blocks of interest.";
+    "See and understand an existing area. heightmap and structure return rendered PNG IMAGES by default (real block colors, you + nearby mobs marked, world-coordinate axis labels) plus a compact text summary. Actions: heightmap(cheap surface sweep — run first: top-down hillshaded color map; views:['iso'] for a 3D terrain view; lists surface materials and entities), column(non-destructive vertical readback of one x/z column), probe(bounded non-destructive voxel readback; output feeds straight into `schematic`: keep paletteStates, size, origin and air_mode with palette/voxels, or use states-bearing regions relative to origin; includes per-cell states; image:true adds a render), structure(show a bounded area around the player or a point: 3D ISO image and factual sample counts by default; retains bounds warnings; analysis:true adds heuristic windows/doors/holes estimates, ascii:true adds an ASCII cross-section; views adds top/plan and north/south/east/west elevations from the SAME probe (up to 4 images, no re-scan), cut_y slices the build to show a floor plan / interior; detail:true adds ASCII per-level FLOOR PLANS; coarse:2-3 for a low-res whole-building pass). Use images to check shape, symmetry, orientation and 'does it look right' after building. For structure text-only maps use image:false,ascii:true; heightmap image:false includes ASCII maps. Uses the scripting block-query path (no commands); captures full block state. palette is optional — supply it to filter to blocks of interest.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -175,15 +195,20 @@ export class ScanTool extends BaseTool {
         minimum: 1,
         maximum: 4,
       },
+      analysis: {
+        type: "boolean",
+        description:
+          "structure: opt in to heuristic architectural analysis (windows, doors, holes, interior estimates). Default false; verify findings with images or block_query.",
+      },
       detail: {
         type: "boolean",
         description:
-          "structure: include the full per-Y FLOOR PLANS (verbose). Default false — returns only the SUMMARY + CROSS-SECTION to stay token-light.",
+          "structure: opt in to the ASCII cross-section and full per-Y floor plans (verbose). Default false. Does not enable architectural analysis.",
       },
       image: {
         type: "boolean",
         description:
-          "Attach PNG render(s). Default true for heightmap/structure, false for probe. Pass false for text-only ASCII output (e.g. if your client doesn't show images).",
+          "Attach PNG render(s). Default true for heightmap/structure, false for probe. For structure, image:false suppresses images only; add ascii:true or detail:true for text maps.",
       },
       views: {
         type: "array",
@@ -205,12 +230,12 @@ export class ScanTool extends BaseTool {
       ascii: {
         type: "boolean",
         description:
-          "heightmap: also include the ASCII relief/material maps alongside the image (always included when image:false).",
+          "structure: opt in to an ASCII cross-section (default false; detail:true adds floor plans). heightmap: include ASCII relief/material maps alongside images (always included when image:false).",
       },
       palette: {
         type: "array",
         description:
-          "Optional advisory filter (probe/column): if supplied, only these block ids are reported (others become skip/unknown); if omitted, every non-air block is reported.",
+          "Optional filter (probe/column): only these block ids are exported (others become filtered/skip); if omitted, every loaded block including air is reported. Unknown counts unread or unloaded cells, not air or filtered blocks.",
         items: { type: "string", description: "Block id" },
       },
       steps: {
@@ -236,6 +261,7 @@ export class ScanTool extends BaseTool {
     down?: number;
     coarse?: number;
     detail?: boolean;
+    analysis?: boolean;
     image?: boolean;
     views?: string[];
     cut_y?: number;
@@ -401,6 +427,7 @@ export class ScanTool extends BaseTool {
             y: p.y,
             block: p.block,
             states: p.states,
+            loaded: p.loaded,
           }));
           result = {
             x: args.x,
@@ -465,7 +492,9 @@ export class ScanTool extends BaseTool {
               origin: { x: minX, y: minY, z: minZ },
               size,
               cells: r.points.flatMap((p) =>
-                p.block ? [{ ...p, block: p.block }] : []
+                p.block && !ScanTool.AIR_IDS.has(p.block)
+                  ? [{ ...p, block: p.block }]
+                  : []
               ),
               views: picked.views,
               ...(args.cut_y !== undefined ? { cutY: args.cut_y } : {}),
@@ -497,6 +526,8 @@ export class ScanTool extends BaseTool {
           const maxZ = center.z + radius;
           const coarse = Math.max(1, Math.round(args.coarse ?? 1));
           const detail = args.detail === true;
+          const ascii = args.ascii === true || detail;
+          const analysis = args.analysis === true;
           const r = await this.probeRegion(
             minX,
             minY,
@@ -509,7 +540,7 @@ export class ScanTool extends BaseTool {
           );
           if (!r.ok) return this.createErrorResponse(r.error);
           const cells = r.points
-            .filter((p) => p.block)
+            .filter((p) => p.block && !ScanTool.AIR_IDS.has(p.block))
             .map((p) => ({
               x: p.x,
               y: p.y,
@@ -528,6 +559,8 @@ export class ScanTool extends BaseTool {
             cells,
             scale: coarse,
             includePlans: detail,
+            includeSection: ascii,
+            includeAnalysis: analysis,
             ...(center.fromPlayer
               ? { player: { x: center.x, y: center.y, z: center.z } }
               : {}),
@@ -613,20 +646,32 @@ export class ScanTool extends BaseTool {
           // The rendered text goes in `message` only — duplicating it in
           // `data` would JSON-escape the grids into unreadable one-liners.
           result = {
+            bounds: { x: minX, y: minY, z: minZ, x2: maxX, y2: maxY, z2: maxZ },
             bbox: rendered.bbox,
             stats: r.stats,
+            ...(analysis
+              ? { analysis: { heuristic: true, openings: rendered.openings } }
+              : {}),
             ...(rendered.clipped.length ? { clipped: rendered.clipped } : {}),
             ...(rendered.nextScan ? { nextScan: rendered.nextScan } : {}),
           };
           message =
-            `Structure scan (${r.stats.cells} cells, ${r.stats.scanCalls} ` +
-            `calls${coarse > 1 ? `, coarse ${coarse}×` : ""}).\n` +
-            rendered.summary +
+            `Structure scan (${r.stats.cells} sampled cells, ${r.stats.scanCalls} calls${coarse > 1 ? `, coarse ${coarse}×` : ""}).` +
+            `\nBounds: x ${minX}..${maxX}, y ${minY}..${maxY}, z ${minZ}..${maxZ}.` +
+            `\nSamples: ${r.stats.matched} non-air, ${r.stats.air} air, ${r.stats.unknown} unknown.` +
+            (r.stats.unknown > 0
+              ? " Unread cells are unknown; the view may be incomplete."
+              : "") +
+            (rendered.extentProvisional
+              ? "\nCoarse sampling may miss thin features; render bounds are provisional."
+              : "") +
+            (rendered.boundsWarning ? `\n${rendered.boundsWarning}` : "") +
             imageText +
-            `\n\n${rendered.section}` +
-            (detail
-              ? `\n\n${rendered.plans}`
-              : "\n(detail:true adds ASCII per-level floor plans)");
+            (analysis
+              ? `\n\nArchitectural analysis (heuristic; verify against images or block queries):\n${rendered.summary}`
+              : "") +
+            (ascii ? `\n\n${rendered.section}` : "") +
+            (detail ? `\n\n${rendered.plans}` : "");
           break;
         }
 
@@ -932,7 +977,7 @@ export class ScanTool extends BaseTool {
     };
   }
 
-  /** Air-equivalent block ids treated as "no block" (schematic skip). */
+  /** Air-equivalent block ids excluded from rendering and counted separately. */
   private static readonly AIR_IDS = new Set([
     "minecraft:air",
     "minecraft:cave_air",
@@ -940,15 +985,15 @@ export class ScanTool extends BaseTool {
   ]);
 
   /** Locations sent per blockQueryOp scan call (matches the pack cap). */
-  private static readonly SCAN_BATCH = 64;
+  private static readonly SCAN_BATCH = 512;
 
   /**
    * Non-destructive voxel readback of a box via the scripting block-query
    * path. One structural `getBlock` per cell (batched), no commands, full
    * permutation state captured. `palette` is an optional advisory filter:
    * when supplied, cells whose block id is outside it are reported as
-   * `block: null` (schematic skip); when omitted, every non-air cell is
-   * reported with its real id and states.
+   * `block: null` (schematic skip); when omitted, every loaded cell is
+   * reported with its real id and states, including known air. Unloaded cells remain skip.
    */
   private async probeRegion(
     x: number,
@@ -963,18 +1008,8 @@ export class ScanTool extends BaseTool {
     | { ok: false; error: string }
     | {
         ok: true;
-        points: Array<
-          Position & {
-            block: string | null;
-            states: Record<string, string | number | boolean>;
-          }
-        >;
-        stats: {
-          cells: number;
-          scanCalls: number;
-          matched: number;
-          unknown: number;
-        };
+        points: ScanPoint[];
+        stats: ScanStats;
       }
   > {
     if (
@@ -1027,14 +1062,12 @@ export class ScanTool extends BaseTool {
       }
     }
 
-    const points: Array<
-      Position & {
-        block: string | null;
-        states: Record<string, string | number | boolean>;
-      }
-    > = [];
+    const points: ScanPoint[] = [];
     let scanCalls = 0;
     let matched = 0;
+    let air = 0;
+    let filtered = 0;
+    let unknown = 0;
 
     const sweep = async () => {
       for (let i = 0; i < coords.length; i += ScanTool.SCAN_BATCH) {
@@ -1047,26 +1080,26 @@ export class ScanTool extends BaseTool {
         if (res.statusCode < 0) {
           throw new Error(res.statusMessage || "block-query scan failed");
         }
-        const data = (res.data ?? {}) as {
-          blocks?: Array<{
-            x: number;
-            y: number;
-            z: number;
-            block: string;
-            states: Record<string, string | number | boolean>;
-          }>;
-        };
-        for (const b of data.blocks ?? []) {
-          const isAir = ScanTool.AIR_IDS.has(b.block);
-          const outside = filter ? !filter.has(b.block) : false;
-          const keep = !isAir && !outside;
-          if (keep) matched++;
+        const data = (res.data ?? {}) as { blocks?: ScanPoint[] };
+        const returned = new Map(
+          (data.blocks ?? []).map((b) => [`${b.x},${b.y},${b.z}`, b])
+        );
+        // Iterate requested cells: missing replies are unknown, never inferred air.
+        for (const location of batch) {
+          const b = returned.get(`${location.x},${location.y},${location.z}`);
+          const loaded =
+            b !== undefined && b.loaded !== false && b.block != null;
+          const isAir = loaded && ScanTool.AIR_IDS.has(b!.block!);
+          const outside = loaded && filter !== null && !filter.has(b!.block!);
+          if (!loaded) unknown++;
+          else if (isAir) air++;
+          else if (outside) filtered++;
+          else matched++;
           points.push({
-            x: b.x,
-            y: b.y,
-            z: b.z,
-            block: keep ? b.block : null,
-            states: keep ? b.states : {},
+            ...location,
+            block: loaded && !outside ? b!.block : null,
+            states: loaded && !outside ? b!.states : {},
+            loaded,
           });
         }
         if (scanCalls % 4 === 0) await this.delay(0.005);
@@ -1086,7 +1119,9 @@ export class ScanTool extends BaseTool {
         cells,
         scanCalls,
         matched,
-        unknown: cells - matched,
+        air,
+        filtered,
+        unknown,
       },
     };
   }
@@ -1096,7 +1131,7 @@ export class ScanTool extends BaseTool {
 
   /**
    * Convert probed points into schematic-compatible output:
-   * a palette + size + RLE voxels grid (x-fastest, then z, then y) plus an
+   * a palette + paletteStates + size + RLE voxels grid (x-fastest, then z, then y) plus an
    * optimized `regions` form (both round-trip into the `schematic` tool) and
    * a rich `cells` list carrying each kept block's permutation states.
    */
@@ -1107,18 +1142,8 @@ export class ScanTool extends BaseTool {
     x2: number,
     y2: number,
     z2: number,
-    points: Array<
-      Position & {
-        block: string | null;
-        states: Record<string, string | number | boolean>;
-      }
-    >,
-    stats: {
-      cells: number;
-      scanCalls: number;
-      matched: number;
-      unknown: number;
-    }
+    points: ScanPoint[],
+    stats: ScanStats
   ): ToolCallData {
     const minX = Math.min(x, x2);
     const minY = Math.min(y, y2);
@@ -1129,20 +1154,22 @@ export class ScanTool extends BaseTool {
 
     // Palette index 0 is the skip marker ("" → schematic leaves block as-is).
     const palette: string[] = [""];
+    const paletteStates: BlockStates[] = [{}];
     const paletteIndex = new Map<string, number>();
-    const idxOf = (block: string | null): number => {
-      if (!block) return 0;
-      const existing = paletteIndex.get(block);
+    const idxOf = (point: ScanPoint | undefined): number => {
+      if (!point?.block) return 0;
+      const key = permutationKey(point.block, point.states);
+      const existing = paletteIndex.get(key);
       if (existing !== undefined) return existing;
       const i = palette.length;
-      palette.push(block);
-      paletteIndex.set(block, i);
+      palette.push(point.block);
+      paletteStates.push(point.states);
+      paletteIndex.set(key, i);
       return i;
     };
 
-    // Linear lookup so we can emit RLE in the canonical voxel order.
-    const at = new Map<string, string | null>();
-    for (const p of points) at.set(`${p.x},${p.y},${p.z}`, p.block);
+    const at = new Map<string, ScanPoint>();
+    for (const p of points) at.set(`${p.x},${p.y},${p.z}`, p);
 
     const voxels: Array<[number, number]> = [];
     let runIdx = -1;
@@ -1150,8 +1177,7 @@ export class ScanTool extends BaseTool {
     for (let vy = minY; vy < minY + sy; vy++) {
       for (let vz = minZ; vz < minZ + sz; vz++) {
         for (let vx = minX; vx < minX + sx; vx++) {
-          const block = at.get(`${vx},${vy},${vz}`) ?? null;
-          const pi = idxOf(block);
+          const pi = idxOf(at.get(`${vx},${vy},${vz}`));
           if (pi === runIdx) {
             runCount++;
           } else {
@@ -1165,12 +1191,13 @@ export class ScanTool extends BaseTool {
     if (runCount > 0) voxels.push([runCount, runIdx]);
 
     // Optimized regions form (omitted if it would be too large to echo).
-    const byBlock = new Map<string, Position[]>();
+    const byBlock = new Map<number, Position[]>();
     for (const p of points) {
       if (!p.block) continue;
-      const arr = byBlock.get(p.block);
+      const pi = idxOf(p);
+      const arr = byBlock.get(pi);
       if (arr) arr.push({ x: p.x, y: p.y, z: p.z });
-      else byBlock.set(p.block, [{ x: p.x, y: p.y, z: p.z }]);
+      else byBlock.set(pi, [{ x: p.x, y: p.y, z: p.z }]);
     }
     const regions: Array<{
       x: number;
@@ -1180,22 +1207,24 @@ export class ScanTool extends BaseTool {
       y2: number;
       z2: number;
       block: string;
+      states: BlockStates;
     }> = [];
     let regionsTruncated = false;
-    for (const [block, pts] of byBlock) {
+    for (const [pi, pts] of byBlock) {
       for (const rect of optimizeBlocks(pts).rectangles) {
         if (regions.length >= SCAN_LIMITS.MAX_ECHOED_REGIONS) {
           regionsTruncated = true;
           break;
         }
         regions.push({
-          x: rect.from.x,
-          y: rect.from.y,
-          z: rect.from.z,
-          x2: rect.to.x,
-          y2: rect.to.y,
-          z2: rect.to.z,
-          block,
+          x: rect.from.x - minX,
+          y: rect.from.y - minY,
+          z: rect.from.z - minZ,
+          x2: rect.to.x - minX,
+          y2: rect.to.y - minY,
+          z2: rect.to.z - minZ,
+          block: palette[pi]!,
+          states: paletteStates[pi]!,
         });
       }
       if (regionsTruncated) break;
@@ -1214,9 +1243,12 @@ export class ScanTool extends BaseTool {
     }));
 
     return {
-      // Feed `{ palette, size, voxels, origin }` straight to the schematic tool.
+      // Both voxel and region coordinates are relative to this origin.
+      // Feed palette, paletteStates, size, voxels, origin, air_mode for an exact copy.
       origin: { x: minX, y: minY, z: minZ },
       palette,
+      paletteStates,
+      air_mode: "place",
       size: [sx, sy, sz],
       voxels,
       ...(regionsTruncated ? {} : { regions }),
@@ -1255,6 +1287,9 @@ export class ScanTool extends BaseTool {
       ...(typeof step.down === "number" ? { down: step.down } : {}),
       ...(typeof step.coarse === "number" ? { coarse: step.coarse } : {}),
       ...(typeof step.detail === "boolean" ? { detail: step.detail } : {}),
+      ...(typeof step.analysis === "boolean"
+        ? { analysis: step.analysis }
+        : {}),
       ...(typeof step.image === "boolean" ? { image: step.image } : {}),
       ...(Array.isArray(step.views) ? { views: step.views as string[] } : {}),
       ...(typeof step.cut_y === "number" ? { cut_y: step.cut_y } : {}),

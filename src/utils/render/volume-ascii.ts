@@ -23,6 +23,8 @@
  * the structure (+1) so the empty margin doesn't dominate.
  */
 
+import { SCAN_LIMITS } from "../constants/scan-limits.js";
+
 export interface VoxelCell {
   x: number;
   y: number;
@@ -47,6 +49,10 @@ export interface VolumeRenderInput {
    * coordinates reported back are multiplied out by this.
    */
   scale?: number;
+  /** Compute heuristic room/opening analysis (default true for direct callers). */
+  includeAnalysis?: boolean;
+  /** Emit an ASCII cross-section (default true for direct callers). */
+  includeSection?: boolean;
   /** Emit the full per-Y floor plans. When false, plans is "". */
   includePlans?: boolean;
 }
@@ -139,13 +145,15 @@ export interface VolumeRenderOutput {
   plans: string;
   section: string;
   summary: string;
+  /** Bounds warning and executable recovery advice, independent of analysis. */
+  boundsWarning: string;
   /** Structure bbox in world coords (null if nothing structural found). */
   bbox: BBox | null;
   /** Every detected opening with its world-coord box (A). */
   openings: OpeningInfo[];
   /** Faces where the build ran off the probe box (B). */
   clipped: string[];
-  /** Concrete next scan call to fully contain the build, if clipped (B). */
+  /** Bounded follow-up scan that expands the visible extent, if possible. */
   nextScan: {
     x: number;
     y: number;
@@ -153,6 +161,7 @@ export interface VolumeRenderOutput {
     radius: number;
     up: number;
     down: number;
+    coarse?: number;
   } | null;
   /** True when extent is padded/provisional from a coarse probe (C). */
   extentProvisional: boolean;
@@ -160,6 +169,8 @@ export interface VolumeRenderOutput {
 
 export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   const { origin, size } = input;
+  const includeAnalysis = input.includeAnalysis !== false;
+  const includeSection = input.includeSection !== false;
   const [sx, sy, sz] = size;
   const idx = (xi: number, yi: number, zi: number) => xi + sx * (zi + sz * yi);
   // World-coord helpers (scale-aware: 1 grid cell = SC blocks).
@@ -178,12 +189,24 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
     cls[idx(xi, yi, zi)] = classifyBlock(c.block);
   }
 
+  // Track each level independently so an overhanging roof does not move
+  // the wall planes at window/door height.
+  const layers: Array<BBox | undefined> = [];
   // ---- Structure bounding box (structural cells only). ----
   let bb: BBox | null = null;
   for (let yi = 0; yi < sy; yi++)
     for (let zi = 0; zi < sz; zi++)
       for (let xi = 0; xi < sx; xi++) {
         if (!STRUCTURAL.has(cls[idx(xi, yi, zi)] ?? "open")) continue;
+        const layer = layers[yi];
+        if (!layer)
+          layers[yi] = { x0: xi, y0: yi, z0: zi, x1: xi, y1: yi, z1: zi };
+        else {
+          layer.x0 = Math.min(layer.x0, xi);
+          layer.x1 = Math.max(layer.x1, xi);
+          layer.z0 = Math.min(layer.z0, zi);
+          layer.z1 = Math.max(layer.z1, zi);
+        }
         if (!bb) bb = { x0: xi, y0: yi, z0: zi, x1: xi, y1: yi, z1: zi };
         else {
           bb.x0 = Math.min(bb.x0, xi);
@@ -199,7 +222,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   // Bbox-interior (not flood-fill) so a single unglazed hole can't "leak"
   // and reclassify a whole storey as outside. Air outside bbox = open.
   let roomCount = 0;
-  if (bb) {
+  if (bb && (includeAnalysis || includeSection || input.includePlans)) {
     for (let yi = bb.y0 + 1; yi < bb.y1; yi++)
       for (let zi = bb.z0 + 1; zi < bb.z1; zi++)
         for (let xi = bb.x0 + 1; xi < bb.x1; xi++) {
@@ -279,7 +302,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   // Consecutive identical levels are RLE-collapsed so a tall building
   // doesn't emit a dozen byte-identical storeys.
   const levels: Array<{ yi: number; body: string }> = [];
-  for (let yi = cy0; yi <= cy1; yi++) {
+  for (let yi = cy0; input.includePlans && yi <= cy1; yi++) {
     const rows: string[] = [];
     let interesting = false; // has structure or room — not just ground/open
     for (let zi = cz0; zi <= cz1; zi += step) {
@@ -309,45 +332,48 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
 
   // ---- CROSS-SECTION: through the player's Z if known, else the plane
   // richest in structure/openings (tie-break toward the crop centre). ----
-  let zCut: number;
-  if (plc && plc.z >= cz0 && plc.z <= cz1) {
-    zCut = plc.z;
-  } else {
-    const mid = (cz0 + cz1) / 2;
-    let bestScore = -Infinity;
-    zCut = Math.floor(mid);
-    for (let zi = cz0; zi <= cz1; zi++) {
-      let score = 0;
-      for (let yi = cy0; yi <= cy1; yi++)
-        for (let xi = cx0; xi <= cx1; xi++) {
-          const c = cls[idx(xi, yi, zi)];
-          if (c === "door") score += 6;
-          else if (c === "glass") score += 4;
-          else if (c === "solid" || c === "panel") score += 2;
-          else if (c === "room") score += 1;
+  let section = "";
+  if (includeSection) {
+    let zCut: number;
+    if (plc && plc.z >= cz0 && plc.z <= cz1) {
+      zCut = plc.z;
+    } else {
+      const mid = (cz0 + cz1) / 2;
+      let bestScore = -Infinity;
+      zCut = Math.floor(mid);
+      for (let zi = cz0; zi <= cz1; zi++) {
+        let score = 0;
+        for (let yi = cy0; yi <= cy1; yi++)
+          for (let xi = cx0; xi <= cx1; xi++) {
+            const c = cls[idx(xi, yi, zi)];
+            if (c === "door") score += 6;
+            else if (c === "glass") score += 4;
+            else if (c === "solid" || c === "panel") score += 2;
+            else if (c === "room") score += 1;
+          }
+        score -= Math.abs(zi - mid) * 0.01; // tie-break: prefer central
+        if (score > bestScore) {
+          bestScore = score;
+          zCut = zi;
         }
-      score -= Math.abs(zi - mid) * 0.01; // tie-break: prefer central
-      if (score > bestScore) {
-        bestScore = score;
-        zCut = zi;
       }
     }
+    const secRows: string[] = [];
+    for (let yi = cy1; yi >= cy0; yi--) {
+      let row = "";
+      for (let xi = cx0; xi <= cx1; xi += step) row += sampled(xi, yi, zCut);
+      secRows.push(`y${String(wy(yi)).padStart(5)} ${row}`);
+    }
+    section =
+      `CROSS-SECTION at z=${wz(zCut)}  (Y↑, +X→E)\n` + secRows.join("\n");
   }
-  const secRows: string[] = [];
-  for (let yi = cy1; yi >= cy0; yi--) {
-    let row = "";
-    for (let xi = cx0; xi <= cx1; xi += step) row += sampled(xi, yi, zCut);
-    secRows.push(`y${String(wy(yi)).padStart(5)} ${row}`);
-  }
-  const section =
-    `CROSS-SECTION at z=${wz(zCut)}  (Y↑, +X→E)\n` + secRows.join("\n");
 
   // ---- Bulk counts. ----
   let solid = 0,
     glass = 0,
     door = 0,
     light = 0;
-  for (let i = 0; i < cls.length; i++) {
+  for (let i = 0; includeAnalysis && i < cls.length; i++) {
     const c = cls[i];
     if (c === "solid" || c === "panel") solid++;
     else if (c === "door") door++;
@@ -355,8 +381,9 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
     else if (c === "glass") glass++;
   }
 
-  // ---- Openings: connected components per bbox face. ----
-  // Walk each face plane of the structure bbox; a face cell is a "passage"
+  // ---- Openings: connected components per shell face. ----
+  // Wall planes follow each level’s extent, independently of roof eaves.
+  // A face cell is a "passage"
   // if it's not opaque structure AND its inward neighbour is a room (so it
   // actually serves the interior). 4-connected components in the plane =
   // discrete openings, classified window(glass) / door / hole(air gap).
@@ -380,7 +407,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
     xi >= 0 && yi >= 0 && zi >= 0 && xi < sx && yi < sy && zi < sz
       ? (cls[idx(xi, yi, zi)] ?? null)
       : null;
-  if (bb) {
+  if (bb && includeAnalysis) {
     const faces: Array<{
       name: string;
       fix: "x" | "y" | "z";
@@ -408,10 +435,32 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
           : f.fix === "x"
             ? [bb.z0, bb.z1]
             : [bb.y0, bb.y1];
-      const cellAt = (a: number, b: number): [number, number, number] =>
-        f.fix === "x" ? [f.p, a, b] : f.fix === "y" ? [a, f.p, b] : [a, b, f.p];
+      const cellAt = (a: number, b: number): [number, number, number] => {
+        if (f.fix === "y") return [a, f.p, b];
+        const layer = layers[f.fix === "x" ? a : b];
+        const p = layer
+          ? f.name === "W"
+            ? layer.x0
+            : f.name === "E"
+              ? layer.x1
+              : f.name === "N"
+                ? layer.z0
+                : layer.z1
+          : f.p;
+        return f.fix === "x" ? [p, a, b] : [a, b, p];
+      };
       const isPassage = (a: number, b: number): boolean => {
         const [xi, yi, zi] = cellAt(a, b);
+        const layer = layers[yi];
+        if (
+          f.fix !== "y" &&
+          (!layer ||
+            xi < layer.x0 ||
+            xi > layer.x1 ||
+            zi < layer.z0 ||
+            zi > layer.z1)
+        )
+          return false;
         const c = at(xi, yi, zi);
         if (c !== "open" && c !== "room" && c !== "glass" && c !== "door")
           return false;
@@ -529,54 +578,101 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   else if (step > 1)
     notes.push(`render downsampled ${step}× — 1 glyph ≈ ${step}×${step}`);
 
-  // ---- B: self-describing clip warning — emit the concrete next call
-  // that would fully contain the build. ----
+  // Give executable recovery advice: stay within world/schema limits and
+  // include a coarse stride whenever the expanded box needs it.
   const clipList = [...clipped].join(",");
   let nextScan: VolumeRenderOutput["nextScan"] = null;
   let clipLine = "";
+  let boundsWarning = "";
   if (clipped.size && bboxWorld) {
-    // Probe-box world extent.
     const pX0 = wx(0),
-      pX1 = wx(sx - 1),
-      pY0 = wy(0),
-      pY1 = wy(sy - 1),
-      pZ0 = wz(0),
+      pX1 = wx(sx - 1);
+    const pY0 = wy(0),
+      pY1 = wy(sy - 1);
+    const pZ0 = wz(0),
       pZ1 = wz(sz - 1);
-    // Grow past each clipped face by ~150% of the current span + margin,
-    // keep the non-clipped sides as-is.
-    const spanX = pX1 - pX0 + 1;
-    const spanZ = pZ1 - pZ0 + 1;
-    const spanY = pY1 - pY0 + 1;
-    let nx0 = pX0,
-      nx1 = pX1,
-      nz0 = pZ0,
-      nz1 = pZ1,
-      ny0 = pY0,
-      ny1 = pY1;
     const grow = (s: number) => Math.ceil(s * 0.75) + 4;
-    if (clipped.has("W")) nx0 = pX0 - grow(spanX);
-    if (clipped.has("E")) nx1 = pX1 + grow(spanX);
-    if (clipped.has("N")) nz0 = pZ0 - grow(spanZ);
-    if (clipped.has("S")) nz1 = pZ1 + grow(spanZ);
-    if (clipped.has("roof")) ny1 = pY1 + grow(spanY);
-    if (clipped.has("floor")) ny0 = pY0 - grow(spanY);
+    // Share available room between clipped sides. Never shrink the old box
+    // to make a suggestion fit: that merely hides a different clipped face.
+    const expand = (
+      lo: number,
+      hi: number,
+      low: boolean,
+      high: boolean,
+      maxSpan: number
+    ): [number, number] => {
+      const span = hi - lo + 1;
+      const allowance = Math.max(0, maxSpan - span);
+      const sides = Number(low) + Number(high);
+      const amount = Math.min(grow(span), Math.floor(allowance / (sides || 1)));
+      return [lo - (low ? amount : 0), hi + (high ? amount : 0)];
+    };
+    const [nx0, nx1] = expand(pX0, pX1, clipped.has("W"), clipped.has("E"), 49);
+    const [nz0, nz1] = expand(pZ0, pZ1, clipped.has("N"), clipped.has("S"), 49);
+    const [rawY0, rawY1] = expand(
+      pY0,
+      pY1,
+      clipped.has("floor"),
+      clipped.has("roof"),
+      81
+    );
+    const ny0 = Math.max(-64, rawY0),
+      ny1 = Math.min(319, rawY1);
     const cx = Math.round((nx0 + nx1) / 2);
     const cz = Math.round((nz0 + nz1) / 2);
-    const cy = Math.round((ny0 + ny1) / 2);
-    const radius = Math.max(nx1 - cx, cx - nx0, nz1 - cz, cz - nz0);
-    nextScan = {
-      x: cx,
-      y: cy,
-      z: cz,
-      radius,
-      up: ny1 - cy,
-      down: cy - ny0,
-    };
+    const cy = Math.floor((ny0 + ny1) / 2);
+    const radius = Math.max(2, nx1 - cx, cx - nx0, nz1 - cz, cz - nz0);
+    const up = ny1 - cy,
+      down = cy - ny0;
+    const expanded =
+      nx0 < pX0 ||
+      nx1 > pX1 ||
+      nz0 < pZ0 ||
+      nz1 > pZ1 ||
+      ny0 < pY0 ||
+      ny1 > pY1;
+    if (
+      expanded &&
+      radius <= 24 &&
+      up >= 1 &&
+      up <= 40 &&
+      down <= 40 &&
+      ny0 <= pY0 &&
+      ny1 >= pY1
+    ) {
+      for (let coarse = 1; coarse <= 4; coarse++) {
+        const cells =
+          Math.ceil((2 * radius + 1) / coarse) ** 2 *
+          Math.ceil((up + down + 1) / coarse);
+        if (cells > SCAN_LIMITS.MAX_PROBE_CELLS) continue;
+        nextScan = {
+          x: cx,
+          y: cy,
+          z: cz,
+          radius,
+          up,
+          down,
+          ...(coarse > 1 ? { coarse } : {}),
+        };
+        break;
+      }
+    }
+    let advice: string;
+    if (nextScan) {
+      advice =
+        ` Next: scan structure x=${nextScan.x} y=${nextScan.y} z=${nextScan.z}` +
+        ` radius=${nextScan.radius} up=${nextScan.up} down=${nextScan.down}` +
+        (nextScan.coarse ? ` coarse=${nextScan.coarse}` : "");
+    } else {
+      advice =
+        " No larger enclosing scan fits the world/tool limits; scan a smaller section if needed.";
+    }
     clipLine =
-      `\n  ⚠ EXCEEDS PROBE BOX on ${clipList} — openings on those faces ` +
-      `suppressed. Next: scan structure x=${cx} y=${cy} z=${cz} ` +
-      `radius=${radius} up=${nextScan.up} down=${nextScan.down}` +
-      (radius > 22 ? " coarse=2" : "");
+      `\n  ⚠ EXCEEDS PROBE BOX on ${clipList} — openings on those faces suppressed.` +
+      advice;
+    boundsWarning =
+      `⚠ Build materials touch the scan boundary on ${clipList}; the structure may extend beyond this scan.` +
+      advice;
   }
 
   // ---- A: list every hole with its world-coord box. ----
@@ -608,7 +704,8 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   return {
     plans,
     section,
-    summary,
+    summary: includeAnalysis ? summary : "",
+    boundsWarning,
     bbox: bboxWorld,
     openings: openings.map((o) => ({
       face: o.face,

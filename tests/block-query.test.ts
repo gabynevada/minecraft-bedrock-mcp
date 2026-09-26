@@ -22,6 +22,54 @@ function makeTool(
 }
 
 describe("BlockQueryTool", () => {
+  test("unloaded block reads are unknown, including older pack air placeholders", async () => {
+    for (const block of [null, "minecraft:air"]) {
+      const { tool } = makeTool(() => ({
+        statusCode: 0,
+        statusMessage: "",
+        data: { block, states: {}, unloaded: true, loaded: false },
+      }));
+      const res = await tool.execute({
+        op: "get",
+        x: 100000,
+        y: -61,
+        z: 100000,
+      });
+      expect(res.success).toBe(false);
+      expect(res.message).toContain("unknown (chunk unloaded)");
+      expect(res.message).not.toContain("minecraft:air");
+      expect(res.data).toMatchObject({ block: null, loaded: false });
+    }
+  });
+
+  test("loaded air is a successful known read", async () => {
+    const { tool } = makeTool(() => ({
+      statusCode: 0,
+      statusMessage: "",
+      data: { block: "minecraft:air", states: {}, loaded: true },
+    }));
+    const res = await tool.execute({ op: "get", x: 0, y: 64, z: 0 });
+    expect(res.success).toBe(true);
+    expect(res.data).toMatchObject({ block: "minecraft:air", loaded: true });
+  });
+
+  test("find normalizes IDs and reports an incomplete search", async () => {
+    const { tool, calls } = makeTool(() => ({
+      statusCode: 0,
+      statusMessage: "",
+      data: { matches: [], count: 0, unknown: 2, complete: false },
+    }));
+    const res = await tool.execute({
+      op: "find",
+      from: { x: 0, y: 0, z: 0 },
+      to: { x: 1, y: 0, z: 0 },
+      blockType: "glass_pane",
+    });
+    expect(calls[0]?.blockType).toBe("minecraft:glass_pane");
+    expect(res.success).toBe(false);
+    expect(res.message).toContain("incomplete search");
+    expect(res.data).toMatchObject({ unknown: 2, complete: false });
+  });
   test("get returns block type and states", async () => {
     const { tool, calls } = makeTool(() => ({
       statusCode: 0,

@@ -24,7 +24,8 @@ export MCP_BRIDGE_TOKEN="${MCP_BRIDGE_TOKEN:-e2e-token}"
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 running() { "${C[@]}" ps --status running --services 2>/dev/null | grep -qx "$1"; }
 ping_pack() {
-  bun "$HERE/call.ts" block_query '{"op":"get","x":0,"y":-61,"z":0}' \
+  # Exercise the live pack without depending on loaded chunks or a player.
+  bun "$HERE/call.ts" persistent_data '{"op":"list_keys","scope":"world"}' \
     --quiet --timeout 10 >/dev/null 2>&1
 }
 pack_uuid() {
