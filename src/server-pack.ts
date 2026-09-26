@@ -25,32 +25,21 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
 
 import { PackBridge } from "./transport/pack-bridge.js";
 import { McpHttpServer } from "./transport/mcp-http.js";
 import type { ToolCallResult } from "./types.js";
 
-// Advanced Building tools
-import { BuildCubeTool } from "./tools/advanced/building/build-cube.js";
-import { BuildLineTool } from "./tools/advanced/building/build-line.js";
-import { BuildSphereTool } from "./tools/advanced/building/build-sphere.js";
-import { BuildParaboloidTool } from "./tools/advanced/building/build-paraboloid.js";
-import { BuildHyperboloidTool } from "./tools/advanced/building/build-hyperboloid.js";
-import { BuildCylinderTool } from "./tools/advanced/building/build-cylinder.js";
-import { BuildTorusTool } from "./tools/advanced/building/build-torus.js";
-import { BuildHelixTool } from "./tools/advanced/building/build-helix.js";
-import { BuildEllipsoidTool } from "./tools/advanced/building/build-ellipsoid.js";
-import { BuildBezierTool } from "./tools/advanced/building/build-bezier.js";
+import { BuildShapeTool } from "./tools/advanced/building/build-shape.js";
 
 // Core tools
+import { ExecuteCommandTool } from "./tools/core/execute-command.js";
 import { WorldTool } from "./tools/core/world.js";
 import { PlayerTool } from "./tools/core/player.js";
 import { BlocksTool } from "./tools/core/blocks.js";
 import { SystemTool } from "./tools/core/system.js";
 import { CameraTool } from "./tools/core/camera.js";
 import { SequenceTool } from "./tools/core/sequence.js";
-import { SpawnTool } from "./tools/core/spawn.js";
 import { BatchTool } from "./tools/core/batch.js";
 import { SchematicTool } from "./tools/core/schematic.js";
 import { ScanTool } from "./tools/core/scan.js";
@@ -69,7 +58,6 @@ import {
 } from "./utils/i18n/locale-manager.js";
 import {
   optimizeBuildResult,
-  optimizeCommandResult,
   checkResponseSize,
 } from "./utils/token-optimizer.js";
 import { SchemaToZodConverter } from "./utils/schema-converter.js";
@@ -186,13 +174,13 @@ export class MinecraftPackMCPServer {
 
   private initializeTools(): void {
     this.tools = [
+      new ExecuteCommandTool(),
       new WorldTool(),
       new PlayerTool(),
       new BlocksTool(),
       new SystemTool(),
       new CameraTool(),
       new SequenceTool(),
-      new SpawnTool(),
       new BatchTool(),
       new SchematicTool(),
       new ScanTool(),
@@ -203,16 +191,7 @@ export class MinecraftPackMCPServer {
       new BlockQueryTool(),
       new SoundsTool(),
       new PersistentDataTool(),
-      new BuildCubeTool(),
-      new BuildLineTool(),
-      new BuildSphereTool(),
-      new BuildCylinderTool(),
-      new BuildParaboloidTool(),
-      new BuildHyperboloidTool(),
-      new BuildTorusTool(),
-      new BuildHelixTool(),
-      new BuildEllipsoidTool(),
-      new BuildBezierTool(),
+      new BuildShapeTool(),
     ];
 
     const commandExecutor = (command: string): Promise<ToolCallResult> =>
@@ -244,7 +223,7 @@ export class MinecraftPackMCPServer {
       },
       content: [
         { type: "text", text },
-        ...(result.success ? (result.images ?? []) : []).map((img) => ({
+        ...(result.images ?? []).map((img) => ({
           type: "image" as const,
           data: img.data,
           mimeType: img.mimeType,
@@ -263,75 +242,7 @@ export class MinecraftPackMCPServer {
    * and `this.bridge` are shared singletons, so handlers naturally share state.
    */
   private registerAllTools(mcp: McpServer): void {
-    this.registerBasicTools(mcp);
     this.registerModularTools(mcp);
-  }
-
-  private registerBasicTools(mcp: McpServer): void {
-    mcp.registerTool(
-      "send_message",
-      {
-        title: "Send Message",
-        description:
-          "Send a chat message to the connected Minecraft player. ALWAYS provide a message parameter.",
-        inputSchema: {
-          message: z
-            .string()
-            .describe("The text message to send to the player (REQUIRED)"),
-        },
-      },
-      async ({ message }: { message: string }) => {
-        const result = await this.executeCommand(
-          `say ${message || "Hello from MCP server!"}`
-        );
-        return this.mcpResult(
-          result.success
-            ? "Message sent successfully"
-            : `❌ ${enrichErrorWithHints(result.message ?? "Message failed")}`,
-          result
-        );
-      }
-    );
-
-    mcp.registerTool(
-      "execute_command",
-      {
-        title: "Execute Command",
-        description: "Execute a Minecraft command",
-        inputSchema: {
-          command: z.string().describe("The Minecraft command to execute"),
-        },
-      },
-      async ({ command }: { command: string }) => {
-        const result = await this.executeCommand(command);
-        const dataRecord = asDataRecord(result.data);
-        const statusCode = readNumber(dataRecord, "statusCode");
-        const successCount = readNumber(dataRecord, "successCount");
-        const error = dataRecord?.["error"];
-        const statusMessage = dataRecord?.["statusMessage"];
-        const cmd2 = dataRecord?.["command"];
-        const optimized = optimizeCommandResult({
-          ...(statusCode !== undefined ? { statusCode } : {}),
-          ...(successCount !== undefined ? { successCount } : {}),
-          ...(typeof error === "string" ? { error } : {}),
-          ...(typeof statusMessage === "string" ? { statusMessage } : {}),
-          ...(typeof cmd2 === "string" ? { command: cmd2 } : {}),
-        });
-
-        let text: string;
-        if (result.success) {
-          text = `✅ ${optimized.summary}`;
-          if (optimized.details) {
-            text += `\n\n${JSON.stringify(optimized.details, null, 2)}`;
-          }
-        } else {
-          text = `❌ ${enrichErrorWithHints(result.message ?? "Command failed")}`;
-        }
-        const sizeWarn = checkResponseSize(text);
-        if (sizeWarn) text += `\n\n${sizeWarn}`;
-        return this.mcpResult(text, result);
-      }
-    );
   }
 
   private registerModularTools(mcp: McpServer): void {
@@ -353,7 +264,10 @@ export class MinecraftPackMCPServer {
             let text: string;
 
             if (result.success) {
-              if (tool.name.startsWith("build_")) {
+              if (
+                tool.name === "build_shape" &&
+                args["action"] !== "describe"
+              ) {
                 const buildData = asDataRecord(result.data);
                 const blocks = asDataRecord(buildData?.["blocks"] ?? null);
                 const blocksLength = readNumber(blocks, "length");

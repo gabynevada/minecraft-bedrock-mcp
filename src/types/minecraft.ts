@@ -256,10 +256,10 @@ export interface Player {
   readonly name: string;
   readonly rawName: string;
   readonly uniqueId: string | number;
-  readonly uuid: string;
-  readonly deviceId: string;
+  readonly uuid: string | null;
+  readonly deviceId: string | null;
   /** Only defined on a Bedrock server (may be `undefined` in socket-be). */
-  readonly xuid: string | undefined;
+  readonly xuid: string | null | undefined;
   readonly isValid: boolean;
   readonly isLoaded: boolean;
   readonly isLocalPlayer: boolean;
@@ -279,7 +279,7 @@ export interface Player {
   query(): Promise<PlayerQueryResult>;
   getTags(): Promise<string[]>;
   hasTag(tag: string): Promise<boolean>;
-  getPing(): Promise<number>;
+  getPing(): Promise<number | null>;
   getAbilities(): Promise<Record<string, boolean>>;
   getInventory(): Promise<PlayerInventoryItem[]>;
 
@@ -471,8 +471,8 @@ export interface World {
   // ── Properties ────────────────────────────────────────────────────────────
   readonly name: string;
   readonly connectedAt: Date | number | null;
-  readonly averagePing: number;
-  readonly maxPlayers: number;
+  readonly averagePing: number | null;
+  readonly maxPlayers: number | null;
   readonly isValid: boolean;
   readonly localPlayer: Player | null;
   readonly scoreboard: Scoreboard;

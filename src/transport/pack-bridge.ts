@@ -197,14 +197,14 @@ export interface TaskResult {
 
 export interface PackPlayer {
   name: string;
-  xuid: string;
+  xuid: string | null;
   isLocalPlayer: boolean;
   isValid: boolean;
   isLoaded: boolean;
   rawName: string;
   uniqueId: string;
-  uuid: string;
-  deviceId: string;
+  uuid: string | null;
+  deviceId: string | null;
 }
 
 export interface HelloBody {
@@ -569,11 +569,11 @@ export class PackWorldAdapter {
   get connectedAt(): Date | null {
     return this.bridge.connectedAt;
   }
-  get averagePing(): number {
-    return 0;
+  get averagePing(): number | null {
+    return null;
   }
-  get maxPlayers(): number {
-    return 20;
+  get maxPlayers(): number | null {
+    return null;
   }
   get isValid(): boolean {
     return this.bridge.isConnected;
@@ -776,14 +776,14 @@ export class PackPlayerAdapter {
   get uniqueId(): string {
     return this.data.uniqueId || "";
   }
-  get uuid(): string {
-    return this.data.uuid || "";
+  get uuid(): string | null {
+    return this.data.uuid ?? null;
   }
-  get deviceId(): string {
-    return this.data.deviceId || "";
+  get deviceId(): string | null {
+    return this.data.deviceId ?? null;
   }
-  get xuid(): string {
-    return this.data.xuid || "";
+  get xuid(): string | null {
+    return this.data.xuid ?? null;
   }
   get isValid(): boolean {
     return this.data.isValid;
@@ -908,14 +908,14 @@ export class PackPlayerAdapter {
     return tags.includes(tag);
   }
 
-  async getPing(): Promise<number> {
+  async getPing(): Promise<number | null> {
     const r = await this.bridge.enqueueTask({
       type: "playerOp",
       id: randomUUID(),
       op: "getPing",
       playerName: this.data.name,
     });
-    return typeof r.data === "number" ? r.data : 0;
+    return typeof r.data === "number" ? r.data : null;
   }
 
   async teleport(

@@ -9,7 +9,7 @@ import { WeatherType } from "../../types/minecraft.js";
 export class WorldTool extends BaseTool {
   readonly name = "world";
   readonly description =
-    "World management: control time/weather/environment. Actions: set_time(day/night/specific_time), set_weather(clear/rain/thunder), set_difficulty(peaceful/easy/normal/hard), set_spawn(coordinates), query_info(world_stats). Perfect for setting scene atmosphere, testing conditions, or creating specific environments. Examples: dawn=0, noon=6000, dusk=12000, midnight=18000";
+    "World time/weather, online players and connection information. Actions: set_time, get_time, get_day, set_weather, get_weather, get_players, get_world_info, get_connection_info, send_message (all players, or target), sequence. For raw commands use execute_command.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -26,7 +26,6 @@ export class WorldTool extends BaseTool {
           "get_players",
           "get_world_info",
           "send_message",
-          "run_command",
           "get_connection_info",
           "sequence",
         ],
@@ -57,11 +56,6 @@ export class WorldTool extends BaseTool {
         description:
           "Target player for message (optional, defaults to all players)",
       },
-      command: {
-        type: "string",
-        description:
-          'Minecraft Bedrock Edition command to execute (without /). For correct syntax and available commands, use the minecraft_wiki tool to search for specific command information. Examples: "give @p diamond_sword", "tp @p 0 64 0", "setblock ~ ~ ~ stone"',
-      },
       steps: {
         type: "array",
         description:
@@ -91,7 +85,6 @@ export class WorldTool extends BaseTool {
     duration?: number;
     message?: string;
     target?: string;
-    command?: string;
     steps?: SequenceStep[];
   }): Promise<ToolCallResult> {
     // get_connection_info is allowed through even with no world — it returns
@@ -200,26 +193,11 @@ export class WorldTool extends BaseTool {
               success: false,
               message: "Message required for send_message",
             };
-          await this.world.sendMessage(args.message, args.target);
-          message = args.target
-            ? `Message sent to ${args.target}: "${args.message}"`
-            : `Message sent to all players: "${args.message}"`;
-          break;
-
-        case "run_command":
-          if (!args.command)
-            return {
-              success: false,
-              message: "Command required for run_command",
-            };
-          {
-            const commandResult = await this.world.runCommand(args.command);
-            // CommandResult is a JSON-serializable response object from the
-            // server (status fields plus command-specific data).
-            result = commandResult as unknown as ToolCallData;
-          }
-          message = `Command executed: ${args.command}`;
-          break;
+          return await this.executeCommand(
+            args.target
+              ? `tell ${JSON.stringify(args.target)} ${args.message}`
+              : `say ${args.message}`
+          );
 
         case "get_connection_info":
           result = {
@@ -313,7 +291,6 @@ export class WorldTool extends BaseTool {
       ...(typeof step.duration === "number" ? { duration: step.duration } : {}),
       ...(typeof step.message === "string" ? { message: step.message } : {}),
       ...(typeof step.target === "string" ? { target: step.target } : {}),
-      ...(typeof step.command === "string" ? { command: step.command } : {}),
       ...(Array.isArray(step.steps)
         ? { steps: step.steps as SequenceStep[] }
         : {}),

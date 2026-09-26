@@ -32,9 +32,9 @@ interface Case {
 
 const cases: Case[] = [
   {
-    tool: "send_message",
+    tool: "world",
     label: "chat to player",
-    args: { message: "auto-test ping" },
+    args: { action: "send_message", message: "auto-test ping" },
     check: (_t, w) => w.commandLog.some((c) => c.includes("auto-test ping")),
   },
   {
@@ -155,16 +155,19 @@ const cases: Case[] = [
     args: { op: "play_player", player: "Gaby", sound: "random.levelup" },
   },
   {
-    tool: "build_cube",
+    tool: "build_shape",
     label: "3x3x3 stone",
     args: {
-      x1: 200,
-      y1: 64,
-      z1: 200,
-      x2: 202,
-      y2: 66,
-      z2: 202,
-      material: "minecraft:stone",
+      shape: "cube",
+      params: {
+        x1: 200,
+        y1: 64,
+        z1: 200,
+        x2: 202,
+        y2: 66,
+        z2: 202,
+        material: "minecraft:stone",
+      },
     },
     check: (_t, w) =>
       w.getBlockDirect(201, 65, 201).block === "minecraft:stone",

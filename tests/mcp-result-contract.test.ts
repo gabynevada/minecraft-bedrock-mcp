@@ -33,7 +33,10 @@ describe("MCP tool result contract", () => {
       data: { block: "minecraft:stone" },
     });
     expect(get.text).toContain("minecraft:stone");
-    const chat = await h.client.callTool("send_message", { message: "hello" });
+    const chat = await h.client.callTool("world", {
+      action: "send_message",
+      message: "hello",
+    });
     expect(chat.raw.result?.["isError"]).toBe(false);
     expect(chat.raw.result?.["structuredContent"]).toMatchObject({
       success: true,
@@ -88,7 +91,10 @@ describe("MCP tool result contract", () => {
       })
     );
     try {
-      const out = await h.client.callTool("send_message", { message: "hello" });
+      const out = await h.client.callTool("world", {
+        action: "send_message",
+        message: "hello",
+      });
       expect(out.raw.result?.["isError"]).toBe(true);
       expect(out.raw.result?.["structuredContent"]).toMatchObject({
         success: false,
@@ -175,7 +181,7 @@ describe("MCP tool result contract", () => {
     await h.pack.stop();
     try {
       for (const [name, args] of [
-        ["send_message", { message: "hello" }],
+        ["world", { action: "send_message", message: "hello" }],
         ["execute_command", { command: "say hello" }],
         ["block_query", { op: "get", x: 0, y: 64, z: 0 }],
       ] as const) {

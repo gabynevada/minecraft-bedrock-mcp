@@ -83,11 +83,13 @@ codex-work exec --ephemeral --sandbox read-only \
 
 ## Available Tools
 
+18 tools are registered; there is no legacy alias mode.
+
 ### Core Tools
 
 - `player` - Player management (location, items, abilities)
 - `blocks` - Block operations (place, remove, fill)
-- `world` - World control (time, weather, game rules)
+- `world` - Time, weather, online players, connection information and chat
 - `camera` - Move a player's camera for cinematics (viewpoint, fade) — shows the human, not the agent
 - `system` - Scoreboard and UI display
 - `minecraft_wiki` - Wiki search
@@ -96,23 +98,32 @@ codex-work exec --ephemeral --sandbox read-only \
   Structure scans default to images plus sample counts, coordinates, and bounds warnings. Add `analysis:true` for heuristic window/door/hole estimates, `ascii:true` for an ASCII cross-section, or `detail:true` for the cross-section and floor plans. `image:false` suppresses structure images without enabling other output; use `image:false,ascii:true` for text maps. Views and `cut_y` cutaways remain available without analysis.
 - `look` - First-person view: what a player standing somewhere would see (from a player's eyes or any point; sees through glass, marks visible mobs)
 - `effects` - Apply/query/remove status effects on a player
-- `entities` - Query/filter/remove/tag entities (mobs, items, projectiles)
+- `entities` - Query/filter/remove/tag entities; `op:"spawn"` arranges mobs in a ring, grid or scatter pattern
 - `block_query` - Read the real block type + permutation state at a coordinate, or find a block type in a box
 - `sounds` - Play a sound to a player or at a world location
 - `persistent_data` - Read/write key-value data that persists in the world save
 
-### Building Tools (10 types)
+### Construction and commands
 
-- `build_cube` - Cube (hollow/filled)
-- `build_sphere` - Sphere
-- `build_cylinder` - Cylinder
-- `build_line` - Line
-- `build_torus` - Torus (donut)
-- `build_helix` - Helix (spiral)
-- `build_ellipsoid` - Ellipsoid
-- `build_paraboloid` - Paraboloid
-- `build_hyperboloid` - Hyperboloid
-- `build_bezier` - Bezier curve
+- `build_shape` - Cube, line, sphere, cylinder, ellipsoid, torus, helix, Bezier curve, paraboloid and hyperboloid. Use `action:"describe"` with a `shape` to retrieve its parameter schema, then pass those parameters in `params` to build. Existing geometry, optimization and chunk-loading behavior is retained.
+- `schematic` - Place multi-material structures from regions or compressed voxels, including block states.
+- `execute_command` - Execute a single raw command, preserving failures and success counts.
+- `batch` - Execute multiple raw commands with loading assistance and per-command failure summaries.
+
+### Migrating callers
+
+The separate `build_*` tools, `spawn`, `send_message`, and `world` action `run_command` have been removed. Update callers as follows:
+
+```json
+{"tool":"build_shape","arguments":{"shape":"sphere","params":{"centerX":0,"centerY":70,"centerZ":0,"radius":4,"material":"stone"}}}
+{"tool":"entities","arguments":{"op":"spawn","entityType":"cow","count":3,"x":0,"y":64,"z":0,"pattern":"ring","radius":4}}
+{"tool":"world","arguments":{"action":"send_message","message":"Hello!"}}
+{"tool":"execute_command","arguments":{"command":"time set day"}}
+```
+
+For targeted chat, use `player` action `send_message` or `world` action `send_message` with `target`. Sequences use the registered tool name and its action/op as `type`; tools without an action/op use `type:"execute"`. Sequences retain per-step data and images, stop on errors by default, and report failure even with `on_error:"continue"`. Retries repeat the operation; use them only when repeating a mutation is appropriate. Nested cross-tool sequences are rejected.
+
+Unsupported player ping, Xbox ID, UUID and device ID are reported as `null`, as are unmeasured world latency and player capacity. `uniqueId` remains the scripting entity ID.
 
 ## Usage Examples
 

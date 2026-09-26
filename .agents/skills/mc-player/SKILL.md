@@ -16,7 +16,7 @@ The `player` tools take an **optional** `player_name`. With a single player onli
 
 ## Chat language
 
-Use `mcp__minecraft-bedrock__send_message`. Match the player's language — infer it from how they write, or ask. Default to English. If a player states a language preference, honor it for the rest of the session.
+Use `world` with `action:"send_message"` for broadcast chat, or `player` with `action:"send_message"` and `player_name` for a specific player. Match the player's language — infer it from how they write, or ask. Default to English. If a player states a language preference, honor it for the rest of the session.
 
 ## Safe gamemode + teleport choreography
 
@@ -32,7 +32,7 @@ To act on a player without killing/trapping them by accident:
 
 1. `get_location`, floor to block coords. Feet block = `(fx, fy, fz)`, head = `(fx, fy+1, fz)`.
 2. Enclose with `blocks set_block` (use `bedrock` for an unbreakable trap): floor below, ceiling above, and the 4 side columns at BOTH feet and head Y. Leave the 2 player blocks as air.
-3. Use the `blocks` tool (real errors), not `execute_command` (false success).
+3. Use `blocks` for placement and `block_query` for readback; raw `execute_command` also reports command failures.
 
 ## Freeing a player
 

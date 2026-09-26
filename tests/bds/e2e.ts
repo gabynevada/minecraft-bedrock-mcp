@@ -153,14 +153,17 @@ async function main(): Promise<number> {
     );
 
     // build_cube → blockWriteOp path against real BDS
-    const cube = await client.callTool("build_cube", {
-      x1: X,
-      y1: Y + 2,
-      z1: Z,
-      x2: X + 2,
-      y2: Y + 4,
-      z2: Z + 2,
-      material: "minecraft:stone",
+    const cube = await client.callTool("build_shape", {
+      shape: "cube",
+      params: {
+        x1: X,
+        y1: Y + 2,
+        z1: Z,
+        x2: X + 2,
+        y2: Y + 4,
+        z2: Z + 2,
+        material: "minecraft:stone",
+      },
     });
     check(
       !cube.isError,
