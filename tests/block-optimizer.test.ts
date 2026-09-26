@@ -34,6 +34,16 @@ describe("calculateVolume", () => {
 });
 
 describe("optimizeBlocks", () => {
+  test("duplicate curve samples count as one destination", () => {
+    const r = optimizeBlocks([
+      { x: 0, y: 0, z: 0 },
+      { x: 0, y: 0, z: 0 },
+      { x: 1, y: 0, z: 0 },
+    ]);
+    expect(r.originalBlockCount).toBe(2);
+    expect(r.fillOperationCount).toBe(1);
+    expect(r.compressionRatio).toBe(2);
+  });
   test("empty input yields an empty, neutral result", () => {
     const r = optimizeBlocks([]);
     expect(r.rectangles).toEqual([]);

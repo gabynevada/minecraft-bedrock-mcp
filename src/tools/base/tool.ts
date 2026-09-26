@@ -1,3 +1,4 @@
+import { runSequence } from "../../utils/sequence-runner.js";
 import {
   Tool,
   InputSchema,
@@ -384,71 +385,11 @@ export abstract class BaseTool implements Tool {
   protected async executeSequence(
     steps: SequenceStep[]
   ): Promise<ToolCallResult> {
-    if (!steps || !Array.isArray(steps) || steps.length === 0) {
-      return this.createErrorResponse(
-        "Steps array is required for sequence execution"
-      );
-    }
-
-    try {
-      let totalDuration = 0;
-      const results: string[] = [];
-
-      for (let i = 0; i < steps.length; i++) {
-        const step = steps[i];
-        if (step === undefined) {
-          continue;
-        }
-        const stepResult = await this.executeSequenceStep(step, i);
-
-        if (!stepResult.success) {
-          const errorAction = step.on_error || "stop";
-
-          switch (errorAction) {
-            case "continue":
-              results.push(
-                `Step ${i + 1}: Failed but continuing - ${stepResult.message}`
-              );
-              break;
-            case "retry": {
-              const retryResult = await this.retrySequenceStep(step, i);
-              if (!retryResult.success) {
-                return this.createErrorResponse(
-                  `Step ${i + 1} failed after retries: ${retryResult.message}`
-                );
-              }
-              results.push(
-                `Step ${i + 1}: Succeeded after retry - ${retryResult.message}`
-              );
-              break;
-            }
-            case "stop":
-            default:
-              return this.createErrorResponse(
-                `Step ${i + 1} failed: ${stepResult.message}`
-              );
-          }
-        } else {
-          results.push(`Step ${i + 1}: ${stepResult.message || "Executed"}`);
-        }
-
-        // Handle the wait time
-        const waitTime = step.wait_time || 0;
-        if (waitTime > 0 && i < steps.length - 1) {
-          await this.delay(waitTime);
-          totalDuration += waitTime;
-        }
-      }
-
-      return this.createSuccessResponse(
-        `Sequence completed: ${steps.length} steps executed over ${totalDuration.toFixed(1)}s\n` +
-          results.join("\n")
-      );
-    } catch (error) {
-      return this.createErrorResponse(
-        `Sequence execution failed: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
+    return runSequence(
+      steps,
+      (step, index) => this.executeSequenceStep(step, index),
+      (seconds) => this.delay(seconds)
+    );
   }
 
   /**
@@ -476,46 +417,6 @@ export abstract class BaseTool implements Tool {
     return this.createErrorResponse(
       `Unknown step type: ${step.type}. Override executeSequenceStep in your tool.`
     );
-  }
-
-  /**
-   * Retries a failed step
-   *
-   * @param step - The step to retry
-   * @param index - The index of the step
-   * @returns The retry result
-   *
-   * @protected
-   */
-  protected async retrySequenceStep(
-    step: SequenceStep,
-    index: number
-  ): Promise<ToolCallResult> {
-    const maxRetries = step.retry_count || 3;
-
-    for (let retry = 1; retry <= maxRetries; retry++) {
-      if (process.stdin.isTTY !== false) {
-        console.error(
-          `Retrying step ${index + 1}, attempt ${retry}/${maxRetries}`
-        );
-      }
-
-      // Wait a little before retrying
-      await this.delay(0.5);
-
-      const result = await this.executeSequenceStep(step, index);
-      if (result.success) {
-        return result;
-      }
-
-      if (retry === maxRetries) {
-        return this.createErrorResponse(
-          `Step failed after ${maxRetries} retries: ${result.message}`
-        );
-      }
-    }
-
-    return this.createErrorResponse("Retry logic error");
   }
 
   /**

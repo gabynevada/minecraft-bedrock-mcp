@@ -20,14 +20,14 @@ import { FakeWorld, type FakePlayerState } from "./fake-world.js";
 function packPlayer(p: FakePlayerState, isLocal: boolean) {
   return {
     name: p.name,
-    xuid: `xuid-${p.name}`,
+    xuid: null,
     isLocalPlayer: isLocal,
     isValid: true,
     isLoaded: true,
     rawName: p.name,
     uniqueId: `uid-${p.name}`,
-    uuid: `uuid-${p.name}`,
-    deviceId: `dev-${p.name}`,
+    uuid: null,
+    deviceId: null,
   };
 }
 

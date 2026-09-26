@@ -43,6 +43,9 @@ export function optimizeBlocks(positions: Position[]): OptimizationResult {
 
   // Set used to check whether a block exists
   const blocks = new Set(positions.map((p) => `${p.x},${p.y},${p.z}`));
+  // Curves can round several sample points onto the same block. Count the
+  // unique destinations before the greedy pass consumes the set.
+  const originalCount = blocks.size;
   const rectangles: Rectangle[] = [];
 
   // Greedily search for large cuboids first
@@ -156,7 +159,6 @@ export function optimizeBlocks(positions: Position[]): OptimizationResult {
     }
   }
 
-  const originalCount = positions.length;
   const fillCount = rectangles.length;
 
   return {

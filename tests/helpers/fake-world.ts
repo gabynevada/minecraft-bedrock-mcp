@@ -498,7 +498,7 @@ export class FakeWorld {
       case "getTags":
         return ok(task.id, [...p.tags]);
       case "getPing":
-        return ok(task.id, 0);
+        return ok(task.id, null);
       case "getAbilities":
         return ok(task.id, { ...p.abilities });
       case "getInventory":

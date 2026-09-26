@@ -308,13 +308,12 @@ async function handlePlayerOp(task: TaskPlayerOp): Promise<TaskResult> {
       }
 
       case "getPing": {
-        // @minecraft/server 1.14 exposes player.clientSystemInfo.maxRenderDistance
-        // but not ping directly. Return 0 as a safe default.
+        // The scripting API does not expose player network latency.
         return {
           id: task.id,
           statusCode: 0,
-          statusMessage: "",
-          data: 0,
+          statusMessage: "Player ping is unavailable in the scripting API",
+          data: null,
         };
       }
 
@@ -1129,14 +1128,14 @@ async function tick(): Promise<void> {
 function buildPackPlayer(p: Player): Record<string, unknown> {
   return {
     name: p.name,
-    xuid: p.id, // scripting API uses id, not xuid
+    xuid: null, // Entity IDs are not Xbox account IDs.
     isLocalPlayer: false,
     isValid: p.isValid,
     isLoaded: true,
     rawName: p.nameTag || p.name,
     uniqueId: p.id,
-    uuid: p.id,
-    deviceId: p.id,
+    uuid: null,
+    deviceId: null,
   };
 }
 

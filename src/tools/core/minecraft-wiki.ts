@@ -17,7 +17,7 @@ interface MediaWikiPage {
   extract?: string;
   fullurl?: string;
   touched?: string;
-  missing?: boolean;
+  missing?: boolean | string;
 }
 
 interface MediaWikiSection {
@@ -93,7 +93,7 @@ type WikiResult =
 export class MinecraftWikiTool extends BaseTool {
   readonly name = "minecraft_wiki";
   readonly description =
-    "Search Minecraft Wiki for Bedrock Edition and Education Edition commands, blocks, items, entities, and game mechanics. Excludes Java Edition-only features. Returns accurate, up-to-date information from the official Minecraft Wiki. Use sequence action for step-by-step information gathering: 1) search for topic, 2) get specific page, 3) get detailed section - reduces overwhelming responses.";
+    "Search Minecraft Wiki for Bedrock Edition and Education Edition commands, blocks, items, entities, and game mechanics. Excludes Java Edition-only features. Retrieves Minecraft Wiki reference content; check edition-specific details. Use sequence action for step-by-step information gathering: 1) search for topic, 2) get specific page, 3) get detailed section - reduces overwhelming responses.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -293,6 +293,9 @@ export class MinecraftWikiTool extends BaseTool {
           };
       }
 
+      if (result === null)
+        return this.createErrorResponse("Wiki page or content not found");
+      if ("error" in result) return this.createErrorResponse(result.error);
       return {
         success: true,
         message: message,
@@ -342,11 +345,9 @@ export class MinecraftWikiTool extends BaseTool {
 
     const url = `https://minecraft.wiki/api.php?${new URLSearchParams(baseParams).toString()}`;
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     try {
-      // Use the fetch API with a timeout
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000); // 8-second timeout
-
       const response = await fetch(url, {
         method: "GET",
         headers: {
@@ -355,8 +356,6 @@ export class MinecraftWikiTool extends BaseTool {
         },
         signal: controller.signal,
       });
-
-      clearTimeout(timeoutId);
 
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -382,6 +381,8 @@ export class MinecraftWikiTool extends BaseTool {
         `MediaWiki API call failed: ${error instanceof Error ? error.message : String(error)}`,
         error
       );
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -473,7 +474,7 @@ export class MinecraftWikiTool extends BaseTool {
       return null;
     }
 
-    if (page.missing) {
+    if (page.missing !== undefined && page.missing !== false) {
       return { error: `Page "${pageTitle}" not found` };
     }
 
@@ -500,7 +501,6 @@ export class MinecraftWikiTool extends BaseTool {
       action: "query",
       prop: "extracts|info",
       titles: pageTitle,
-      exintro: "true",
       explaintext: "true",
       exsectionformat: "wiki",
       inprop: "url",
@@ -516,13 +516,13 @@ export class MinecraftWikiTool extends BaseTool {
     const pages = Object.values(pagesMap);
     const page = pages[0];
 
-    if (!page || page.missing) {
+    if (!page || (page.missing !== undefined && page.missing !== false)) {
       return null;
     }
 
     return {
       title: page.title,
-      extract: this.extractBedrockInfo(page.extract || ""),
+      extract: page.extract || "",
       url: page.fullurl,
       lastModified: page.touched,
     };
@@ -578,6 +578,7 @@ export class MinecraftWikiTool extends BaseTool {
 
     const sectionResult = await this.callMediaWikiAPI(sectionParams);
 
+    if (!sectionResult.parse?.text?.["*"]) return null;
     return {
       title: section.line,
       level: section.level,
@@ -788,9 +789,7 @@ export class MinecraftWikiTool extends BaseTool {
           data: {
             action: step.type,
             ...(title !== undefined ? { title } : {}),
-            summary:
-              summary?.substring(0, 150) + "..." ||
-              extract?.substring(0, 150) + "...",
+            summary: (summary ?? extract ?? "").substring(0, 150) + "...",
           },
         };
       }
@@ -815,9 +814,9 @@ export class MinecraftWikiTool extends BaseTool {
           data: {
             action: step.type,
             section: sectionTitle || stepSection || "",
-            content:
-              sectionContent?.substring(0, 200) + "..." ||
-              "Section content retrieved",
+            content: sectionContent
+              ? sectionContent.substring(0, 200) + "..."
+              : "Section content retrieved",
           },
         };
       }

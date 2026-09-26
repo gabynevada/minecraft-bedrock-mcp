@@ -32,11 +32,16 @@ afterAll(async () => {
 describe("MCP transport surface", () => {
   test("tools/list exposes the full tool set", async () => {
     const names = await h.client.listTools();
-    expect(names).toContain("send_message");
+    expect(names).not.toContain("send_message");
+    expect(names).not.toContain("spawn");
+    expect(names).toContain("build_shape");
+    expect(names.filter((name) => name.startsWith("build_"))).toEqual([
+      "build_shape",
+    ]);
     expect(names).toContain("execute_command");
     expect(names).toContain("block_query");
     expect(names).toContain("scan");
-    expect(names.length).toBe(29);
+    expect(names.length).toBe(18);
     expect(names).toContain("look");
     // Removed: broken on BDS (agent), or wrote a solid box instead of
     // copying what was there (build_rotate / build_transform).
@@ -48,7 +53,8 @@ describe("MCP transport surface", () => {
 describe("basic tools", () => {
   test("send_message reaches the world as a command", async () => {
     h.pack.clearLog();
-    const out = await h.client.callTool("send_message", {
+    const out = await h.client.callTool("world", {
+      action: "send_message",
       message: "hello world",
     });
     expect(out.isError).toBe(false);
@@ -325,14 +331,17 @@ describe("rich-op tools", () => {
 describe("build tools", () => {
   test("build_cube places blocks via blockWriteOp (round-trip)", async () => {
     h.pack.clearLog();
-    const out = await h.client.callTool("build_cube", {
-      x1: 200,
-      y1: 64,
-      z1: 200,
-      x2: 202,
-      y2: 66,
-      z2: 202,
-      material: "minecraft:stone",
+    const out = await h.client.callTool("build_shape", {
+      shape: "cube",
+      params: {
+        x1: 200,
+        y1: 64,
+        z1: 200,
+        x2: 202,
+        y2: 66,
+        z2: 202,
+        material: "minecraft:stone",
+      },
     });
     expect(out.isError).toBe(false);
     await h.pack.drain();

@@ -1,3 +1,5 @@
+import { SpawnTool } from "./spawn.js";
+import type { World } from "../../types/minecraft.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 
@@ -8,8 +10,19 @@ import { ToolCallResult, InputSchema } from "../../types.js";
  */
 export class EntitiesTool extends BaseTool {
   readonly name = "entities";
+  private readonly spawner = new SpawnTool();
+  override setSocketBEInstances(world: World | null): void {
+    super.setSocketBEInstances(world);
+    this.spawner.setSocketBEInstances(world);
+  }
+  override setCommandExecutor(
+    executor: (command: string) => Promise<ToolCallResult>
+  ): void {
+    super.setCommandExecutor(executor);
+    this.spawner.setCommandExecutor(executor);
+  }
   readonly description =
-    "Query/filter/operate on entities via the scripting API. Ops: query(matched entities: id/typeId/location/nameTag, max 64), count(number only), remove(despawn matched, players skipped), tag_add/tag_remove(apply/remove a tag to matched). Filters (composable, ≥1 required): entityType, maxDistance+location, closest, tags. location defaults to the first player when a radius/closest filter is set.";
+    "Query/filter/operate on entities via the scripting API. Ops: spawn(bulk entities in ring/grid/scatter; requires entityType,count,x,y,z; optional radius,pattern,y_offset), query(matched entities: id/typeId/location/nameTag, max 64), count(number only), remove(despawn matched, players skipped), tag_add/tag_remove(apply/remove a tag to matched). Filters (composable, ≥1 required): entityType, maxDistance+location, closest, tags. location defaults to the first player when a radius/closest filter is set.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -17,7 +30,7 @@ export class EntitiesTool extends BaseTool {
       op: {
         type: "string",
         description: "Operation to perform",
-        enum: ["query", "count", "remove", "tag_add", "tag_remove"],
+        enum: ["query", "count", "remove", "tag_add", "tag_remove", "spawn"],
       },
       entityType: {
         type: "string",
@@ -27,6 +40,26 @@ export class EntitiesTool extends BaseTool {
       x: { type: "number", description: "Center X (search origin)" },
       y: { type: "number", description: "Center Y (search origin)" },
       z: { type: "number", description: "Center Z (search origin)" },
+      count: {
+        type: "number",
+        description: "spawn: entity count (1-200)",
+        minimum: 1,
+        maximum: 200,
+      },
+      radius: {
+        type: "number",
+        description: "spawn: spread radius (default 6)",
+        minimum: 0,
+      },
+      pattern: {
+        type: "string",
+        description: "spawn: placement pattern (default ring)",
+        enum: ["ring", "grid", "scatter"],
+      },
+      y_offset: {
+        type: "number",
+        description: "spawn: offset from center Y (default 0)",
+      },
       maxDistance: {
         type: "number",
         description: "Search radius in blocks from the center",
@@ -60,6 +93,10 @@ export class EntitiesTool extends BaseTool {
     closest?: number;
     tags?: string[];
     tagName?: string;
+    count?: number;
+    radius?: number;
+    pattern?: "ring" | "grid" | "scatter";
+    y_offset?: number;
   }): Promise<ToolCallResult> {
     if (!this.world) {
       return {
@@ -67,6 +104,32 @@ export class EntitiesTool extends BaseTool {
         message: "World not available. Ensure Minecraft is connected.",
       };
     }
+
+    if (args.op === "spawn") {
+      if (
+        !args.entityType ||
+        args.count === undefined ||
+        args.x === undefined ||
+        args.y === undefined ||
+        args.z === undefined
+      ) {
+        return this.createErrorResponse(
+          "spawn requires entityType, count, x, y, z"
+        );
+      }
+      return this.spawner.execute({
+        ...args,
+        entity: args.entityType,
+        count: args.count,
+        x: args.x,
+        y: args.y,
+        z: args.z,
+      });
+    }
+    if (
+      !["query", "count", "remove", "tag_add", "tag_remove"].includes(args.op)
+    )
+      return this.createErrorResponse(`Unknown entity operation: ${args.op}`);
 
     const op = args.op as
       | "query"

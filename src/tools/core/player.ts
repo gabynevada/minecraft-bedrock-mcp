@@ -353,9 +353,9 @@ export class PlayerTool extends BaseTool {
               success: false,
               message: "Message required for send_message",
             };
-          await player.sendMessage(args.message);
-          message = `Message sent to ${player.name}: "${args.message}"`;
-          break;
+          return await this.executeCommand(
+            `tell ${JSON.stringify(player.name)} ${args.message}`
+          );
 
         case "give_item": {
           if (!args.item_id)
@@ -435,10 +435,15 @@ export class PlayerTool extends BaseTool {
           message = `Tag ${args.tag} ${result ? "found" : "not found"} for ${player.name}`;
           break;
 
-        case "get_ping":
-          result = await player.getPing();
-          message = `Ping retrieved for ${player.name}: ${String(result)}ms`;
+        case "get_ping": {
+          const ping = await player.getPing();
+          result = ping;
+          message =
+            ping === null
+              ? `Ping unavailable for ${player.name}: the Bedrock scripting API does not expose it.`
+              : `Ping retrieved for ${player.name}: ${ping}ms`;
           break;
+        }
 
         case "sequence":
           if (!args.steps) {

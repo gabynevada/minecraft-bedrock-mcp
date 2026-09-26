@@ -11,7 +11,7 @@ Detailing layer for the `minecraft-bedrock` MCP server. Read existing block stat
 
 ## Critical facts
 
-- **Use the state format supported by the tool.** For `schematic`, keep plain block ids in `block`/`palette` and supply region `states` or the parallel `paletteStates` array. Example region: `{"x":0,"y":64,"z":0,"block":"minecraft:oak_stairs","states":{"weirdo_direction":2,"upside_down_bit":false}}`. Inline command-state strings belong in `execute_command` or `batch` commands; typed `blocks`, `schematic`, and `build_*` block-id/material fields do not parse them.
+- **Use the state format supported by the tool.** For `schematic`, keep plain block ids in `block`/`palette` and supply region `states` or the parallel `paletteStates` array. Example region: `{"x":0,"y":64,"z":0,"block":"minecraft:oak_stairs","states":{"weirdo_direction":2,"upside_down_bit":false}}`. Inline command-state strings belong in `execute_command` or `batch` commands; typed `blocks`, `schematic`, and `build_shape` block-id/material fields do not parse them.
 - **For raw commands, use Bedrock syntax, not Java.** `minecraft:oak_stairs["weirdo_direction"=2,"upside_down_bit"=false]`, never `oak_stairs[facing=north]` and never numeric data values (`… trapdoor 0` fails). See the reference.
 - **Id traps:** oak door is `wooden_door` (not `oak_door`); oak trapdoor is `trapdoor` (not `wooden_trapdoor`). These fail outright. Reference has the full table — check it.
 - **Raw door commands auto-complete.** A raw `setblock` of the LOWER `wooden_door` generates the upper half; explicitly commanding an upper half can fail. For `scan` → typed `schematic` copies, retain both exported halves and their states. Verify both halves after placement.
@@ -22,9 +22,9 @@ Detailing layer for the `minecraft-bedrock` MCP server. Read existing block stat
 
 ## Procedure
 
-1. **Separate the layers.** Shell/massing → `mc-build` primitives (single material, fast fills). Detail → this pass. `build_cube` can't produce mixed states (one material, one state per volume).
+1. **Separate the layers.** Shell/massing → `mc-build` primitives (single material, fast fills). Detail → this pass. `build_shape` with `shape:"cube"` can't produce mixed states (one material, one state per volume).
 2. **Resolve ids + states from the reference**, not the wiki. Record a typed state map for each orientation; use Bedrock state strings when issuing raw commands.
-3. **Load the chunks without commandeering the connected player.** The `schematic`/`batch`/`blocks` tools auto-load via a ticking area, and you can add a `tickingarea` explicitly — prefer this. Raw `execute_command`/`world run_command` may reject a stateful `setblock` with "Cannot place block outside of the world" when the chunk isn't active; use typed `schematic` states with its automatic chunk loading, or load the area before raw commands. Only stage a real player (see `mc-build`) if you actually need eyes on it — never in a shared/multi-agent world.
+3. **Load the chunks without commandeering the connected player.** The `schematic`/`batch`/`blocks` tools auto-load via a ticking area, and you can add a `tickingarea` explicitly — prefer this. Raw `execute_command` may reject a stateful `setblock` with "Cannot place block outside of the world" when the chunk isn't active; use typed `schematic` states with its automatic chunk loading, or load the area before raw commands. Only stage a real player (see `mc-build`) if you actually need eyes on it — never in a shared/multi-agent world.
 4. **Checkpoint** (see below) — before each detail pass, because there is no undo.
 5. **Apply detail with the right tool:**
    - **Long uniform oriented runs** (an eave of stairs all facing one way, a `pillar_axis=y` log column): `schematic` `regions` form — one box with a `states` map per run, optimized into fills.
