@@ -8,7 +8,6 @@
  * adapter classes in {@link file://./../transport/pack-bridge.ts}:
  *
  *   - `PackWorldAdapter`      implements {@link World}
- *   - `PackAgentAdapter`      implements {@link Agent}
  *   - `PackPlayerAdapter`     implements {@link Player}
  *   - `PackScoreboardAdapter` implements {@link Scoreboard}
  *
@@ -19,8 +18,8 @@
  * widened relative to socket-be so that both the socket-be-derived call sites
  * and the pack adapters remain structurally assignable (noted inline).
  *
- * server-pack.ts passes the adapters in via `as unknown as World` /
- * `as unknown as Agent`, so exact nominal identity is not required — only
+ * server-pack.ts passes the world adapter in via `as unknown as World`,
+ * so exact nominal identity is not required — only
  * structural compatibility with the members listed here.
  */
 
@@ -28,7 +27,7 @@
 
 /**
  * A 3D vector / world location. Mirrors `@minecraft/server`'s `Vector3` (which
- * socket-be re-exported). Used for player/agent locations and block targets.
+ * socket-be re-exported). Used for player locations and block targets.
  */
 export interface Vector3 {
   x: number;
@@ -55,27 +54,6 @@ export enum WeatherType {
   /** Rain and thunder. */
   Thunder = "Thunder",
 }
-
-// ─── Agent directions ────────────────────────────────────────────────────────
-
-/**
- * Direction an agent acts/moves in. Extracted from socket-be's `AgentDirection`
- * enum (string values identical). `Agent` methods accept this OR anything with
- * a `toString()` (the pack adapter only needs `String(direction)`), which keeps
- * the `args.direction as AgentDirection` call sites in `src/tools/core/agent.ts`
- * structurally valid.
- */
-export enum AgentDirection {
-  Up = "up",
-  Down = "down",
-  Forward = "forward",
-  Back = "back",
-  Left = "left",
-  Right = "right",
-}
-
-/** Anything an agent direction can be passed as (enum value or stringifiable). */
-export type AgentDirectionLike = AgentDirection | { toString(): string };
 
 // ─── Game mode ───────────────────────────────────────────────────────────────
 
@@ -390,46 +368,6 @@ export interface Scoreboard {
   getScores(player: string): Promise<ScoreboardScore[]>;
 }
 
-// ─── Agent ───────────────────────────────────────────────────────────────────
-
-/**
- * The in-world build/automation agent. Members below are those referenced by
- * `src/tools/core/agent.ts` and implemented by `PackAgentAdapter`.
- *
- * The pack adapter's rich query methods (`inspect`, `detect`, `getItemDetail`,
- * `getItemCount`, `getItemSpace`, `getLocation`) return structured data, unlike
- * socket-be's `Promise<void>` — the wider, data-returning signatures here match
- * the runtime adapter and how `AgentTool` consumes the results.
- */
-export interface Agent {
-  move(direction: AgentDirectionLike): Promise<void>;
-  turn(direction: AgentDirectionLike): Promise<void>;
-  /** No-arg form teleports the agent to the player's location. */
-  teleport(coords?: Vector3): Promise<void>;
-  attack(direction: AgentDirectionLike): Promise<void>;
-  destroyBlock(direction: AgentDirectionLike): Promise<void>;
-  placeBlock(direction: AgentDirectionLike, slot: number): Promise<void>;
-  inspect(direction: AgentDirectionLike): Promise<Record<string, unknown>>;
-  detect(direction: AgentDirectionLike): Promise<boolean>;
-  getLocation(): Promise<Vector3>;
-  collect(itemId: string): Promise<void>;
-  dropItem(
-    direction: AgentDirectionLike,
-    slot: number,
-    amount: number
-  ): Promise<void>;
-  dropAllItems(direction: AgentDirectionLike): Promise<void>;
-  getItemDetail(slot: number): Promise<Record<string, unknown>>;
-  getItemCount(slot: number): Promise<number>;
-  getItemSpace(slot: number): Promise<number>;
-  setItem(
-    slot: number,
-    itemId: string,
-    amount: number,
-    data: number
-  ): Promise<void>;
-}
-
 // ─── Rich scripting-API operations ───────────────────────────────────────────
 
 /**
@@ -464,7 +402,7 @@ export interface EntityOpArgs {
 }
 
 export interface BlockQueryOpArgs {
-  op: "get" | "scan" | "find" | "heightmap";
+  op: "get" | "scan" | "find" | "heightmap" | "view";
   x?: number;
   y?: number;
   z?: number;
@@ -474,6 +412,20 @@ export interface BlockQueryOpArgs {
   blockType?: string;
   columns?: Array<{ x: number; z: number }>;
   yMax?: number;
+  /** view: camera eye + orthonormal basis and frustum, one ray per pixel. */
+  eye?: Vector3;
+  forward?: Vector3;
+  right?: Vector3;
+  up?: Vector3;
+  /** view: tan(half FOV) horizontally / vertically. */
+  tanX?: number;
+  tanY?: number;
+  /** view: full frame size in rays; this task casts rows [rowStart, rowEnd). */
+  width?: number;
+  height?: number;
+  rowStart?: number;
+  rowEnd?: number;
+  maxDistance?: number;
 }
 
 export interface SoundOpArgs {
@@ -497,7 +449,7 @@ export interface PersistOpArgs {
 
 /**
  * The connected Minecraft world — the central handle every tool receives via
- * `BaseTool.setSocketBEInstances(world, agent)`. Members below are those
+ * `BaseTool.setSocketBEInstances(world)`. Members below are those
  * referenced across `src/tools/**` and `src/utils/integration/**`, and
  * implemented by `PackWorldAdapter`.
  *
@@ -543,7 +495,6 @@ export interface World {
 
   // ── World queries ─────────────────────────────────────────────────────────
   getTopSolidBlock(location?: Vector3): Promise<TopSolidBlockResult>;
-  queryData(type: "block" | "item" | "mob"): Promise<unknown[]>;
 
   // ── Blocks (socket-be build path) ─────────────────────────────────────────
   setBlock(
@@ -557,9 +508,6 @@ export interface World {
     blockId: string,
     options?: FillBlocksOptions
   ): Promise<number>;
-
-  // ── Agent ─────────────────────────────────────────────────────────────────
-  getOrCreateAgent(): Promise<Agent>;
 
   // ── Rich scripting-API operations (pack mode only) ────────────────────────
   effectOp(args: EffectOpArgs): Promise<PackOpResult>;

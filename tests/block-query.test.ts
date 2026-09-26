@@ -17,7 +17,7 @@ function makeTool(
     },
   } as unknown as World;
   const tool = new BlockQueryTool();
-  tool.setSocketBEInstances(world, null);
+  tool.setSocketBEInstances(world);
   return { tool, calls };
 }
 
@@ -42,30 +42,15 @@ describe("BlockQueryTool", () => {
     ).toBe(2);
   });
 
-  test("scan batches locations into 64-block calls", async () => {
-    const locations = Array.from({ length: 130 }, (_, i) => ({
-      x: i,
-      y: 64,
-      z: 0,
-    }));
-    const { tool, calls } = makeTool((args) => ({
+  test("scan is no longer an op (area readback lives in the scan tool)", async () => {
+    const { tool, calls } = makeTool(() => ({
       statusCode: 0,
       statusMessage: "",
-      data: {
-        blocks: (args.locations ?? []).map((l) => ({
-          ...l,
-          block: "minecraft:stone",
-          states: {},
-        })),
-      },
     }));
-    const res = await tool.execute({ op: "scan", locations });
-    expect(res.success).toBe(true);
-    // 130 → 64 + 64 + 2
-    expect(calls).toHaveLength(3);
-    expect(calls[0]?.locations).toHaveLength(64);
-    expect(calls[2]?.locations).toHaveLength(2);
-    expect((res.data as Record<string, unknown>)["blocks"]).toHaveLength(130);
+    const res = await tool.execute({ op: "scan" });
+    expect(res.success).toBe(false);
+    expect(res.message).toContain("Unknown op");
+    expect(calls).toHaveLength(0);
   });
 
   test("find rejects an over-large bounding box before any round-trip", async () => {

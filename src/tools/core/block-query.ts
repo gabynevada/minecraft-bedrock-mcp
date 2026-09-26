@@ -2,16 +2,7 @@ import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import type { Vector3 } from "../../types/minecraft.js";
 
-const SCAN_BATCH = 64;
 const MAX_FIND_VOLUME = 4096;
-
-interface ScannedBlock {
-  x: number;
-  y: number;
-  z: number;
-  block: string;
-  states: Record<string, string | number | boolean>;
-}
 
 /**
  * Read the actual block type + permutation state at coordinates via
@@ -21,7 +12,7 @@ interface ScannedBlock {
 export class BlockQueryTool extends BaseTool {
   readonly name = "block_query";
   readonly description =
-    "Read the real block type and state at coordinates (scripting API). Ops: get(one block: type id + all permutation states at x,y,z), scan(blocks at a list of coordinates; auto-batched 64/call), find(search a from→to box, volume ≤4096, for a blockType; returns all matching coordinates). Unloaded chunks read as air.";
+    "Read the real block type and state at coordinates (scripting API). Ops: get(one block: type id + all permutation states at x,y,z — use it to confirm orientation/state, which images can't show), find(search a from→to box, volume ≤4096, for a blockType; returns all matching coordinates). To read or see a whole area use `scan`. Unloaded chunks read as air.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -29,25 +20,11 @@ export class BlockQueryTool extends BaseTool {
       op: {
         type: "string",
         description: "Operation to perform",
-        enum: ["get", "scan", "find"],
+        enum: ["get", "find"],
       },
       x: { type: "number", description: "X coordinate (get)" },
       y: { type: "number", description: "Y coordinate (get)" },
       z: { type: "number", description: "Z coordinate (get)" },
-      locations: {
-        type: "array",
-        description: "List of {x,y,z} to read (scan)",
-        items: {
-          type: "object",
-          description: "{x,y,z}",
-          properties: {
-            x: { type: "number", description: "X" },
-            y: { type: "number", description: "Y" },
-            z: { type: "number", description: "Z" },
-          },
-          required: ["x", "y", "z"],
-        },
-      },
       from: {
         type: "object",
         description: "Bounding-box corner {x,y,z} (find)",
@@ -81,7 +58,6 @@ export class BlockQueryTool extends BaseTool {
     x?: number;
     y?: number;
     z?: number;
-    locations?: Vector3[];
     from?: Vector3;
     to?: Vector3;
     blockType?: string;
@@ -94,7 +70,7 @@ export class BlockQueryTool extends BaseTool {
     }
 
     try {
-      const op = args.op as "get" | "scan" | "find";
+      const op = args.op as "get" | "find";
 
       if (op === "get") {
         if (
@@ -120,32 +96,6 @@ export class BlockQueryTool extends BaseTool {
           success: true,
           message: `Block at ${args.x},${args.y},${args.z}: ${String(data["block"])}`,
           data: { op, ...data, timestamp: Date.now() },
-        };
-      }
-
-      if (op === "scan") {
-        if (!args.locations || args.locations.length === 0) {
-          return this.createErrorResponse("scan requires a locations array");
-        }
-        const blocks: ScannedBlock[] = [];
-        for (let i = 0; i < args.locations.length; i += SCAN_BATCH) {
-          const batch = args.locations.slice(i, i + SCAN_BATCH);
-          const r = await this.world.blockQueryOp({
-            op: "scan",
-            locations: batch,
-          });
-          if (r.statusCode < 0) {
-            return this.createErrorResponse(
-              r.statusMessage || "block_query scan failed"
-            );
-          }
-          const data = (r.data ?? {}) as { blocks?: ScannedBlock[] };
-          if (data.blocks) blocks.push(...data.blocks);
-        }
-        return {
-          success: true,
-          message: `Scanned ${blocks.length} block(s)`,
-          data: { op, blocks, timestamp: Date.now() },
         };
       }
 

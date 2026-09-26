@@ -359,6 +359,194 @@ function readBlock(loc) {
         return null;
     return { block: block.typeId, states: block.permutation.getAllStates() };
 }
+const WORLD_MIN_Y = -64;
+const WORLD_MAX_Y = 319;
+/** Surfaces that getTopmostBlock looks straight through. */
+const SEE_THROUGH_SURFACE = /water|lava|leaves/;
+const LIQUID = /water|lava/;
+/** Deepest liquid column walked when finding a water/lava surface. */
+const MAX_LIQUID_DEPTH = 64;
+/**
+ * The surface of one column as seen from above: the first block a downward
+ * ray hits (leaves count; passable plants/torches don't), then any liquid
+ * stacked on top of it. getTopmostBlock alone skips water and leaves —
+ * ponds read as their floor and trees as bare trunks — so it only supplies
+ * the ground under leaves, and serves as the fallback if the raycast is
+ * unavailable. BDS 1.26 rays pass through water even with
+ * includeLiquidBlocks, hence the explicit walk up through liquid.
+ */
+function surfaceColumn(x, z, yMax) {
+    const dim = getOverworld();
+    const top = Math.min(yMax, WORLD_MAX_Y);
+    const topmost = () => {
+        try {
+            return dim.getTopmostBlock({ x, z }, yMax);
+        }
+        catch {
+            return undefined; // unloaded chunk
+        }
+    };
+    const raycast = () => {
+        try {
+            return dim.getBlockFromRay({ x: x + 0.5, y: top + 0.999, z: z + 0.5 }, { x: 0, y: -1, z: 0 }, {
+                includeLiquidBlocks: true,
+                includePassableBlocks: false,
+                maxDistance: top + 1 - WORLD_MIN_Y,
+            })?.block;
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const hit = raycast() ?? topmost();
+    if (!hit)
+        return { x, z, y: null, blockName: null };
+    // Liquid resting on the hit block: its top is the surface, the hit the floor.
+    let surface = hit;
+    for (let y = hit.location.y + 1; y <= Math.min(top, hit.location.y + MAX_LIQUID_DEPTH); y++) {
+        let above;
+        try {
+            above = dim.getBlock({ x, y, z });
+        }
+        catch {
+            break;
+        }
+        if (!above || !LIQUID.test(above.typeId))
+            break;
+        surface = above;
+    }
+    const col = {
+        x,
+        z,
+        y: surface.location.y,
+        blockName: surface.typeId,
+    };
+    if (surface !== hit && !LIQUID.test(hit.typeId)) {
+        col.groundY = hit.location.y;
+        col.groundBlock = hit.typeId;
+    }
+    else if (SEE_THROUGH_SURFACE.test(surface.typeId)) {
+        const g = topmost();
+        if (g && g.location.y < surface.location.y) {
+            col.groundY = g.location.y;
+            col.groundBlock = g.typeId;
+        }
+    }
+    return col;
+}
+/** Direction enum string → wire index (Up, Down, North, South, East, West). */
+const FACE_INDEX = {
+    Up: 0,
+    Down: 1,
+    North: 2,
+    South: 3,
+    East: 4,
+    West: 5,
+};
+/** Blocks a view ray continues through (at most VIEW_SEE_THROUGH times). */
+const SEE_THROUGH_VIEW = /glass|^minecraft:ice$|iron_bars/;
+const VIEW_SEE_THROUGH = 3;
+const MAX_VIEW_RAYS = 4096;
+/** Ints per ray on the wire: palette+1 (0 = miss), face (+8 if seen through glass), block x, y, z, distance×10. */
+const VIEW_STRIDE = 6;
+/**
+ * First-person view: one block ray per pixel for rows [rowStart, rowEnd)
+ * of a width×height frame. Rays use the real collision shapes (stairs,
+ * slabs, fences) and continue through glass so rooms are visible through
+ * windows. Returned compactly as a palette + VIEW_STRIDE ints per ray.
+ */
+function castView(task) {
+    const { eye, forward: f, right: r, up: u } = task;
+    const width = task.width ?? 0;
+    const height = task.height ?? 0;
+    const rowStart = task.rowStart ?? 0;
+    const rowEnd = Math.min(task.rowEnd ?? height, height);
+    const maxDistance = Math.min(task.maxDistance ?? 64, 160);
+    if (!eye || !f || !r || !u || !width || !height || rowEnd <= rowStart)
+        return fail(task.id, "view requires eye, forward, right, up, width, height");
+    if (width * (rowEnd - rowStart) > MAX_VIEW_RAYS)
+        return fail(task.id, `view capped at ${MAX_VIEW_RAYS} rays per call`);
+    const tanX = task.tanX ?? 1;
+    const tanY = task.tanY ?? 0.5625;
+    const dim = getOverworld();
+    const palette = [];
+    const paletteIndex = new Map();
+    const rays = [];
+    for (let j = rowStart; j < rowEnd; j++) {
+        for (let i = 0; i < width; i++) {
+            const sx = ((2 * (i + 0.5)) / width - 1) * tanX;
+            const sy = (1 - (2 * (j + 0.5)) / height) * tanY;
+            let dx = f.x + sx * r.x + sy * u.x;
+            let dy = f.y + sx * r.y + sy * u.y;
+            let dz = f.z + sx * r.z + sy * u.z;
+            const len = Math.hypot(dx, dy, dz) || 1;
+            dx /= len;
+            dy /= len;
+            dz /= len;
+            const dir = { x: dx, y: dy, z: dz };
+            let origin = { x: eye.x, y: eye.y, z: eye.z };
+            let travelled = 0;
+            let throughGlass = 0;
+            let result = [0, 0, 0, 0, 0, 0];
+            for (let pass = 0; pass <= VIEW_SEE_THROUGH; pass++) {
+                let hit;
+                try {
+                    hit = dim.getBlockFromRay(origin, dir, {
+                        includeLiquidBlocks: true,
+                        includePassableBlocks: true,
+                        maxDistance: maxDistance - travelled,
+                    });
+                }
+                catch {
+                    hit = undefined; // unloaded chunk
+                }
+                if (!hit)
+                    break;
+                const b = hit.block.location;
+                const hp = {
+                    x: b.x + hit.faceLocation.x,
+                    y: b.y + hit.faceLocation.y,
+                    z: b.z + hit.faceLocation.z,
+                };
+                const seg = Math.hypot(hp.x - origin.x, hp.y - origin.y, hp.z - origin.z);
+                const typeId = hit.block.typeId;
+                if (pass < VIEW_SEE_THROUGH &&
+                    SEE_THROUGH_VIEW.test(typeId) &&
+                    !typeId.includes("tinted")) {
+                    // Step out of the glass block's cell and keep going.
+                    const exit = (p, d, c) => d > 0 ? (c + 1 - p) / d : d < 0 ? (c - p) / d : Infinity;
+                    const t = Math.min(exit(hp.x, dx, b.x), exit(hp.y, dy, b.y), exit(hp.z, dz, b.z)) + 0.001;
+                    travelled += seg + t;
+                    origin = { x: hp.x + dx * t, y: hp.y + dy * t, z: hp.z + dz * t };
+                    throughGlass = 8;
+                    if (travelled >= maxDistance)
+                        break;
+                    continue;
+                }
+                let pi = paletteIndex.get(typeId);
+                if (pi === undefined) {
+                    pi = palette.length;
+                    palette.push(typeId);
+                    paletteIndex.set(typeId, pi);
+                }
+                result = [
+                    pi + 1,
+                    (FACE_INDEX[hit.face] ?? 0) + throughGlass,
+                    b.x,
+                    b.y,
+                    b.z,
+                    Math.round((travelled + seg) * 10),
+                ];
+                break;
+            }
+            if (result[0] === 0 && throughGlass)
+                result[1] = throughGlass;
+            for (const v of result)
+                rays.push(v);
+        }
+    }
+    return ok(task.id, { palette, rays, stride: VIEW_STRIDE, rowStart, rowEnd });
+}
 function handleBlockQueryOp(task) {
     try {
         switch (task.op) {
@@ -425,28 +613,14 @@ function handleBlockQueryOp(task) {
                 }
                 return ok(task.id, { matches, count: matches.length });
             }
+            case "view":
+                return castView(task);
             case "heightmap": {
                 const cols = task.columns ?? [];
                 if (cols.length === 0)
                     return fail(task.id, "heightmap requires columns");
                 const yMax = task.yMax ?? 320;
-                const columns = cols.map(({ x, z }) => {
-                    try {
-                        const block = getOverworld().getTopmostBlock({ x, z }, yMax);
-                        if (block) {
-                            return { x, z, y: block.location.y, blockName: block.typeId };
-                        }
-                    }
-                    catch {
-                        // getTopmostBlock may throw on unloaded chunks; fall through
-                    }
-                    return {
-                        x,
-                        z,
-                        y: null,
-                        blockName: null,
-                    };
-                });
+                const columns = cols.map(({ x, z }) => surfaceColumn(x, z, yMax));
                 return ok(task.id, { columns });
             }
         }

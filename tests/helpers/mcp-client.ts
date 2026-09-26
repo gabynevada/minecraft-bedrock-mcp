@@ -35,6 +35,8 @@ export interface ToolCallOutcome {
   text: string;
   /** True when the MCP result is flagged isError, or text starts with ❌. */
   isError: boolean;
+  /** Image content blocks (base64 data + mime type), in order. */
+  images: Array<{ data: string; mimeType: string }>;
   /** The raw JSON-RPC result for deeper assertions. */
   raw: JsonRpcResponse;
 }
@@ -116,19 +118,29 @@ export class McpTestClient {
       return {
         text: rpc.error.message,
         isError: true,
+        images: [],
         raw: rpc,
       };
     }
     const content =
-      (rpc.result?.["content"] as Array<{ type: string; text?: string }>) ?? [];
+      (rpc.result?.["content"] as Array<{
+        type: string;
+        text?: string;
+        data?: string;
+        mimeType?: string;
+      }>) ?? [];
     const text = content
       .filter((c) => c.type === "text")
       .map((c) => c.text ?? "")
       .join("\n");
     const flagged = rpc.result?.["isError"] === true;
+    const images = content
+      .filter((c) => c.type === "image")
+      .map((c) => ({ data: c.data ?? "", mimeType: c.mimeType ?? "" }));
     return {
       text,
       isError: flagged || text.trimStart().startsWith("❌"),
+      images,
       raw: rpc,
     };
   }

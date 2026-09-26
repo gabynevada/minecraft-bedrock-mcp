@@ -4,7 +4,7 @@ import {
   ToolCallResult,
   ToolCallData,
 } from "../../types.js";
-import type { World, Agent } from "../../types/minecraft.js";
+import type { World } from "../../types/minecraft.js";
 
 /**
  * Interface representing a single step within a sequence
@@ -53,7 +53,6 @@ export abstract class BaseTool implements Tool {
   abstract readonly inputSchema: InputSchema;
 
   protected world: World | null = null;
-  protected agent: Agent | null = null;
   private commandExecutor?: (command: string) => Promise<ToolCallResult>;
 
   constructor() {}
@@ -111,11 +110,10 @@ export abstract class BaseTool implements Tool {
   }
 
   /**
-   * Sets the Socket-BE World/Agent instances
+   * Sets the World instance (the pack adapter, or null when disconnected)
    */
-  public setSocketBEInstances(world: World | null, agent: Agent | null): void {
+  public setSocketBEInstances(world: World | null): void {
     this.world = world;
-    this.agent = agent;
   }
 
   /**

@@ -74,9 +74,18 @@ export interface ConnectedPlayer {
  */
 export type ToolCallData = unknown;
 
+/** A rendered image returned to the MCP client as an image content block. */
+export interface ToolImage {
+  /** Base64-encoded image bytes. */
+  data: string;
+  mimeType: "image/png";
+}
+
 export interface ToolCallResult {
   success: boolean;
   message?: string;
   data?: ToolCallData;
   error?: string;
+  /** Images appended after the text content (e.g. scan renders). */
+  images?: ToolImage[];
 }

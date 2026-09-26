@@ -1,0 +1,148 @@
+import { expect, test, describe } from "bun:test";
+import {
+  cameraBasis,
+  lookAngles,
+  renderFirstPerson,
+  VIEW_STRIDE,
+} from "../src/utils/render/first-person.js";
+import { LookTool } from "../src/tools/core/look.js";
+import type { World } from "../src/types/minecraft.js";
+
+const close = (a: number, b: number) =>
+  expect(Math.abs(a - b)).toBeLessThan(1e-6);
+
+describe("camera math (Minecraft yaw/pitch)", () => {
+  test("yaw 0 faces south with west on the right", () => {
+    const b = cameraBasis(0, 0);
+    close(b.forward.z, 1);
+    close(b.right.x, -1);
+    close(b.up.y, 1);
+  });
+
+  test("yaw 180 faces north; positive pitch looks down", () => {
+    close(cameraBasis(180, 0).forward.z, -1);
+    expect(cameraBasis(0, 45).forward.y).toBeLessThan(0);
+  });
+
+  test("lookAngles inverts the basis", () => {
+    const a = lookAngles({ x: 0, y: 0, z: 0 }, { x: -10, y: 0, z: 0 });
+    close(a.yaw, 90); // west
+    close(a.pitch, 0);
+    const down = lookAngles({ x: 0, y: 10, z: 0 }, { x: 0, y: 0, z: 10 });
+    close(down.pitch, 45);
+  });
+});
+
+/** A 4×2 frame: left half stone at 3m, right half sky. */
+function frame(): {
+  width: number;
+  height: number;
+  palette: string[];
+  rays: number[];
+} {
+  const rays: number[] = [];
+  for (let j = 0; j < 2; j++)
+    for (let i = 0; i < 4; i++)
+      rays.push(...(i < 2 ? [1, 3, i, 64, 5, 30] : [0, 0, 0, 0, 0, 0]));
+  return { width: 4, height: 2, palette: ["minecraft:stone"], rays };
+}
+
+describe("renderFirstPerson", () => {
+  test("reports the crosshair block, block shares and sky", () => {
+    const out = renderFirstPerson({
+      eye: { x: 0, y: 65, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      tanX: 1,
+      tanY: 0.5,
+      maxDistance: 64,
+      frame: frame(),
+      title: "T",
+    });
+    expect(VIEW_STRIDE).toBe(6);
+    expect(out.center).toBeNull(); // centre ray (2,1) is sky
+    expect(out.blocks).toEqual([{ block: "stone", pct: 100 }]);
+    // Only rays at/above the horizon count as sky: the top-right pair.
+    expect(out.skyPct).toBe(25);
+    expect(out.nearest).toBe(3);
+  });
+
+  test("entities behind a nearer block are hidden, others visible", () => {
+    // Camera faces south (+Z). Screen-left is east (+X... right is west).
+    const out = renderFirstPerson({
+      eye: { x: 0, y: 65, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      tanX: 1,
+      tanY: 0.5,
+      maxDistance: 64,
+      frame: frame(),
+      entities: [
+        // Screen-left half has stone at 3m: a cow 10m out there is hidden.
+        { typeId: "minecraft:cow", x: 5, y: 64.4, z: 10 },
+        // Screen-right half is open sky: a zombie there is visible.
+        { typeId: "minecraft:zombie", x: -5, y: 64.4, z: 10 },
+        // Behind the camera: neither.
+        { typeId: "minecraft:pig", x: 0, y: 64.4, z: -5 },
+      ],
+      title: "T",
+    });
+    expect(out.hidden.map((s) => s.entity.typeId)).toEqual(["minecraft:cow"]);
+    expect(out.visible.map((s) => s.entity.typeId)).toEqual([
+      "minecraft:zombie",
+    ]);
+  });
+});
+
+describe("LookTool", () => {
+  test("needs a player or an explicit eye position", async () => {
+    const world = {
+      localPlayer: null,
+      getPlayers: async () => [],
+    } as unknown as World;
+    const tool = new LookTool();
+    tool.setSocketBEInstances(world);
+    const res = await tool.execute({});
+    expect(res.success).toBe(false);
+    expect(res.message).toContain("Pass x, y, z");
+  });
+
+  test("batches rows under the per-call ray cap", async () => {
+    const calls: Array<{ rowStart?: number; rowEnd?: number; width?: number }> =
+      [];
+    const world = {
+      localPlayer: null,
+      getPlayers: async () => [],
+      runCommand: async () => ({ statusCode: 0, statusMessage: "" }),
+      blockQueryOp: async (a: {
+        rowStart?: number;
+        rowEnd?: number;
+        width?: number;
+      }) => {
+        calls.push(a);
+        const n = (a.width ?? 0) * ((a.rowEnd ?? 0) - (a.rowStart ?? 0));
+        return {
+          statusCode: 0,
+          statusMessage: "",
+          data: {
+            palette: [],
+            rays: Array.from({ length: n * VIEW_STRIDE }, () => 0),
+          },
+        };
+      },
+    } as unknown as World;
+    const tool = new LookTool();
+    tool.setSocketBEInstances(world);
+    const res = await tool.execute({ x: 0, y: 70, z: 0, quality: "high" });
+    expect(res.success).toBe(true);
+    expect(res.images).toHaveLength(1);
+    // 240×135 at ≤4000 rays/call → 16 rows per call → 9 calls.
+    expect(calls).toHaveLength(9);
+    expect(
+      calls.every(
+        (c) => (c.width ?? 0) * ((c.rowEnd ?? 0) - (c.rowStart ?? 0)) <= 4000
+      )
+    ).toBe(true);
+    expect(calls[calls.length - 1]?.rowEnd).toBe(135);
+  });
+});

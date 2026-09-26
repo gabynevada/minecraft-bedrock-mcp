@@ -4,8 +4,8 @@ A TypeScript-based MCP server for controlling Minecraft Bedrock Edition and Educ
 
 ## Features
 
-- **Core Tools**: Player, Agent, Blocks, World, Camera, System control
-- **Advanced Building**: 12 types of 3D shape tools (cube, sphere, helix, torus, bezier curves, etc.)
+- **Core Tools**: Player, Blocks, World, Camera, System control
+- **Advanced Building**: 10 types of 3D shape tools (cube, sphere, helix, torus, bezier curves, etc.)
 - **Wiki Integration**: Search Minecraft Wiki for accurate information
 - **Sequence System**: Automatic chaining of multiple operations
 - **Natural Language**: Control Minecraft with natural language
@@ -70,21 +70,21 @@ HTTP MCP server configuration.
 ### Core Tools
 
 - `player` - Player management (location, items, abilities)
-- `agent` - Agent control (movement, rotation, inventory)
 - `blocks` - Block operations (place, remove, fill)
 - `world` - World control (time, weather, game rules)
-- `camera` - Camera control (viewpoint, fade, cinematic)
+- `camera` - Move a player's camera for cinematics (viewpoint, fade) — shows the human, not the agent
 - `system` - Scoreboard and UI display
 - `minecraft_wiki` - Wiki search
 - `sequence` - Multi-tool chaining execution
-- `scan` - Non-destructive area readback (heightmap/column/probe; captures block states)
+- `scan` - Non-destructive area readback that the model can _see_: heightmap and structure scans return PNG renders (top-down map, 3D isometric, floor-plan cutaways, facade elevations) with real block colors and players/mobs marked, plus column/probe readback with full block states
+- `look` - First-person view: what a player standing somewhere would see (from a player's eyes or any point; sees through glass, marks visible mobs)
 - `effects` - Apply/query/remove status effects on a player
 - `entities` - Query/filter/remove/tag entities (mobs, items, projectiles)
-- `block_query` - Read the real block type + permutation state at coordinates
+- `block_query` - Read the real block type + permutation state at a coordinate, or find a block type in a box
 - `sounds` - Play a sound to a player or at a world location
 - `persistent_data` - Read/write key-value data that persists in the world save
 
-### Building Tools (12 types)
+### Building Tools (10 types)
 
 - `build_cube` - Cube (hollow/filled)
 - `build_sphere` - Sphere
@@ -96,8 +96,6 @@ HTTP MCP server configuration.
 - `build_paraboloid` - Paraboloid
 - `build_hyperboloid` - Hyperboloid
 - `build_bezier` - Bezier curve
-- `build_rotate` - Rotation transform
-- `build_transform` - Coordinate transform
 
 ## Usage Examples
 

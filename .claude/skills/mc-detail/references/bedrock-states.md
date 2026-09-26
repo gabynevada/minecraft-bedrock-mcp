@@ -74,5 +74,5 @@ Facing via `["facing_direction"=<int>]`: 0=down, 1=up, 2=north(−Z), 3=south(+Z
 
 - Partial state always fails ("did not match expected block state") — you must list every state property.
 - Match = block AND state correct. This is non-destructive — prefer it over the destructive `fill … air replace` probe for detailing.
-- `scan` / `query_block_data` return base ids only — they cannot see orientation/state. Never use them to confirm facing.
+- `scan` images can't show orientation/state. Confirm facing with `testforblock`, or read the actual states with `block_query get`.
 - Mismatch control: test the same block with the _wrong_ state value and confirm it fails — proves the probe actually discriminates state.

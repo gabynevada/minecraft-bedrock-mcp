@@ -11,7 +11,7 @@ function makeTool(): { tool: SoundsTool; calls: SoundOpArgs[] } {
     },
   } as unknown as World;
   const tool = new SoundsTool();
-  tool.setSocketBEInstances(world, null);
+  tool.setSocketBEInstances(world);
   return { tool, calls };
 }
 

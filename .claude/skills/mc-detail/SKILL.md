@@ -16,7 +16,7 @@ Detailing layer for the `minecraft-bedrock` MCP server. The tools are **write-ri
 - **Id traps:** oak door is `wooden_door` (not `oak_door`); oak trapdoor is `trapdoor` (not `wooden_trapdoor`). These fail outright. Reference has the full table — check it.
 - **Two-tall blocks auto-complete.** Placing the LOWER `wooden_door` auto-generates the upper half; explicitly setting the upper throws an error. Place only the lower (`upper_block_bit=false`), then verify both.
 - **Doors/trapdoors auto-assign a state on placement** that may not match what you intended. Place, verify, and if it mismatches, clear and re-place with a fully explicit state, then re-verify.
-- **`scan`/`query_block_data` return base ids only — never states.** You cannot copy an existing decorated build and keep orientation. Your authored payload is the only source of truth.
+- **Images don't show orientation, and `scan probe`'s palette/voxels (what `schematic` takes) carry block ids only** — re-placing a probed build loses stair facing, log axis, door hinges. Your authored payload is the source of truth. States _are_ readable per block (`block_query get`, or `scan probe`'s `cells`), and `clone` / `structure load` copy a build with states intact (see `mc-build`).
 - **In `schematic`, `"air"`/`""`/`"minecraft:air"`/`"skip"` mean _preserve the existing block_, not clear it.** To delete blocks use `batch` with `setblock … air` / `fill … air`.
 - **No undo exists.** The only rollback is a Bedrock structure snapshot (see Checkpoint).
 
@@ -76,7 +76,7 @@ Verify it as geometry, not just state: read back the step coordinates and check 
 - Don't `setblock` the upper half of a door — the engine makes it; explicit upper errors.
 - Don't verify detailing with the destructive `fill … air replace` probe unscoped — it wiped a build. Use `testforblock`.
 - Don't ship a staircase you only state-verified — confirm it's walkable (+1 Y, adjacent, headroom). Correct facing on un-climbable steps is still broken.
-- Don't expect `scan`/query to remember orientation — base ids only.
+- Don't judge orientation from `scan` images — check it with `testforblock` or `block_query get`.
 - Don't use `"air"` in a `schematic` palette to clear blocks — it preserves them. Use `batch` air fills.
 - Don't commandeer the shared player just to load chunks — use a `tickingarea` / the `blocks` tool path.
 - Don't run a detail pass without a `structure save` checkpoint.

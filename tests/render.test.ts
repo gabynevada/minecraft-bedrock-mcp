@@ -1,0 +1,353 @@
+import { expect, test, describe } from "bun:test";
+import { inflateSync } from "node:zlib";
+import { encodePng, crc32 } from "../src/utils/render/png.js";
+import { Canvas, shade, type RGB } from "../src/utils/render/canvas.js";
+import {
+  blockColor,
+  blockShape,
+  isTranslucent,
+} from "../src/utils/render/block-style.js";
+import {
+  renderTerrainViews,
+  renderVoxelViews,
+  entityKind,
+  facingName,
+} from "../src/utils/render/views.js";
+
+/** Decode the PNGs our encoder writes (8-bit RGB, filter 0/1 rows). */
+function decodePng(png: Uint8Array): {
+  width: number;
+  height: number;
+  px: (x: number, y: number) => RGB;
+} {
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+  expect([...png.subarray(0, 8)]).toEqual(sig);
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  let off = 8;
+  let width = 0;
+  let height = 0;
+  const idat: Uint8Array[] = [];
+  while (off < png.length) {
+    const len = view.getUint32(off);
+    const type = String.fromCharCode(...png.subarray(off + 4, off + 8));
+    const body = png.subarray(off + 8, off + 8 + len);
+    const crc = view.getUint32(off + 8 + len);
+    expect(crc).toBe(crc32(png.subarray(off + 4, off + 8 + len)));
+    if (type === "IHDR") {
+      width = new DataView(body.buffer, body.byteOffset).getUint32(0);
+      height = new DataView(body.buffer, body.byteOffset).getUint32(4);
+      expect(body[8]).toBe(8);
+      expect(body[9]).toBe(2);
+    }
+    if (type === "IDAT") idat.push(body);
+    off += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * 3;
+  const rgb = new Uint8Array(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    for (let i = 0; i < stride; i++) {
+      const v = raw[y * (stride + 1) + 1 + i]!;
+      const left = filter === 1 && i >= 3 ? rgb[y * stride + i - 3]! : 0;
+      rgb[y * stride + i] = (v + left) & 0xff;
+    }
+  }
+  return {
+    width,
+    height,
+    px: (x, y) => {
+      const i = (y * width + x) * 3;
+      return [rgb[i]!, rgb[i + 1]!, rgb[i + 2]!];
+    },
+  };
+}
+
+/** Count pixels matching a predicate. */
+function countPx(
+  img: ReturnType<typeof decodePng>,
+  pred: (c: RGB) => boolean
+): number {
+  let n = 0;
+  for (let y = 0; y < img.height; y++)
+    for (let x = 0; x < img.width; x++) if (pred(img.px(x, y))) n++;
+  return n;
+}
+
+const near = (c: RGB, t: RGB, tol = 40) =>
+  Math.abs(c[0] - t[0]) + Math.abs(c[1] - t[1]) + Math.abs(c[2] - t[2]) <= tol;
+
+describe("png encoder", () => {
+  test("round-trips pixels with valid chunk CRCs", () => {
+    const w = 7;
+    const h = 5;
+    const rgb = new Uint8Array(w * h * 3);
+    for (let i = 0; i < rgb.length; i++) rgb[i] = (i * 37) & 0xff;
+    const img = decodePng(encodePng(w, h, rgb));
+    expect(img.width).toBe(w);
+    expect(img.height).toBe(h);
+    expect(img.px(3, 2)).toEqual([
+      rgb[(2 * w + 3) * 3]!,
+      rgb[(2 * w + 3) * 3 + 1]!,
+      rgb[(2 * w + 3) * 3 + 2]!,
+    ]);
+  });
+
+  test("rejects a buffer of the wrong size", () => {
+    expect(() => encodePng(2, 2, new Uint8Array(5))).toThrow();
+  });
+});
+
+describe("canvas", () => {
+  test("polygons sharing an edge tile without gaps or overlap", () => {
+    const cv = new Canvas(20, 20, [0, 0, 0]);
+    // Two triangles forming a square, each blended at 50% white.
+    cv.fillPolygon(
+      [
+        [2, 2],
+        [18, 2],
+        [2, 18],
+      ],
+      [255, 255, 255],
+      0.5
+    );
+    cv.fillPolygon(
+      [
+        [18, 2],
+        [18, 18],
+        [2, 18],
+      ],
+      [255, 255, 255],
+      0.5
+    );
+    for (let y = 2; y < 18; y++)
+      for (let x = 2; x < 18; x++) expect(cv.get(x, y)[0]).toBe(128);
+    expect(cv.get(1, 1)[0]).toBe(0);
+  });
+
+  test("text draws glyph pixels", () => {
+    const cv = new Canvas(40, 10, [0, 0, 0]);
+    cv.text(1, 1, "N-12", [255, 0, 0]);
+    let lit = 0;
+    for (let y = 0; y < 10; y++)
+      for (let x = 0; x < 40; x++) if (cv.get(x, y)[0] === 255) lit++;
+    expect(lit).toBeGreaterThan(20);
+  });
+});
+
+describe("block style", () => {
+  test("family rules resolve colors", () => {
+    expect(blockColor("minecraft:light_blue_wool")).not.toEqual(
+      blockColor("minecraft:blue_wool")
+    );
+    expect(blockColor("minecraft:oak_stairs")).toEqual(
+      blockColor("minecraft:oak_planks")
+    );
+    expect(blockColor("minecraft:stone_brick_stairs")).toEqual(
+      blockColor("minecraft:stone_bricks")
+    );
+    expect(blockColor("minecraft:red_sand")).toEqual([190, 102, 33]);
+    // Doors are darkened so a doorway reads against same-wood walls.
+    const door = blockColor("minecraft:spruce_door");
+    const planks = blockColor("minecraft:spruce_planks");
+    expect(door[0]).toBeLessThan(planks[0]);
+    // Unknown ids get a stable color.
+    expect(blockColor("minecraft:made_up_block")).toEqual(
+      blockColor("made_up_block")
+    );
+  });
+
+  test("shapes and translucency", () => {
+    expect(
+      blockShape("minecraft:oak_slab", { "minecraft:vertical_half": "top" })
+    ).toBe("slab_top");
+    expect(blockShape("minecraft:oak_slab", {})).toBe("slab_bottom");
+    expect(blockShape("minecraft:torch")).toBe("plant");
+    expect(blockShape("minecraft:oak_fence")).toBe("post");
+    expect(blockShape("minecraft:oak_fence_gate")).toBe("cube");
+    expect(blockShape("minecraft:sea_lantern")).toBe("cube");
+    expect(blockShape("minecraft:white_carpet")).toBe("flat");
+    expect(blockShape("minecraft:air")).toBe("none");
+    expect(isTranslucent("minecraft:glass_pane")).toBe(true);
+    expect(isTranslucent("minecraft:tinted_glass")).toBe(false);
+  });
+});
+
+describe("views", () => {
+  test("entity kinds and facing names", () => {
+    expect(entityKind("minecraft:zombie")).toBe("hostile");
+    expect(entityKind("minecraft:cow")).toBe("passive");
+    expect(entityKind("minecraft:item")).toBe("item");
+    expect(entityKind("minecraft:player")).toBe("player");
+    expect(facingName(0)).toBe("S");
+    expect(facingName(180)).toBe("N");
+    expect(facingName(-90)).toBe("E");
+    expect(facingName(90)).toBe("W");
+  });
+
+  test("terrain top view colors water blue and marks the player", () => {
+    const columns = [];
+    for (let x = 0; x < 10; x++)
+      for (let z = 0; z < 10; z++)
+        columns.push({
+          x,
+          z,
+          y: 64,
+          blockName: x < 5 ? "minecraft:water" : "minecraft:grass_block",
+        });
+    const [img] = renderTerrainViews({
+      bounds: { x: 0, z: 0, x2: 9, z2: 9 },
+      columns,
+      views: ["top"],
+      player: { x: 7.5, y: 65, z: 5.5, yaw: 180 },
+    });
+    const d = decodePng(img!.png);
+    expect(countPx(d, (c) => near(c, blockColor("water")))).toBeGreaterThan(
+      1000
+    );
+    expect(countPx(d, (c) => near(c, [255, 255, 255], 0))).toBeGreaterThan(20);
+  });
+
+  test("terrain top view shades water by depth", () => {
+    const col = (x: number, depth: number) => ({
+      x,
+      z: 0,
+      y: 64,
+      blockName: "minecraft:water",
+      groundY: 64 - depth,
+      groundBlock: "minecraft:sand",
+    });
+    const [img] = renderTerrainViews({
+      bounds: { x: 0, z: 0, x2: 1, z2: 0 },
+      columns: [col(0, 1), col(1, 5)],
+      views: ["top"],
+    });
+    const d = decodePng(img!.png);
+    const water = blockColor("water");
+    const shallow = shade(water, 1.02); // 1.12 - 0.1 * 1
+    const deep = shade(water, 0.62); // 1.12 - 0.1 * 5
+    expect(countPx(d, (c) => near(c, shallow, 3))).toBeGreaterThan(100);
+    expect(countPx(d, (c) => near(c, deep, 3))).toBeGreaterThan(100);
+  });
+
+  test("terrain iso draws water over its floor and canopies above ground", () => {
+    const imgs = renderTerrainViews({
+      bounds: { x: 0, z: 0, x2: 1, z2: 0 },
+      columns: [
+        {
+          x: 0,
+          z: 0,
+          y: 64,
+          blockName: "minecraft:water",
+          groundY: 62,
+          groundBlock: "minecraft:sand",
+        },
+        {
+          x: 1,
+          z: 0,
+          y: 70,
+          blockName: "minecraft:oak_leaves",
+          groundY: 64,
+          groundBlock: "minecraft:grass_block",
+        },
+      ],
+      views: ["iso"],
+    });
+    const d = decodePng(imgs[0]!.png);
+    // Sand floor shows through the translucent water.
+    expect(
+      countPx(d, (c) => near(c, blockColor("sand"), 120) && c[2] > 150)
+    ).toBeGreaterThan(0);
+    expect(
+      countPx(d, (c) => near(c, blockColor("oak_leaves"), 30))
+    ).toBeGreaterThan(20);
+  });
+
+  test("terrain iso renders every requested view", () => {
+    const columns = [{ x: 0, z: 0, y: 70, blockName: "minecraft:stone" }];
+    const imgs = renderTerrainViews({
+      bounds: { x: 0, z: 0, x2: 0, z2: 0 },
+      columns,
+      views: ["top", "iso_nw"],
+    });
+    expect(imgs.map((i) => i.title)).toEqual([
+      "TOP-DOWN  Y 70-70",
+      "TERRAIN ISO FROM NW",
+    ]);
+  });
+
+  const stack = [
+    { x: 0, y: 64, z: 0, block: "minecraft:stone" },
+    { x: 0, y: 65, z: 0, block: "minecraft:gold_block" },
+  ];
+
+  test("iso shows block colors; cut_y removes what's above", () => {
+    const full = decodePng(
+      renderVoxelViews({
+        origin: { x: 0, y: 64, z: 0 },
+        size: [1, 2, 1],
+        cells: stack,
+        views: ["iso"],
+      })[0]!.png
+    );
+    const gold = (c: RGB) => near(c, blockColor("gold_block"), 60);
+    expect(countPx(full, gold)).toBeGreaterThan(50);
+
+    const cut = renderVoxelViews({
+      origin: { x: 0, y: 64, z: 0 },
+      size: [1, 2, 1],
+      cells: stack,
+      views: ["iso"],
+      cutY: 64,
+    })[0]!;
+    expect(cut.title).toContain("CUT Y<=64");
+    expect(countPx(decodePng(cut.png), gold)).toBe(0);
+  });
+
+  test("elevations mirror correctly: north view flips east/west", () => {
+    // Gold at the west end (x=0), stone at the east end (x=3).
+    const cells = [
+      { x: 0, y: 64, z: 0, block: "minecraft:gold_block" },
+      { x: 3, y: 64, z: 0, block: "minecraft:stone" },
+    ];
+    const render = (view: "north" | "south") =>
+      decodePng(
+        renderVoxelViews({
+          origin: { x: 0, y: 64, z: 0 },
+          size: [4, 1, 1],
+          cells,
+          views: [view],
+        })[0]!.png
+      );
+    const goldX = (img: ReturnType<typeof decodePng>) => {
+      for (let y = 0; y < img.height; y++)
+        for (let x = 0; x < img.width; x++)
+          if (near(img.px(x, y), blockColor("gold_block"), 10)) return x;
+      return -1;
+    };
+    const stoneX = (img: ReturnType<typeof decodePng>) => {
+      for (let y = 0; y < img.height; y++)
+        for (let x = 0; x < img.width; x++)
+          if (near(img.px(x, y), blockColor("stone"), 6)) return x;
+      return -1;
+    };
+    const south = render("south"); // looking north: east on the right
+    const north = render("north"); // looking south: west on the right
+    expect(goldX(south)).toBeLessThan(stoneX(south));
+    expect(goldX(north)).toBeGreaterThan(stoneX(north));
+  });
+
+  test("top view with a cut becomes a labelled floor plan", () => {
+    const [img] = renderVoxelViews({
+      origin: { x: 10, y: 64, z: 20 },
+      size: [1, 2, 1],
+      cells: stack.map((c) => ({ ...c, x: 10, z: 20 })),
+      views: ["top"],
+      cutY: 64,
+    });
+    expect(img!.title).toBe("PLAN  CUT Y<=64");
+    const d = decodePng(img!.png);
+    // Only stone visible from above once the gold is cut away.
+    expect(countPx(d, (c) => near(c, blockColor("gold_block"), 60))).toBe(0);
+  });
+});
