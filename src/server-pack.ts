@@ -211,9 +211,10 @@ export class MinecraftPackMCPServer {
 
     this.tools.forEach((t) => {
       t.setCommandExecutor(commandExecutor);
-      if (t instanceof PlayerTool) t.setSelfResolver(() => this.agents.self());
+      if (t instanceof PlayerTool)
+        t.setSelfResolver((selector) => this.agents.self(selector));
       if (t instanceof LookTool)
-        t.setSelfResolver(() => this.agents.selfState());
+        t.setSelfResolver((selector) => this.agents.selfState(selector));
       t.setSocketBEInstances(null); // will be set when pack connects
     });
 

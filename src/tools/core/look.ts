@@ -34,6 +34,8 @@ type Quality = keyof typeof QUALITY;
 
 interface LookArgs {
   target?: "self";
+  agent?: string;
+  agent_id?: string;
   player_name?: string;
   x?: number;
   y?: number;
@@ -58,8 +60,16 @@ interface LookArgs {
  * yaw/pitch or a look-at point — e.g. to peek through a window from outside.
  */
 export class LookTool extends BaseTool {
-  private selfResolver?: () => Promise<AgentSnapshot>;
-  setSelfResolver(resolve: () => Promise<AgentSnapshot>): void {
+  private selfResolver?: (selector?: {
+    agent?: string;
+    agent_id?: string;
+  }) => Promise<AgentSnapshot>;
+  setSelfResolver(
+    resolve: (selector?: {
+      agent?: string;
+      agent_id?: string;
+    }) => Promise<AgentSnapshot>
+  ): void {
     this.selfResolver = resolve;
   }
   readonly name = "look";
@@ -69,12 +79,8 @@ export class LookTool extends BaseTool {
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
-      target: {
-        type: "string",
-        enum: ["self"],
-        description:
-          "Resolve the calling session's managed player; excludes player_name and camera overrides",
-      },
+      agent: { type: "string", description: "Named managed player" },
+      agent_id: { type: "string", description: "Stable managed player ID" },
       player_name: {
         type: "string",
         description:
@@ -130,7 +136,12 @@ export class LookTool extends BaseTool {
 
   async execute(args: LookArgs): Promise<ToolCallResult> {
     let selfView: AgentSnapshot | undefined;
-    if (args.target === "self") {
+    if (args.target !== undefined)
+      return {
+        success: false,
+        message: "TARGET_REMOVED: use agent or agent_id",
+      };
+    if (args.agent !== undefined || args.agent_id !== undefined) {
       if (
         args.player_name ||
         [
@@ -146,12 +157,16 @@ export class LookTool extends BaseTool {
       )
         return {
           success: false,
-          message: "target:self conflicts with an explicit target/camera",
+          message:
+            "Managed agent selector conflicts with an explicit player/camera",
         };
       if (!this.selfResolver)
         return { success: false, message: "SESSION_REQUIRED" };
       try {
-        selfView = await this.selfResolver();
+        selfView = await this.selfResolver({
+          ...(args.agent ? { agent: args.agent } : {}),
+          ...(args.agent_id ? { agent_id: args.agent_id } : {}),
+        });
         if (selfView.dimension !== "minecraft:overworld")
           return {
             success: false,

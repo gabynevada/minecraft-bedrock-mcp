@@ -18,6 +18,8 @@ async function call(
   args: Record<string, unknown>,
   allowError = false
 ): Promise<ToolCallOutcome> {
+  if (["agent", "look"].includes(tool) && args["action"] !== "create")
+    args = { ...args, agent: "McpAgentA" };
   const r = await c.callTool(tool, args);
   results.push({ tool, args, result: r.raw.result });
   if (!allowError) assert(!r.isError, r.text);
@@ -30,7 +32,11 @@ const data = (r: ToolCallOutcome): unknown =>
 try {
   await admin.initialize();
   await agent.initialize();
-  await call(agent, "agent", { action: "join" });
+  await call(agent, "agent", {
+    action: "create",
+    name: "McpAgentA",
+    spawn: { x: 24, y: -60, z: 20 },
+  });
   const bot = data(
     await call(admin, "player", {
       action: "get_info",
@@ -53,12 +59,7 @@ try {
   assert(attack.isError);
   assert(attack.text.includes("WRONG_DIMENSION"));
   console.log("PASS cross-dimension entity action rejected");
-  const view = await call(
-    agent,
-    "look",
-    { target: "self", quality: "low" },
-    true
-  );
+  const view = await call(agent, "look", { quality: "low" }, true);
   assert(view.isError);
   assert(view.text.includes("UNSUPPORTED_VIEW_DIMENSION"));
   console.log(
@@ -68,7 +69,7 @@ try {
   try {
     await command('execute in overworld run tp "McpAgentA" 24 -60 20');
     await command('gamemode survival "McpAgentA"');
-    await call(agent, "agent", { action: "leave" });
+    await call(agent, "agent", { action: "remove" });
   } finally {
     await agent.close();
     await admin.close();

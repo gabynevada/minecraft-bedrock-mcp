@@ -153,27 +153,32 @@ bun .agents/skills/local-test-world/scripts/call.ts <tool> '<json args>' [--labe
 
 ## Managed-player tests
 
-The `agent` tool needs configured bridge profiles; default `MCP_AGENT_MODE=off`
-keeps ordinary observer/test sessions from spawning players. Configure profiles
-and send `X-MCP-Agent-Id` as documented in README. Deploy both the pack and bridge
-when changing controls. `agent.status` waits for pending automatic joining when
-the pack is ready; an initialized MCP transport alone does not prove the player
-has finished spawning.
+Enable explicit named-player creation with `MCP_AGENT_MODE=manual` and set
+`MCP_AGENT_SPAWN` to a safe loaded position, for example `(24,-60,20)`. Rebuild
+the bridge with these environment variables. No players spawn on connection.
 
-Run `bun tests/bds/agent-player.ts` for gameplay and session ownership checks.
-`bun tests/bds/agent-lifecycle.ts` deliberately kills/restarts the disposable
-bridge/BDS and waits through the disconnect grace period. It requires the test
-profiles from README and the optional network client:
+Use `agent {"action":"create","name":"Builder"}` and then pass
+`agent:"Builder"` or its returned `agent_id` to every agent/player/look call.
+Multiple named players can share one MCP session. Separate sessions observe
+freely, but only the controlling session can mutate until it releases control.
+`leave` saves supported appearance/equipment; `join` resumes; `remove` deletes.
 
-```sh
-docker compose -f docker-compose.bds-e2e.yml up -d --build bot
-```
+Run `bun tests/bds/agent-player.ts` for named-player, queue, appearance, equipment,
+and gameplay checks. Evidence is saved under `/tmp/mcp-named-agents`.
+`agent-lifecycle.ts` restarts the disposable BDS/bridge with an explicit
+`FORCE_WORLD_COPY:false` override so it tests the same world save. It also waits
+through suspension and tests death drops. This suite does not need the bot.
+Afterward the BDS container preserves its world on restart until recreated with
+the normal compose configuration. Restore the scene with `bds.sh scene`.
 
-The bot startup patch is maintained in `docker/bds-bot/Dockerfile`; protocol
-version drift can still prevent a network login. Do not claim human visual
-verification from an idle client's successful connection. After lifecycle tests,
-restore the standard scene with `bds.sh scene`. Stop the optional bot when done.
-Player action images and results are saved under `/tmp/mcp-agent-live`.
+The current BDS build does not reflect changed skin color/arm size through
+native readback; expect `APPEARANCE_UNSUPPORTED` for those overrides. Do not
+claim visual skin verification from the block renderer or an idle network bot.
+Unsupported equipment metadata prevents suspension and leaves the player alive.
+
+`agent-dimensions.ts` requires the optional network client for cross-dimension
+entity targeting: `docker compose -f docker-compose.bds-e2e.yml up -d --build bot`.
+Stop the bot and remove test agents before no-player regression suites.
 
 ## Teardown
 

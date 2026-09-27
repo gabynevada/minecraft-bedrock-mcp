@@ -893,6 +893,11 @@ export class FakeWorld {
   private handlePersistOp(
     task: Extract<Task, { type: "persistOp" }>
   ): TaskResult {
+    if (
+      task.key?.startsWith("mcp_agents:") &&
+      ["set", "delete"].includes(task.op)
+    )
+      return fail(task.id, "RESERVED_NAMESPACE");
     let store: Map<string, string | number | boolean>;
     if (task.scope === "world") {
       store = this.worldProps;

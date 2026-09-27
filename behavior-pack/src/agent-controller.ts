@@ -8,6 +8,8 @@ import {
 } from "@minecraft/server";
 import {
   spawnSimulatedPlayer,
+  getPlayerSkin,
+  type PlayerSkinData,
   type SimulatedPlayer,
 } from "@minecraft/server-gametest";
 import type {
@@ -16,8 +18,17 @@ import type {
   AgentAction,
   AgentSnapshot,
   AgentProfile,
+  AgentAppearance,
 } from "./agent-protocol.js";
 
+import {
+  applyAppearance,
+  readAppearance,
+  appearanceCapabilities,
+  captureEquipment,
+  restoreEquipment,
+  type SavedEquipment,
+} from "./agent-appearance.js";
 export const agentGeneration = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 interface Running {
   result: AgentAction;
@@ -38,8 +49,144 @@ interface Managed {
   seen: Set<string>;
   current?: Running;
   last?: AgentAction;
+  name: string;
+  appearance: AgentAppearance;
+  nativeSkin?: PlayerSkinData;
+  revision: number;
+  equipment?: SavedEquipment;
+  equipmentState:
+    | "none"
+    | "saved"
+    | "live"
+    | "transferring"
+    | "recovery_required";
+  queue: AgentInput[];
+  createId?: string;
+  createSignature?: string;
+  loadError?: string;
+  batch?: {
+    result: AgentAction;
+    steps: AgentInput[];
+    index: number;
+    results: AgentAction[];
+  };
 }
 const agents = new Map<string, Managed>();
+interface RemovedAgent {
+  version: 1;
+  removed: true;
+  identity: string;
+  name: string;
+  createId?: string;
+  createSignature?: string;
+  removeId: string;
+  removeSignature: string;
+}
+const removedAgents = new Map<string, RemovedAgent>();
+const registryPrefix = "mcp_agents:";
+let loaded = false;
+function persist(m: Managed): void {
+  const value = JSON.stringify({
+    version: 1,
+    identity: m.identity,
+    name: m.name,
+    profile: m.profile,
+    appearance: m.appearance,
+    nativeSkin: m.nativeSkin,
+    revision: m.revision,
+    equipment: m.equipment,
+    equipmentState: m.equipmentState,
+    createId: m.createId,
+    createSignature: m.createSignature,
+    receipts: [...m.history.entries()]
+      .filter(
+        ([, v]) =>
+          ["create", "join", "leave", "rename", "appearance"].includes(
+            v.result.action
+          ) && ["completed", "failed"].includes(v.result.state)
+      )
+      .slice(-16),
+  });
+  if (value.length > 15000) error("AGENT_RECORD_TOO_LARGE");
+  world.setDynamicProperty(registryPrefix + m.identity, value);
+}
+function loadRegistry(): void {
+  if (loaded) return;
+  for (const key of world
+    .getDynamicPropertyIds()
+    .filter((k) => k.startsWith(registryPrefix))) {
+    const value = world.getDynamicProperty(key);
+    if (typeof value !== "string") continue;
+    const record = JSON.parse(value);
+    if (record.version !== 1) error("UNSUPPORTED_AGENT_RECORD_VERSION");
+    if (record.removed) {
+      removedAgents.set(record.identity, record);
+      continue;
+    }
+    const m: Managed = {
+      ...record,
+      owner: "",
+      renewed: 0,
+      released: Date.now(),
+      history: new Map(record.receipts ?? []),
+      seen: new Set(
+        (record.receipts ?? []).map((entry: [string, unknown]) => entry[0])
+      ),
+      queue: [],
+    };
+    if (m.equipmentState === "transferring")
+      m.equipmentState = "recovery_required";
+    if (m.equipmentState === "live") {
+      m.equipmentState = "none";
+      m.loadError =
+        "Equipment was not saved before the previous server shutdown";
+    }
+    agents.set(m.identity, m);
+  }
+  loaded = true;
+}
+function suspend(m: Managed): void {
+  if (!m.player?.isValid) return;
+  const previousEquipment = m.equipment,
+    previousState = m.equipmentState,
+    previousAppearance = m.appearance;
+  if ((m.player.getComponent("minecraft:health")?.currentValue ?? 0) <= 0) {
+    m.equipment = undefined;
+    m.equipmentState = "none";
+  } else {
+    m.equipment = captureEquipment(m.player);
+    m.equipmentState = "transferring";
+  }
+  m.appearance = readAppearance(m.player);
+  m.nativeSkin = getPlayerSkin(m.player);
+  try {
+    persist(m);
+  } catch (e) {
+    m.equipment = previousEquipment;
+    m.equipmentState = previousState;
+    m.appearance = previousAppearance;
+    throw e;
+  }
+  m.player.disconnect();
+  m.player = undefined;
+  m.equipmentState = m.equipment ? "saved" : "none";
+  persist(m);
+}
+function cancelQueue(m: Managed, reason: string): void {
+  for (const input of m.queue) {
+    const r = m.history.get(input.request_id!)?.result;
+    if (r) {
+      r.state = "cancelled";
+      r.reason = reason;
+    }
+  }
+  m.queue = [];
+  if (m.batch) {
+    m.batch.result.state = "cancelled";
+    m.batch.result.reason = reason;
+    m.batch = undefined;
+  }
+}
 const distance = (a: Vector3, b: Vector3): number =>
   Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 const center = (p: Vector3): Vector3 => ({
@@ -59,6 +206,7 @@ function stopNative(p?: SimulatedPlayer): void {
     () => p.stopBreakingBlock(),
     () => p.stopInteracting(),
     () => p.stopUsingItem(),
+    () => p.stopSwimming(),
   ]) {
     try {
       stop();
@@ -82,6 +230,17 @@ function finish(
   stopNative(m.player);
   m.last = r;
   m.current = undefined;
+  if (
+    ["create", "join", "leave", "rename", "appearance"].includes(r.action) &&
+    agents.has(m.identity)
+  ) {
+    try {
+      persist(m);
+    } catch (e) {
+      r.state = "failed";
+      r.reason = `PERSISTENCE_FAILED: ${String(e)}`;
+    }
+  }
 }
 function snapshot(
   m: Managed,
@@ -89,8 +248,18 @@ function snapshot(
   fresh = false
 ): AgentSnapshot {
   const p = m.player;
+  const record = {
+    agent_id: m.identity,
+    name: m.name,
+    appearance: m.appearance,
+    appearance_revision: m.revision,
+    equipment_state: m.equipmentState,
+    recovery_error: m.loadError,
+    capabilities: appearanceCapabilities,
+  };
   if (!p?.isValid)
     return {
+      ...record,
       identity: m.identity,
       generation: agentGeneration,
       lifecycle: "absent",
@@ -101,6 +270,8 @@ function snapshot(
     };
   const health = p.getComponent("minecraft:health")?.currentValue ?? 0;
   return {
+    ...record,
+    applied_appearance: readAppearance(p),
     identity: m.identity,
     generation: agentGeneration,
     lifecycle: health > 0 ? "alive" : "dead",
@@ -113,7 +284,7 @@ function snapshot(
     dimension: p.dimension.id,
     health,
     selected_slot: p.selectedSlotIndex,
-    action: action ?? m.current?.result ?? m.last ?? null,
+    action: action ?? m.batch?.result ?? m.current?.result ?? m.last ?? null,
     fresh_spawn: fresh,
   };
 }
@@ -153,7 +324,44 @@ function visible(
     includeLiquidBlocks: false,
   });
   if (hit && (!block || !sameBlock(hit.block.location, block)))
-    error("OCCLUDED");
+    error(
+      `OCCLUDED: ${hit.block.typeId} at ${hit.block.location.x},${hit.block.location.y},${hit.block.location.z}`
+    );
+}
+function aimPoint(p: SimulatedPlayer, block: Vector3, face?: string): Vector3 {
+  const eye = p.getHeadLocation();
+  let obstruction: string | undefined;
+  for (const y of [0.5, 0.1, 0.25, 0.75, 0.9])
+    for (const x of [0.5, 0.2, 0.8])
+      for (const z of [0.5, 0.2, 0.8]) {
+        const point = { x: block.x + x, y: block.y + y, z: block.z + z };
+        const d = distance(eye, point);
+        if (d > 4.5 || d < 0.001) continue;
+        const hit = p.dimension.getBlockFromRay(
+          eye,
+          {
+            x: (point.x - eye.x) / d,
+            y: (point.y - eye.y) / d,
+            z: (point.z - eye.z) / d,
+          },
+          {
+            maxDistance: 4.5,
+            includePassableBlocks: true,
+            includeLiquidBlocks: false,
+          }
+        );
+        if (hit && !sameBlock(hit.block.location, block))
+          obstruction ??= `${hit.block.typeId} at ${hit.block.location.x},${hit.block.location.y},${hit.block.location.z}`;
+        if (
+          hit &&
+          sameBlock(hit.block.location, block) &&
+          (!face || hit.face === face)
+        )
+          return point;
+      }
+  visible(p, center(block), block);
+  if (obstruction) error(`OCCLUDED: ${obstruction}`);
+  return error("NO_VISIBLE_HIT_POINT");
 }
 function blockAt(p: SimulatedPlayer, pos: Vector3) {
   const b = p.dimension.getBlock(pos);
@@ -182,33 +390,66 @@ function validateName(name: string, self?: SimulatedPlayer): void {
     error("NAME_IN_USE");
 }
 function rename(m: Managed, name: string, result: AgentAction): void {
-  const p = player(m, true);
+  const p = m.player?.isValid ? m.player : undefined;
   validateName(name, p);
-  result.evidence["previous_display_name"] = p.nameTag || p.name;
-  p.nameTag = name;
-  if (p.nameTag !== name) error("RENAME_REJECTED");
+  if (
+    [...agents.values()].some(
+      (a) => a !== m && a.name.toLowerCase() === name.toLowerCase()
+    )
+  )
+    error("NAME_IN_USE");
+  result.evidence["previous_display_name"] = m.name;
+  if (p) {
+    p.nameTag = name;
+    if (p.nameTag !== name) error("RENAME_REJECTED");
+  }
+  m.name = name;
   m.profile.name = name;
-  result.evidence["display_name"] = p.nameTag;
-  result.evidence["player_name"] = p.name;
+  result.evidence["display_name"] = name;
+  result.evidence["player_name"] = p?.name;
 }
-function start(m: Managed, input: AgentInput): AgentAction {
+function start(m: Managed, input: AgentInput, dequeued = false): AgentAction {
   const id = input.request_id;
   if (!id) return error("REQUEST_ID_REQUIRED");
-  const { wait_ms: _wait, ...payload } = input;
+  const {
+    wait_ms: _wait,
+    agent: _agent,
+    agent_id: _agentId,
+    ...payload
+  } = input;
   const signature = JSON.stringify(payload);
   const old = m.history.get(id);
-  if (old) {
+  if (old && !dequeued) {
     if (old.signature !== signature) error("REQUEST_ID_CONFLICT");
     return old.result;
   }
-  if (m.seen.has(id)) return error("ACTION_EXPIRED");
+  if (!dequeued && m.seen.has(id)) return error("ACTION_EXPIRED");
   const remember = m.seen.size < 4096;
   if (!remember && !["stop", "leave"].includes(input.action))
     return error("ACTION_HISTORY_FULL");
-  if (m.current && !["stop", "leave"].includes(input.action))
-    return error("BUSY");
-  if (input.action === "stop" || input.action === "leave")
+  if (
+    (m.current || m.batch) &&
+    !dequeued &&
+    !["stop", "leave", "remove"].includes(input.action)
+  ) {
+    if (m.queue.length >= 16) error("QUEUE_FULL");
+    const result: AgentAction = {
+      action_id: id,
+      action: input.action,
+      state: "queued",
+      reason: null,
+      elapsed_ticks: 0,
+      evidence: {},
+    };
+    m.queue.push(input);
+    m.history.set(id, { signature, result });
+    m.seen.add(id);
+    return result;
+  }
+  if (["stop", "leave", "remove"].includes(input.action)) {
     finish(m, "cancelled", "STOPPED");
+    cancelQueue(m, "STOPPED");
+  }
   const result: AgentAction = {
     action_id: id,
     action: input.action,
@@ -230,10 +471,23 @@ function start(m: Managed, input: AgentInput): AgentAction {
     progressTick: now,
   };
   try {
-    if (input.action === "join") {
+    if (input.action === "batch") {
+      m.current = undefined;
+      m.batch = { result, steps: input.steps!, index: 0, results: [] };
+      return result;
+    }
+    if (input.action === "join" || input.action === "create") {
       let fresh = false;
+      if (
+        m.equipmentState === "recovery_required" ||
+        m.equipmentState === "transferring"
+      )
+        error(
+          "EQUIPMENT_RECOVERY_REQUIRED: previous lifetime ended unexpectedly; saved gear will not be replayed"
+        );
+      if (input.spawn) m.profile.spawn = input.spawn;
       if (!m.player?.isValid) {
-        const name = input.name ?? m.profile.name;
+        const name = m.name;
         validateName(name);
         const dim = world.getDimension(m.profile.dimension);
         const feet = {
@@ -260,10 +514,46 @@ function start(m: Managed, input: AgentInput): AgentAction {
           }[m.profile.gamemode]
         );
         m.profile.name = name;
+        try {
+          if (m.nativeSkin) m.player.setSkin(m.nativeSkin);
+          m.appearance = applyAppearance(m.player, m.appearance);
+          m.nativeSkin = getPlayerSkin(m.player);
+          if (m.equipment) {
+            m.equipmentState = "transferring";
+            persist(m);
+            restoreEquipment(m.player, m.equipment);
+          }
+          m.equipment = undefined;
+          m.equipmentState = "live";
+          persist(m);
+        } catch (e) {
+          m.player.disconnect();
+          m.player = undefined;
+          throw e;
+        }
         fresh = true;
       }
-      if (input.name !== undefined) rename(m, input.name, result);
+
       result.evidence["fresh_spawn"] = fresh;
+      finish(m, "completed");
+      return result;
+    }
+    if (input.action === "appearance") {
+      const p = player(m);
+      const previous = m.appearance;
+      const applied = applyAppearance(p, { ...previous, ...input.appearance });
+      m.appearance = applied;
+      m.nativeSkin = getPlayerSkin(p);
+      m.revision++;
+      try {
+        persist(m);
+      } catch (e) {
+        applyAppearance(p, previous);
+        m.appearance = previous;
+        m.revision--;
+        throw e;
+      }
+      result.evidence["appearance"] = m.appearance;
       finish(m, "completed");
       return result;
     }
@@ -275,8 +565,32 @@ function start(m: Managed, input: AgentInput): AgentAction {
     }
     if (input.action === "leave") {
       stopNative(m.player);
+      suspend(m);
+      finish(m, "completed");
+      return result;
+    }
+    if (input.action === "remove") {
+      stopNative(m.player);
+      result.evidence["discarded_equipment"] =
+        m.equipment ?? (m.player?.isValid ? "live equipment discarded" : null);
       if (m.player?.isValid) m.player.disconnect();
       m.player = undefined;
+      const removed: RemovedAgent = {
+        version: 1,
+        removed: true,
+        identity: m.identity,
+        name: m.name,
+        createId: m.createId,
+        createSignature: m.createSignature,
+        removeId: id,
+        removeSignature: signature,
+      };
+      world.setDynamicProperty(
+        registryPrefix + m.identity,
+        JSON.stringify(removed)
+      );
+      removedAgents.set(m.identity, removed);
+      agents.delete(m.identity);
       finish(m, "completed");
       return result;
     }
@@ -293,7 +607,12 @@ function start(m: Managed, input: AgentInput): AgentAction {
       p.getComponent("minecraft:inventory")?.container ??
       error("INVENTORY_UNAVAILABLE");
     const aim = () => {
-      if (input.position) p.lookAtLocation(center(input.position));
+      if (input.position)
+        p.lookAtLocation(
+          input.action === "interact"
+            ? aimPoint(p, input.position, input.face)
+            : center(input.position)
+        );
       else if (input.entity_id)
         p.lookAtEntity(targetEntity(p, input.entity_id));
     };
@@ -302,13 +621,39 @@ function start(m: Managed, input: AgentInput): AgentAction {
         const pos = input.position!;
         if (distance(p.location, pos) > 128) error("TARGET_TOO_FAR");
         blockAt(p, pos);
-        const nav = p.navigateToLocation(pos, input.speed ?? 1);
-        result.evidence["full_path"] = nav.isFullPath;
-        let approaching = false;
+        let nav: { isFullPath: boolean } = { isFullPath: false };
+        let replans = 0,
+          lastPlan = now,
+          approaching = false;
+        let waypoint = pos;
+        const plan = () => {
+          const length = distance(p.location, pos);
+          const fraction = Math.min(1, 10 / length);
+          waypoint = {
+            x: p.location.x + (pos.x - p.location.x) * fraction,
+            y: p.location.y + (pos.y - p.location.y) * fraction,
+            z: p.location.z + (pos.z - p.location.z) * fraction,
+          };
+          result.evidence["waypoint"] = { ...waypoint };
+          if (p.isInWater) {
+            p.swim();
+            p.moveToLocation(waypoint, { speed: input.speed ?? 1 });
+            nav = { isFullPath: false };
+          } else nav = p.navigateToLocation(waypoint, input.speed ?? 1);
+          lastPlan = system.currentTick;
+          replans++;
+          result.evidence["full_path"] = nav.isFullPath;
+          result.evidence["replans"] = replans;
+        };
+        plan();
         run.check = () => {
           const remaining = distance(p.location, pos);
           result.evidence["remaining_distance"] = remaining;
           if (remaining <= (input.tolerance ?? 0.5)) return true;
+          if (remaining > 1.25 && distance(p.location, waypoint) < 1.1) {
+            approaching = false;
+            plan();
+          }
           if (!approaching && nav.isFullPath && remaining < 1.25) {
             p.moveToLocation(pos, { speed: input.speed ?? 1 });
             approaching = true;
@@ -317,14 +662,27 @@ function start(m: Managed, input: AgentInput): AgentAction {
             run.lastPosition = { ...p.location };
             run.progressTick = system.currentTick;
           }
-          if (system.currentTick - run.progressTick > 40)
-            error(nav.isFullPath ? "STUCK" : "PARTIAL_PATH");
+          const stuck = system.currentTick - run.progressTick;
+          if (stuck > 100) error(nav.isFullPath ? "STUCK" : "PARTIAL_PATH");
+          if (
+            !approaching &&
+            system.currentTick - lastPlan >= 20 &&
+            (!nav.isFullPath || stuck > 20)
+          ) {
+            if (replans >= 24) error("REPLAN_LIMIT");
+            if (p.isInWater && stuck > 10) {
+              p.jump();
+              p.applyImpulse({ x: 0, y: 0.15, z: 0 });
+              result.evidence["water_recovery"] = true;
+            }
+            plan();
+          }
           return false;
         };
         break;
       }
       case "move":
-        p.moveRelative(input.strafe!, input.forward!, input.speed ?? 1);
+        p.moveRelative(input.strafe ?? 0, input.forward!, input.speed ?? 1);
         run.check = () =>
           system.currentTick - now >= Math.ceil(input.duration_ms! / 50);
         break;
@@ -428,7 +786,7 @@ function start(m: Managed, input: AgentInput): AgentAction {
           error("FACE_NOT_VISIBLE");
         const placed = { x: pos.x + off.x, y: pos.y + off.y, z: pos.z + off.z };
         const c = inventory(),
-          slot = input.slot!,
+          slot = input.slot ?? p.selectedSlotIndex,
           item = c.getItem(slot);
         if (!item) error("NO_ITEM");
         const before = blockState(p, placed),
@@ -493,12 +851,19 @@ function start(m: Managed, input: AgentInput): AgentAction {
             if (
               input.position &&
               !sameBlock(
-                p.getBlockFromViewDirection({ maxDistance: 4.5 })?.block
-                  .location ?? { x: NaN, y: NaN, z: NaN },
+                p.getBlockFromViewDirection({
+                  maxDistance: 4.5,
+                  includePassableBlocks: true,
+                })?.block.location ?? { x: NaN, y: NaN, z: NaN },
                 input.position
               )
-            )
+            ) {
+              if (system.currentTick - now < 30) {
+                aim();
+                return false;
+              }
               error("TARGET_NOT_AIMED");
+            }
             if (!input.position && !input.entity_id) {
               const entity = p.getEntitiesFromViewDirection({
                 maxDistance: input.action === "attack" ? 3 : 4.5,
@@ -516,7 +881,13 @@ function start(m: Managed, input: AgentInput): AgentAction {
               else if (input.action === "attack" || !block) error("NO_TARGET");
               else visible(p, center(block.location), block.location);
             }
-            if (!(input.action === "attack" ? p.attack() : p.interact()))
+            if (
+              !(input.action === "attack"
+                ? p.attack()
+                : input.position && input.face
+                  ? p.interactWithBlock(input.position, Direction[input.face])
+                  : p.interact())
+            )
               error("ACTION_REJECTED");
             performed = true;
             return false;
@@ -551,7 +922,12 @@ function start(m: Managed, input: AgentInput): AgentAction {
         run.check = () => {
           if ((p.getComponent("minecraft:health")?.currentValue ?? 0) <= 0)
             return false;
-          p.nameTag = m.profile.name;
+          p.nameTag = m.name;
+          if (m.nativeSkin) p.setSkin(m.nativeSkin);
+          m.appearance = applyAppearance(p, m.appearance);
+          m.equipment = undefined;
+          m.equipmentState = "live";
+          persist(m);
           return true;
         };
         break;
@@ -574,65 +950,176 @@ export function handleAgent(task: AgentTask): {
     if (task.generation !== agentGeneration) error("WORLD_RESTARTED");
     if (Date.now() > task.expires) error("REQUEST_EXPIRED");
     if (task.profile.mode === "off") error("AGENT_DISABLED");
-    let m = agents.get(task.identity);
-    if (task.op === "lease") {
-      if (!m) {
-        if (agents.size >= 64) error("AGENT_LIMIT");
-        m = {
-          identity: task.identity,
-          owner: task.owner,
-          profile: { ...task.profile },
-          renewed: Date.now(),
-          released: null,
-          history: new Map(),
-          seen: new Set(),
+    loadRegistry();
+    const input = task.input;
+    if (input.action === "remove") {
+      const previous = [...removedAgents.values()].find(
+        (r) => r.removeId === input.request_id
+      );
+      if (previous) {
+        const {
+          wait_ms: _wait,
+          agent: _agent,
+          agent_id: _id,
+          ...payload
+        } = input;
+        if (
+          JSON.stringify(payload) !== previous.removeSignature ||
+          (input.agent_id && input.agent_id !== previous.identity) ||
+          (input.agent &&
+            input.agent.toLowerCase() !== previous.name.toLowerCase())
+        )
+          error("REQUEST_ID_CONFLICT");
+        return {
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "Already removed",
+          data: {
+            agent_id: previous.identity,
+            name: previous.name,
+            lifecycle: "absent",
+            removed: true,
+          },
         };
-        agents.set(task.identity, m);
       }
-      if (m.owner !== task.owner) finish(m, "cancelled", "OWNER_CHANGED");
-      m.owner = task.owner;
-      m.renewed = Date.now();
-      m.released = null;
+    }
+    if (input.action === "list")
+      return {
+        id: task.id,
+        statusCode: 0,
+        statusMessage: "Named agents",
+        data: {
+          agents: [...agents.values()].map((m) => snapshot(m)),
+          capabilities: appearanceCapabilities,
+        },
+      };
+    let m: Managed | undefined;
+    if (input.action === "create") {
+      if (
+        [...removedAgents.values()].some((r) => r.createId === input.request_id)
+      )
+        error("AGENT_REMOVED");
+      if (agents.size + removedAgents.size >= 4096)
+        error("AGENT_REGISTRY_FULL");
+      const signature = JSON.stringify({ ...input, wait_ms: undefined });
+      m = [...agents.values()].find((a) => a.createId === input.request_id);
+      if (m) {
+        if (m.createSignature !== signature) error("REQUEST_ID_CONFLICT");
+        return {
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "Existing create result",
+          data: snapshot(
+            m,
+            m.history.get(input.request_id!)?.result ?? {
+              action_id: input.request_id!,
+              action: "create",
+              state: "completed",
+              reason: null,
+              elapsed_ticks: 0,
+              evidence: { reused: true },
+            }
+          ),
+        };
+      }
+      if (agents.size >= 64) error("AGENT_LIMIT");
+      if (
+        [...agents.values()].some(
+          (a) => a.name.toLowerCase() === input.name!.toLowerCase()
+        )
+      )
+        error("NAME_IN_USE");
+      validateName(input.name!);
+      const id = `agent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      m = {
+        identity: id,
+        name: input.name!,
+        owner: task.owner,
+        profile: {
+          ...task.profile,
+          name: input.name!,
+          spawn: input.spawn ?? task.profile.spawn,
+        },
+        appearance: input.appearance ?? {},
+        revision: 0,
+        equipmentState: "none",
+        renewed: Date.now(),
+        released: null,
+        history: new Map(),
+        seen: new Set(),
+        queue: [],
+        createId: input.request_id,
+        createSignature: signature,
+      };
+      persist(m);
+      agents.set(id, m);
+    } else {
+      m = input.agent_id
+        ? agents.get(input.agent_id)
+        : [...agents.values()].find(
+            (a) => a.name.toLowerCase() === input.agent?.toLowerCase()
+          );
+      if (!m) error("AGENT_NOT_FOUND");
+    }
+    const managed = m!;
+    if (task.op === "release") {
+      if (managed.owner === task.owner) {
+        finish(managed, "cancelled", "SESSION_CLOSED");
+        cancelQueue(managed, "SESSION_CLOSED");
+        stopNative(managed.player);
+        managed.owner = "";
+        managed.released = Date.now();
+      }
+      return {
+        id: task.id,
+        statusCode: 0,
+        statusMessage: "Control released",
+        data: snapshot(managed),
+      };
+    }
+    if (task.op === "lease") {
+      if (managed.owner !== task.owner) error("CONTROL_IN_USE");
+      managed.renewed = Date.now();
       return {
         id: task.id,
         statusCode: 0,
         statusMessage: "Lease renewed",
-        data: snapshot(m),
-      };
-    }
-    if (!m || m.owner !== task.owner) error("LEASE_REQUIRED");
-    const managed = m!;
-    if (task.op === "release") {
-      finish(managed, "cancelled", "SESSION_CLOSED");
-      stopNative(managed.player);
-      managed.released = Date.now();
-      return {
-        id: task.id,
-        statusCode: 0,
-        statusMessage: "Lease released",
         data: snapshot(managed),
       };
     }
-    if (managed.released !== null || Date.now() - managed.renewed > 15000)
-      error("LEASE_EXPIRED");
     let action: AgentAction | undefined;
-    if (task.input.action === "status") {
-      if (task.input.action_id) {
-        action = managed.history.get(task.input.action_id)?.result;
+    if (input.action === "status") {
+      if (input.action_id) {
+        action = managed.history.get(input.action_id)?.result;
         if (!action) error("ACTION_EXPIRED");
       }
-    } else action = start(managed, task.input);
-    const data = snapshot(
-      managed,
-      action,
-      action?.evidence["fresh_spawn"] === true
-    );
+    } else {
+      if (
+        managed.owner &&
+        managed.owner !== task.owner &&
+        Date.now() - managed.renewed < 15000
+      )
+        error("CONTROL_IN_USE");
+      if (managed.owner && managed.owner !== task.owner) {
+        finish(managed, "cancelled", "OWNER_CHANGED");
+        cancelQueue(managed, "OWNER_CHANGED");
+      }
+      managed.owner = task.owner;
+      managed.renewed = Date.now();
+      managed.released = null;
+      action = start(managed, input);
+      if (input.action === "create" && action.state === "failed") {
+        if (managed.player?.isValid) managed.player.disconnect();
+        world.setDynamicProperty(registryPrefix + managed.identity, undefined);
+        agents.delete(managed.identity);
+      }
+    }
     const failed = action?.state === "failed" || action?.state === "cancelled";
     return {
       id: task.id,
       statusCode: failed ? -1 : 0,
       statusMessage: failed ? (action!.reason ?? action!.state) : "Agent state",
-      data,
+      data: snapshot(managed, action, action?.evidence["fresh_spawn"] === true),
     };
   } catch (e) {
     return {
@@ -644,22 +1131,65 @@ export function handleAgent(task: AgentTask): {
 }
 
 system.runInterval(() => {
-  for (const [id, m] of agents) {
+  for (const m of agents.values()) {
     const now = Date.now();
     if (m.released === null && now - m.renewed > 15000) {
       finish(m, "cancelled", "LEASE_EXPIRED");
       stopNative(m.player);
       m.released = now;
+      m.owner = "";
+      cancelQueue(m, "LEASE_EXPIRED");
     }
-    if (m.released !== null && now - m.released > 60000) {
+    if (m.released !== null && now - m.released > 60000 && m.player?.isValid) {
       stopNative(m.player);
       try {
-        if (m.player?.isValid) m.player.disconnect();
-      } catch {
-        /* already left */
+        suspend(m);
+        m.loadError = undefined;
+      } catch (e) {
+        m.loadError = String(e);
       }
-      agents.delete(id);
-      continue;
+      m.released = now;
+    }
+    if (!m.current && m.batch) {
+      const batch = m.batch;
+      const previous = batch.results[batch.results.length - 1];
+      if (previous && previous.state !== "completed") {
+        batch.result.state = "failed";
+        batch.result.reason = previous.reason;
+        batch.result.evidence["steps"] = batch.results;
+        m.last = batch.result;
+        m.batch = undefined;
+      } else if (batch.index >= batch.steps.length) {
+        batch.result.state = "completed";
+        batch.result.evidence["steps"] = batch.results;
+        m.last = batch.result;
+        m.batch = undefined;
+      } else {
+        const step = {
+          ...batch.steps[batch.index],
+          request_id: `${batch.result.action_id}:${batch.index}`,
+        };
+        batch.index++;
+        try {
+          batch.results.push(start(m, step, true));
+        } catch (e) {
+          batch.result.state = "failed";
+          batch.result.reason = String(e);
+          m.batch = undefined;
+        }
+      }
+    }
+    if (!m.current && !m.batch && m.queue.length) {
+      const next = m.queue.shift()!;
+      try {
+        start(m, next, true);
+      } catch (e) {
+        const r = m.history.get(next.request_id!)?.result;
+        if (r) {
+          r.state = "failed";
+          r.reason = String(e);
+        }
+      }
     }
     if (!m.current) continue;
     try {

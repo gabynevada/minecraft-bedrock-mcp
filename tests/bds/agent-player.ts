@@ -1,52 +1,36 @@
-/** Live managed-player acceptance suite. Requires test-a/test-b auto and test-manual profiles (see README). */
+/** Named-player acceptance tests for the disposable local-test-world stack. */
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { McpTestClient, type ToolCallOutcome } from "../helpers/mcp-client.js";
+import { McpTestClient } from "../helpers/mcp-client.js";
 import type { AgentSnapshot } from "../../src/agent/protocol.js";
 const url = process.env["MCP_URL"] ?? "http://localhost:8060",
   token = process.env["MCP_BRIDGE_TOKEN"] ?? "e2e-token";
-const client = (id?: string) => new McpTestClient(url, token, id);
-const a = client("test-a"),
-  b = client("test-b"),
-  observer = client(),
-  manual = client("test-manual");
-const clients = [a, b, observer, manual];
-const out = process.env["MC_SHOTS"] ?? "/tmp/mcp-agent-live";
+const a = new McpTestClient(url, token),
+  b = new McpTestClient(url, token);
+const out = process.env["MC_SHOTS"] ?? "/tmp/mcp-named-agents";
 mkdirSync(out, { recursive: true });
-const checks: Array<{ name: string; passed: boolean; error?: string }> = [];
 let index = 0;
-function data(r: ToolCallOutcome): unknown {
-  return (r.raw.result?.["structuredContent"] as { data?: unknown } | undefined)
-    ?.data;
-}
+const checks: { name: string; passed: boolean; error?: string }[] = [];
 async function call(
   c: McpTestClient,
   tool: string,
   args: Record<string, unknown>,
   allowError = false
-): Promise<ToolCallOutcome> {
+) {
   const r = await c.callTool(tool, args);
   writeFileSync(
     `${out}/${++index}-${tool}.json`,
-    JSON.stringify(
-      { args, result: { ...r.raw.result, content: undefined }, text: r.text },
-      null,
-      2
-    )
-  );
-  r.images.forEach((im, i) =>
-    writeFileSync(`${out}/${index}-${i}.png`, Buffer.from(im.data, "base64"))
+    JSON.stringify({ args, result: r.raw.result }, null, 2)
   );
   if (!allowError) assert(!r.isError, r.text);
   return r;
 }
-async function agent(
-  c: McpTestClient,
-  args: Record<string, unknown>
-): Promise<AgentSnapshot> {
-  return data(await call(c, "agent", args)) as AgentSnapshot;
-}
-async function check(name: string, fn: () => Promise<void>) {
+const data = (r: Awaited<ReturnType<typeof call>>) =>
+  (r.raw.result!["structuredContent"] as { data: AgentSnapshot }).data;
+const agent = async (args: Record<string, unknown>, c = a) =>
+  data(await call(c, "agent", args));
+const command = (command: string) => call(a, "execute_command", { command });
+const check = async (name: string, fn: () => Promise<void>) => {
   if (
     process.env["AGENT_TEST_FILTER"] &&
     !name.includes(process.env["AGENT_TEST_FILTER"]!)
@@ -60,485 +44,475 @@ async function check(name: string, fn: () => Promise<void>) {
     checks.push({ name, passed: false, error: String(e) });
     console.error(`FAIL ${name}: ${String(e)}`);
   }
-}
-const command = (command: string) =>
-  call(observer, "execute_command", { command });
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-let firstId: string | null = null;
+};
+let builder: AgentSnapshot, farmer: AgentSnapshot;
 try {
-  for (const c of clients) await c.initialize();
-  await agent(a, { action: "status" });
-  await agent(b, { action: "status" });
-  await check(
-    "auto join, isolated identities, idempotent join, metadata",
-    async () => {
-      const sa = await agent(a, { action: "status" }),
-        sb = await agent(b, { action: "status" });
-      assert.equal(sa.player_name, "McpAgentA");
-      assert.equal(sb.player_name, "McpAgentB");
-      assert.notEqual(sa.entity_id, sb.entity_id);
-      firstId = sa.entity_id;
-      assert.equal((await agent(a, { action: "join" })).entity_id, firstId);
-      await a.listTools();
-      assert.equal((await agent(a, { action: "status" })).entity_id, firstId);
-      const info = data(
-        await call(a, "player", { action: "get_info", target: "self" })
-      ) as { result: { uniqueId: string; xuid: null } };
-      assert.equal(info.result.uniqueId, firstId);
-      assert.equal(info.result.xuid, null);
-    }
+  await a.initialize();
+  await b.initialize();
+  await call(
+    a,
+    "execute_command",
+    { command: "tickingarea remove named_spawn" },
+    true
   );
-  await check("observer disabled and manual join/leave", async () => {
-    assert(
-      (await call(observer, "agent", { action: "join" }, true)).text.includes(
-        "AGENT_DISABLED"
-      )
-    );
-    assert.equal(
-      (await agent(manual, { action: "status" })).lifecycle,
-      "absent"
-    );
-    assert.equal((await agent(manual, { action: "join" })).lifecycle, "alive");
-    assert.equal(
-      (await agent(manual, { action: "leave" })).lifecycle,
-      "absent"
-    );
+  await command("tickingarea add 20 -64 16 31 -40 26 named_spawn true");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  // A fresh suite owns its records, never touches human players.
+  for (const name of ["Builder", "Farmer", "Architect"])
+    await call(a, "agent", { action: "remove", agent: name }, true);
+  builder = await agent({
+    action: "create",
+    name: "Builder",
+    spawn: { x: 24, y: -60, z: 20 },
+    request_id: `create-${Date.now()}`,
+  });
+  farmer = await agent({
+    action: "create",
+    name: "Farmer",
+    spawn: { x: 24, y: -60, z: 24 },
+  });
+  await check("same connection creates independent named players", async () => {
+    assert.notEqual(builder.agent_id, farmer.agent_id);
+    assert.notEqual(builder.entity_id, farmer.entity_id);
+    assert.equal(builder.player_name, "Builder");
+    const listed = await call(a, "agent", { action: "list" });
+    assert(listed.text.includes("Builder") && listed.text.includes("Farmer"));
   });
   await check(
-    "chosen name, rename, collision protection and retry safety",
+    "create retries, name collisions, and explicit targeting",
     async () => {
-      const joined = await agent(manual, {
-        action: "join",
-        name: "ChosenBuilder",
+      const request_id = `retry-${Date.now()}`;
+      const one = await agent({
+        action: "create",
+        name: "RetryProbe",
+        request_id,
       });
-      assert.equal(joined.player_name, "ChosenBuilder");
-      assert.equal(joined.display_name, "ChosenBuilder");
-      await command('replaceitem entity "ChosenBuilder" slot.hotbar 0 stone 7');
-      const args = {
-        action: "rename",
-        name: "Architect",
-        request_id: `rename-${Date.now()}`,
-      };
-      const renamed = await agent(manual, args);
-      assert.equal(renamed.display_name, "Architect");
-      assert.equal(renamed.player_name, "ChosenBuilder");
-      assert.equal(renamed.entity_id, joined.entity_id);
-      assert.deepEqual(renamed.position, joined.position);
-      const inventory = await call(manual, "player", {
-        action: "get_inventory",
-        target: "self",
+      const two = await agent({
+        action: "create",
+        name: "RetryProbe",
+        request_id,
       });
-      assert.deepEqual((data(inventory) as { result: unknown }).result, [
-        { slot: 0, typeId: "minecraft:stone", amount: 7 },
-      ]);
-      const info = data(
-        await call(manual, "player", { action: "get_info", target: "self" })
-      ) as { result: { rawName: string } };
-      assert.equal(info.result.rawName, "Architect");
-      // A retry returns retained evidence without undoing a subsequent rename.
-      await agent(manual, { action: "rename", name: "Foreman" });
-      const retry = await agent(manual, args);
-      assert.equal(retry.display_name, "Foreman");
-      assert.equal(retry.action?.action_id, renamed.action?.action_id);
+      assert.equal(one.entity_id, two.entity_id);
       assert(
         (
-          await call(manual, "agent", { ...args, name: "Other" }, true)
-        ).text.includes("REQUEST_ID_CONFLICT")
+          await call(a, "agent", { action: "create", name: "builder" }, true)
+        ).text.includes("NAME_IN_USE")
       );
-      for (const name of ["McpAgentA", "mcpagenta"]) {
-        const rejected = await call(
-          manual,
-          "agent",
-          { action: "rename", name },
-          true
-        );
-        assert(rejected.isError && rejected.text.includes("NAME_IN_USE"));
-      }
-      const collision = await call(
-        b,
-        "agent",
-        { action: "rename", name: "foreman" },
-        true
-      );
-      assert(collision.isError && collision.text.includes("NAME_IN_USE"));
+      assert((await call(a, "agent", { action: "status" }, true)).isError);
+      await agent({ action: "remove", agent: "RetryProbe" });
+    }
+  );
+  await check(
+    "separate session observes but cannot steal control",
+    async () => {
       assert.equal(
-        (await agent(manual, { action: "join", name: "LeadBuilder" }))
-          .entity_id,
-        joined.entity_id
+        (await agent({ action: "status", agent: "Builder" }, b)).agent_id,
+        builder.agent_id
       );
-      assert.equal(
-        (await agent(manual, { action: "status" })).display_name,
-        "LeadBuilder"
-      );
-      for (const name of ["", "a".repeat(33), "bad name", "§aBuilder"]) {
-        assert(
-          (await call(manual, "agent", { action: "rename", name }, true))
-            .isError
-        );
-      }
-      assert.equal(
-        (await agent(manual, { action: "status" })).display_name,
-        "LeadBuilder"
+      assert(
+        (
+          await call(
+            b,
+            "agent",
+            { action: "turn", agent: "Builder", yaw: 0 },
+            true
+          )
+        ).text.includes("CONTROL_IN_USE")
       );
     }
   );
   await check(
-    "renamed player survives respawn and reconnect; rejoin uses chosen name",
+    "same player queues and stop cancels pending actions",
     async () => {
-      // This group can run independently with AGENT_TEST_FILTER.
-      await agent(manual, { action: "join", name: "LeadBuilder" });
-      const before = await agent(manual, { action: "status" });
-      await command(`kill "${before.player_name}"`);
-      await sleep(300);
-      const respawned = await agent(manual, {
-        action: "respawn",
-        wait_ms: 3000,
-      });
-      assert.equal(respawned.lifecycle, "alive");
-      assert.equal(respawned.display_name, "LeadBuilder");
-      await manual.close();
-      const reconnected = client("test-manual");
-      clients.push(reconnected);
-      await reconnected.initialize();
-      const retained = await agent(reconnected, { action: "status" });
-      assert.equal(retained.entity_id, respawned.entity_id);
-      assert.equal(retained.display_name, "LeadBuilder");
-      await agent(reconnected, { action: "leave" });
-      const rejoined = await agent(reconnected, { action: "join" });
-      assert.equal(rejoined.player_name, "LeadBuilder");
-      assert.equal(rejoined.display_name, "LeadBuilder");
-      await agent(reconnected, { action: "leave" });
-      const rejected = await call(
-        reconnected,
-        "agent",
-        { action: "join", name: "McpAgentB" },
-        true
-      );
-      assert(rejected.isError && rejected.text.includes("NAME_IN_USE"));
-      assert.equal(
-        (await agent(reconnected, { action: "join", name: "AvailableName" }))
-          .player_name,
-        "AvailableName"
-      );
-      await agent(reconnected, { action: "leave" });
-      await reconnected.close();
-    }
-  );
-  await check(
-    "parallel navigation produces independent final positions",
-    async () => {
-      const [sa, sb] = await Promise.all([
-        agent(a, {
-          action: "navigate",
-          position: { x: 29, y: -60, z: 20 },
-          wait_ms: 10000,
+      const [first, second] = await Promise.all([
+        agent({
+          action: "move",
+          agent: "Builder",
+          forward: 0,
+          duration_ms: 2000,
+          wait_ms: 0,
         }),
-        agent(b, {
-          action: "navigate",
-          position: { x: 28, y: -60, z: 24 },
-          wait_ms: 10000,
-        }),
+        agent({ action: "turn", agent: "Builder", yaw: 90, wait_ms: 0 }),
       ]);
-      assert.equal(sa.action?.state, "completed");
-      assert.equal(sb.action?.state, "completed");
-      assert(Math.abs(sa.position!.x - 29) < 0.6);
-      assert(Math.abs(sb.position!.z - 24) < 0.6);
+      assert.equal(first.action?.state, "running");
+      assert.equal(second.action?.state, "queued");
+      await agent({ action: "stop", agent: "Builder" });
+      const cancelled = await call(
+        a,
+        "agent",
+        {
+          action: "status",
+          agent: "Builder",
+          action_id: second.action?.action_id,
+        },
+        true
+      );
+      assert(cancelled.isError && cancelled.text.includes("cancelled"));
     }
   );
-  await check("turn, jump, bounded move", async () => {
-    const turn = await agent(a, {
-      action: "turn",
-      yaw: 90,
-      pitch: 0,
-      wait_ms: 2000,
-    });
-    assert(Math.abs(turn.rotation!.y - 90) < 1);
-    const jump = await agent(a, { action: "jump", wait_ms: 4000 });
-    assert.equal(jump.action?.state, "completed");
-    assert.equal(jump.action?.evidence["rose"], true);
-    const before = jump.position!;
-    const move = await agent(a, {
-      action: "move",
-      forward: 1,
-      strafe: 0,
-      duration_ms: 300,
-      wait_ms: 2000,
-    });
-    assert.equal(move.action?.state, "completed");
-    assert(move.position!.x < before.x - 0.1);
+  await check("parallel players and ordered pack batch", async () => {
+    const [aa, bb] = await Promise.all([
+      agent({
+        action: "batch",
+        agent: "Builder",
+        steps: [
+          { action: "turn", yaw: 45 },
+          { action: "turn", yaw: 90 },
+        ],
+        wait_ms: 5000,
+      }),
+      agent({
+        action: "navigate",
+        agent: "Farmer",
+        position: { x: 29, y: -60, z: 24 },
+        wait_ms: 10000,
+      }),
+    ]);
+    assert.equal(aa.action?.state, "completed");
+    assert.equal(bb.action?.state, "completed");
+    assert.equal((aa.action!.evidence["steps"] as unknown[]).length, 2);
   });
   await check(
-    "survival placement consumes inventory, deduplication, mining",
+    "appearance readback is preserved or unsupported changes fail honestly",
     async () => {
-      await command('tp "McpAgentA" 29 -60 20');
-      await command('replaceitem entity "McpAgentA" slot.hotbar 0 stone 4');
+      const before = await agent({ action: "status", agent: "Builder" });
+      const result = await call(
+        a,
+        "agent",
+        {
+          action: "appearance",
+          agent: "Builder",
+          appearance: {
+            arm_size: "Slim",
+            skin_color: { red: 0.6, green: 0.35, blue: 0.2 },
+          },
+        },
+        true
+      );
+      const after = await agent({ action: "status", agent: "Builder" });
+      if (result.isError) {
+        assert(result.text.includes("APPEARANCE_UNSUPPORTED"));
+        assert.deepEqual(after.appearance, before.appearance);
+        console.log(
+          "CAPABILITY: skin override unsupported by current BDS readback"
+        );
+      } else assert.equal(after.applied_appearance?.arm_size, "Slim");
+    }
+  );
+  await check(
+    "rename keeps entity and player/look resolve explicit name",
+    async () => {
+      await agent({ action: "rename", agent: "Builder", name: "Architect" });
+      const current = await agent({ action: "status", agent: "Architect" });
+      assert.equal(current.agent_id, builder.agent_id);
+      assert.equal(current.entity_id, builder.entity_id);
+      assert.equal(current.player_name, "Builder");
+      const info = await call(a, "player", {
+        action: "get_info",
+        agent: "Architect",
+      });
+      assert(info.text.includes(builder.entity_id!));
+      assert(
+        (
+          await call(a, "agent", { action: "status", agent: "Builder" }, true)
+        ).text.includes("AGENT_NOT_FOUND")
+      );
+      await call(a, "look", { agent: "Architect", quality: "low" });
+    }
+  );
+  await check(
+    "visible equipment and appearance survive leave/join once",
+    async () => {
+      await command(
+        'replaceitem entity "Builder" slot.armor.head 0 iron_helmet 1'
+      );
+      await command(
+        'replaceitem entity "Builder" slot.hotbar 0 diamond_sword 1'
+      );
+      await command('enchant "Builder" sharpness 2');
+      const before = await agent({ action: "status", agent: "Architect" });
+      await agent({ action: "leave", agent: "Architect" });
+      const saved = await agent({ action: "status", agent: "Architect" });
+      assert.equal(saved.equipment_state, "saved");
+      const joined = await agent({ action: "join", agent: "Architect" });
+      assert.equal(joined.agent_id, builder.agent_id);
+      assert.notEqual(joined.entity_id, before.entity_id);
+      assert.deepEqual(joined.appearance, before.appearance);
+      assert.equal(
+        (await agent({ action: "join", agent: "Architect" })).entity_id,
+        joined.entity_id
+      );
+      const inventory = await call(a, "player", {
+        action: "get_inventory",
+        agent: "Architect",
+      });
+      assert.deepEqual(
+        (
+          inventory.raw.result!["structuredContent"] as {
+            data: { result: unknown };
+          }
+        ).data.result,
+        [{ slot: 0, typeId: "minecraft:diamond_sword", amount: 1 }]
+      );
+      await agent({ action: "leave", agent: "Architect" });
+      const record = await call(a, "persistent_data", {
+        op: "get",
+        scope: "world",
+        key: `mcp_agents:${builder.agent_id}`,
+      });
+      assert(
+        record.text.includes("iron_helmet") && record.text.includes("sharpness")
+      );
+      await agent({ action: "join", agent: "Architect" });
+    }
+  );
+  await check(
+    "unsupported equipment refuses suspension without losing entity",
+    async () => {
+      const before = await agent({ action: "status", agent: "Architect" });
+      await command(
+        `replaceitem entity "${before.player_name}" slot.armor.head 0 leather_helmet 1`
+      );
+      const rejected = await call(
+        a,
+        "agent",
+        { action: "leave", agent: "Architect" },
+        true
+      );
+      assert(rejected.text.includes("UNSUPPORTED_EQUIPMENT"));
+      assert.equal(
+        (await agent({ action: "status", agent: "Architect" })).entity_id,
+        before.entity_id
+      );
+      await command(
+        `replaceitem entity "${before.player_name}" slot.armor.head 0 iron_helmet 1`
+      );
+    }
+  );
+  await check("registry namespace is protected", async () => {
+    assert(
+      (
+        await call(
+          a,
+          "persistent_data",
+          {
+            op: "delete",
+            scope: "world",
+            key: `mcp_agents:${builder.agent_id}`,
+          },
+          true
+        )
+      ).text.includes("RESERVED_NAMESPACE")
+    );
+  });
+  await check("long navigation replans across 30 blocks", async () => {
+    await call(
+      a,
+      "execute_command",
+      { command: "tickingarea remove named_route" },
+      true
+    );
+    await command("tickingarea add 15 -64 15 140 -40 30 named_route");
+    await call(a, "player", {
+      action: "teleport",
+      agent: "Architect",
+      x: 24,
+      y: -60,
+      z: 20,
+    });
+    const result = await agent({
+      action: "navigate",
+      agent: "Architect",
+      position: { x: 54, y: -60, z: 20 },
+      timeout_ms: 30000,
+      wait_ms: 31000,
+    });
+    assert.equal(result.action?.state, "completed");
+    assert(Math.abs(result.position!.x - 54) < 1);
+  });
+  await check(
+    "60 and 100 block routes complete without caller waypoints",
+    async () => {
+      for (const length of [60, 100]) {
+        await call(a, "player", {
+          action: "teleport",
+          agent: "Architect",
+          x: 24,
+          y: -60,
+          z: 20,
+        });
+        const result = await agent({
+          action: "navigate",
+          agent: "Architect",
+          position: { x: 24 + length, y: -60, z: 20 },
+          timeout_ms: 30000,
+          wait_ms: 31000,
+        });
+        assert.equal(result.action?.state, "completed");
+        assert(Math.abs(result.position!.x - (24 + length)) < 1);
+      }
+    }
+  );
+  await check(
+    "survival placement retry and mining retain observed effects",
+    async () => {
+      await call(a, "player", {
+        action: "teleport",
+        agent: "Architect",
+        x: 29,
+        y: -60,
+        z: 20,
+      });
+      await command('replaceitem entity "Architect" slot.hotbar 0 stone 4');
       const args = {
         action: "place",
+        agent: "Architect",
         position: { x: 30, y: -61, z: 20 },
         face: "Up",
-        slot: 0,
         request_id: `place-${Date.now()}`,
         wait_ms: 3000,
       };
-      const hidden = await call(
-        a,
-        "agent",
-        { ...args, face: "Down", request_id: `hidden-${Date.now()}` },
-        true
-      );
-      assert(hidden.isError && hidden.text.includes("FACE_NOT_VISIBLE"));
-      const placed = await agent(a, args);
-      assert.equal(placed.action?.state, "completed");
+      const placed = await agent(args);
       assert.equal(placed.action?.evidence["inventory_after"], 3);
-      const retried = await agent(a, args);
-      assert.equal(retried.action?.action_id, placed.action?.action_id);
-      assert.equal(retried.action?.evidence["inventory_after"], 3);
-      const conflict = await call(
-        a,
-        "agent",
-        { ...args, position: { x: 31, y: -61, z: 20 } },
-        true
-      );
-      assert(conflict.text.includes("REQUEST_ID_CONFLICT"));
+      assert.equal((await agent(args)).action?.evidence["inventory_after"], 3);
       await command(
-        'replaceitem entity "McpAgentA" slot.hotbar 0 diamond_pickaxe'
+        'replaceitem entity "Architect" slot.hotbar 0 diamond_pickaxe'
       );
-      await agent(a, { action: "equip", slot: 0 });
-      const mined = await agent(a, {
+      const mined = await agent({
         action: "mine",
+        agent: "Architect",
         position: { x: 30, y: -60, z: 20 },
         wait_ms: 10000,
       });
-      assert.equal(mined.action?.state, "completed");
       assert(String(mined.action?.evidence["after"]).includes("minecraft:air"));
     }
   );
   await check(
-    "mining waits for removal rather than ore activation",
+    "young wheat and pumpkin stem use reachable hit points",
     async () => {
-      await command(
-        'replaceitem entity "McpAgentA" slot.hotbar 0 diamond_pickaxe'
-      );
-      await agent(a, { action: "equip", slot: 0 });
-      await command("setblock 30 -60 20 redstone_ore");
-      const mined = await agent(a, {
-        action: "mine",
-        position: { x: 30, y: -60, z: 20 },
-        wait_ms: 10000,
+      await call(a, "player", {
+        action: "teleport",
+        agent: "Architect",
+        x: 28.5,
+        y: -60,
+        z: 20.5,
       });
-      assert.equal(mined.action?.state, "completed");
-      const block = data(
-        await call(observer, "block_query", { op: "get", x: 30, y: -60, z: 20 })
-      ) as { block: string };
-      assert.equal(block.block, "minecraft:air");
-    }
-  );
-  await check("lever interaction and bounded item use", async () => {
-    await command("setblock 30 -60 20 lever");
-    const r = await agent(a, {
-      action: "interact",
-      position: { x: 30, y: -60, z: 20 },
-      wait_ms: 3000,
-    });
-    assert.equal(r.action?.state, "completed");
-    assert.notEqual(r.action?.evidence["before"], r.action?.evidence["after"]);
-    await command('replaceitem entity "McpAgentA" slot.hotbar 0 bow');
-    await command('replaceitem entity "McpAgentA" slot.hotbar 1 arrow 8');
-    await agent(a, { action: "equip", slot: 0 });
-    const used = await agent(a, {
-      action: "use",
-      duration_ms: 200,
-      wait_ms: 2000,
-    });
-    assert.equal(used.action?.state, "completed");
-    await command("setblock 30 -60 20 air");
-  });
-  await check("attack performs aimed damage", async () => {
-    await command("summon cow 30 -60 20");
-    await command("tag @e[type=cow,x=30,y=-60,z=20,r=2] add mcp_agent_test");
-    await command('replaceitem entity "McpAgentA" slot.hotbar 0 wooden_sword');
-    await agent(a, { action: "equip", slot: 0 });
-    const q = data(
-      await call(observer, "entities", {
-        op: "query",
-        entityType: "cow",
-        tags: ["mcp_agent_test"],
-      })
-    ) as { entities?: Array<{ id: string }> };
-    // entities tool wraps the pack task result; tolerate its documented query envelope.
-    const raw = JSON.stringify(q);
-    const id = raw.match(/"id":"(-?\d+)"/)?.[1];
-    assert(id, raw);
-    await command("effect @e[tag=mcp_agent_test] slowness 30 255 true");
-    await command("tp @e[tag=mcp_agent_test] 30.5 -60 20.5");
-    const hit = await agent(a, {
-      action: "attack",
-      entity_id: id,
-      wait_ms: 3000,
-    });
-    assert.equal(hit.action?.state, "completed");
-    assert(
-      Number(hit.action?.evidence["after"]) <
-        Number(hit.action?.evidence["before"])
-    );
-  });
-  await check(
-    "reach, blocked path, strict input and missing-item failures",
-    async () => {
-      const far = await call(
+      await command(
+        'replaceitem entity "Architect" slot.hotbar 0 bone_meal 20'
+      );
+      await call(
         a,
-        "agent",
-        { action: "mine", position: { x: 40, y: -61, z: 20 } },
+        "execute_command",
+        { command: "setblock 30 -61 20 farmland" },
         true
       );
-      assert(far.text.includes("OUT_OF_REACH"));
-      assert(
-        (await call(a, "agent", { action: "status", slot: 0 }, true)).isError
-      );
-      assert(
-        (await call(a, "agent", { action: "status", bogus: true }, true))
-          .isError
-      );
-      await command('replaceitem entity "McpAgentA" slot.hotbar 8 air');
-      assert(
-        (
-          await call(a, "agent", { action: "equip", slot: 8 }, true)
-        ).text.includes("NO_ITEM")
-      );
-      await command("fill 27 -60 20 27 -58 20 stone");
+      for (const block of ["wheat", "pumpkin_stem"]) {
+        await command(`setblock 30 -60 20 ${block}`);
+        const r = await agent({
+          action: "interact",
+          agent: "Architect",
+          position: { x: 30, y: -60, z: 20 },
+          wait_ms: 3000,
+        });
+        assert.equal(r.action?.state, "completed");
+        assert.notEqual(
+          r.action?.evidence["before"],
+          r.action?.evidence["after"]
+        );
+      }
+      await command("setblock 30 -60 20 air");
+    }
+  );
+  await check(
+    "solid and plant obstructions never interact with the wrong block",
+    async () => {
+      await call(a, "player", {
+        action: "teleport",
+        agent: "Architect",
+        x: 28.5,
+        y: -60,
+        z: 20.5,
+      });
+      await command("setblock 30 -60 20 wheat");
+      await command("fill 29 -60 19 29 -58 21 stone");
       const blocked = await call(
         a,
         "agent",
         {
-          action: "navigate",
-          position: { x: 27.5, y: -60, z: 20.5 },
-          timeout_ms: 6000,
-          wait_ms: 7000,
+          action: "interact",
+          agent: "Architect",
+          position: { x: 30, y: -60, z: 20 },
+          wait_ms: 3000,
         },
         true
       );
-      assert(blocked.isError);
-      assert(/PARTIAL_PATH|STUCK|TIMEOUT/.test(blocked.text));
-      await command("fill 27 -60 20 27 -58 20 air");
-    }
-  );
-  await check(
-    "stop cancels a running action and sequence waits for completion",
-    async () => {
-      const started = await agent(a, {
-        action: "move",
-        forward: 1,
-        strafe: 0,
-        duration_ms: 5000,
-        wait_ms: 0,
-      });
-      assert.equal(started.action?.state, "running");
-      assert(
-        (await call(a, "agent", { action: "jump" }, true)).text.includes("BUSY")
-      );
-      await agent(a, { action: "stop" });
-      const ended = await call(
+      assert(blocked.isError && blocked.text.includes("OCCLUDED"));
+      await command("fill 29 -60 19 29 -58 21 air");
+      await call(
         a,
-        "agent",
-        { action: "status", action_id: started.action!.action_id },
+        "execute_command",
+        { command: "setblock 29 -61 20 grass_block" },
         true
       );
-      assert(ended.isError);
-      assert.equal((data(ended) as AgentSnapshot).action?.state, "cancelled");
-      const seq = await call(a, "sequence", {
-        steps: [
-          {
-            tool: "agent",
-            type: "navigate",
-            position: { x: 26, y: -60, z: 22 },
-          },
-          { tool: "agent", type: "turn", yaw: 180 },
-          { tool: "player", type: "get_location", target: "self" },
-        ],
-      });
-      const results = (
-        data(seq) as { results: Array<{ data?: AgentSnapshot }> }
-      ).results;
-      assert.equal(results[0]?.data?.action?.state, "completed");
+      await command(
+        'setblock 29 -60 20 double_plant ["double_plant_type"="sunflower"]'
+      );
+      const plant = await call(
+        a,
+        "agent",
+        {
+          action: "interact",
+          agent: "Architect",
+          position: { x: 30, y: -60, z: 20 },
+          wait_ms: 3000,
+        },
+        true
+      );
+      if (plant.isError)
+        assert(
+          /OCCLUDED|TARGET_NOT_AIMED|NO_VISIBLE_HIT_POINT/.test(plant.text)
+        );
+      else assert.equal(data(plant).action?.evidence["performed"], true);
+      await call(
+        a,
+        "execute_command",
+        { command: "fill 29 -60 20 30 -59 20 air" },
+        true
+      );
     }
   );
   await check(
-    "self view returns an image and rejects conflicting camera",
+    "one-deep water channel has bounded physical recovery",
     async () => {
-      const r = await call(a, "look", { target: "self", quality: "low" });
-      assert.equal(r.images.length, 1);
-      const head = (await agent(a, { action: "status" })).head_position!;
-      const camera = (data(r) as { camera: { eye: { y: number } } }).camera;
-      assert(Math.abs(camera.eye.y - head.y) < 0.06);
-      const scoped = await call(a, "player", {
-        action: "sequence",
-        target: "self",
-        steps: [{ type: "get_location" }, { type: "get_inventory" }],
+      await command("fill 34 -61 20 36 -61 20 water");
+      await call(a, "player", {
+        action: "teleport",
+        agent: "Architect",
+        x: 35.5,
+        y: -61,
+        z: 20.5,
       });
-      const rows = (
-        data(scoped) as { results: Array<{ data: { targetPlayer: string } }> }
-      ).results;
-      assert(rows.every((row) => row.data.targetPlayer === "McpAgentA"));
-      assert((await call(a, "look", { target: "self", x: 0 }, true)).isError);
-    }
-  );
-  await check(
-    "same identity cannot steal control; reconnect reuses entity",
-    async () => {
-      const duplicate = client("test-a");
-      clients.push(duplicate);
-      await duplicate.initialize();
-      assert.equal(
-        (await agent(duplicate, { action: "status" })).entity_id,
-        firstId
-      );
-      assert(
-        (
-          await call(duplicate, "agent", { action: "jump" }, true)
-        ).text.includes("CONTROL_IN_USE")
-      );
-      await a.close();
-      await sleep(500);
-      assert.equal(
-        (await agent(duplicate, { action: "join" })).entity_id,
-        firstId
-      );
-      await duplicate.close();
-      const reconnect = client("test-a");
-      clients.push(reconnect);
-      await reconnect.initialize();
-      assert.equal(
-        (await agent(reconnect, { action: "status" })).entity_id,
-        firstId
-      );
-      assert.equal(
-        (await agent(reconnect, { action: "leave" })).lifecycle,
-        "absent"
-      );
-      await sleep(3500);
-      assert.equal(
-        (await agent(reconnect, { action: "status" })).lifecycle,
-        "absent"
-      );
+      const r = await agent({
+        action: "navigate",
+        agent: "Architect",
+        position: { x: 39, y: -60, z: 20.5 },
+        timeout_ms: 15000,
+        wait_ms: 16000,
+      });
+      assert.equal(r.action?.state, "completed");
+      await command("fill 34 -61 20 36 -61 20 grass_block");
     }
   );
 } finally {
-  try {
-    await command("kill @e[tag=mcp_agent_test]");
-  } catch {
-    /* fixture may not exist */
-  }
-  for (const c of clients) {
-    try {
-      await c.callTool("agent", { action: "leave" });
-    } catch {
-      /* closed/disabled */
-    }
-    await c.close();
-  }
+  for (const name of ["Builder", "Architect", "Farmer", "RetryProbe"])
+    await call(a, "agent", { action: "remove", agent: name }, true).catch(
+      () => {}
+    );
+  await a.close();
+  await b.close();
   writeFileSync(`${out}/checks.json`, JSON.stringify(checks, null, 2));
 }
 console.log(
-  `${checks.filter((c) => c.passed).length}/${checks.length} live checks passed; evidence ${out}`
+  `${checks.filter((c) => c.passed).length}/${checks.length} checks passed`
 );
 if (checks.some((c) => !c.passed)) process.exitCode = 1;

@@ -7,7 +7,7 @@ import type { AgentService } from "../../agent/service.js";
 export class AgentTool extends BaseTool {
   readonly name = "agent";
   readonly description =
-    "Control your assigned Bedrock simulated player. join/status/leave/respawn manage lifecycle; join accepts name and rename changes the visible name tag without replacing the player; navigate/move/turn/jump/stop control movement; equip/mine/place/interact/use/attack perform gameplay. Position is a destination for navigate/turn, integer block coordinates for mine/interact, and the SUPPORT block for place (plus face). equip selects an existing slot (0-35), with hotbar_slot required for slots above 8. move uses forward/strafe -1..1 and duration_ms (50..5000). turn takes exactly one of position, entity_id, or yaw with optional pitch. Actions are bounded; running is not completed. Reuse request_id for retries; status with action_id reads retained results. wait_ms defaults to 1000; timeout_ms defaults to 10000 (max 30000). Use look target:self for images and player target:self for inventory. Requires server agent configuration.";
+    "Create and control named Bedrock players. create requires name, optional spawn and appearance; other actions require agent (name) or agent_id. list returns players and appearance capabilities. join resumes, leave suspends with appearance and supported equipment saved, remove deletes. appearance accepts arm_size Slim/Wide and skin_color RGB 0..1. Actions queue per player; different players run concurrently. stop cancels active and queued actions. batch runs up to 64 steps in order and stops on failure. Position is destination for navigate/turn, block for interact/mine, SUPPORT block for place plus face. slot defaults to selected hotbar slot for place. move defaults strafe to zero. request_id makes identical retries safe; queued/running is not completed. Query status with action_id. Use matching agent/agent_id in player and look.";
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
@@ -15,6 +15,11 @@ export class AgentTool extends BaseTool {
         type: "string",
         description: "Operation",
         enum: [
+          "create",
+          "list",
+          "appearance",
+          "remove",
+          "batch",
           "join",
           "rename",
           "status",
@@ -33,6 +38,56 @@ export class AgentTool extends BaseTool {
           "respawn",
         ],
       },
+      agent: {
+        type: "string",
+        description: "Current control name; mutually exclusive with agent_id",
+      },
+      agent_id: { type: "string", description: "Stable player record ID" },
+      spawn: {
+        type: "object",
+        description: "Safe spawn point",
+        properties: {
+          x: { type: "number", description: "Coordinate or color channel" },
+          y: { type: "number", description: "Coordinate or color channel" },
+          z: { type: "number", description: "Coordinate or color channel" },
+        },
+        required: ["x", "y", "z"],
+      },
+      appearance: {
+        type: "object",
+        description: "Appearance overrides",
+        properties: {
+          arm_size: {
+            type: "string",
+            description: "Arm model",
+            enum: ["Slim", "Wide"],
+          },
+          skin_color: {
+            type: "object",
+            description: "RGB color 0..1",
+            properties: {
+              red: {
+                type: "number",
+                description: "Coordinate or color channel",
+              },
+              green: {
+                type: "number",
+                description: "Coordinate or color channel",
+              },
+              blue: {
+                type: "number",
+                description: "Coordinate or color channel",
+              },
+            },
+            required: ["red", "green", "blue"],
+          },
+        },
+      },
+      steps: {
+        type: "array",
+        items: { type: "object", description: "Action" },
+        description: "Ordered batch actions, without selectors or request IDs",
+      },
       request_id: {
         type: "string",
         description:
@@ -41,7 +96,7 @@ export class AgentTool extends BaseTool {
       name: {
         type: "string",
         description:
-          "Optional spawn name for join; required visible name tag for rename (1-32 letters, digits, _ or -). Join on an existing player updates its name tag. player_name remains the command target; display_name is the visible name.",
+          "Required control name for create/rename (1-32 letters, digits, _ or -).",
       },
       action_id: {
         type: "string",

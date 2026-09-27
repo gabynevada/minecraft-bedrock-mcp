@@ -5,6 +5,19 @@ description: Player management for the minecraft-bedrock MCP tools — resolving
 
 # mc-player
 
+## Named managed players
+
+Use `agent {"action":"create","name":"Builder"}` to allocate a simulated player.
+Subsequent `agent`, `player`, and `look` calls require `agent:"Builder"` or its
+immutable `agent_id`; a shared MCP connection can control several players.
+`target:"self"` alone is ambiguous and rejected. Rename changes the control name
+and visible name tag; the live Minecraft `player_name` can remain different.
+Resolve raw command targets from agent status instead of assuming they match.
+
+`leave` saves supported visible equipment and appearance, `join` resumes the
+record, and `remove` deletes it. Skin overrides must pass native readback;
+unsupported skin or item metadata is reported rather than silently changed.
+
 ## Resolving players
 
 The `player` tools take an **optional** `player_name`. With a single player online it auto-resolves to them (`get_location` with no name returned that player plus a `targetPlayer` field). With **multiple** players online a no-name call is ambiguous and may hit the wrong player. So:

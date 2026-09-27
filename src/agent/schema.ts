@@ -6,7 +6,28 @@ const point = z
     z: z.number().finite(),
   })
   .strict();
+const selector = {
+  agent: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{1,32}$/)
+    .optional(),
+  agent_id: z.string().min(1).max(80).optional(),
+};
+const appearance = z
+  .object({
+    arm_size: z.enum(["Slim", "Wide"]).optional(),
+    skin_color: z
+      .object({
+        red: z.number().min(0).max(1),
+        green: z.number().min(0).max(1),
+        blue: z.number().min(0).max(1),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
 const common = {
+  ...selector,
   request_id: z.string().min(1).max(128).optional(),
   wait_ms: z.number().int().min(0).max(31000).optional(),
 };
@@ -17,11 +38,26 @@ const target = {
 };
 const slot = z.number().int().min(0).max(35);
 const agentName = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
-export const agentSchema = z
+const singleAgentSchema = z
   .discriminatedUnion("action", [
+    z.object({ action: z.literal("list") }).strict(),
+    z
+      .object({
+        action: z.literal("create"),
+        request_id: common.request_id,
+        wait_ms: common.wait_ms,
+        name: agentName,
+        spawn: point.optional(),
+        appearance: appearance.optional(),
+      })
+      .strict(),
+    z
+      .object({ action: z.literal("appearance"), ...common, appearance })
+      .strict(),
     z
       .object({
         action: z.literal("status"),
+        ...selector,
         action_id: z.string().min(1).max(128).optional(),
       })
       .strict(),
@@ -29,13 +65,13 @@ export const agentSchema = z
       .object({
         action: z.literal("join"),
         ...common,
-        name: agentName.optional(),
+        spawn: point.optional(),
       })
       .strict(),
     z
       .object({ action: z.literal("rename"), ...common, name: agentName })
       .strict(),
-    ...(["leave", "stop", "jump", "respawn"] as const).map((action) =>
+    ...(["leave", "remove", "stop", "jump", "respawn"] as const).map((action) =>
       z.object({ action: z.literal(action), ...common }).strict()
     ),
     z
@@ -53,7 +89,7 @@ export const agentSchema = z
         action: z.literal("move"),
         ...common,
         forward: z.number().min(-1).max(1),
-        strafe: z.number().min(-1).max(1),
+        strafe: z.number().min(-1).max(1).default(0),
         speed: z.number().min(0.1).max(1).optional(),
         duration_ms: z.number().int().min(50).max(5000),
       })
@@ -88,11 +124,20 @@ export const agentSchema = z
         action: z.literal("place"),
         ...common,
         position: point,
-        slot: slot.max(8),
+        slot: slot.max(8).optional(),
         face: z.enum(["Up", "Down", "North", "South", "East", "West"]),
       })
       .strict(),
-    z.object({ action: z.literal("interact"), ...common, ...target }).strict(),
+    z
+      .object({
+        action: z.literal("interact"),
+        ...common,
+        ...target,
+        face: z
+          .enum(["Up", "Down", "North", "South", "East", "West"])
+          .optional(),
+      })
+      .strict(),
     z
       .object({
         action: z.literal("attack"),
@@ -109,6 +154,15 @@ export const agentSchema = z
       .strict(),
   ])
   .superRefine((a, ctx) => {
+    if (
+      a.action !== "create" &&
+      a.action !== "list" &&
+      Number(a.agent !== undefined) + Number(a.agent_id !== undefined) !== 1
+    )
+      ctx.addIssue({
+        code: "custom",
+        message: "Exactly one of agent or agent_id is required",
+      });
     if (a.action === "turn") {
       if (
         Number(a.position !== undefined) +
@@ -140,10 +194,54 @@ export const agentSchema = z
         message: "Block coordinates must be integers",
       });
   });
+const batchSchema = z
+  .object({
+    action: z.literal("batch"),
+    ...common,
+    steps: z.array(z.record(z.string(), z.unknown())).min(1).max(64),
+  })
+  .strict()
+  .superRefine((a, ctx) => {
+    if (Number(a.agent !== undefined) + Number(a.agent_id !== undefined) !== 1)
+      ctx.addIssue({
+        code: "custom",
+        message: "Exactly one of agent or agent_id is required",
+      });
+    a.steps.forEach((step, i) => {
+      if (
+        [
+          "create",
+          "list",
+          "join",
+          "leave",
+          "remove",
+          "batch",
+          "status",
+          "stop",
+        ].includes(String(step["action"])) ||
+        step["agent"] !== undefined ||
+        step["agent_id"] !== undefined ||
+        step["request_id"] !== undefined
+      ) {
+        ctx.addIssue({ code: "custom", message: `Invalid batch step ${i}` });
+        return;
+      }
+      const parsed = singleAgentSchema.safeParse({
+        ...step,
+        agent_id: "batch",
+      });
+      if (!parsed.success)
+        ctx.addIssue({
+          code: "custom",
+          message: `Invalid batch step ${i}: ${parsed.error.message}`,
+        });
+    });
+  });
+export const agentSchema = z.union([singleAgentSchema, batchSchema]);
 export const profileSchema = z
   .object({
-    mode: z.enum(["off", "manual", "auto"]).default("manual"),
-    name: agentName,
+    mode: z.enum(["off", "manual"]).default("manual"),
+    name: agentName.default("Agent"),
     spawn: point,
     dimension: z.enum(["overworld", "nether", "the_end"]).default("overworld"),
     gamemode: z.enum(["survival", "creative", "adventure"]).default("survival"),

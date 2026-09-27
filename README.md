@@ -71,90 +71,135 @@ The pack uses the experimental `@minecraft/server-gametest` module, tested on
 BDS 1.26.52.3 with Beta APIs enabled. Deploy all compiled files in
 `behavior-pack/scripts`, the updated manifest and permissions. Ensure BDS script
 module permissions allow GameTest alongside server/server-net. A server that
-cannot load this manifest dependency cannot start the pack; disabling automatic
-joining does not remove the dependency. These players are server-controlled
+cannot load this manifest dependency cannot start the pack; setting `MCP_AGENT_MODE=off` does not remove the dependency. These players are server-controlled
 entities, not Xbox-authenticated accounts.
 
-Automatic spawning is off by default. Configure a safe loaded spawn with solid
-ground and two air blocks above, and a stable profile on the bridge:
+Named players are explicitly created. Enable the tool and configure a safe,
+loaded default spawn (solid ground with two air blocks above):
 
 ```sh
-export MCP_AGENT_PROFILES='{"builder":{"mode":"auto","name":"Builder","spawn":{"x":24,"y":-60,"z":20},"gamemode":"survival"}}'
+export MCP_AGENT_MODE=manual
+export MCP_AGENT_SPAWN='{"x":24,"y":-60,"z":20}'
 ```
 
-Those coordinates fit the local flat test world; use suitable coordinates for
-your world. In Docker, set this value in the bridge environment (`.env` for the
-main compose file). Set the client's HTTP header `X-MCP-Agent-Id: builder` in
-addition to its existing Authorization header. Profile mode can be `auto`,
-`manual` (explicit `agent.join`) or `off`. `MCP_AGENT_MODE` and `MCP_AGENT_SPAWN`
-configure defaults for unnamed profiles; without the identity header, each fresh
-session gets a distinct identity. All profiles use the existing shared bearer
-trust model; the header is not separate authentication.
+The default mode is `off`. Optional `MCP_AGENT_PROFILES` entries keyed by the
+client's `X-MCP-Agent-Id` header can set connection-specific mode, default spawn,
+dimension, and gamemode. The header does not select a player or authenticate a
+separate user. The shared bridge bearer token remains the trust boundary.
 
-Agents can choose a name with `agent {"action":"join","name":"Builder"}` or
-change it later with `agent {"action":"rename","name":"Architect"}`. Names
-accept 1–32 letters, digits, underscores or hyphens; collisions with another
-online player's spawn name or visible name tag are rejected case-insensitively.
-Joining an existing player with a name updates its name tag too.
-
-Bedrock's spawn name is immutable: rename changes the overhead name tag in place,
-preserving the entity, position and inventory. Status returns `player_name` (the
-unchanged command/chat name) and `display_name` (the visible name tag). Keep using
-`target:"self"` for player tools. The chosen name is reused on subsequent joins
-and world recreation while the bridge binding survives, and survives reconnects
-during the pack's grace period. It is not saved to configuration or disk; a fresh
-identity after cleanup uses its configured default again.
-
-Example calls on the same MCP session:
+Each AI subagent can create its own player through the same MCP connection:
 
 ```json
-{"action":"status"}
-{"action":"navigate","position":{"x":29,"y":-60,"z":20},"wait_ms":10000}
-{"action":"equip","slot":0}
-{"action":"mine","position":{"x":30,"y":-60,"z":20},"request_id":"mine-001","wait_ms":10000}
-{"action":"place","position":{"x":30,"y":-61,"z":20},"face":"Up","slot":1,"request_id":"place-001"}
-{"action":"stop"}
+{"action":"create","name":"Builder","spawn":{"x":24,"y":-60,"z":20},"request_id":"create-builder-1"}
+{"action":"create","name":"Farmer","spawn":{"x":24,"y":-60,"z":24}}
+{"action":"navigate","agent":"Builder","position":{"x":54,"y":-60,"z":20},"timeout_ms":30000,"wait_ms":31000}
+{"action":"rename","agent":"Builder","name":"Architect"}
+{"action":"list"}
+{"action":"leave","agent":"Architect"}
+{"action":"join","agent":"Architect"}
 ```
 
-Use `look {"target":"self","quality":"low"}` for an optional rendered view and
-`player {"action":"get_inventory","target":"self"}` for inventory. Self views
-use the actual head position and currently support the overworld only. Control
-results include exact feet position, dimension, health and selected slot. Images
-are not attached to every action. Give-item and teleport remain explicit admin
-operations; gameplay equip/placement use existing inventory.
+Creation returns an immutable `agent_id`. Target every subsequent action with
+exactly one of `agent` (current control name) or `agent_id`. Names are unique,
+case-insensitive, and accept 1–32 letters, digits, underscores, or hyphens.
+Rename updates the registry and visible name tag without replacing the live
+entity. Bedrock's immutable spawn name is returned as `player_name`; player and
+look tools resolve it for you:
 
-A result with `action.state: "running"` acknowledges a started action, not a
-completed outcome. Query `agent {"action":"status","action_id":"..."}` or set
-`wait_ms` (0–31000). Navigation/mining have `timeout_ms` (100–30000, default
-10000); move/use require `duration_ms` (50–5000). Mutations accept a `request_id`:
-reuse it only for an identical retry, especially after `RESULT_UNKNOWN`.
-Terminal failure/cancellation sets MCP `isError`. Actions report observed effects;
-item use and generic interaction do not promise an unobserved item-specific
-outcome. Sequence steps await completion and preserve IDs across retries.
+```json
+{ "action": "get_inventory", "agent": "Architect" }
+```
 
-One controller session may mutate each player at a time; other sessions sharing
-its identity can observe. Stop interrupts an action; conflicting actions return
-`BUSY`. The controller's teardown stops its actions and releases control. After
-the last session closes or expires, the pack retains the player for 60 seconds,
-then disconnects it. Reconnect within that window preserves the entity and its
-inventory. A bridge outage stops actions after 15 seconds without lease renewal,
-then applies the grace period. Actions are always bounded even before expiry.
-World restarts create a new generation and new players; inventory persistence
-across actual disconnect/world restart is not implemented. Explicit leave
-suppresses automatic joining until join or a fresh session after all sessions
-close. Death requires explicit respawn. The latest 128 actions are readable;
-evicted IDs return ACTION_EXPIRED, and a retained identity accepts at most 4096
-unique mutation IDs before ACTION_HISTORY_FULL (disconnect and let grace expire
-to reset it). Keep request IDs unique across fresh player lifetimes.
+The example above is a `player` call. Use `look {"agent":"Architect","quality":"low"}`
+for a rendered head-position view. Agent views currently support the overworld.
+The old implicit `target:"self"` allocation is replaced by explicit selectors.
+Human players can still be targeted with `player_name`.
 
-For live validation, configure `test-a`, `test-b` and `test-manual` profiles with
-names `McpAgentA`, `McpAgentB`, `McpManual` and spawns `(24,-60,20)`, `(24,-60,24)`,
-`(22,-60,24)` respectively; use auto, auto and manual modes. Redeploy through the
-local-test-world skill, then run `bun tests/bds/agent-player.ts`. The script saves
-responses and images under `/tmp/mcp-agent-live` and removes its players afterward.
-`agent-lifecycle.ts` deliberately restarts the disposable BDS/bridge and requires
-an online test bot; `agent-dimensions.ts` checks dimension boundaries with that bot.
-Stop the bot before `evaluation-regressions.ts`, which tests no-player fallbacks.
+`leave` suspends a player and saves its appearance and supported visible
+equipment. `join` resumes the same logical identity at its configured spawn;
+an optional `spawn` changes that location. `remove` disconnects the player and
+deletes its saved record/equipment. Records are stored in the world save and
+survive bridge and world restarts. Replacing/resetting the world removes them.
+No player is automatically spawned by opening an MCP session.
+
+Skin settings are exposed through `appearance`:
+
+```json
+{
+  "action": "appearance",
+  "agent": "Architect",
+  "appearance": {
+    "arm_size": "Slim",
+    "skin_color": { "red": 0.6, "green": 0.35, "blue": 0.2 }
+  }
+}
+```
+
+Appearance changes require native readback to match. **On the tested BDS
+1.26.52.3 build, changed arm size/color were not reflected by `getPlayerSkin`, so
+these overrides return `APPEARANCE_UNSUPPORTED` and keep the prior profile.**
+`list` and `status` expose capabilities; `appearance` and `applied_appearance`
+separate saved settings from native readback. Persona outfit presets and custom
+PNG skins are not available. A rendering client is still needed to verify visual
+skin fidelity; block-renderer images do not prove skin appearance.
+
+Visible equipment persistence covers armor, offhand, and the selected mainhand
+stack, including supported durability, enchantments, names, lore, item locks,
+adventure restrictions, and dynamic properties. Colored leather, banners/shields,
+charged crossbows, books, containers, and other unsupported item metadata return
+`UNSUPPORTED_EQUIPMENT` before suspension; the live player is retained. Other
+inventory slots, health, experience, and last location are not persisted.
+Use `leave` before a planned BDS shutdown to save equipment. An unexpected restart
+of an active player reports that gear was not saved; an interrupted item transfer
+reports `EQUIPMENT_RECOVERY_REQUIRED` and will not replay uncertain equipment.
+Death follows world drop/keep-inventory rules and never restores a stale snapshot.
+
+Each player has a queue of up to 16 waiting actions. Different players run
+concurrently; same-player actions run serially. `stop` cancels active and queued
+work immediately. A separate MCP session can observe but cannot mutate a player
+through `agent` while another session holds its control lease. Administrative
+`player`/command operations retain shared bridge privileges and bypass this
+gameplay queue. Subagents sharing a session share
+that permission. Session teardown cancels work; after 60 seconds without control,
+the pack attempts to save and suspend the player. A bridge outage expires control
+in 15 seconds, followed by the same grace period. Unsupported equipment keeps the
+player present with a reported suspension error.
+
+`batch` runs up to 64 ordered gameplay steps in the pack and returns per-step
+results, stopping on the first failure:
+
+```json
+{
+  "action": "batch",
+  "agent": "Architect",
+  "steps": [
+    { "action": "turn", "yaw": 90 },
+    { "action": "move", "forward": 1, "duration_ms": 300 }
+  ],
+  "wait_ms": 5000
+}
+```
+
+Steps inherit their target and derive retry IDs from the batch; do not put agent
+selectors, lifecycle actions, nested batches, or request IDs in steps. `queued`
+and `running` are pending states, not completion. Query `status` with `action_id`
+or set `wait_ms` (0–31000). Navigation/mining use `timeout_ms` (100–30000,
+default 10000). Long routes use bounded short waypoints and replanning. Move/use
+require `duration_ms` (50–5000); strafe defaults to zero. Placement defaults to
+selected hotbar slot and takes the SUPPORT block plus face. Interaction accepts
+an optional face and searches for a visible point on small block hitboxes.
+
+Reuse `request_id` only for an identical retry. The latest 128 actions are retained
+in memory; up to 16 completed lifecycle/appearance receipts are saved with each
+record. The world allows 64 existing player records and 4096 total creation/removal records; removed records retain retry protection. Gameplay is never replayed automatically across a restart. `RESULT_UNKNOWN`
+requires checking status before retrying. The world registry namespace
+`mcp_agents:` is reserved from generic persistent-data writes/deletes.
+
+Deploy using the local-test-world skill and run `bun tests/bds/agent-player.ts`.
+It saves evidence under `/tmp/mcp-named-agents`. Run `agent-ramp.ts` for slab-ramp navigation. `agent-lifecycle.ts` restarts the
+local bridge/BDS, explicitly preserving the world save to test persistence;
+`agent-dimensions.ts` checks dimension boundaries with the optional network bot.
+Stop the bot and remove test agents before no-player regression suites.
 
 ## Agent development setup
 
