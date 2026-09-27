@@ -8,8 +8,9 @@ description: Run a real Minecraft Bedrock server locally in Docker (itzg BDS + t
 A disposable, real Bedrock Dedicated Server on your machine, driven through the
 same MCP bridge the agent uses in production. It reuses
 `docker-compose.bds-e2e.yml` but starts only `minecraft-bedrock` and `bridge`.
-The `bot` image currently fails to build (bedrock-protocol patch drift), so no
-player is ever online.
+The optional `bot` service provides an idle network player. The default skill
+startup leaves it off; managed simulated players are enabled through bridge
+agent profiles when testing gameplay controls.
 
 - World: a flat creative world with Beta APIs on
   (`tests/bds/world-template/mcpworld.mcworld`). It runs offline, with cheats
@@ -19,11 +20,11 @@ player is ever online.
 
 Pick the cheapest tier that can catch the bug:
 
-| Tier           | Command                         | Cost                                 | Catches                                                                             |
-| -------------- | ------------------------------- | ------------------------------------ | ----------------------------------------------------------------------------------- |
-| Fake world     | `bun test`, `bun run test:auto` | seconds                              | Server and tool logic, schemas, wiring.                                             |
-| **This stack** | `bds.sh …`, `call.ts …`         | under a minute to boot, then seconds | Real block, scripting and raycast behavior; what renders actually look like.        |
-| One-shot e2e   | `bun run test:bds:full`         | same compose, auto teardown          | Scripted pass/fail. It builds the bot too, so it currently fails at the build step. |
+| Tier           | Command                         | Cost                                 | Catches                                                                                      |
+| -------------- | ------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------- |
+| Fake world     | `bun test`, `bun run test:auto` | seconds                              | Server and tool logic, schemas, wiring.                                                      |
+| **This stack** | `bds.sh …`, `call.ts …`         | under a minute to boot, then seconds | Real block, scripting and raycast behavior; what renders actually look like.                 |
+| One-shot e2e   | `bun run test:bds:full`         | same compose, auto teardown          | Scripted pass/fail, including the optional network-player tier when protocol versions match. |
 
 The fake world (`tests/helpers/fake-world.ts`) re-implements the pack's task
 handlers; it never runs `behavior-pack/src`. So `bun test` checks the server
@@ -111,7 +112,7 @@ bun .agents/skills/local-test-world/scripts/call.ts <tool> '<json args>' [--labe
 
 - **Flat layers:** bedrock at y=-64, dirt at -63 and -62, grass top at
   **y=-61**. Build from y=-60 up. Spawn is near (0, 0).
-- **No player online:** player-scoped tools (`player`, `effects`, player-less
+- **No player online by default:** player-scoped tools (`player`, `effects`, player-less
   `look`) report that no player is online, so pass explicit `x`/`y`/`z`. Only
   spawn chunks and ticking areas are loaded. The scene adds a ticking area over
   x -10..30, z -10..26. For anything farther, add
@@ -149,6 +150,30 @@ bun .agents/skills/local-test-world/scripts/call.ts <tool> '<json args>' [--labe
   array `C=(docker compose -f …)` with `"${C[@]}"`.
 - **Old BDS version:** BDS is always `LATEST`. Mojang only serves the current
   build, so pinned versions 404.
+
+## Managed-player tests
+
+The `agent` tool needs configured bridge profiles; default `MCP_AGENT_MODE=off`
+keeps ordinary observer/test sessions from spawning players. Configure profiles
+and send `X-MCP-Agent-Id` as documented in README. Deploy both the pack and bridge
+when changing controls. `agent.status` waits for pending automatic joining when
+the pack is ready; an initialized MCP transport alone does not prove the player
+has finished spawning.
+
+Run `bun tests/bds/agent-player.ts` for gameplay and session ownership checks.
+`bun tests/bds/agent-lifecycle.ts` deliberately kills/restarts the disposable
+bridge/BDS and waits through the disconnect grace period. It requires the test
+profiles from README and the optional network client:
+
+```sh
+docker compose -f docker-compose.bds-e2e.yml up -d --build bot
+```
+
+The bot startup patch is maintained in `docker/bds-bot/Dockerfile`; protocol
+version drift can still prevent a network login. Do not claim human visual
+verification from an idle client's successful connection. After lifecycle tests,
+restore the standard scene with `bds.sh scene`. Stop the optional bot when done.
+Player action images and results are saved under `/tmp/mcp-agent-live`.
 
 ## Teardown
 

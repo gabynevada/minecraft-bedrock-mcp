@@ -48,7 +48,11 @@ export class McpTestClient {
   private sessionId: string | undefined;
   private nextId = 1;
 
-  constructor(baseUrl: string, token: string) {
+  constructor(
+    baseUrl: string,
+    token: string,
+    private readonly agentId?: string
+  ) {
     const u = new URL("/mcp", baseUrl);
     this.url = u.toString();
     this.token = token;
@@ -63,6 +67,7 @@ export class McpTestClient {
       Authorization: `Bearer ${this.token}`,
     };
     if (this.sessionId) h["Mcp-Session-Id"] = this.sessionId;
+    if (this.agentId) h["X-MCP-Agent-Id"] = this.agentId;
     return h;
   }
 

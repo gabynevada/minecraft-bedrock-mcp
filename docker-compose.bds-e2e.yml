@@ -94,6 +94,9 @@ services:
     environment:
       MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:-e2e-token}"
       MCP_PORT: "8060"
+      MCP_AGENT_MODE: "${MCP_AGENT_MODE:-off}"
+      MCP_AGENT_PROFILES: "${MCP_AGENT_PROFILES:-{}}"
+      MCP_AGENT_SPAWN: '${MCP_AGENT_SPAWN:-{"x":24,"y":-60,"z":20}}'
       # The MCP HTTP server has DNS-rebinding protection: it only accepts
       # Host headers for 127.0.0.1/localhost by default. e2e (and the host)
       # reach it as "bridge:8060"/"localhost:8060"; allow those. The server

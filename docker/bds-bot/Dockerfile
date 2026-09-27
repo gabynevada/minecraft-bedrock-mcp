@@ -14,9 +14,9 @@ COPY package.json bun.lock* ./
 RUN bun install --frozen-lockfile
 
 # Force the pure-JS RakNet backend (see header).
-RUN sed -i "s|require('./rak')('raknet-native')|require('./rak')('jsp-raknet')|" \
+RUN sed -i "s|initRaknet('raknet-native')|initRaknet('jsp-raknet')|" \
       node_modules/bedrock-protocol/src/createClient.js \
- && grep -q "require('./rak')('jsp-raknet')" \
+ && grep -q "initRaknet('jsp-raknet')" \
       node_modules/bedrock-protocol/src/createClient.js
 
 COPY tests/bds/bot.ts ./tests/bds/bot.ts

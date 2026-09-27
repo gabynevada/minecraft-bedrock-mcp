@@ -48,6 +48,7 @@ function connect(): void {
       port: PORT,
       username: USERNAME,
       offline: true,
+      raknetBackend: "jsp-raknet",
     };
     // VERSION is a free-form env string; bedrock-protocol types it as a
     // literal union. Auto-detect when unset.

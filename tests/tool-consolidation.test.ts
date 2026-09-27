@@ -15,7 +15,7 @@ afterAll(async () => {
 describe("consolidated tools", () => {
   test("removed aliases are unavailable, including world.run_command", async () => {
     const names = await h.client.listTools();
-    expect(names).toHaveLength(18);
+    expect(names).toHaveLength(19);
     for (const name of [
       "send_message",
       "spawn",

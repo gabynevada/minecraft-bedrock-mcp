@@ -41,11 +41,11 @@ describe("MCP transport surface", () => {
     expect(names).toContain("execute_command");
     expect(names).toContain("block_query");
     expect(names).toContain("scan");
-    expect(names.length).toBe(18);
+    expect(names.length).toBe(19);
     expect(names).toContain("look");
-    // Removed: broken on BDS (agent), or wrote a solid box instead of
-    // copying what was there (build_rotate / build_transform).
-    for (const gone of ["agent", "build_rotate", "build_transform"])
+    expect(names).toContain("agent");
+    // Removed transformations did not preserve the source structure.
+    for (const gone of ["build_rotate", "build_transform"])
       expect(names).not.toContain(gone);
   });
 });

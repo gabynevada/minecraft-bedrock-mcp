@@ -9,6 +9,7 @@
   },
   "devDependencies": {
     "@minecraft/server": "2.11.0-beta.1.26.52-stable",
+    "@minecraft/server-gametest": "1.0.0-beta.1.26.52-stable",
     "@minecraft/server-net": "1.0.0-beta.1.26.52-stable",
     "typescript": "^7.0.2"
   }

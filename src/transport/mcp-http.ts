@@ -1,3 +1,4 @@
+import type { AgentContext } from "../agent/context.js";
 /**
  * mcp-http.ts — Streamable HTTP MCP transport with a multi-session manager.
  *
@@ -89,7 +90,9 @@ export interface McpHttpServerOptions {
    * The implementation (server-pack.ts) must register the full tool set on it,
    * delegating to the shared tool instances + shared PackBridge.
    */
-  registerTools: (server: McpServer) => void;
+  registerTools: (server: McpServer, context: AgentContext) => void;
+  onInitialized?: (context: AgentContext) => void;
+  onClosed?: (context: AgentContext) => Promise<void>;
   /** Extra hostnames allowed in addition to 127.0.0.1 / localhost. */
   allowedHosts?: string[];
   /** Allowed `Origin` header values for DNS-rebinding protection. */
@@ -110,6 +113,7 @@ interface Session {
   server: McpServer;
   /** Epoch ms of the last request routed to this session; drives reaping. */
   lastActivity: number;
+  activeRequests: number;
   /** Idempotent teardown: deletes the map entry and closes the McpServer. */
   close: (reason: string) => void;
 }
@@ -117,7 +121,15 @@ interface Session {
 export class McpHttpServer {
   private readonly port: number;
   private readonly token: string;
-  private readonly registerTools: (server: McpServer) => void;
+  private readonly registerTools: (
+    server: McpServer,
+    context: AgentContext
+  ) => void;
+  private readonly onInitialized: ((context: AgentContext) => void) | undefined;
+  private readonly onClosed:
+    | ((context: AgentContext) => Promise<void>)
+    | undefined;
+  private readonly closing = new Set<Promise<void>>();
   private readonly allowedHosts: string[];
   private readonly allowedOrigins: string[] | undefined;
   private readonly idleTimeoutMs: number;
@@ -131,6 +143,8 @@ export class McpHttpServer {
     this.port = opts.port;
     this.token = opts.token;
     this.registerTools = opts.registerTools;
+    this.onInitialized = opts.onInitialized;
+    this.onClosed = opts.onClosed;
     // The SDK's DNS-rebinding check matches the *full* Host header, which
     // includes the port (e.g. "localhost:8060"). Accept both the bare host
     // and the host:port form for every allowed host. For a trusted LAN, allow
@@ -174,6 +188,7 @@ export class McpHttpServer {
     for (const session of [...this.sessions.values()]) {
       session.close("server stopping");
     }
+    await Promise.all(this.closing);
     await new Promise<void>((resolve) => {
       if (!this.httpServer) {
         resolve();
@@ -291,7 +306,13 @@ export class McpHttpServer {
         return;
       }
       session.lastActivity = Date.now();
-      await session.transport.handleRequest(req, res, body);
+      session.activeRequests++;
+      try {
+        await session.transport.handleRequest(req, res, body);
+      } finally {
+        session.activeRequests--;
+        session.lastActivity = Date.now();
+      }
       return;
     }
 
@@ -332,6 +353,20 @@ export class McpHttpServer {
     res: ServerResponse,
     body: unknown
   ): Promise<void> {
+    const header = req.headers["x-mcp-agent-id"];
+    if (
+      header !== undefined &&
+      (typeof header !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(header))
+    ) {
+      this.sendJson(res, 400, { error: "Invalid X-MCP-Agent-Id" });
+      return;
+    }
+    const context: AgentContext = {
+      sessionKey: randomUUID(),
+      agentId: typeof header === "string" ? header : randomUUID(),
+      initialized: false,
+      closed: false,
+    };
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       enableDnsRebindingProtection: true,
@@ -342,6 +377,7 @@ export class McpHttpServer {
           transport,
           server,
           lastActivity: Date.now(),
+          activeRequests: 0,
           close: teardown,
         });
         console.error(
@@ -354,7 +390,13 @@ export class McpHttpServer {
       { name: "minecraft-bedrock-pack-mcp", version: "1.0.0" },
       { capabilities: { tools: {} } }
     );
-    this.registerTools(server);
+    this.registerTools(server, context);
+    server.server.oninitialized = () => {
+      if (!context.closed && !context.initialized) {
+        context.initialized = true;
+        this.onInitialized?.(context);
+      }
+    };
 
     // Single idempotent teardown for this session. The SDK's `connect()`
     // wraps our `transport.onclose`, and `server.close()` calls
@@ -365,6 +407,14 @@ export class McpHttpServer {
     const teardown = (reason: string): void => {
       if (closed) return;
       closed = true;
+      context.closed = true;
+      if (context.initialized && this.onClosed) {
+        const pending = this.onClosed(context).catch((e: unknown) =>
+          console.error("Session cleanup failed", e)
+        );
+        this.closing.add(pending);
+        void pending.finally(() => this.closing.delete(pending));
+      }
       const sid = transport.sessionId;
       if (sid) this.sessions.delete(sid);
       console.error(
@@ -437,6 +487,7 @@ export class McpHttpServer {
     // Snapshot: close() mutates the sessions map.
     // oxlint-disable-next-line unicorn/no-useless-spread
     for (const [id, session] of [...this.sessions]) {
+      if (session.activeRequests > 0) continue;
       const idleMs = now - session.lastActivity;
       if (idleMs <= this.idleTimeoutMs) continue;
       console.error(

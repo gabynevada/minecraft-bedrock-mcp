@@ -1,3 +1,5 @@
+import { handleAgent, agentGeneration } from "./agent-controller.js";
+import type { AgentTask } from "./agent-protocol.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
  *
@@ -178,6 +180,7 @@ interface TaskScoreboardOp {
 }
 
 type Task =
+  | AgentTask
   | TaskCmd
   | TaskPlayerOp
   | TaskDimQuery
@@ -1048,6 +1051,8 @@ function handleScoreboardOp(task: TaskScoreboardOp): TaskResult {
 
 async function executeTask(task: Task): Promise<TaskResult> {
   switch (task.type) {
+    case "agentOp":
+      return handleAgent(task);
     case "cmd":
       return Promise.resolve(handleCmd(task));
     case "playerOp":
@@ -1145,6 +1150,8 @@ async function sendHello(): Promise<void> {
 
   await post("/api/hello", {
     packVersion: PACK_VERSION,
+    agentGeneration,
+    capabilities: { simulatedPlayer: true },
     worldName: "BDS World",
     localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
     players: players.map(buildPackPlayer),
@@ -1153,10 +1160,11 @@ async function sendHello(): Promise<void> {
 
 // ─── Event subscriptions ──────────────────────────────────────────────────────
 
-world.afterEvents.playerJoin.subscribe((ev) => {
+world.afterEvents.playerSpawn.subscribe((ev) => {
   void post("/api/event", {
-    type: "playerJoin",
-    playerName: ev.playerName,
+    type: ev.initialSpawn ? "playerJoin" : "playerUpdate",
+    playerName: ev.player.name,
+    player: buildPackPlayer(ev.player),
   });
 });
 
