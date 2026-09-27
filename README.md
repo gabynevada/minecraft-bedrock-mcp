@@ -91,6 +91,20 @@ configure defaults for unnamed profiles; without the identity header, each fresh
 session gets a distinct identity. All profiles use the existing shared bearer
 trust model; the header is not separate authentication.
 
+Agents can choose a name with `agent {"action":"join","name":"Builder"}` or
+change it later with `agent {"action":"rename","name":"Architect"}`. Names
+accept 1–32 letters, digits, underscores or hyphens; collisions with another
+online player's spawn name or visible name tag are rejected case-insensitively.
+Joining an existing player with a name updates its name tag too.
+
+Bedrock's spawn name is immutable: rename changes the overhead name tag in place,
+preserving the entity, position and inventory. Status returns `player_name` (the
+unchanged command/chat name) and `display_name` (the visible name tag). Keep using
+`target:"self"` for player tools. The chosen name is reused on subsequent joins
+and world recreation while the bridge binding survives, and survives reconnects
+during the pack's grace period. It is not saved to configuration or disk; a fresh
+identity after cleanup uses its configured default again.
+
 Example calls on the same MCP session:
 
 ```json
@@ -164,7 +178,7 @@ codex-work exec --ephemeral --sandbox read-only \
 
 ### Core Tools
 
-- `agent` - Session-owned simulated player: join, navigation, bounded movement, turn, jump, inventory equip, mine, place, interact, use, attack, stop, respawn and leave
+- `agent` - Session-owned simulated player: join, rename, navigation, bounded movement, turn, jump, inventory equip, mine, place, interact, use, attack, stop, respawn and leave
 - `player` - Player management (location, items, abilities)
 - `blocks` - Block operations (place, remove, fill)
 - `world` - Time, weather, online players, connection information and chat

@@ -14,6 +14,7 @@ export interface AgentProfile {
 export interface AgentInput {
   action:
     | "join"
+    | "rename"
     | "status"
     | "leave"
     | "navigate"
@@ -29,6 +30,7 @@ export interface AgentInput {
     | "stop"
     | "respawn";
   request_id?: string;
+  name?: string;
   action_id?: string;
   position?: Point;
   entity_id?: string;
@@ -69,6 +71,7 @@ export interface AgentSnapshot {
   generation: string;
   lifecycle: "absent" | "alive" | "dead";
   player_name: string | null;
+  display_name: string | null;
   entity_id: string | null;
   position?: Point;
   head_position?: Point;

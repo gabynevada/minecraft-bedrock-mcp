@@ -16,6 +16,7 @@ const target = {
   entity_id: z.string().min(1).optional(),
 };
 const slot = z.number().int().min(0).max(35);
+const agentName = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
 export const agentSchema = z
   .discriminatedUnion("action", [
     z
@@ -24,7 +25,17 @@ export const agentSchema = z
         action_id: z.string().min(1).max(128).optional(),
       })
       .strict(),
-    ...(["join", "leave", "stop", "jump", "respawn"] as const).map((action) =>
+    z
+      .object({
+        action: z.literal("join"),
+        ...common,
+        name: agentName.optional(),
+      })
+      .strict(),
+    z
+      .object({ action: z.literal("rename"), ...common, name: agentName })
+      .strict(),
+    ...(["leave", "stop", "jump", "respawn"] as const).map((action) =>
       z.object({ action: z.literal(action), ...common }).strict()
     ),
     z
@@ -132,7 +143,7 @@ export const agentSchema = z
 export const profileSchema = z
   .object({
     mode: z.enum(["off", "manual", "auto"]).default("manual"),
-    name: z.string().regex(/^[A-Za-z0-9_-]{1,32}$/),
+    name: agentName,
     spawn: point,
     dimension: z.enum(["overworld", "nether", "the_end"]).default("overworld"),
     gamemode: z.enum(["survival", "creative", "adventure"]).default("survival"),

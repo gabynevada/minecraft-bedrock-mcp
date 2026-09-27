@@ -64,7 +64,7 @@ export class AgentService {
         gamemode: "survival",
       };
       b = {
-        profile,
+        profile: { ...profile },
         sessions: new Set(),
         controller: null,
         desired: profile.mode === "auto",
@@ -135,6 +135,10 @@ export class AgentService {
       profile: b.profile,
       input,
     });
+    // Read the current name, never historical action evidence. This also recovers
+    // a rename whose response was lost, or a retained player on reconnect.
+    const snapshot = result.data as AgentSnapshot | undefined;
+    if (snapshot?.display_name) b.profile.name = snapshot.display_name;
     return {
       success: result.statusCode >= 0,
       message: result.statusMessage,
@@ -221,7 +225,9 @@ export class AgentService {
     await this.ensure(ctx.agentId, b);
     if (ctx.closed || !b.sessions.has(ctx.sessionKey))
       return { success: false, message: "SESSION_CLOSED" };
-    if (b.error) return { success: false, message: b.error };
+    // An explicit join can recover from an automatic join's name collision.
+    if (b.error && input.action !== "join")
+      return { success: false, message: b.error };
     const knownGeneration = b.actions.get(
       input.request_id ?? input.action_id ?? ""
     );
@@ -234,10 +240,6 @@ export class AgentService {
           generation: this.bridge.agentGeneration,
         },
       };
-    if (input.action === "join") {
-      b.desired = true;
-      b.suppressed = false;
-    }
     if (input.action === "leave") {
       b.desired = false;
       b.suppressed = true;
@@ -257,6 +259,11 @@ export class AgentService {
     let result: ToolCallResult;
     try {
       result = await this.send(ctx.agentId, b, "command", request);
+      if (input.action === "join" && result.success) {
+        b.desired = true;
+        b.suppressed = false;
+        b.error = null;
+      }
       const wait = ctx.sequence
         ? (input.timeout_ms ?? 10000) + 1000
         : (input.wait_ms ?? 1000);
