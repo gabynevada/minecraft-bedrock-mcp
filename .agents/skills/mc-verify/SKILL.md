@@ -48,9 +48,9 @@ fill <x> <y> <z> <x> <y> <z> air replace <block_id>
 
 Facing-correct ≠ climbable. Check the geometry, not just the state:
 
-- Read back every step position with `scan probe`; its `cells` include full block states, and `paletteStates` preserves them in schematic exports. Check both positions and stair orientation.
+- Read back every step position with `scan probe`; its `cells` group non-air blocks by block + full states with their `positions`, and `paletteStates` preserves them in schematic exports. Check both positions and stair orientation.
 - Assert each consecutive pair: `ΔY == +1` and horizontally **orthogonally adjacent** (Manhattan distance 1, not diagonal). Any `ΔY == 2` is a jump → fail.
-- Confirm the cell **two blocks above each step is loaded air** (step + head room) so the player isn't blocked climbing. Unloaded cells (`loaded:false`, `block:null`) are unknown, not empty.
+- Confirm the cell **two blocks above each step is loaded air** (step + head room) so the player isn't blocked climbing. Probe `cells` omit air, so a position missing from `cells` is air only when the probe had no `palette` filter and `stats.unknown` is 0; otherwise read it with `scan column`. Unloaded cells (`loaded:false`, `block:null`) are unknown, not empty.
 - Top step must land flush with the exit (landing/trapdoor at +1 Y, adjacent) — no final 2-block scramble.
 
 A staircase that passes `testforblock` for facing but fails any of these is still a fail.

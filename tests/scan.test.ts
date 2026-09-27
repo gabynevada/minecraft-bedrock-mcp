@@ -65,11 +65,64 @@ describe("ScanTool probe/column rewrite", () => {
       {},
       { weirdo_direction: 2, upside_down_bit: false },
     ]);
+    // Cells are grouped by permutation: one entry holding all 4 positions.
+    expect(result["cells"]).toEqual([
+      {
+        block: "minecraft:oak_stairs",
+        states: { weirdo_direction: 2, upside_down_bit: false },
+        positions: [
+          [0, 64, 0],
+          [1, 64, 0],
+          [0, 64, 1],
+          [1, 64, 1],
+        ],
+      },
+    ]);
+  });
+
+  test("probe groups cells per permutation and omits empty states", async () => {
+    const { tool } = makeTool((l) =>
+      l.x === 0
+        ? { block: "minecraft:stone", states: {} }
+        : {
+            block: "minecraft:oak_log",
+            states: { pillar_axis: l.z === 0 ? "x" : "y" },
+          }
+    );
+
+    const res = await tool.execute({
+      action: "probe",
+      x: 0,
+      y: 64,
+      z: 0,
+      x2: 1,
+      y2: 64,
+      z2: 1,
+    });
+
+    const result = (res.data as Record<string, unknown>)["result"] as Record<
+      string,
+      unknown
+    >;
     const cells = result["cells"] as Array<Record<string, unknown>>;
-    expect(cells).toHaveLength(4);
-    expect(
-      (cells[0]!["states"] as Record<string, unknown>)["weirdo_direction"]
-    ).toBe(2);
+    expect(cells).toHaveLength(3);
+    expect(cells).toContainEqual({
+      block: "minecraft:stone",
+      positions: [
+        [0, 64, 0],
+        [0, 64, 1],
+      ],
+    });
+    expect(cells).toContainEqual({
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "x" },
+      positions: [[1, 64, 0]],
+    });
+    expect(cells).toContainEqual({
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "y" },
+      positions: [[1, 64, 1]],
+    });
   });
 
   test("probe separates loaded air from unknown and exports explicit air", async () => {
@@ -96,8 +149,10 @@ describe("ScanTool probe/column rewrite", () => {
     const stats = result["stats"] as Record<string, number>;
     expect(stats["cells"]).toBe(2);
     expect(stats["matched"]).toBe(1); // only the stone cell
-    const cells = result["cells"] as unknown[];
-    expect(cells).toHaveLength(2);
+    // Known air stays in palette/voxels but is omitted from the cells list.
+    expect(result["cells"]).toEqual([
+      { block: "minecraft:stone", positions: [[0, 64, 0]] },
+    ]);
     expect(stats["air"]).toBe(1);
     expect(stats["unknown"]).toBe(0);
     expect(result["air_mode"]).toBe("place");
