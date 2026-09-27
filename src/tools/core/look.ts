@@ -1,3 +1,4 @@
+import type { AgentSnapshot } from "../../agent/protocol.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import type { Player } from "../../types/minecraft.js";
@@ -32,6 +33,7 @@ const QUALITY = {
 type Quality = keyof typeof QUALITY;
 
 interface LookArgs {
+  target?: "self";
   player_name?: string;
   x?: number;
   y?: number;
@@ -56,6 +58,10 @@ interface LookArgs {
  * yaw/pitch or a look-at point — e.g. to peek through a window from outside.
  */
 export class LookTool extends BaseTool {
+  private selfResolver?: () => Promise<AgentSnapshot>;
+  setSelfResolver(resolve: () => Promise<AgentSnapshot>): void {
+    this.selfResolver = resolve;
+  }
   readonly name = "look";
   readonly description =
     "See the world FIRST-PERSON, as a player standing there would: returns an image from the camera's eye (real block shapes, edges outlined, distant blocks fogged, rays see through glass so you can look into rooms through windows) plus what's under the crosshair, which blocks fill the view, and which mobs are visible or hidden behind blocks. Camera defaults to a player's eyes and facing; or pass x,y,z (EYE position) and aim with yaw/pitch or look_at_x/y/z. Use it to check a room from inside, a view from a window, or how a build looks from where someone will stand. For overhead/plan/elevation views use `scan`.";
@@ -63,6 +69,12 @@ export class LookTool extends BaseTool {
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
+      target: {
+        type: "string",
+        enum: ["self"],
+        description:
+          "Resolve the calling session's managed player; excludes player_name and camera overrides",
+      },
       player_name: {
         type: "string",
         description:
@@ -117,6 +129,40 @@ export class LookTool extends BaseTool {
   };
 
   async execute(args: LookArgs): Promise<ToolCallResult> {
+    let selfView: AgentSnapshot | undefined;
+    if (args.target === "self") {
+      if (
+        args.player_name ||
+        [
+          args.x,
+          args.y,
+          args.z,
+          args.yaw,
+          args.pitch,
+          args.look_at_x,
+          args.look_at_y,
+          args.look_at_z,
+        ].some((v) => v !== undefined)
+      )
+        return {
+          success: false,
+          message: "target:self conflicts with an explicit target/camera",
+        };
+      if (!this.selfResolver)
+        return { success: false, message: "SESSION_REQUIRED" };
+      try {
+        selfView = await this.selfResolver();
+        if (selfView.dimension !== "minecraft:overworld")
+          return {
+            success: false,
+            message:
+              "UNSUPPORTED_VIEW_DIMENSION: look currently renders the overworld",
+          };
+        args = { ...args, player_name: selfView.player_name! };
+      } catch (e) {
+        return { success: false, message: String(e) };
+      }
+    }
     if (!this.world) {
       return {
         success: false,
@@ -155,14 +201,18 @@ export class LookTool extends BaseTool {
         eye = { x: args.x!, y: args.y!, z: args.z! };
       } else {
         const feet = await player!.getLocation();
-        eye = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
+        eye = selfView?.head_position ?? {
+          x: feet.x,
+          y: feet.y + EYE_HEIGHT,
+          z: feet.z,
+        };
         fromPlayer = true;
       }
       if (player && !explicitEye) {
         try {
           const rot = await player.query();
-          yaw = rot.yRot;
-          pitch = rot.xRot;
+          yaw = selfView?.rotation?.y ?? rot.yRot;
+          pitch = selfView?.rotation?.x ?? rot.xRot;
         } catch {
           /* keep defaults */
         }

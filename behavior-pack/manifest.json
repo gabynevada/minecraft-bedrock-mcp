@@ -24,6 +24,10 @@
     {
       "module_name": "@minecraft/server-net",
       "version": "beta"
+    },
+    {
+      "module_name": "@minecraft/server-gametest",
+      "version": "beta"
     }
   ]
 }

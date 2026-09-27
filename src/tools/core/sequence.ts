@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { agentContext } from "../../agent/context.js";
+import { agentSchema } from "../../agent/schema.js";
 import { z } from "zod";
 import { BaseTool, type SequenceStep } from "../base/tool.js";
 import type { ToolCallResult, InputSchema } from "../../types.js";
@@ -108,6 +111,15 @@ export class SequenceTool extends BaseTool {
           return this.createErrorResponse(
             `Invalid ${step.tool} step: ${parsed.error.message}`
           );
+        if (tool.name === "agent") {
+          const agent = agentSchema.safeParse(parsed.data);
+          if (!agent.success)
+            return this.createErrorResponse(
+              `Invalid agent step: ${agent.error.message}`
+            );
+          if (agent.data.action !== "status")
+            parsed.data["request_id"] ??= randomUUID();
+        }
         prepared.set(step, { tool, args: parsed.data });
       }
     return runSequence(
@@ -115,7 +127,12 @@ export class SequenceTool extends BaseTool {
       async (step) => {
         const call = prepared.get(step);
         if (!call) return this.createErrorResponse("Invalid sequence step");
-        return call.tool.execute(call.args);
+        const context = agentContext.getStore();
+        return context
+          ? agentContext.run({ ...context, sequence: true }, () =>
+              call.tool.execute(call.args)
+            )
+          : call.tool.execute(call.args);
       },
       (seconds) => this.delay(seconds)
     );

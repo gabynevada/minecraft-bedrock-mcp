@@ -1,3 +1,7 @@
+import { z } from "zod";
+import { AgentService } from "./agent/service.js";
+import { AgentTool } from "./tools/core/agent.js";
+import { agentContext, type AgentContext } from "./agent/context.js";
 /**
  * server-pack.ts — MCP server using the behavior-pack transport.
  *
@@ -87,6 +91,7 @@ function readNumber(
 export class MinecraftPackMCPServer {
   private bridge: PackBridge;
   private tools: BaseTool[] = [];
+  private agents!: AgentService;
   private mcpHttp: McpHttpServer | null = null;
   private port = 8059;
   private shuttingDown = false;
@@ -106,6 +111,8 @@ export class MinecraftPackMCPServer {
     this.port = port;
     this.bridge = new PackBridge(port);
 
+    this.agents = new AgentService(this.bridge);
+    this.agents.start();
     initializeLocale(locale);
 
     // Build the shared tool set ONCE; all MCP sessions delegate to it.
@@ -120,7 +127,10 @@ export class MinecraftPackMCPServer {
     this.mcpHttp = new McpHttpServer({
       port: mcpPort,
       token,
-      registerTools: (mcp: McpServer): void => this.registerAllTools(mcp),
+      registerTools: (mcp, context): void =>
+        this.registerAllTools(mcp, context),
+      onInitialized: (context) => this.agents.opened(context),
+      onClosed: (context) => this.agents.closed(context),
       ...(allowedHosts ? { allowedHosts } : {}),
       ...(allowedOrigins ? { allowedOrigins } : {}),
     });
@@ -133,6 +143,7 @@ export class MinecraftPackMCPServer {
 
       // Update all (shared) tools with the bridge's world adapter.
       this.updateToolsWithBridgeAdapters();
+      void this.agents.sync();
 
       void this.bridge.world
         .sendMessage("§a[MCP Server] Connected! AI tools are now available.")
@@ -174,6 +185,7 @@ export class MinecraftPackMCPServer {
 
   private initializeTools(): void {
     this.tools = [
+      new AgentTool(this.agents),
       new ExecuteCommandTool(),
       new WorldTool(),
       new PlayerTool(),
@@ -199,6 +211,9 @@ export class MinecraftPackMCPServer {
 
     this.tools.forEach((t) => {
       t.setCommandExecutor(commandExecutor);
+      if (t instanceof PlayerTool) t.setSelfResolver(() => this.agents.self());
+      if (t instanceof LookTool)
+        t.setSelfResolver(() => this.agents.selfState());
       t.setSocketBEInstances(null); // will be set when pack connects
     });
 
@@ -241,11 +256,11 @@ export class MinecraftPackMCPServer {
    * MCP session by McpHttpServer. The McpServer is per-session; `this.tools`
    * and `this.bridge` are shared singletons, so handlers naturally share state.
    */
-  private registerAllTools(mcp: McpServer): void {
-    this.registerModularTools(mcp);
+  private registerAllTools(mcp: McpServer, context: AgentContext): void {
+    this.registerModularTools(mcp, context);
   }
 
-  private registerModularTools(mcp: McpServer): void {
+  private registerModularTools(mcp: McpServer, context: AgentContext): void {
     const converter = new SchemaToZodConverter();
 
     this.tools.forEach((tool) => {
@@ -256,11 +271,14 @@ export class MinecraftPackMCPServer {
         {
           title: tool.name,
           description: tool.description,
-          inputSchema: zodSchema,
+          inputSchema:
+            tool.name === "agent" ? z.object(zodSchema).strict() : zodSchema,
         },
         async (args: Record<string, unknown>) => {
           try {
-            const result = await tool.execute(args);
+            const result = await agentContext.run(context, () =>
+              tool.execute(args)
+            );
             let text: string;
 
             if (result.success) {
@@ -402,6 +420,7 @@ export class MinecraftPackMCPServer {
     if (this.mcpHttp) {
       await this.mcpHttp.stop();
     }
+    await this.agents.stop();
     this.bridge.stop();
   }
 }

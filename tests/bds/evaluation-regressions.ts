@@ -1,5 +1,6 @@
 /** Live regressions for the six findings in the September 2026 evaluation.
- * Requires the local-test-world standard scene. Run after bds.sh pack --scene
+ * Requires the local-test-world standard scene and NO online players (stop
+ * the optional bot and leave managed players first). Run after bds.sh pack --scene
  * and bds.sh bridge: MCP_BRIDGE_TOKEN=e2e-token bun tests/bds/evaluation-regressions.ts
  * Temporary copy destinations are checkpointed and restored, including on failure.
  */

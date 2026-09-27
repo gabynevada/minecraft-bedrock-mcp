@@ -65,6 +65,83 @@ For manual MCP client configuration:
 For other MCP clients, refer to their respective documentation for Streamable
 HTTP MCP server configuration.
 
+## Agent-controlled players
+
+The pack uses the experimental `@minecraft/server-gametest` module, tested on
+BDS 1.26.52.3 with Beta APIs enabled. Deploy all compiled files in
+`behavior-pack/scripts`, the updated manifest and permissions. Ensure BDS script
+module permissions allow GameTest alongside server/server-net. A server that
+cannot load this manifest dependency cannot start the pack; disabling automatic
+joining does not remove the dependency. These players are server-controlled
+entities, not Xbox-authenticated accounts.
+
+Automatic spawning is off by default. Configure a safe loaded spawn with solid
+ground and two air blocks above, and a stable profile on the bridge:
+
+```sh
+export MCP_AGENT_PROFILES='{"builder":{"mode":"auto","name":"Builder","spawn":{"x":24,"y":-60,"z":20},"gamemode":"survival"}}'
+```
+
+Those coordinates fit the local flat test world; use suitable coordinates for
+your world. In Docker, set this value in the bridge environment (`.env` for the
+main compose file). Set the client's HTTP header `X-MCP-Agent-Id: builder` in
+addition to its existing Authorization header. Profile mode can be `auto`,
+`manual` (explicit `agent.join`) or `off`. `MCP_AGENT_MODE` and `MCP_AGENT_SPAWN`
+configure defaults for unnamed profiles; without the identity header, each fresh
+session gets a distinct identity. All profiles use the existing shared bearer
+trust model; the header is not separate authentication.
+
+Example calls on the same MCP session:
+
+```json
+{"action":"status"}
+{"action":"navigate","position":{"x":29,"y":-60,"z":20},"wait_ms":10000}
+{"action":"equip","slot":0}
+{"action":"mine","position":{"x":30,"y":-60,"z":20},"request_id":"mine-001","wait_ms":10000}
+{"action":"place","position":{"x":30,"y":-61,"z":20},"face":"Up","slot":1,"request_id":"place-001"}
+{"action":"stop"}
+```
+
+Use `look {"target":"self","quality":"low"}` for an optional rendered view and
+`player {"action":"get_inventory","target":"self"}` for inventory. Self views
+use the actual head position and currently support the overworld only. Control
+results include exact feet position, dimension, health and selected slot. Images
+are not attached to every action. Give-item and teleport remain explicit admin
+operations; gameplay equip/placement use existing inventory.
+
+A result with `action.state: "running"` acknowledges a started action, not a
+completed outcome. Query `agent {"action":"status","action_id":"..."}` or set
+`wait_ms` (0–31000). Navigation/mining have `timeout_ms` (100–30000, default
+10000); move/use require `duration_ms` (50–5000). Mutations accept a `request_id`:
+reuse it only for an identical retry, especially after `RESULT_UNKNOWN`.
+Terminal failure/cancellation sets MCP `isError`. Actions report observed effects;
+item use and generic interaction do not promise an unobserved item-specific
+outcome. Sequence steps await completion and preserve IDs across retries.
+
+One controller session may mutate each player at a time; other sessions sharing
+its identity can observe. Stop interrupts an action; conflicting actions return
+`BUSY`. The controller's teardown stops its actions and releases control. After
+the last session closes or expires, the pack retains the player for 60 seconds,
+then disconnects it. Reconnect within that window preserves the entity and its
+inventory. A bridge outage stops actions after 15 seconds without lease renewal,
+then applies the grace period. Actions are always bounded even before expiry.
+World restarts create a new generation and new players; inventory persistence
+across actual disconnect/world restart is not implemented. Explicit leave
+suppresses automatic joining until join or a fresh session after all sessions
+close. Death requires explicit respawn. The latest 128 actions are readable;
+evicted IDs return ACTION_EXPIRED, and a retained identity accepts at most 4096
+unique mutation IDs before ACTION_HISTORY_FULL (disconnect and let grace expire
+to reset it). Keep request IDs unique across fresh player lifetimes.
+
+For live validation, configure `test-a`, `test-b` and `test-manual` profiles with
+names `McpAgentA`, `McpAgentB`, `McpManual` and spawns `(24,-60,20)`, `(24,-60,24)`,
+`(22,-60,24)` respectively; use auto, auto and manual modes. Redeploy through the
+local-test-world skill, then run `bun tests/bds/agent-player.ts`. The script saves
+responses and images under `/tmp/mcp-agent-live` and removes its players afterward.
+`agent-lifecycle.ts` deliberately restarts the disposable BDS/bridge and requires
+an online test bot; `agent-dimensions.ts` checks dimension boundaries with that bot.
+Stop the bot before `evaluation-regressions.ts`, which tests no-player fallbacks.
+
 ## Agent development setup
 
 Shared repository instructions live in [AGENTS.md](AGENTS.md). Project skills
@@ -83,10 +160,11 @@ codex-work exec --ephemeral --sandbox read-only \
 
 ## Available Tools
 
-18 tools are registered; there is no legacy alias mode.
+19 tools are registered; there is no legacy alias mode.
 
 ### Core Tools
 
+- `agent` - Session-owned simulated player: join, navigation, bounded movement, turn, jump, inventory equip, mine, place, interact, use, attack, stop, respawn and leave
 - `player` - Player management (location, items, abilities)
 - `blocks` - Block operations (place, remove, fill)
 - `world` - Time, weather, online players, connection information and chat

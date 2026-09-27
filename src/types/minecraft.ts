@@ -255,7 +255,7 @@ export interface Player {
   // ── Identity / state ──────────────────────────────────────────────────────
   readonly name: string;
   readonly rawName: string;
-  readonly uniqueId: string | number;
+  readonly uniqueId: string | number | null;
   readonly uuid: string | null;
   readonly deviceId: string | null;
   /** Only defined on a Bedrock server (may be `undefined` in socket-be). */

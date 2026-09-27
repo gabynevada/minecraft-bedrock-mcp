@@ -7,6 +7,10 @@ import { GameMode, AbilityType } from "../../types/minecraft.js";
  * Specialized in player management, permissions, and information retrieval
  */
 export class PlayerTool extends BaseTool {
+  private selfResolver?: () => Promise<string>;
+  setSelfResolver(resolve: () => Promise<string>): void {
+    this.selfResolver = resolve;
+  }
   readonly name = "player";
   readonly description =
     "PLAYER management: info/location/movement/inventory/abilities/gamemode. Actions: get_info/location (player details), teleport (move to x,y,z), face (change look direction), get_inventory (list held items), send_message, give_item, set_gamemode, add_levels, get/set_ability, get/check_tag, get_ping, list_all_players. Supports sequences.";
@@ -14,6 +18,12 @@ export class PlayerTool extends BaseTool {
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
+      target: {
+        type: "string",
+        enum: ["self"],
+        description:
+          "Resolve the calling session's managed player; excludes player_name and camera overrides",
+      },
       action: {
         type: "string",
         description:
@@ -172,6 +182,7 @@ export class PlayerTool extends BaseTool {
    */
   async execute(args: {
     action: string;
+    target?: "self";
     player_name?: string;
     message?: string;
     item_id?: string;
@@ -192,6 +203,20 @@ export class PlayerTool extends BaseTool {
     keep_on_death?: boolean;
     steps?: SequenceStep[];
   }): Promise<ToolCallResult> {
+    if (args.target === "self") {
+      if (args.player_name)
+        return {
+          success: false,
+          message: "target:self conflicts with an explicit target/camera",
+        };
+      if (!this.selfResolver)
+        return { success: false, message: "SESSION_REQUIRED" };
+      try {
+        args = { ...args, player_name: await this.selfResolver() };
+      } catch (e) {
+        return { success: false, message: String(e) };
+      }
+    }
     if (!this.world) {
       return {
         success: false,
@@ -451,7 +476,14 @@ export class PlayerTool extends BaseTool {
               "steps array is required for sequence action"
             );
           }
-          return await this.executeSequence(args.steps as SequenceStep[]);
+          return await this.executeSequence(
+            args.steps.map((step) => ({
+              ...step,
+              ...(args.player_name && !step["player_name"] && !step["target"]
+                ? { player_name: args.player_name }
+                : {}),
+            })) as SequenceStep[]
+          );
 
         default:
           return { success: false, message: `Unknown action: ${action}` };
@@ -550,6 +582,7 @@ export class PlayerTool extends BaseTool {
     // shape `execute` expects.
     const playerArgs: Parameters<PlayerTool["execute"]>[0] = {
       action: step.type,
+      ...(step["target"] === "self" ? { target: "self" as const } : {}),
       ...(typeof step.player_name === "string"
         ? { player_name: step.player_name }
         : {}),

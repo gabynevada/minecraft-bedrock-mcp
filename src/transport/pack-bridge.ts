@@ -1,3 +1,4 @@
+import type { AgentTask } from "../agent/protocol.js";
 /**
  * PackBridge — HTTP-polling bridge between the Bun MCP server and a Minecraft
  * behavior pack running inside BDS.
@@ -152,6 +153,7 @@ export interface TaskScoreboardOp {
 }
 
 export type Task =
+  | AgentTask
   | TaskCmd
   | TaskPlayerOp
   | TaskDimQuery
@@ -202,12 +204,14 @@ export interface PackPlayer {
   isValid: boolean;
   isLoaded: boolean;
   rawName: string;
-  uniqueId: string;
+  uniqueId: string | null;
   uuid: string | null;
   deviceId: string | null;
 }
 
 export interface HelloBody {
+  agentGeneration?: string;
+  capabilities?: { simulatedPlayer: boolean };
   packVersion: string;
   worldName: string;
   localPlayer: PackPlayer | null;
@@ -215,7 +219,8 @@ export interface HelloBody {
 }
 
 export interface EventBody {
-  type: "playerJoin" | "playerLeave" | "chat";
+  player?: PackPlayer;
+  type: "playerJoin" | "playerUpdate" | "playerLeave" | "chat";
   playerName?: string;
   sender?: string;
   message?: string;
@@ -234,6 +239,7 @@ interface Pending {
 
 export class PackBridge {
   private taskQueue: Task[] = [];
+  agentGeneration: string | null = null;
   private pending = new Map<string, Pending>();
 
   // State cache — updated by hello + events
@@ -344,6 +350,7 @@ export class PackBridge {
     return new Promise<TaskResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(task.id);
+        this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
         reject(
           new Error(
             `Task timed out (${this.cmdTimeoutMs}ms): ${JSON.stringify(task)}`
@@ -430,6 +437,14 @@ export class PackBridge {
     try {
       if (method === "POST" && url === "/api/hello") {
         const body = await readJson<HelloBody>(req);
+        if (
+          this.agentGeneration &&
+          body.agentGeneration !== this.agentGeneration
+        )
+          this.markDisconnected("world restarted");
+        this.agentGeneration = body.capabilities?.simulatedPlayer
+          ? (body.agentGeneration ?? null)
+          : null;
         this._worldName = body.worldName ?? "Unknown";
         this._localPlayer = body.localPlayer ?? null;
         this._players = body.players ?? [];
@@ -496,25 +511,27 @@ export class PackBridge {
   private handlePackEvent(ev: EventBody): void {
     switch (ev.type) {
       case "playerJoin":
+      case "playerUpdate":
         if (ev.playerName) {
           this._players = this._players.filter((p) => p.name !== ev.playerName);
-          const joined: PackPlayer = {
+          const joined: PackPlayer = ev.player ?? {
             name: ev.playerName,
-            xuid: "",
+            xuid: null,
             isLocalPlayer: false,
             isValid: true,
             isLoaded: true,
             rawName: ev.playerName,
-            uniqueId: "",
-            uuid: "",
-            deviceId: "",
+            uniqueId: null,
+            uuid: null,
+            deviceId: null,
           };
           this._players.push(joined);
           // hello may arrive before any player is online, leaving localPlayer
           // null forever. Adopt the first player to join so tools that default
           // to "the connected player" work in the common single-player case.
-          if (!this._localPlayer) this._localPlayer = joined;
-          this.onPlayerJoinCb?.(ev.playerName);
+          if (!this._localPlayer || this._localPlayer.name === joined.name)
+            this._localPlayer = joined;
+          if (ev.type === "playerJoin") this.onPlayerJoinCb?.(ev.playerName);
         }
         break;
       case "playerLeave":
@@ -773,8 +790,8 @@ export class PackPlayerAdapter {
   get rawName(): string {
     return this.data.rawName || this.data.name;
   }
-  get uniqueId(): string {
-    return this.data.uniqueId || "";
+  get uniqueId(): string | null {
+    return this.data.uniqueId || null;
   }
   get uuid(): string | null {
     return this.data.uuid ?? null;

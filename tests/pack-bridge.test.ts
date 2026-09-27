@@ -500,9 +500,44 @@ describe("PackBridge HTTP transport", () => {
       await expect(shortBridge.runCommand("time set day")).rejects.toThrow(
         /timed out/i
       );
+      const poll = await fetch(`http://localhost:${TEST_PORT + 1}/api/poll`);
+      expect(((await poll.json()) as { tasks: unknown[] }).tasks).toHaveLength(
+        0
+      );
     } finally {
       shortBridge.stop();
     }
+  });
+
+  test("spawn metadata is complete and respawn refreshes without a duplicate join", async () => {
+    let joins = 0;
+    bridge.onPlayerJoin(() => {
+      joins++;
+    });
+    for (const [type, uniqueId] of [
+      ["playerJoin", "spawn-id"],
+      ["playerUpdate", "respawn-id"],
+    ]) {
+      const player = {
+        ...FAKE_PLAYER,
+        uniqueId,
+        xuid: null,
+        uuid: null,
+        deviceId: null,
+      };
+      await fetch(`${BASE}/api/event`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type, playerName: player.name, player }),
+      });
+      expect(bridge.world.localPlayer?.uniqueId).toBe(uniqueId);
+      expect(bridge.world.localPlayer?.xuid).toBeNull();
+      expect(
+        bridge.playersData.find((p) => p.name === player.name)?.uniqueId
+      ).toBe(uniqueId);
+    }
+    expect(joins).toBe(1);
+    await packHello();
   });
 
   test("POST /api/disconnect marks bridge as disconnected", async () => {
