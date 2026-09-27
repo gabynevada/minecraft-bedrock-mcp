@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { AgentContext } from "../agent/context.js";
 /**
  * mcp-http.ts — Streamable HTTP MCP transport with a multi-session manager.
@@ -9,7 +10,7 @@ import type { AgentContext } from "../agent/context.js";
  *
  * Each connecting client gets its own independent MCP session:
  *   - one `StreamableHTTPServerTransport` (keyed by an `Mcp-Session-Id`), and
- *   - one fresh `McpServer` with the full tool set registered on it.
+ *   - one fresh `McpServer` with its authenticated role's tool set.
  *
  * All those per-session `McpServer` instances funnel into the SAME shared
  * `PackBridge` singleton (constructed once in server-pack.ts and closed over by
@@ -56,6 +57,25 @@ const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
 
 const MCP_PATH = "/mcp";
+const AGENT_PATH = "/mcp/agent";
+const credentialSchema = z.record(
+  z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  z
+    .object({
+      token: z.string().min(1),
+      max_agents: z.number().int().min(1).max(64).default(4),
+      spawn: z
+        .object({
+          x: z.number().finite(),
+          y: z.number().finite(),
+          z: z.number().finite(),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict()
+);
+export type AgentCredentials = z.input<typeof credentialSchema>;
 
 function expandAllowedHost(host: string, port: number): string[] {
   const trimmed = host.trim();
@@ -85,9 +105,10 @@ export interface McpHttpServerOptions {
   port: number;
   /** Shared bearer token; every /mcp request must send `Authorization: Bearer <token>`. */
   token: string;
+  agentCredentials?: AgentCredentials;
   /**
    * Injected callback. Invoked once per NEW session with a fresh `McpServer`.
-   * The implementation (server-pack.ts) must register the full tool set on it,
+   * The implementation (server-pack.ts) registers the role-appropriate tool set,
    * delegating to the shared tool instances + shared PackBridge.
    */
   registerTools: (server: McpServer, context: AgentContext) => void;
@@ -109,6 +130,7 @@ export interface McpHttpServerOptions {
 }
 
 interface Session {
+  access: NonNullable<AgentContext["access"]>;
   transport: StreamableHTTPServerTransport;
   server: McpServer;
   /** Epoch ms of the last request routed to this session; drives reaping. */
@@ -121,6 +143,7 @@ interface Session {
 export class McpHttpServer {
   private readonly port: number;
   private readonly token: string;
+  private readonly credentials: z.output<typeof credentialSchema>;
   private readonly registerTools: (
     server: McpServer,
     context: AgentContext
@@ -142,6 +165,13 @@ export class McpHttpServer {
   constructor(opts: McpHttpServerOptions) {
     this.port = opts.port;
     this.token = opts.token;
+    this.credentials = credentialSchema.parse(opts.agentCredentials ?? {});
+    const tokens = [
+      opts.token,
+      ...Object.values(this.credentials).map((c) => c.token),
+    ];
+    if (tokens.some((t) => !t.trim()) || new Set(tokens).size !== tokens.length)
+      throw new Error("MCP credentials must be nonempty and distinct");
     this.registerTools = opts.registerTools;
     this.onInitialized = opts.onInitialized;
     this.onClosed = opts.onClosed;
@@ -208,9 +238,9 @@ export class McpHttpServer {
     const url = req.url ?? "/";
     const method = req.method ?? "GET";
 
-    // Path-prefix match so query strings on /mcp still route correctly.
+    // Match exact endpoint paths while permitting query strings.
     const path = url.split("?")[0] ?? "/";
-    if (path !== MCP_PATH) {
+    if (path !== MCP_PATH && path !== AGENT_PATH) {
       this.sendJson(res, 404, {
         jsonrpc: "2.0",
         error: { code: -32601, message: "Not found" },
@@ -219,7 +249,8 @@ export class McpHttpServer {
       return;
     }
 
-    if (!this.isAuthorized(req)) {
+    const access = this.authenticate(req, path);
+    if (!access) {
       const remote = req.socket.remoteAddress ?? "unknown";
       console.error(`Auth failure: rejected /mcp request from ${remote}`);
       // Advertise plain bearer auth (RFC 6750) so MCP clients report a clean
@@ -240,9 +271,21 @@ export class McpHttpServer {
       return;
     }
 
+    const sid = this.sessionHeader(req);
+    const existing = sid ? this.sessions.get(sid) : undefined;
+    if (
+      existing &&
+      (existing.access.role !== access.role ||
+        existing.access.principal !== access.principal)
+    ) {
+      this.sendJson(res, 403, {
+        error: "Session belongs to another credential or endpoint",
+      });
+      return;
+    }
     try {
       if (method === "POST") {
-        await this.handlePost(req, res);
+        await this.handlePost(req, res, access);
         return;
       }
       if (method === "GET") {
@@ -274,7 +317,8 @@ export class McpHttpServer {
 
   private async handlePost(
     req: IncomingMessage,
-    res: ServerResponse
+    res: ServerResponse,
+    access: NonNullable<AgentContext["access"]>
   ): Promise<void> {
     const sessionId = this.sessionHeader(req);
 
@@ -345,13 +389,14 @@ export class McpHttpServer {
       return;
     }
 
-    await this.createSession(req, res, body);
+    await this.createSession(req, res, body, access);
   }
 
   private async createSession(
     req: IncomingMessage,
     res: ServerResponse,
-    body: unknown
+    body: unknown,
+    access: NonNullable<AgentContext["access"]>
   ): Promise<void> {
     const header = req.headers["x-mcp-agent-id"];
     if (
@@ -362,6 +407,7 @@ export class McpHttpServer {
       return;
     }
     const context: AgentContext = {
+      access,
       sessionKey: randomUUID(),
       agentId: typeof header === "string" ? header : randomUUID(),
       initialized: false,
@@ -374,6 +420,7 @@ export class McpHttpServer {
       ...(this.allowedOrigins ? { allowedOrigins: this.allowedOrigins } : {}),
       onsessioninitialized: (sid: string) => {
         this.sessions.set(sid, {
+          access,
           transport,
           server,
           lastActivity: Date.now(),
@@ -499,13 +546,28 @@ export class McpHttpServer {
 
   // ── Helpers ────────────────────────────────────────────────────────────────
 
-  private isAuthorized(req: IncomingMessage): boolean {
+  private authenticate(
+    req: IncomingMessage,
+    path: string
+  ): NonNullable<AgentContext["access"]> | undefined {
     const header = req.headers["authorization"];
-    if (typeof header !== "string") return false;
-    const prefix = "Bearer ";
-    if (!header.startsWith(prefix)) return false;
-    const presented = header.slice(prefix.length);
-    return timingSafeEqualStr(presented, this.token);
+    if (typeof header !== "string" || !header.startsWith("Bearer ")) return;
+    const presented = header.slice(7);
+    if (path === MCP_PATH) {
+      if (timingSafeEqualStr(presented, this.token))
+        return { role: "admin", principal: "admin" };
+      return;
+    }
+    for (const [principal, credential] of Object.entries(this.credentials)) {
+      if (timingSafeEqualStr(presented, credential.token))
+        return {
+          role: "agent",
+          principal,
+          maxAgents: credential.max_agents,
+          ...(credential.spawn ? { spawn: credential.spawn } : {}),
+        };
+    }
+    return undefined;
   }
 
   private sessionHeader(req: IncomingMessage): string | undefined {

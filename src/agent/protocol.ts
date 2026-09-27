@@ -19,6 +19,7 @@ export interface AgentInput {
   action:
     | "create"
     | "list"
+    | "inventory"
     | "remove"
     | "appearance"
     | "batch"
@@ -68,7 +69,9 @@ export interface AgentTask {
   generation: string;
   expires: number;
   owner: string;
-  op: "command" | "lease" | "release";
+  /** Trusted bridge policy, separate from ephemeral controller lease. */
+  access?: { role: "admin" | "agent"; principal: string; maxAgents?: number };
+  op: "command" | "lease" | "release" | "perception";
   profile: AgentProfile;
   input: AgentInput;
 }
@@ -102,4 +105,56 @@ export interface AgentSnapshot {
   selected_slot?: number;
   action: AgentAction | null;
   fresh_spawn?: boolean;
+}
+
+/** Restricted gameplay policy shared verbatim by bridge and pack. */
+export const gameplayActions = [
+  "create",
+  "list",
+  "join",
+  "rename",
+  "appearance",
+  "status",
+  "inventory",
+  "navigate",
+  "move",
+  "turn",
+  "jump",
+  "equip",
+  "mine",
+  "place",
+  "interact",
+  "use",
+  "attack",
+  "stop",
+  "respawn",
+  "batch",
+] as const;
+export function gameplayPolicyError(input: AgentInput): string | undefined {
+  if (!(gameplayActions as readonly string[]).includes(input.action))
+    return "FORBIDDEN_ACTION";
+  if (input.spawn !== undefined) return "SPAWN_OVERRIDE_FORBIDDEN";
+  if (input.action === "batch") {
+    if (!input.steps?.length || input.steps.length > 64) return "INVALID_BATCH";
+    for (const step of input.steps) {
+      if (
+        [
+          "create",
+          "list",
+          "join",
+          "status",
+          "inventory",
+          "stop",
+          "batch",
+        ].includes(step.action) ||
+        step.agent !== undefined ||
+        step.agent_id !== undefined ||
+        step.request_id !== undefined
+      )
+        return "INVALID_BATCH";
+      const reason = gameplayPolicyError(step);
+      if (reason) return reason;
+    }
+  }
+  return undefined;
 }

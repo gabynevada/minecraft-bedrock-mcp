@@ -1,6 +1,7 @@
-import { world, system, GameMode, Direction, } from "@minecraft/server";
+import { world, system, GameMode, Direction, EquipmentSlot, } from "@minecraft/server";
 import { spawnSimulatedPlayer, getPlayerSkin, } from "@minecraft/server-gametest";
 import { applyAppearance, readAppearance, appearanceCapabilities, captureEquipment, restoreEquipment, } from "./agent-appearance.js";
+import { gameplayPolicyError } from "./agent-protocol.js";
 export const agentGeneration = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const agents = new Map();
 const removedAgents = new Map();
@@ -10,6 +11,7 @@ function persist(m) {
     const value = JSON.stringify({
         version: 1,
         identity: m.identity,
+        principal: m.principal,
         name: m.name,
         profile: m.profile,
         appearance: m.appearance,
@@ -816,6 +818,19 @@ export function handleAgent(task) {
             error("AGENT_DISABLED");
         loadRegistry();
         const input = task.input;
+        const restricted = task.access?.role === "agent";
+        const principal = task.access?.principal;
+        if (restricted) {
+            if (!principal)
+                error("PRINCIPAL_REQUIRED");
+            const reason = gameplayPolicyError(input);
+            if (reason)
+                error(reason);
+        }
+        const authorize = (m) => {
+            if (restricted && m.principal !== principal)
+                error("AGENT_ACCESS_DENIED");
+        };
         if (input.action === "remove") {
             const previous = [...removedAgents.values()].find((r) => r.removeId === input.request_id);
             if (previous) {
@@ -844,7 +859,9 @@ export function handleAgent(task) {
                 statusCode: 0,
                 statusMessage: "Named agents",
                 data: {
-                    agents: [...agents.values()].map((m) => snapshot(m)),
+                    agents: [...agents.values()]
+                        .filter((m) => !restricted || m.principal === principal)
+                        .map((m) => snapshot(m)),
                     capabilities: appearanceCapabilities,
                 },
             };
@@ -857,6 +874,7 @@ export function handleAgent(task) {
             const signature = JSON.stringify({ ...input, wait_ms: undefined });
             m = [...agents.values()].find((a) => a.createId === input.request_id);
             if (m) {
+                authorize(m);
                 if (m.createSignature !== signature)
                     error("REQUEST_ID_CONFLICT");
                 return {
@@ -873,6 +891,10 @@ export function handleAgent(task) {
                     }),
                 };
             }
+            if (restricted &&
+                [...agents.values()].filter((a) => a.principal === principal).length >=
+                    (task.access?.maxAgents ?? 4))
+                error("AGENT_QUOTA_EXCEEDED");
             if (agents.size >= 64)
                 error("AGENT_LIMIT");
             if ([...agents.values()].some((a) => a.name.toLowerCase() === input.name.toLowerCase()))
@@ -883,6 +905,7 @@ export function handleAgent(task) {
                 identity: id,
                 name: input.name,
                 owner: task.owner,
+                ...(restricted ? { principal } : {}),
                 profile: {
                     ...task.profile,
                     name: input.name,
@@ -910,6 +933,90 @@ export function handleAgent(task) {
                 error("AGENT_NOT_FOUND");
         }
         const managed = m;
+        authorize(managed);
+        if (restricted && input.action === "join" && !managed.player?.isValid)
+            error("AGENT_RECOVERY_REQUIRED: ask an administrator to recover this absent character");
+        if (task.op === "perception") {
+            const p = player(managed);
+            const eye = p.getHeadLocation();
+            const entities = p.dimension
+                .getEntities({ location: eye, maxDistance: 64, closest: 128 })
+                .filter((e) => e.id !== p.id)
+                .filter((e) => {
+                const target = {
+                    x: e.location.x,
+                    y: e.location.y + (e.typeId === "minecraft:player" ? 0.9 : 0.6),
+                    z: e.location.z,
+                };
+                const delta = {
+                    x: target.x - eye.x,
+                    y: target.y - eye.y,
+                    z: target.z - eye.z,
+                };
+                const distance = Math.hypot(delta.x, delta.y, delta.z);
+                if (distance < 0.01)
+                    return true;
+                const hit = p.dimension.getBlockFromRay(eye, {
+                    x: delta.x / distance,
+                    y: delta.y / distance,
+                    z: delta.z / distance,
+                }, {
+                    maxDistance: distance,
+                    includeLiquidBlocks: false,
+                    includePassableBlocks: true,
+                });
+                return !hit;
+            })
+                .map((e) => ({
+                id: e.id,
+                typeId: e.typeId,
+                x: e.location.x,
+                y: e.location.y,
+                z: e.location.z,
+                ...(e.nameTag ? { name: e.nameTag } : {}),
+            }));
+            return {
+                id: task.id,
+                statusCode: 0,
+                statusMessage: "Visible candidates",
+                data: { entities },
+            };
+        }
+        if (input.action === "inventory") {
+            const p = player(managed, true);
+            const container = p.getComponent("minecraft:inventory")?.container;
+            const item = (stack) => stack
+                ? {
+                    type_id: stack.typeId,
+                    amount: stack.amount,
+                    ...(stack.nameTag ? { name: stack.nameTag } : {}),
+                    lore: stack.getLore(),
+                    durability: stack.getComponent("minecraft:durability")?.damage ?? null,
+                    enchantments: stack
+                        .getComponent("minecraft:enchantable")
+                        ?.getEnchantments()
+                        .map((e) => ({ type: e.type.id, level: e.level })) ?? [],
+                }
+                : null;
+            const equipment = p.getComponent("minecraft:equippable");
+            return {
+                id: task.id,
+                statusCode: 0,
+                statusMessage: "Inventory",
+                data: {
+                    agent_id: managed.identity,
+                    selected_slot: p.selectedSlotIndex,
+                    slots: Array.from({ length: container?.size ?? 0 }, (_, slot) => ({
+                        slot,
+                        item: item(container.getItem(slot)),
+                    })),
+                    equipment: Object.fromEntries(Object.values(EquipmentSlot).map((slot) => [
+                        slot,
+                        item(equipment?.getEquipment(slot)),
+                    ])),
+                },
+            };
+        }
         if (task.op === "release") {
             if (managed.owner === task.owner) {
                 finish(managed, "cancelled", "SESSION_CLOSED");
@@ -990,7 +1097,10 @@ system.runInterval(() => {
             m.owner = "";
             cancelQueue(m, "LEASE_EXPIRED");
         }
-        if (m.released !== null && now - m.released > 60000 && m.player?.isValid) {
+        if (!m.principal &&
+            m.released !== null &&
+            now - m.released > 60000 &&
+            m.player?.isValid) {
             stopNative(m.player);
             try {
                 suspend(m);

@@ -85,9 +85,9 @@ export MCP_AGENT_SPAWN='{"x":24,"y":-60,"z":20}'
 The default mode is `off`. Optional `MCP_AGENT_PROFILES` entries keyed by the
 client's `X-MCP-Agent-Id` header can set connection-specific mode, default spawn,
 dimension, and gamemode. The header does not select a player or authenticate a
-separate user. The shared bridge bearer token remains the trust boundary.
+separate user. For the full `/mcp` endpoint, the shared admin bearer token remains the trust boundary. The restricted connection described below uses separate owner credentials.
 
-Each AI subagent can create its own player through the same MCP connection:
+On the full administrative connection, each AI subagent can create its own player:
 
 ```json
 {"action":"create","name":"Builder","spawn":{"x":24,"y":-60,"z":20},"request_id":"create-builder-1"}
@@ -201,6 +201,113 @@ local bridge/BDS, explicitly preserving the world save to test persistence;
 `agent-dimensions.ts` checks dimension boundaries with the optional network bot.
 Stop the bot and remove test agents before no-player regression suites.
 
+## Restricted agent MCP
+
+One bridge serves two MCP connections to the same world:
+
+| Endpoint     | Credential                           | Tools                       |
+| ------------ | ------------------------------------ | --------------------------- |
+| `/mcp`       | `MCP_BRIDGE_TOKEN`                   | All 19 administrative tools |
+| `/mcp/agent` | A token from `MCP_AGENT_CREDENTIALS` | `agent` and `observe` only  |
+
+Enable named players and configure one stable owner identity per team:
+
+```sh
+export MCP_AGENT_MODE=manual
+export MCP_AGENT_SPAWN='{"x":24,"y":-60,"z":20}'
+export MCP_AGENT_CREDENTIALS='{"builders":{"token":"replace-with-a-separate-secret","max_agents":4}}'
+```
+
+Use a safe, loaded spawn in your world. Each credential may also specify `spawn`
+with `x`, `y`, `z`. Restricted creation always uses survival in the Overworld;
+`X-MCP-Agent-Id` cannot select a privileged profile. The token must be nonempty
+and distinct from the admin token and every other owner token. Without configured
+agent credentials, the restricted endpoint rejects all authentication attempts.
+
+Configure the gameplay client with URL `http://localhost:8060/mcp/agent` and
+`Authorization: Bearer <builders-token>`. Give gameplay workers only this
+connection and credential. Keep the admin connection for setup and recovery.
+The endpoints reject each other's credentials; every HTTP request also checks
+that its session belongs to the same owner and endpoint.
+
+A gameplay worker can call:
+
+```json
+{"action":"create","name":"Builder"}
+{"action":"inventory","agent":"Builder"}
+{"action":"navigate","agent":"Builder","position":{"x":28,"y":-60,"z":20},"wait_ms":5000}
+{"action":"batch","agent":"Builder","steps":[{"action":"turn","yaw":90},{"action":"move","forward":1,"duration_ms":300}],"wait_ms":5000}
+```
+
+Those are `agent` calls. To see through the character, call `observe`:
+
+```json
+{ "agent": "Builder", "quality": "low", "image": true }
+```
+
+Observation uses the character's head position and facing, fixed 80° horizontal
+FOV and 64-block range. Turn the character to change the view. It returns the
+crosshair block, visible entity IDs for targeting, and a schematic raycast image.
+`image:false` returns text/data without an attachment. Entity visibility uses
+native line-of-sight checks plus the image frustum; occluded entities are omitted.
+Entity checks are conservative: glass or passable blocks can hide an entity marker
+even where the block image shows through them. Views currently support only the
+Overworld and do not simulate lighting/darkness. This is bounded geometric
+perception, not a pixel-identical Minecraft client view.
+
+`agent inventory` reads the character's slots and visible equipment, including
+counts, names, lore, damage and enchantments. It does not grant items. Dedicated
+crafting, container transfer, item dropping, and armor management remain outside
+the current gameplay surface.
+
+Owner identities are persisted with characters in the world save, independently
+of temporary controller sessions. `list`, `status`, inventory, observation and
+all actions are limited to the authenticated owner's characters. A name or
+`agent_id` is a selector, never authorization. Subagents sharing a credential can
+create and control separate characters; separate credentials provide isolation.
+The default quota is four existing characters per owner (configurable 1–64),
+within the global 64-record limit. Keep owner keys stable when rotating tokens.
+
+Restricted callers cannot set spawn, leave, remove, run commands, use remote
+cameras, inspect arbitrary blocks, or invoke cross-tool batches/sequences. The
+restricted `agent batch` validates every step and cannot change its target or
+nest batches. The bridge and pack both enforce gameplay action restrictions;
+the pack also enforces persistent ownership and quotas before returning data or
+running native actions.
+
+**Disconnect does not despawn a restricted character.** Actions stop and control
+is released, but the character remains physically in the world, subject to normal
+damage and death, preserving its live inventory and location. After an unclean
+connection loss, the old session may retain its lease until transport idle expiry
+(default ten minutes); `CONTROL_IN_USE` is retryable after release. `join` reclaims
+a live owned character without moving it. Native `respawn` is allowed only after
+death. The restricted caller cannot use suspension/rejoining as teleportation.
+
+After a world/pack restart, ownership still exists, but an absent character returns
+`AGENT_RECOVERY_REQUIRED` on `join`. An administrator must recover it with `agent
+join` at a safe spawn and release that admin session before gameplay resumes.
+Admin `leave`/`remove` remain available for deliberate shutdown or cleanup. Full
+inventory/location recovery across world restarts is not implemented; supported
+visible equipment can be saved by an admin `leave` before shutdown as described
+above. Restricted characters are exempt from automatic 60-second suspension.
+
+The pack API on port 8059 is a **trusted internal interface**, not an authenticated
+agent endpoint. Both Compose configurations keep it unpublished; keep it private
+when deploying without Docker too. A gameplay worker must not also have access
+to admin credentials, Docker/host administration, or that internal network if the
+restriction is intended as an enforced boundary.
+
+Run `bun test tests/agent-access.test.ts tests/agent-controller.test.ts` for
+permission checks. For real Minecraft, configure the disposable stack with test
+credentials `team` / `access-team-token` (quota 2, spawn 24.5,-60,20.5) and
+`other` / `access-other-token` (quota 2, spawn 28.5,-60,20.5), enable manual mode,
+and run `bun tests/bds/agent-access.ts`. It sets up and removes a small fixture,
+checks gameplay and blocked bypasses, and saves JSON/images under
+`/tmp/mcp-agent-access`. These are test-only credentials, never production secrets. Set
+`MCP_ACCESS_RESTART_TEST=1` to also restart the local bridge and BDS, preserve the
+world save, and verify owner isolation and admin recovery after restart. This
+leaves the disposable BDS container configured to preserve its world on restart.
+
 ## Agent development setup
 
 Shared repository instructions live in [AGENTS.md](AGENTS.md). Project skills
@@ -219,11 +326,11 @@ codex-work exec --ephemeral --sandbox read-only \
 
 ## Available Tools
 
-19 tools are registered; there is no legacy alias mode.
+The full `/mcp` endpoint registers 19 tools; `/mcp/agent` registers only `agent` and `observe`. There is no legacy alias mode.
 
 ### Core Tools
 
-- `agent` - Session-owned simulated player: join, rename, navigation, bounded movement, turn, jump, inventory equip, mine, place, interact, use, attack, stop, respawn and leave
+- `agent` - Named simulated players: create, list, join, rename, appearance, status, inventory inspection, navigation, movement, turn, jump, equip, mine, place, interact, use, attack, stop, respawn and gameplay batch; admin-only leave/remove and spawn overrides
 - `player` - Player management (location, items, abilities)
 - `blocks` - Block operations (place, remove, fill)
 - `world` - Time, weather, online players, connection information and chat

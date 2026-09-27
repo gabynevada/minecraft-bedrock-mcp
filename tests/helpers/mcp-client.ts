@@ -51,9 +51,10 @@ export class McpTestClient {
   constructor(
     baseUrl: string,
     token: string,
-    private readonly agentId?: string
+    private readonly agentId?: string,
+    path = "/mcp"
   ) {
-    const u = new URL("/mcp", baseUrl);
+    const u = new URL(path, baseUrl);
     this.url = u.toString();
     this.token = token;
     this.host = u.host;
@@ -106,6 +107,17 @@ export class McpTestClient {
     });
   }
 
+  async listToolDefinitions(): Promise<
+    Array<{ name: string; inputSchema: Record<string, unknown> }>
+  > {
+    const rpc = await this.rpc("tools/list", {});
+    return (
+      (rpc.result?.["tools"] as Array<{
+        name: string;
+        inputSchema: Record<string, unknown>;
+      }>) ?? []
+    );
+  }
   /** List registered tool names. */
   async listTools(): Promise<string[]> {
     const rpc = await this.rpc("tools/list", {});

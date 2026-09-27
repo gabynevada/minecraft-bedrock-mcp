@@ -1,5 +1,5 @@
 /** Execute the real pack controller against a deterministic native API boundary. */
-import { beforeEach, expect, mock, test } from "bun:test";
+import { beforeEach, expect, mock, spyOn, test } from "bun:test";
 import type {
   AgentTask,
   AgentInput,
@@ -127,13 +127,15 @@ beforeEach(async () => {
 function call(
   input: AgentInput,
   owner = "owner",
-  op: AgentTask["op"] = "command"
+  op: AgentTask["op"] = "command",
+  access?: AgentTask["access"]
 ) {
   return controller.handleAgent({
     type: "agentOp",
     id: "task",
     identity: input.agent_id ?? input.agent ?? "",
     owner,
+    ...(access ? { access } : {}),
     generation: controller.agentGeneration,
     expires: Date.now() + 10000,
     op,
@@ -389,4 +391,130 @@ test("create and rename retries return their own result after later failures or 
   });
   expect(created.statusCode).toBe(0);
   expect(data(created).action?.action).toBe("create");
+});
+
+const team = { role: "agent" as const, principal: "team", maxAgents: 2 };
+const other = { role: "agent" as const, principal: "other", maxAgents: 2 };
+function restricted(
+  input: AgentInput,
+  access = team,
+  owner = "team-session",
+  op: AgentTask["op"] = "command"
+) {
+  return call(input, owner, op, access);
+}
+test("restricted ownership protects reads, mutations, retries and list across principals", () => {
+  const created = data(
+    restricted({ action: "create", name: "A", request_id: "create" })
+  );
+  call({ action: "create", name: "Admin", request_id: "admin" });
+  for (const action of [
+    "status",
+    "inventory",
+    "join",
+    "stop",
+    "rename",
+    "appearance",
+  ] as const) {
+    expect(
+      restricted(
+        { action, agent_id: created.agent_id!, name: "Hijack", appearance: {} },
+        other
+      ).statusMessage
+    ).toBe("AGENT_ACCESS_DENIED");
+  }
+  expect(
+    restricted({ action: "create", name: "A", request_id: "create" }, other)
+      .statusMessage
+  ).toBe("AGENT_ACCESS_DENIED");
+  expect(restricted({ action: "status", agent: "Admin" }).statusMessage).toBe(
+    "AGENT_ACCESS_DENIED"
+  );
+  const list = restricted({ action: "list" }).data as {
+    agents: AgentSnapshot[];
+  };
+  expect(list.agents.map((a) => a.name)).toEqual(["A"]);
+  expect(
+    (restricted({ action: "list" }, other).data as { agents: unknown[] }).agents
+  ).toHaveLength(0);
+  expect(
+    restricted(
+      { action: "status", agent: "A" },
+      other,
+      "other-session",
+      "perception"
+    ).statusMessage
+  ).toBe("AGENT_ACCESS_DENIED");
+});
+test("restricted quota is principal-wide and survives a registry reload", async () => {
+  restricted({ action: "create", name: "A", request_id: "a" });
+  restricted(
+    { action: "create", name: "B", request_id: "b" },
+    team,
+    "second-session"
+  );
+  expect(
+    restricted({ action: "create", name: "C", request_id: "c" }).statusMessage
+  ).toBe("AGENT_QUOTA_EXCEEDED");
+  players = [];
+  await reload();
+  expect(
+    restricted(
+      { action: "create", name: "C", request_id: "c" },
+      team,
+      "new-session"
+    ).statusMessage
+  ).toBe("AGENT_QUOTA_EXCEEDED");
+  expect(
+    restricted({ action: "status", agent: "A" }, other).statusMessage
+  ).toBe("AGENT_ACCESS_DENIED");
+  expect(restricted({ action: "status", agent: "A" }).statusCode).toBe(0);
+  expect(
+    restricted({ action: "join", agent: "A", request_id: "join" }).statusMessage
+  ).toContain("AGENT_RECOVERY_REQUIRED");
+  // Only a trusted administrator can recover an absent character.
+  expect(
+    call({ action: "join", agent: "A", request_id: "recover" }).statusCode
+  ).toBe(0);
+});
+test("restricted reconnect retains the live entity and blocks lifecycle/spawn escapes", () => {
+  const first = data(
+    restricted({ action: "create", name: "A", request_id: "a" })
+  );
+  players[0]!.location = { x: 30, y: -60, z: 24 };
+  restricted({ action: "status", agent: "A" }, team, "team-session", "release");
+  const resumed = data(
+    restricted(
+      { action: "join", agent: "A", request_id: "join" },
+      team,
+      "new-session"
+    )
+  );
+  expect(resumed.entity_id).toBe(first.entity_id);
+  expect(resumed.position).toEqual({ x: 30, y: -60, z: 24 });
+  for (const action of ["leave", "remove"] as const)
+    expect(restricted({ action, agent: "A" }).statusMessage).toBe(
+      "FORBIDDEN_ACTION"
+    );
+  for (const action of ["create", "join"] as const)
+    expect(
+      restricted({ action, agent: "A", name: "B", spawn: { x: 0, y: 0, z: 0 } })
+        .statusMessage
+    ).toBe("SPAWN_OVERRIDE_FORBIDDEN");
+  expect(
+    restricted({ action: "batch", agent: "A", steps: [{ action: "leave" }] })
+      .statusMessage
+  ).toBe("FORBIDDEN_ACTION");
+});
+
+test("released restricted character remains physical after normal suspension grace", () => {
+  restricted({ action: "create", name: "A", request_id: "a" });
+  restricted({ action: "status", agent: "A" }, team, "team-session", "release");
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 61000);
+  try {
+    advance(10);
+    expect(players[0]!.isValid).toBe(true);
+  } finally {
+    clock.mockRestore();
+  }
 });

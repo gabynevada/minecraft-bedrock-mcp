@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { PackBridge } from "../transport/pack-bridge.js";
 import type { ToolCallResult } from "../types.js";
 import { agentContext, type AgentContext } from "./context.js";
+import { gameplayPolicyError } from "./protocol.js";
 import { profileSchema } from "./schema.js";
 import type {
   AgentInput,
@@ -45,6 +46,13 @@ export class AgentService {
     this.sessions.set(context.sessionKey, { context, agents: new Set() });
   }
   private profile(ctx: AgentContext): AgentProfile {
+    if (ctx.access?.role === "agent")
+      return {
+        ...this.defaults,
+        gamemode: "survival",
+        dimension: "overworld",
+        spawn: ctx.access.spawn ?? this.defaults.spawn,
+      };
     return this.profiles[ctx.agentId] ?? this.defaults;
   }
   private async send(
@@ -62,6 +70,7 @@ export class AgentService {
       id: randomUUID(),
       identity: input.agent_id ?? input.agent ?? "",
       owner: ctx.sessionKey,
+      ...(ctx.access ? { access: ctx.access } : {}),
       generation,
       expires: Date.now() + 9000,
       op,
@@ -114,6 +123,10 @@ export class AgentService {
     const ctx = agentContext.getStore();
     if (!ctx?.initialized || ctx.closed || !this.sessions.has(ctx.sessionKey))
       return { success: false, message: "SESSION_NOT_INITIALIZED" };
+    if (ctx.access?.role === "agent") {
+      const reason = gameplayPolicyError(input);
+      if (reason) return { success: false, message: reason };
+    }
     if (this.profile(ctx).mode === "off")
       return {
         success: false,
@@ -121,7 +134,7 @@ export class AgentService {
       };
     const request = {
       ...input,
-      ...(!["status", "list"].includes(input.action)
+      ...(!["status", "list", "inventory"].includes(input.action)
         ? { request_id: input.request_id ?? randomUUID() }
         : {}),
     };
@@ -132,7 +145,7 @@ export class AgentService {
       if (
         snapshot?.agent_id &&
         result.success &&
-        !["status", "list"].includes(input.action)
+        !["status", "list", "inventory"].includes(input.action)
       )
         this.sessions.get(ctx.sessionKey)?.agents.add(snapshot.agent_id);
       if (ctx.closed) {
@@ -199,6 +212,22 @@ export class AgentService {
     if (!r.success || !s?.player_name)
       throw new Error(r.message ?? "NOT_JOINED");
     return s;
+  }
+  async visibleEntities(selector: {
+    agent?: string;
+    agent_id?: string;
+  }): Promise<import("../utils/render/views.js").SceneEntity[]> {
+    // selfState checks initialization and access even for this internal read.
+    const state = await this.selfState(selector);
+    const ctx = agentContext.getStore()!;
+    const r = await this.send(ctx, "perception", {
+      action: "status",
+      agent_id: state.agent_id!,
+    });
+    if (!r.success) throw new Error(r.message ?? "PERCEPTION_FAILED");
+    return (
+      r.data as { entities: import("../utils/render/views.js").SceneEntity[] }
+    ).entities;
   }
   async self(
     selector: { agent?: string; agent_id?: string } = {}
