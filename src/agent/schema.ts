@@ -41,6 +41,7 @@ const agentName = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
 const singleAgentSchema = z
   .discriminatedUnion("action", [
     z.object({ action: z.literal("list") }).strict(),
+    z.object({ action: z.literal("inventory"), ...selector }).strict(),
     z
       .object({
         action: z.literal("create"),
@@ -217,6 +218,7 @@ const batchSchema = z
           "remove",
           "batch",
           "status",
+          "inventory",
           "stop",
         ].includes(String(step["action"])) ||
         step["agent"] !== undefined ||

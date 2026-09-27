@@ -60,6 +60,12 @@ interface LookArgs {
  * yaw/pitch or a look-at point — e.g. to peek through a window from outside.
  */
 export class LookTool extends BaseTool {
+  constructor(
+    private readonly characterOnly = false,
+    private readonly visibleEntities?: () => Promise<SceneEntity[]>
+  ) {
+    super();
+  }
   private selfResolver?: (selector?: {
     agent?: string;
     agent_id?: string;
@@ -135,6 +141,8 @@ export class LookTool extends BaseTool {
   };
 
   async execute(args: LookArgs): Promise<ToolCallResult> {
+    if (this.characterOnly && !args.agent && !args.agent_id)
+      return { success: false, message: "AGENT_TARGET_REQUIRED" };
     let selfView: AgentSnapshot | undefined;
     if (args.target !== undefined)
       return {
@@ -322,7 +330,9 @@ export class LookTool extends BaseTool {
         );
       }
 
-      const entities = await this.nearbyEntities(eye, maxDistance, fromPlayer);
+      const entities = this.visibleEntities
+        ? await this.visibleEntities()
+        : await this.nearbyEntities(eye, maxDistance, fromPlayer);
       const heading = facingName(yaw);
       const tilt = Math.round(pitch);
       const title =
@@ -366,7 +376,7 @@ export class LookTool extends BaseTool {
         ` · sky ${out.skyPct}%` +
         (out.nearest !== null ? ` · nearest block ${out.nearest}m` : "") +
         `\nVisible mobs: ${out.visible.length ? listSeen(out.visible) : "none"}` +
-        (out.hidden.length
+        (!this.characterOnly && out.hidden.length
           ? `\nBehind blocks (not drawn): ${listSeen(out.hidden)}`
           : "") +
         `\nImage (attached below): ${out.image.title} (${out.image.width}×${out.image.height}) — ` +
@@ -397,6 +407,7 @@ export class LookTool extends BaseTool {
               }
             : {}),
           visible: out.visible.map((s) => ({
+            ...(s.entity.id ? { entity_id: s.entity.id } : {}),
             type: s.entity.typeId.replace(/^minecraft:/, ""),
             ...(s.entity.name ? { name: s.entity.name } : {}),
             distance: s.distance,
@@ -434,6 +445,7 @@ export class LookTool extends BaseTool {
       if (res.statusCode < 0) return [];
       const data = (res.data ?? {}) as {
         entities?: Array<{
+          id?: string;
           typeId: string;
           location: Vec3;
           nameTag?: string;
@@ -450,6 +462,7 @@ export class LookTool extends BaseTool {
             )
         )
         .map((e) => ({
+          ...(e.id ? { id: e.id } : {}),
           typeId: e.typeId,
           x: e.location.x,
           y: e.location.y,

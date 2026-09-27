@@ -268,3 +268,66 @@ test("player and look advertise named selectors while retaining player actions",
     expect(tool.inputSchema.properties["target"]).toBeUndefined();
   }
 });
+
+test("restricted credentials ignore client-selected profiles and carry trusted principal policy", async () => {
+  const calls: AgentTask[] = [];
+  const service = new AgentService(
+    {
+      isConnected: true,
+      agentGeneration: "g",
+      enqueueTask: async (task) => {
+        if (task.type !== "agentOp") throw new Error("unexpected");
+        calls.push(task);
+        return {
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "ok",
+          data: { agents: [] },
+        };
+      },
+    },
+    {
+      MCP_AGENT_MODE: "manual",
+      MCP_AGENT_SPAWN: '{"x":24,"y":-60,"z":20}',
+      MCP_AGENT_PROFILES: JSON.stringify({
+        admin: {
+          mode: "manual",
+          name: "Creative",
+          spawn: { x: 0, y: 10, z: 0 },
+          gamemode: "creative",
+        },
+      }),
+    }
+  );
+  const context: AgentContext = {
+    sessionKey: "session",
+    agentId: "admin",
+    initialized: true,
+    closed: false,
+    access: { role: "agent", principal: "team", maxAgents: 2 },
+  };
+  service.opened(context);
+  await agentContext.run(context, () =>
+    service.execute({ action: "create", name: "Builder" })
+  );
+  expect(calls[0]?.profile).toMatchObject({
+    gamemode: "survival",
+    spawn: { x: 24, y: -60, z: 20 },
+  });
+  expect(calls[0]?.access).toMatchObject({
+    role: "agent",
+    principal: "team",
+    maxAgents: 2,
+  });
+  const before = calls.length;
+  for (const input of [
+    { action: "leave", agent: "Builder" },
+    { action: "create", name: "B", spawn: { x: 1, y: 2, z: 3 } },
+    { action: "batch", agent: "Builder", steps: [{ action: "remove" }] },
+  ] as AgentInput[]) {
+    expect(
+      (await agentContext.run(context, () => service.execute(input))).success
+    ).toBe(false);
+  }
+  expect(calls).toHaveLength(before);
+});

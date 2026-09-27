@@ -60,6 +60,7 @@ export type TerrainView = (typeof TERRAIN_VIEWS)[number];
 export type VoxelView = (typeof VOXEL_VIEWS)[number];
 
 export interface SceneEntity {
+  id?: string;
   typeId: string;
   x: number;
   y: number;

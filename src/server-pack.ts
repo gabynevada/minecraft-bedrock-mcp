@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AgentService } from "./agent/service.js";
+import { ObserveTool } from "./tools/core/observe.js";
 import { AgentTool } from "./tools/core/agent.js";
 import { agentContext, type AgentContext } from "./agent/context.js";
 /**
@@ -31,7 +32,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 import { PackBridge } from "./transport/pack-bridge.js";
-import { McpHttpServer } from "./transport/mcp-http.js";
+import { McpHttpServer, type AgentCredentials } from "./transport/mcp-http.js";
 import type { ToolCallResult } from "./types.js";
 
 import { BuildShapeTool } from "./tools/advanced/building/build-shape.js";
@@ -91,6 +92,7 @@ function readNumber(
 export class MinecraftPackMCPServer {
   private bridge: PackBridge;
   private tools: BaseTool[] = [];
+  private gameplayTools: BaseTool[] = [];
   private agents!: AgentService;
   private mcpHttp: McpHttpServer | null = null;
   private port = 8059;
@@ -106,27 +108,29 @@ export class MinecraftPackMCPServer {
     token: string,
     locale?: SupportedLocale,
     allowedHosts?: string[],
-    allowedOrigins?: string[]
+    allowedOrigins?: string[],
+    agentCredentials?: AgentCredentials
   ): Promise<void> {
     this.port = port;
     this.bridge = new PackBridge(port);
 
     this.agents = new AgentService(this.bridge);
-    this.agents.start();
     initializeLocale(locale);
 
     // Build the shared tool set ONCE; all MCP sessions delegate to it.
     this.initializeTools();
 
-    // Start the bridge (behavior-pack API listener) ONCE.
-    this.setupBridge();
-
     // Start the Streamable HTTP MCP listener. registerTools is invoked once
-    // per NEW session with a fresh McpServer; we register the full tool set on
-    // that server, delegating to the shared tools + shared bridge.
+    // per NEW session with a fresh McpServer; register the authenticated role
+    // tool set, delegating to shared services and one world bridge.
     this.mcpHttp = new McpHttpServer({
       port: mcpPort,
       token,
+      agentCredentials:
+        agentCredentials ??
+        (JSON.parse(
+          process.env["MCP_AGENT_CREDENTIALS"] ?? "{}"
+        ) as AgentCredentials),
       registerTools: (mcp, context): void =>
         this.registerAllTools(mcp, context),
       onInitialized: (context) => this.agents.opened(context),
@@ -134,6 +138,8 @@ export class MinecraftPackMCPServer {
       ...(allowedHosts ? { allowedHosts } : {}),
       ...(allowedOrigins ? { allowedOrigins } : {}),
     });
+    this.agents.start();
+    this.setupBridge();
     this.mcpHttp.start();
   }
 
@@ -152,7 +158,9 @@ export class MinecraftPackMCPServer {
 
     this.bridge.onDisconnect(() => {
       console.error("Behavior pack disconnected.");
-      this.tools.forEach((t) => t.setSocketBEInstances(null));
+      [...this.tools, ...this.gameplayTools].forEach((t) =>
+        t.setSocketBEInstances(null)
+      );
     });
 
     this.bridge.onPlayerJoin((name: string) => {
@@ -180,7 +188,9 @@ export class MinecraftPackMCPServer {
     // surface. The cast is safe because all methods the tools call are
     // implemented by the pack adapter.
     const world = this.bridge.world as unknown as World;
-    this.tools.forEach((t) => t.setSocketBEInstances(world));
+    [...this.tools, ...this.gameplayTools].forEach((t) =>
+      t.setSocketBEInstances(world)
+    );
   }
 
   private initializeTools(): void {
@@ -204,6 +214,11 @@ export class MinecraftPackMCPServer {
       new SoundsTool(),
       new PersistentDataTool(),
       new BuildShapeTool(),
+    ];
+
+    this.gameplayTools = [
+      new AgentTool(this.agents, true),
+      new ObserveTool(this.agents),
     ];
 
     const commandExecutor = (command: string): Promise<ToolCallResult> =>
@@ -253,7 +268,7 @@ export class MinecraftPackMCPServer {
   }
 
   /**
-   * Register the FULL tool set onto the supplied McpServer. Called once per new
+   * Register the authenticated role's tool set onto the supplied McpServer. Called once per new
    * MCP session by McpHttpServer. The McpServer is per-session; `this.tools`
    * and `this.bridge` are shared singletons, so handlers naturally share state.
    */
@@ -264,7 +279,9 @@ export class MinecraftPackMCPServer {
   private registerModularTools(mcp: McpServer, context: AgentContext): void {
     const converter = new SchemaToZodConverter();
 
-    this.tools.forEach((tool) => {
+    const registered =
+      context.access?.role === "agent" ? this.gameplayTools : this.tools;
+    registered.forEach((tool) => {
       const zodSchema = converter.convert(tool.inputSchema);
 
       mcp.registerTool(
@@ -272,8 +289,9 @@ export class MinecraftPackMCPServer {
         {
           title: tool.name,
           description: tool.description,
-          inputSchema:
-            tool.name === "agent" ? z.object(zodSchema).strict() : zodSchema,
+          inputSchema: ["agent", "observe"].includes(tool.name)
+            ? z.object(zodSchema).strict()
+            : zodSchema,
         },
         async (args: Record<string, unknown>) => {
           try {

@@ -94,6 +94,7 @@ services:
     environment:
       MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:-e2e-token}"
       MCP_PORT: "8060"
+      MCP_AGENT_CREDENTIALS: "${MCP_AGENT_CREDENTIALS:-{}}"
       MCP_AGENT_MODE: "${MCP_AGENT_MODE:-off}"
       MCP_AGENT_PROFILES: "${MCP_AGENT_PROFILES:-{}}"
       MCP_AGENT_SPAWN: '${MCP_AGENT_SPAWN:-{"x":24,"y":-60,"z":20}}'
