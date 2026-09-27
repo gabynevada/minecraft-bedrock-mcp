@@ -686,6 +686,9 @@ function handleSoundOp(task) {
 }
 function handlePersistOp(task) {
     try {
+        if (task.key?.startsWith("mcp_agents:") &&
+            ["set", "delete"].includes(task.op))
+            return fail(task.id, "RESERVED_NAMESPACE");
         let target;
         if (task.scope === "world") {
             target = world;

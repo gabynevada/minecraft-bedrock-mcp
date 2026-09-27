@@ -1,0 +1,392 @@
+/** Execute the real pack controller against a deterministic native API boundary. */
+import { beforeEach, expect, mock, test } from "bun:test";
+import type {
+  AgentTask,
+  AgentInput,
+  AgentSnapshot,
+} from "../src/agent/protocol.js";
+const properties = new Map<string, string | number | boolean>();
+let players: FakePlayer[] = [];
+let callbacks: (() => void)[] = [];
+let tick = 0;
+let instance = 0;
+class FakePlayer {
+  nameTag: string;
+  isValid = true;
+  id: string;
+  selectedSlotIndex = 0;
+  skinWritable = true;
+  location = { x: 24, y: -60, z: 20 };
+  skin = { armSize: "Wide", skinColor: { red: 0, green: 0, blue: 0 } };
+  constructor(public name: string) {
+    this.nameTag = name;
+    this.id = `entity-${++instance}`;
+  }
+  getHeadLocation() {
+    return { ...this.location, y: this.location.y + 1.6 };
+  }
+  getRotation() {
+    return { x: 0, y: 0 };
+  }
+  getComponent(id: string) {
+    if (id === "minecraft:health") return { currentValue: 20 };
+    if (id === "minecraft:equippable")
+      return { getEquipment: () => undefined, setEquipment: () => true };
+    return undefined;
+  }
+  get dimension() {
+    return dimension;
+  }
+  setSkin(skin: typeof this.skin) {
+    if (this.skinWritable) this.skin = structuredClone(skin);
+  }
+  setRotation() {}
+  stopMoving() {}
+  stopBreakingBlock() {}
+  stopInteracting() {}
+  stopUsingItem() {}
+  stopSwimming() {}
+  moveRelative() {}
+  disconnect() {
+    this.isValid = false;
+  }
+}
+const dimension = {
+  id: "minecraft:overworld",
+  getBlock: (p: { x: number; y: number; z: number }) => ({
+    isAir: p.y >= -60,
+    isLiquid: false,
+  }),
+};
+await mock.module("@minecraft/server", () => ({
+  world: {
+    getDynamicPropertyIds: () => [...properties.keys()],
+    getDynamicProperty: (k: string) => properties.get(k),
+    setDynamicProperty: (
+      k: string,
+      v: string | number | boolean | undefined
+    ) => (v === undefined ? properties.delete(k) : properties.set(k, v)),
+    getAllPlayers: () => players.filter((p) => p.isValid),
+    getDimension: () => dimension,
+  },
+  system: {
+    get currentTick() {
+      return tick;
+    },
+    runInterval: (fn: () => void) => callbacks.push(fn),
+  },
+  GameMode: {
+    Survival: "survival",
+    Creative: "creative",
+    Adventure: "adventure",
+  },
+  Direction: { Up: "Up" },
+  EquipmentSlot: {
+    Head: "Head",
+    Chest: "Chest",
+    Legs: "Legs",
+    Feet: "Feet",
+    Offhand: "Offhand",
+    Mainhand: "Mainhand",
+  },
+  ItemStack: class {},
+  ItemLockMode: { none: "none" },
+  EnchantmentTypes: { get: () => undefined },
+}));
+await mock.module("@minecraft/server-gametest", () => ({
+  spawnSimulatedPlayer: (_pos: unknown, name: string) => {
+    const p = new FakePlayer(name);
+    players.push(p);
+    return p;
+  },
+  getPlayerSkin: (p: FakePlayer) => structuredClone(p.skin),
+  PersonaArmSize: { Slim: "Slim", Wide: "Wide" },
+}));
+let controller: {
+  agentGeneration: string;
+  handleAgent(task: AgentTask): {
+    id: string;
+    statusCode: number;
+    statusMessage: string;
+    data?: unknown;
+  };
+};
+let moduleIndex = 0;
+async function reload() {
+  callbacks = [];
+  controller = await import(
+    `../behavior-pack/src/agent-controller.ts?test=${++moduleIndex}`
+  );
+}
+beforeEach(async () => {
+  properties.clear();
+  players = [];
+  tick = 0;
+  await reload();
+});
+function call(
+  input: AgentInput,
+  owner = "owner",
+  op: AgentTask["op"] = "command"
+) {
+  return controller.handleAgent({
+    type: "agentOp",
+    id: "task",
+    identity: input.agent_id ?? input.agent ?? "",
+    owner,
+    generation: controller.agentGeneration,
+    expires: Date.now() + 10000,
+    op,
+    profile: {
+      mode: "manual",
+      name: "Default",
+      spawn: { x: 24, y: -60, z: 20 },
+      dimension: "overworld",
+      gamemode: "survival",
+    },
+    input,
+  });
+}
+const data = (r: ReturnType<typeof call>) => r.data as AgentSnapshot;
+function advance(count: number) {
+  for (let i = 0; i < count; i++) {
+    tick++;
+    for (const fn of callbacks) fn();
+  }
+}
+test("real controller creates multiple identities, renames registry and rejects collisions", () => {
+  const a = call({ action: "create", name: "Builder", request_id: "create-a" });
+  const b = call({ action: "create", name: "Farmer", request_id: "create-b" });
+  expect(a.statusCode).toBe(0);
+  expect(data(a).agent_id).not.toBe(data(b).agent_id);
+  expect(
+    call({
+      action: "rename",
+      agent: "Builder",
+      name: "Architect",
+      request_id: "rename",
+    }).statusCode
+  ).toBe(0);
+  expect(call({ action: "status", agent: "Builder" }).statusMessage).toBe(
+    "AGENT_NOT_FOUND"
+  );
+  expect(data(call({ action: "status", agent: "Architect" })).entity_id).toBe(
+    data(a).entity_id
+  );
+  expect(
+    call({
+      action: "rename",
+      agent: "Architect",
+      name: "farmer",
+      request_id: "collision",
+    }).statusMessage
+  ).toBe("NAME_IN_USE");
+});
+test("real controller queues same-player work and stop cancels each result", () => {
+  call({ action: "create", name: "Builder", request_id: "create" });
+  const move = call({
+    action: "move",
+    agent: "Builder",
+    forward: 1,
+    duration_ms: 1000,
+    request_id: "move",
+  });
+  const turn = call({
+    action: "turn",
+    agent: "Builder",
+    yaw: 90,
+    request_id: "turn",
+  });
+  expect(data(move).action?.state).toBe("running");
+  expect(data(turn).action?.state).toBe("queued");
+  call({ action: "stop", agent: "Builder", request_id: "stop" });
+  expect(
+    call({ action: "status", agent: "Builder", action_id: "turn" }).statusCode
+  ).toBe(-1);
+  expect(
+    data(call({ action: "status", agent: "Builder", action_id: "move" })).action
+      ?.state
+  ).toBe("cancelled");
+});
+test("queued rename follows immutable player and collision rechecks at execution", () => {
+  call({ action: "create", name: "A", request_id: "create-a" });
+  call({ action: "create", name: "B", request_id: "create-b" });
+  call({
+    action: "move",
+    agent: "A",
+    forward: 0,
+    duration_ms: 100,
+    request_id: "wait",
+  });
+  call({
+    action: "rename",
+    agent: "A",
+    name: "Reserved",
+    request_id: "queued",
+  });
+  call({ action: "rename", agent: "B", name: "Reserved", request_id: "other" });
+  advance(5);
+  expect(
+    call({ action: "status", agent: "A", action_id: "queued" }).statusMessage
+  ).toBe("NAME_IN_USE");
+});
+test("appearance profile survives suspension and a fresh script registry", async () => {
+  const first = data(
+    call({ action: "create", name: "Builder", request_id: "create" })
+  );
+  expect(
+    call({
+      action: "appearance",
+      agent: "Builder",
+      appearance: { arm_size: "Slim" },
+      request_id: "skin",
+    }).statusCode
+  ).toBe(0);
+  call({ action: "leave", agent: "Builder", request_id: "leave" });
+  players = [];
+  await reload();
+  const restored = data(
+    call({ action: "join", agent: "Builder", request_id: "join" })
+  );
+  expect(restored.agent_id).toBe(first.agent_id);
+  expect(restored.appearance?.arm_size).toBe("Slim");
+  expect(restored.entity_id).not.toBe(first.entity_id);
+});
+test("lifecycle retry after reload returns receipt without repeating its effect", async () => {
+  call({ action: "create", name: "Builder", request_id: "create" });
+  call({
+    action: "rename",
+    agent: "Builder",
+    name: "Architect",
+    request_id: "rename",
+  });
+  call({ action: "leave", agent: "Architect", request_id: "leave" });
+  players = [];
+  await reload();
+  const before = data(call({ action: "status", agent: "Architect" }));
+  const retry = call({
+    action: "create",
+    name: "Builder",
+    request_id: "create",
+  });
+  expect(data(retry).agent_id).toBe(before.agent_id);
+  expect(data(retry).lifecycle).toBe("absent");
+  expect(players).toHaveLength(0);
+});
+test("unverified item transfer is blocked after reload", async () => {
+  const first = data(
+    call({ action: "create", name: "Builder", request_id: "create" })
+  );
+  const key = `mcp_agents:${first.agent_id}`;
+  const record = JSON.parse(properties.get(key) as string);
+  record.equipmentState = "transferring";
+  properties.set(key, JSON.stringify(record));
+  players = [];
+  await reload();
+  expect(
+    call({ action: "join", agent: "Builder", request_id: "join" }).statusMessage
+  ).toContain("EQUIPMENT_RECOVERY_REQUIRED");
+  expect(players).toHaveLength(0);
+});
+test("session release cancels work without deleting the world record", () => {
+  const first = data(
+    call({ action: "create", name: "Builder", request_id: "create" })
+  );
+  call({
+    action: "move",
+    agent: "Builder",
+    forward: 1,
+    duration_ms: 1000,
+    request_id: "move",
+  });
+  call({ action: "status", agent: "Builder" }, "owner", "release");
+  expect(properties.has(`mcp_agents:${first.agent_id}`)).toBe(true);
+  expect(
+    data(call({ action: "join", agent: "Builder", request_id: "join" }, "next"))
+      .entity_id
+  ).toBe(first.entity_id);
+});
+
+test("removed create retries cannot recreate a player, removal retries cannot delete a replacement", async () => {
+  call({ action: "create", name: "Builder", request_id: "create-old" });
+  expect(
+    call({ action: "remove", agent: "Builder", request_id: "remove-old" })
+      .statusCode
+  ).toBe(0);
+  expect(
+    call({ action: "create", name: "Builder", request_id: "create-old" })
+      .statusMessage
+  ).toBe("AGENT_REMOVED");
+  const replacement = data(
+    call({ action: "create", name: "Builder", request_id: "create-new" })
+  );
+  expect(
+    call({ action: "remove", agent: "Builder", request_id: "remove-old" })
+      .statusCode
+  ).toBe(0);
+  expect(data(call({ action: "status", agent: "Builder" })).agent_id).toBe(
+    replacement.agent_id
+  );
+  players = [];
+  await reload();
+  expect(
+    call({ action: "create", name: "Builder", request_id: "create-old" })
+      .statusMessage
+  ).toBe("AGENT_REMOVED");
+});
+
+test("unsupported skin application retains previous appearance", () => {
+  call({ action: "create", name: "Builder", request_id: "create" });
+  players[0]!.skinWritable = false;
+  const before = data(call({ action: "status", agent: "Builder" }));
+  expect(
+    call({
+      action: "appearance",
+      agent: "Builder",
+      appearance: { arm_size: "Slim" },
+      request_id: "skin",
+    }).statusMessage
+  ).toContain("APPEARANCE_UNSUPPORTED");
+  expect(data(call({ action: "status", agent: "Builder" })).appearance).toEqual(
+    before.appearance
+  );
+});
+test("create and rename retries return their own result after later failures or collisions", () => {
+  const original = data(
+    call({ action: "create", name: "Builder", request_id: "create" })
+  );
+  call({
+    action: "rename",
+    agent: "Builder",
+    name: "Architect",
+    request_id: "rename",
+  });
+  call({
+    action: "rename",
+    agent: "Architect",
+    name: "Foreman",
+    request_id: "new-name",
+  });
+  call({ action: "create", name: "Architect", request_id: "other" });
+  const retry = call({
+    action: "rename",
+    agent_id: original.agent_id!,
+    name: "Architect",
+    request_id: "rename",
+  });
+  expect(retry.statusCode).toBe(0);
+  expect(data(retry).name).toBe("Foreman");
+  call({
+    action: "rename",
+    agent: "Foreman",
+    name: "Architect",
+    request_id: "fail",
+  });
+  const created = call({
+    action: "create",
+    name: "Builder",
+    request_id: "create",
+  });
+  expect(created.statusCode).toBe(0);
+  expect(data(created).action?.action).toBe("create");
+});

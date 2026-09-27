@@ -7,8 +7,16 @@ import { GameMode, AbilityType } from "../../types/minecraft.js";
  * Specialized in player management, permissions, and information retrieval
  */
 export class PlayerTool extends BaseTool {
-  private selfResolver?: () => Promise<string>;
-  setSelfResolver(resolve: () => Promise<string>): void {
+  private selfResolver?: (selector?: {
+    agent?: string;
+    agent_id?: string;
+  }) => Promise<string>;
+  setSelfResolver(
+    resolve: (selector?: {
+      agent?: string;
+      agent_id?: string;
+    }) => Promise<string>
+  ): void {
     this.selfResolver = resolve;
   }
   readonly name = "player";
@@ -18,12 +26,8 @@ export class PlayerTool extends BaseTool {
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
-      target: {
-        type: "string",
-        enum: ["self"],
-        description:
-          "Resolve the calling session's managed player; excludes player_name and camera overrides",
-      },
+      agent: { type: "string", description: "Named managed player" },
+      agent_id: { type: "string", description: "Stable managed player ID" },
       action: {
         type: "string",
         description:
@@ -183,6 +187,8 @@ export class PlayerTool extends BaseTool {
   async execute(args: {
     action: string;
     target?: "self";
+    agent?: string;
+    agent_id?: string;
     player_name?: string;
     message?: string;
     item_id?: string;
@@ -203,16 +209,28 @@ export class PlayerTool extends BaseTool {
     keep_on_death?: boolean;
     steps?: SequenceStep[];
   }): Promise<ToolCallResult> {
-    if (args.target === "self") {
+    if (args.target !== undefined)
+      return {
+        success: false,
+        message: "TARGET_REMOVED: use agent or agent_id",
+      };
+    if (args.agent !== undefined || args.agent_id !== undefined) {
       if (args.player_name)
         return {
           success: false,
-          message: "target:self conflicts with an explicit target/camera",
+          message:
+            "Managed agent selector conflicts with an explicit player/camera",
         };
       if (!this.selfResolver)
         return { success: false, message: "SESSION_REQUIRED" };
       try {
-        args = { ...args, player_name: await this.selfResolver() };
+        args = {
+          ...args,
+          player_name: await this.selfResolver({
+            ...(args.agent ? { agent: args.agent } : {}),
+            ...(args.agent_id ? { agent_id: args.agent_id } : {}),
+          }),
+        };
       } catch (e) {
         return { success: false, message: String(e) };
       }
@@ -361,7 +379,10 @@ export class PlayerTool extends BaseTool {
 
         case "get_inventory": {
           const pi = player as unknown as {
-            getInventory?: () => Promise<unknown>;
+            getInventory?: (selector?: {
+              agent?: string;
+              agent_id?: string;
+            }) => Promise<unknown>;
           };
           if (typeof pi.getInventory === "function") {
             result = await pi.getInventory();

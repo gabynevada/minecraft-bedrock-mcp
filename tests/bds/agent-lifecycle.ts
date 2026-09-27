@@ -1,246 +1,201 @@
-/** Destructive lifecycle tests ONLY for the disposable local-test-world compose stack. */
+/** Persistence acceptance: only the disposable local-test-world compose stack. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { McpTestClient, type ToolCallOutcome } from "../helpers/mcp-client.js";
+import { McpTestClient } from "../helpers/mcp-client.js";
 import type { AgentSnapshot } from "../../src/agent/protocol.js";
-const out = "/tmp/mcp-agent-lifecycle";
+const out = "/tmp/mcp-named-lifecycle";
 mkdirSync(out, { recursive: true });
-const clients: McpTestClient[] = [];
-let counter = 0;
-const results: Array<{ name: string; passed: boolean; error?: string }> = [];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const connect = async (id?: string) => {
-  const c = new McpTestClient(
-    "http://localhost:8060",
-    process.env["MCP_BRIDGE_TOKEN"] ?? "e2e-token",
-    id
-  );
-  await c.initialize();
-  clients.push(c);
-  return c;
+const connect = async () => {
+  let last: unknown;
+  for (let n = 0; n < 60; n++) {
+    const client = new McpTestClient(
+      "http://localhost:8060",
+      process.env["MCP_BRIDGE_TOKEN"] ?? "e2e-token"
+    );
+    try {
+      await client.initialize();
+      return client;
+    } catch (e) {
+      last = e;
+      await sleep(500);
+    }
+  }
+  throw new Error(`MCP did not restart: ${String(last)}`);
 };
+
+let c = await connect(),
+  i = 0;
 async function call(
-  c: McpTestClient,
-  name: string,
+  tool: string,
   args: Record<string, unknown>,
-  error = false
-): Promise<ToolCallOutcome> {
-  const r = await c.callTool(name, args);
+  allowError = false
+) {
+  const r = await c.callTool(tool, args);
   writeFileSync(
-    `${out}/${++counter}-${name}.json`,
-    JSON.stringify({ args, ...r.raw.result }, null, 2)
+    `${out}/${++i}-${tool}.json`,
+    JSON.stringify({ args, result: r.raw.result }, null, 2)
   );
-  if (!error) assert(!r.isError, r.text);
+  if (!allowError) assert(!r.isError, r.text);
   return r;
 }
-const data = (r: ToolCallOutcome) =>
+const data = (r: Awaited<ReturnType<typeof call>>) =>
   (r.raw.result!["structuredContent"] as { data: AgentSnapshot }).data;
-const state = async (c: McpTestClient) =>
-  data(await call(c, "agent", { action: "status" }));
-const docker = (...args: string[]) =>
+const agent = async (args: Record<string, unknown>) =>
+  data(await call("agent", args));
+const docker = (args: string[]) =>
   new Promise<void>((resolve, reject) => {
-    const p = spawn(
-      "docker",
-      ["compose", "-f", "docker-compose.bds-e2e.yml", ...args],
-      { stdio: "inherit" }
-    );
+    const p = spawn("docker", args, { stdio: "inherit" });
     p.on("error", reject);
     p.on("exit", (code) =>
-      code === 0
-        ? resolve()
-        : reject(new Error(`docker ${args.join(" ")} exited ${code}`))
+      code === 0 ? resolve() : reject(new Error(`docker exit ${code}`))
     );
   });
-async function check(name: string, fn: () => Promise<void>) {
-  try {
-    await fn();
-    results.push({ name, passed: true });
-    console.log(`PASS ${name}`);
-  } catch (e) {
-    results.push({ name, passed: false, error: String(e) });
-    console.error(`FAIL ${name}: ${String(e)}`);
-  }
-}
-let admin = await connect(),
-  a = await connect("test-a");
-const command = (s: string) => call(admin, "execute_command", { command: s });
-try {
-  assert.equal((await state(a)).lifecycle, "alive");
-  await check("network client coexists without being adopted", async () => {
-    const list = await call(admin, "player", { action: "list_all_players" });
-    assert(list.text.includes("McpTestBot"));
-    assert(list.text.includes("McpAgentA"));
-    const managed = await state(a);
-    assert.equal(managed.player_name, "McpAgentA");
-    await call(admin, "player", {
-      action: "get_info",
-      player_name: "McpTestBot",
-    });
-  });
-  await check(
-    "death rejects actions; explicit respawn restores alive state",
-    async () => {
-      await command('kill "McpAgentA"');
-      await sleep(500);
-      assert.equal((await state(a)).lifecycle, "dead");
-      assert(
-        (await call(a, "agent", { action: "jump" }, true)).text.includes("DEAD")
-      );
-      const respawn = data(
-        await call(a, "agent", { action: "respawn", wait_ms: 3000 })
-      );
-      assert.equal(respawn.lifecycle, "alive");
-      assert.equal(respawn.action?.state, "completed");
-      await command('tp "McpAgentA" 24 -60 20');
-    }
-  );
-  await check(
-    "occluded interaction and unloaded navigation fail explicitly",
-    async () => {
-      await command('tp "McpAgentA" 24 -60 20');
-      await command("fill 25 -60 19 25 -58 21 stone");
-      await command("setblock 26 -60 20 lever");
-      assert(
-        (
-          await call(
-            a,
-            "agent",
-            { action: "interact", position: { x: 26, y: -60, z: 20 } },
-            true
-          )
-        ).text.includes("OCCLUDED")
-      );
-      assert(
-        (
-          await call(
-            a,
-            "agent",
-            { action: "navigate", position: { x: 10000, y: -60, z: 10000 } },
-            true
-          )
-        ).isError
-      );
-      await command("fill 25 -60 19 25 -58 21 air");
-      await command("setblock 26 -60 20 air");
-    }
-  );
-  await check(
-    "bridge crash watchdog cancels mining; reconnect preserves player",
-    async () => {
-      await command("setblock 25 -60 20 bedrock");
-      const before = await state(a);
-      const mining = data(
-        await call(a, "agent", {
-          action: "mine",
-          position: { x: 25, y: -60, z: 20 },
-          timeout_ms: 30000,
-          wait_ms: 0,
-        })
-      );
-      assert.equal(mining.action?.state, "running");
-      await docker("kill", "bridge");
-      await sleep(18000);
-      await docker("start", "bridge");
-      await sleep(4000);
-      admin = await connect();
-      a = await connect("test-a");
-      assert.equal((await state(a)).entity_id, before.entity_id);
-      const ended = data(
-        await call(
-          a,
-          "agent",
-          { action: "status", action_id: mining.action!.action_id },
-          true
-        )
-      );
-      assert.equal(ended.action?.state, "cancelled");
-      assert.equal(ended.action?.reason, "LEASE_EXPIRED");
-      await command("setblock 25 -60 20 air");
-    }
-  );
-  await check(
-    "world restart reconciles player and invalidates old generation",
-    async () => {
-      const before = await state(a);
-      await docker("restart", "minecraft-bedrock");
-      let after: AgentSnapshot | undefined;
-      for (let i = 0; i < 40; i++) {
-        await sleep(1000);
-        try {
-          after = await state(a);
-          if (
-            after.lifecycle === "alive" &&
-            after.generation !== before.generation
-          )
-            break;
-        } catch {
-          /* pack starting */
-        }
-      }
-      assert(after?.generation && after.generation !== before.generation);
-      assert.equal(after.lifecycle, "alive");
-      assert.equal(after.player_name, "McpAgentA");
-    }
-  );
-  await check(
-    "last-session teardown stops actions and grace expiry disconnects",
-    async () => {
-      const action = data(
-        await call(a, "agent", {
-          action: "move",
-          forward: 1,
-          strafe: 0,
-          duration_ms: 5000,
-          wait_ms: 0,
-        })
-      );
-      assert.equal(action.action?.state, "running");
-      await a.close();
-      const observer = await connect();
-      await sleep(750);
-      const first = await call(observer, "player", {
-        action: "get_location",
-        player_name: "McpAgentA",
-      });
-      await sleep(750);
-      const second = await call(observer, "player", {
-        action: "get_location",
-        player_name: "McpAgentA",
-      });
-      const location = (r: ToolCallOutcome) =>
-        (
-          r.raw.result!["structuredContent"] as {
-            data: { result: { x: number; y: number; z: number } };
-          }
-        ).data.result;
-      const p1 = location(first),
-        p2 = location(second);
-      assert(
-        Math.hypot(p1.x - p2.x, p1.y - p2.y, p1.z - p2.z) < 0.01,
-        "player kept moving after session teardown"
-      );
-      for (let i = 0; i < 13; i++) await sleep(5000);
-      const list = await call(observer, "player", {
-        action: "list_all_players",
-      });
-      assert(!list.text.includes("McpAgentA"));
-      a = await connect("test-a");
-      assert.equal((await state(a)).lifecycle, "alive");
-    }
-  );
-} finally {
-  for (const c of clients) {
+const ready = async () => {
+  for (let n = 0; n < 60; n++) {
     try {
-      await c.callTool("agent", { action: "leave" });
+      const r = await call("agent", { action: "list" }, true);
+      if (!r.isError) return;
     } catch {
-      /* closed bridge sessions */
+      /* restarting */
     }
-    await c.close();
+    await sleep(1000);
   }
-  writeFileSync(`${out}/checks.json`, JSON.stringify(results, null, 2));
+  throw new Error("World did not reconnect");
+};
+const checks: string[] = [];
+try {
+  await call(
+    "execute_command",
+    { command: "tickingarea remove named_spawn" },
+    true
+  );
+  await call("execute_command", {
+    command: "tickingarea add 20 -64 16 31 -40 26 named_spawn true",
+  });
+  await sleep(500);
+  await call("agent", { action: "remove", agent: "Persistent" }, true);
+  const created = await agent({
+    action: "create",
+    name: "Persistent",
+    spawn: { x: 24, y: -60, z: 20 },
+  });
+  await call("execute_command", {
+    command: 'replaceitem entity "Persistent" slot.hotbar 0 iron_sword 1',
+  });
+  await call("execute_command", {
+    command: 'enchant "Persistent" sharpness 2',
+  });
+  const original = await agent({ action: "status", agent: "Persistent" });
+  await c.close();
+  c = await connect();
+  const retained = await agent({ action: "join", agent: "Persistent" });
+  assert.equal(retained.entity_id, original.entity_id);
+  assert.equal(retained.agent_id, created.agent_id);
+  checks.push("reconnect retains entity and logical identity");
+  console.log(`PASS ${checks[checks.length - 1]}`);
+  await agent({ action: "leave", agent: "Persistent" });
+  const saved = await call("persistent_data", {
+    op: "get",
+    scope: "world",
+    key: `mcp_agents:${created.agent_id}`,
+  });
+  assert(saved.text.includes("sharpness"));
+  await c.close();
+  await docker([
+    "compose",
+    "-f",
+    "docker-compose.bds-e2e.yml",
+    "restart",
+    "bridge",
+  ]);
+  c = await connect();
+  await ready();
+  const afterBridge = await agent({ action: "join", agent: "Persistent" });
+  assert.equal(afterBridge.agent_id, created.agent_id);
+  assert.deepEqual(afterBridge.appearance, original.appearance);
+  checks.push("bridge restart retains named appearance and saved equipment");
+  console.log(`PASS ${checks[checks.length - 1]}`);
+  await agent({ action: "leave", agent: "Persistent" });
+  await c.close();
+  // Override the normal destructive template import for this one restart.
+  const override = `${out}/preserve-world.yml`;
+  writeFileSync(
+    override,
+    'services:\n  minecraft-bedrock:\n    environment:\n      FORCE_WORLD_COPY: "false"\n'
+  );
+  await docker([
+    "compose",
+    "-f",
+    "docker-compose.bds-e2e.yml",
+    "-f",
+    override,
+    "up",
+    "-d",
+    "--no-deps",
+    "--force-recreate",
+    "minecraft-bedrock",
+  ]);
+  c = await connect();
+  await ready();
+  const savedAfter = await agent({ action: "status", agent: "Persistent" });
+  assert.equal(savedAfter.agent_id, created.agent_id);
+  assert.equal(savedAfter.lifecycle, "absent");
+  assert.equal(savedAfter.equipment_state, "saved");
+  assert.deepEqual(savedAfter.appearance, original.appearance);
+  const restored = await agent({ action: "join", agent: "Persistent" });
+  assert.equal(restored.agent_id, created.agent_id);
+  assert.deepEqual(restored.appearance, original.appearance);
+  const inventory = await call("player", {
+    action: "get_inventory",
+    agent: "Persistent",
+  });
+  assert(inventory.text.includes("iron_sword"));
+  await agent({ action: "leave", agent: "Persistent" });
+  const restoredRecord = await call("persistent_data", {
+    op: "get",
+    scope: "world",
+    key: `mcp_agents:${created.agent_id}`,
+  });
+  assert(restoredRecord.text.includes("sharpness"));
+  checks.push(
+    "BDS restart preserves world registry, appearance and enchanted equipment"
+  );
+  console.log(`PASS ${checks[checks.length - 1]}`);
+  await agent({ action: "join", agent: "Persistent" });
+  await call("execute_command", { command: "gamerule keepinventory false" });
+  await call("execute_command", { command: 'kill "Persistent"' });
+  await sleep(250);
+  await call(
+    "execute_command",
+    { command: "kill @e[type=item,x=24,y=-60,z=20,r=5]" },
+    true
+  );
+  await agent({ action: "respawn", agent: "Persistent", wait_ms: 5000 });
+  const empty = await call("player", {
+    action: "get_inventory",
+    agent: "Persistent",
+  });
+  assert(!empty.text.includes("iron_sword"));
+  checks.push("death does not restore dropped equipment");
+  console.log(`PASS ${checks[checks.length - 1]}`);
+  await c.close();
+  c = await connect();
+  await sleep(61000);
+  const suspended = await agent({ action: "status", agent: "Persistent" });
+  assert.equal(suspended.lifecycle, "absent");
+  assert.equal(
+    (await agent({ action: "join", agent: "Persistent" })).agent_id,
+    created.agent_id
+  );
+  checks.push("identity survives suspension beyond the old grace period");
+  console.log(`PASS ${checks[checks.length - 1]}`);
+} finally {
+  await call("agent", { action: "remove", agent: "Persistent" }, true).catch(
+    () => {}
+  );
+  await c.close();
+  writeFileSync(`${out}/checks.json`, JSON.stringify(checks, null, 2));
 }
-console.log(
-  `${results.filter((r) => r.passed).length}/${results.length} lifecycle checks passed`
-);
-if (results.some((r) => !r.passed)) process.exitCode = 1;
+console.log(`${checks.length} lifecycle checks passed`);

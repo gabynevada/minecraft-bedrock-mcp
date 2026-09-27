@@ -5,14 +5,23 @@ export interface Point {
   z: number;
 }
 export interface AgentProfile {
-  mode: "off" | "manual" | "auto";
+  mode: "off" | "manual";
   name: string;
   spawn: Point;
   dimension: "overworld" | "nether" | "the_end";
   gamemode: "survival" | "creative" | "adventure";
 }
+export interface AgentAppearance {
+  arm_size?: "Slim" | "Wide";
+  skin_color?: { red: number; green: number; blue: number };
+}
 export interface AgentInput {
   action:
+    | "create"
+    | "list"
+    | "remove"
+    | "appearance"
+    | "batch"
     | "join"
     | "rename"
     | "status"
@@ -29,6 +38,11 @@ export interface AgentInput {
     | "attack"
     | "stop"
     | "respawn";
+  agent?: string;
+  agent_id?: string;
+  spawn?: Point;
+  appearance?: AgentAppearance;
+  steps?: AgentInput[];
   request_id?: string;
   name?: string;
   action_id?: string;
@@ -61,13 +75,20 @@ export interface AgentTask {
 export interface AgentAction {
   action_id: string;
   action: string;
-  state: "running" | "completed" | "failed" | "cancelled";
+  state: "queued" | "running" | "completed" | "failed" | "cancelled";
   reason: string | null;
   elapsed_ticks: number;
   evidence: Record<string, unknown>;
 }
 export interface AgentSnapshot {
   identity: string;
+  agent_id?: string;
+  name?: string;
+  appearance?: AgentAppearance;
+  appearance_revision?: number;
+  applied_appearance?: AgentAppearance;
+  recovery_error?: string;
+  equipment_state?: string;
   generation: string;
   lifecycle: "absent" | "alive" | "dead";
   player_name: string | null;
