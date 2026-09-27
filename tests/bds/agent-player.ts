@@ -105,6 +105,126 @@ try {
     );
   });
   await check(
+    "chosen name, rename, collision protection and retry safety",
+    async () => {
+      const joined = await agent(manual, {
+        action: "join",
+        name: "ChosenBuilder",
+      });
+      assert.equal(joined.player_name, "ChosenBuilder");
+      assert.equal(joined.display_name, "ChosenBuilder");
+      await command('replaceitem entity "ChosenBuilder" slot.hotbar 0 stone 7');
+      const args = {
+        action: "rename",
+        name: "Architect",
+        request_id: `rename-${Date.now()}`,
+      };
+      const renamed = await agent(manual, args);
+      assert.equal(renamed.display_name, "Architect");
+      assert.equal(renamed.player_name, "ChosenBuilder");
+      assert.equal(renamed.entity_id, joined.entity_id);
+      assert.deepEqual(renamed.position, joined.position);
+      const inventory = await call(manual, "player", {
+        action: "get_inventory",
+        target: "self",
+      });
+      assert.deepEqual((data(inventory) as { result: unknown }).result, [
+        { slot: 0, typeId: "minecraft:stone", amount: 7 },
+      ]);
+      const info = data(
+        await call(manual, "player", { action: "get_info", target: "self" })
+      ) as { result: { rawName: string } };
+      assert.equal(info.result.rawName, "Architect");
+      // A retry returns retained evidence without undoing a subsequent rename.
+      await agent(manual, { action: "rename", name: "Foreman" });
+      const retry = await agent(manual, args);
+      assert.equal(retry.display_name, "Foreman");
+      assert.equal(retry.action?.action_id, renamed.action?.action_id);
+      assert(
+        (
+          await call(manual, "agent", { ...args, name: "Other" }, true)
+        ).text.includes("REQUEST_ID_CONFLICT")
+      );
+      for (const name of ["McpAgentA", "mcpagenta"]) {
+        const rejected = await call(
+          manual,
+          "agent",
+          { action: "rename", name },
+          true
+        );
+        assert(rejected.isError && rejected.text.includes("NAME_IN_USE"));
+      }
+      const collision = await call(
+        b,
+        "agent",
+        { action: "rename", name: "foreman" },
+        true
+      );
+      assert(collision.isError && collision.text.includes("NAME_IN_USE"));
+      assert.equal(
+        (await agent(manual, { action: "join", name: "LeadBuilder" }))
+          .entity_id,
+        joined.entity_id
+      );
+      assert.equal(
+        (await agent(manual, { action: "status" })).display_name,
+        "LeadBuilder"
+      );
+      for (const name of ["", "a".repeat(33), "bad name", "§aBuilder"]) {
+        assert(
+          (await call(manual, "agent", { action: "rename", name }, true))
+            .isError
+        );
+      }
+      assert.equal(
+        (await agent(manual, { action: "status" })).display_name,
+        "LeadBuilder"
+      );
+    }
+  );
+  await check(
+    "renamed player survives respawn and reconnect; rejoin uses chosen name",
+    async () => {
+      // This group can run independently with AGENT_TEST_FILTER.
+      await agent(manual, { action: "join", name: "LeadBuilder" });
+      const before = await agent(manual, { action: "status" });
+      await command(`kill "${before.player_name}"`);
+      await sleep(300);
+      const respawned = await agent(manual, {
+        action: "respawn",
+        wait_ms: 3000,
+      });
+      assert.equal(respawned.lifecycle, "alive");
+      assert.equal(respawned.display_name, "LeadBuilder");
+      await manual.close();
+      const reconnected = client("test-manual");
+      clients.push(reconnected);
+      await reconnected.initialize();
+      const retained = await agent(reconnected, { action: "status" });
+      assert.equal(retained.entity_id, respawned.entity_id);
+      assert.equal(retained.display_name, "LeadBuilder");
+      await agent(reconnected, { action: "leave" });
+      const rejoined = await agent(reconnected, { action: "join" });
+      assert.equal(rejoined.player_name, "LeadBuilder");
+      assert.equal(rejoined.display_name, "LeadBuilder");
+      await agent(reconnected, { action: "leave" });
+      const rejected = await call(
+        reconnected,
+        "agent",
+        { action: "join", name: "McpAgentB" },
+        true
+      );
+      assert(rejected.isError && rejected.text.includes("NAME_IN_USE"));
+      assert.equal(
+        (await agent(reconnected, { action: "join", name: "AvailableName" }))
+          .player_name,
+        "AvailableName"
+      );
+      await agent(reconnected, { action: "leave" });
+      await reconnected.close();
+    }
+  );
+  await check(
     "parallel navigation produces independent final positions",
     async () => {
       const [sa, sb] = await Promise.all([

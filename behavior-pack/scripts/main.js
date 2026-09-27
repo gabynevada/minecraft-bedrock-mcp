@@ -799,8 +799,24 @@ function handleScoreboardOp(task) {
 }
 async function executeTask(task) {
     switch (task.type) {
-        case "agentOp":
-            return handleAgent(task);
+        case "agentOp": {
+            const result = handleAgent(task);
+            const state = result.data;
+            if (result.statusCode >= 0 &&
+                state?.entity_id &&
+                (task.input.action === "rename" || task.input.action === "join")) {
+                const p = world.getPlayers().find((p) => p.id === state.entity_id);
+                if (p)
+                    void post("/api/event", {
+                        type: "playerUpdate",
+                        playerName: p.name,
+                        player: buildPackPlayer(p),
+                    }).catch(() => {
+                        /* next hello refreshes metadata */
+                    });
+            }
+            return result;
+        }
         case "cmd":
             return Promise.resolve(handleCmd(task));
         case "playerOp":

@@ -95,6 +95,7 @@ function snapshot(
       generation: agentGeneration,
       lifecycle: "absent",
       player_name: null,
+      display_name: null,
       entity_id: null,
       action: action ?? m.last ?? null,
     };
@@ -104,6 +105,7 @@ function snapshot(
     generation: agentGeneration,
     lifecycle: health > 0 ? "alive" : "dead",
     player_name: p.name,
+    display_name: p.nameTag || p.name,
     entity_id: p.id,
     position: { ...p.location },
     head_position: p.getHeadLocation(),
@@ -165,6 +167,30 @@ function blockState(p: SimulatedPlayer, pos: Vector3): string {
     states: b.permutation.getAllStates(),
   });
 }
+function validateName(name: string, self?: SimulatedPlayer): void {
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) error("INVALID_NAME");
+  const key = name.toLowerCase();
+  if (
+    world
+      .getAllPlayers()
+      .some(
+        (p) =>
+          p.id !== self?.id &&
+          (p.name.toLowerCase() === key || p.nameTag.toLowerCase() === key)
+      )
+  )
+    error("NAME_IN_USE");
+}
+function rename(m: Managed, name: string, result: AgentAction): void {
+  const p = player(m, true);
+  validateName(name, p);
+  result.evidence["previous_display_name"] = p.nameTag || p.name;
+  p.nameTag = name;
+  if (p.nameTag !== name) error("RENAME_REJECTED");
+  m.profile.name = name;
+  result.evidence["display_name"] = p.nameTag;
+  result.evidence["player_name"] = p.name;
+}
 function start(m: Managed, input: AgentInput): AgentAction {
   const id = input.request_id;
   if (!id) return error("REQUEST_ID_REQUIRED");
@@ -207,8 +233,8 @@ function start(m: Managed, input: AgentInput): AgentAction {
     if (input.action === "join") {
       let fresh = false;
       if (!m.player?.isValid) {
-        if (world.getAllPlayers().some((p) => p.name === m.profile.name))
-          error("NAME_IN_USE");
+        const name = input.name ?? m.profile.name;
+        validateName(name);
         const dim = world.getDimension(m.profile.dimension);
         const feet = {
           x: Math.floor(m.profile.spawn.x),
@@ -226,16 +252,24 @@ function start(m: Managed, input: AgentInput): AgentAction {
           error("UNSAFE_SPAWN");
         m.player = spawnSimulatedPlayer(
           { ...m.profile.spawn, dimension: dim },
-          m.profile.name,
+          name,
           {
             survival: GameMode.Survival,
             creative: GameMode.Creative,
             adventure: GameMode.Adventure,
           }[m.profile.gamemode]
         );
+        m.profile.name = name;
         fresh = true;
       }
+      if (input.name !== undefined) rename(m, input.name, result);
       result.evidence["fresh_spawn"] = fresh;
+      finish(m, "completed");
+      return result;
+    }
+    if (input.action === "rename") {
+      if (input.name === undefined) error("INVALID_NAME");
+      rename(m, input.name!, result);
       finish(m, "completed");
       return result;
     }
@@ -514,8 +548,12 @@ function start(m: Managed, input: AgentInput): AgentAction {
         if ((p.getComponent("minecraft:health")?.currentValue ?? 0) > 0)
           error("NOT_DEAD");
         if (!p.respawn()) error("RESPAWN_REJECTED");
-        run.check = () =>
-          (p.getComponent("minecraft:health")?.currentValue ?? 0) > 0;
+        run.check = () => {
+          if ((p.getComponent("minecraft:health")?.currentValue ?? 0) <= 0)
+            return false;
+          p.nameTag = m.profile.name;
+          return true;
+        };
         break;
       default:
         error("UNKNOWN_ACTION");
@@ -543,7 +581,7 @@ export function handleAgent(task: AgentTask): {
         m = {
           identity: task.identity,
           owner: task.owner,
-          profile: task.profile,
+          profile: { ...task.profile },
           renewed: Date.now(),
           released: null,
           history: new Map(),

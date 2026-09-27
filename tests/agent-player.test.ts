@@ -23,6 +23,7 @@ function setup(mode = "auto") {
           generation: task.generation,
           lifecycle: "absent",
           player_name: null,
+          display_name: null,
           entity_id: null,
           action: null,
         };
@@ -31,12 +32,15 @@ function setup(mode = "auto") {
       if (task.op === "command") {
         if (task.input.action === "join") {
           s.lifecycle = "alive";
-          s.player_name = task.profile.name;
+          s.player_name ??= task.input.name ?? task.profile.name;
+          s.display_name = task.input.name ?? s.display_name ?? s.player_name;
           s.entity_id ??= `entity-${++entities}`;
         }
+        if (task.input.action === "rename") s.display_name = task.input.name!;
         if (task.input.action === "leave") {
           s.lifecycle = "absent";
           s.player_name = null;
+          s.display_name = null;
           s.entity_id = null;
         }
       }
@@ -84,6 +88,89 @@ describe("managed agent contract", () => {
     expect(
       agentSchema.safeParse({ action: "turn", yaw: 0, pitch: 0 }).success
     ).toBe(true);
+  });
+  test("names are valid only on join and rename", () => {
+    for (const name of ["Builder", "Miner_2", "Scout-1", "a".repeat(32)]) {
+      expect(agentSchema.safeParse({ action: "join", name }).success).toBe(
+        true
+      );
+      expect(agentSchema.safeParse({ action: "rename", name }).success).toBe(
+        true
+      );
+    }
+    for (const name of [
+      "",
+      "a".repeat(33),
+      "Two Words",
+      "§aName",
+      "bad\nname",
+      "@a",
+      123,
+    ]) {
+      expect(agentSchema.safeParse({ action: "join", name }).success).toBe(
+        false
+      );
+      expect(agentSchema.safeParse({ action: "rename", name }).success).toBe(
+        false
+      );
+    }
+    expect(agentSchema.safeParse({ action: "rename" }).success).toBe(false);
+    expect(
+      agentSchema.safeParse({ action: "status", name: "Builder" }).success
+    ).toBe(false);
+  });
+  test("chosen names survive world recreation while self uses the command name", async () => {
+    const h = setup("manual"),
+      a = h.ctx("a"),
+      other = h.ctx("a", "other");
+    h.service.opened(a);
+    const joined = (await h.invoke(a, { action: "join", name: "Builder" }))
+      .data as AgentSnapshot;
+    expect(joined.player_name).toBe("Builder");
+    await h.invoke(a, { action: "rename", name: "Architect" });
+    expect(await agentContext.run(a, () => h.service.self())).toBe("Builder");
+    h.service.opened(other);
+    expect(
+      (await h.invoke(other, { action: "rename", name: "Stolen" })).message
+    ).toBe("CONTROL_IN_USE");
+    await h.invoke(other, { action: "status" });
+    h.bridge.agentGeneration = "generation-2";
+    const recreated = (await h.invoke(a, { action: "status" }))
+      .data as AgentSnapshot;
+    expect(recreated.player_name).toBe("Architect");
+    expect(recreated.entity_id).not.toBe(joined.entity_id);
+  });
+  test("a custom join recovers a name collision without enabling failed manual joins", async () => {
+    for (const mode of ["manual", "auto"]) {
+      const h = setup(mode),
+        a = h.ctx("a");
+      const original = h.bridge.enqueueTask;
+      let rejectedJoins = 0;
+      h.bridge.enqueueTask = async (task) => {
+        if (
+          task.type === "agentOp" &&
+          task.input.action === "join" &&
+          !task.input.name
+        ) {
+          rejectedJoins++;
+          return { id: task.id, statusCode: -1, statusMessage: "NAME_IN_USE" };
+        }
+        return original(task);
+      };
+      h.service.opened(a);
+      expect((await h.invoke(a, { action: "join" })).success).toBe(false);
+      if (mode === "manual") {
+        const count = rejectedJoins;
+        await h.invoke(a, { action: "status" });
+        expect(rejectedJoins).toBe(count);
+      }
+      const recovered = await h.invoke(a, {
+        action: "join",
+        name: "Available",
+      });
+      expect(recovered.success).toBe(true);
+      expect((recovered.data as AgentSnapshot).player_name).toBe("Available");
+    }
   });
   test("no session cannot create a player", async () => {
     const { service, calls } = setup();
