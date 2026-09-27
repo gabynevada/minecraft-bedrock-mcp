@@ -119,8 +119,8 @@ function summarizeEntities(
  *  - `column`    — non-destructive vertical readback of one x/z column.
  *  - `probe`     — non-destructive voxel readback of a bounded box. Output is
  *    schematic-compatible (palette+paletteStates+size+voxels and a regions form)
- *    so it round-trips straight back into the `schematic` tool, plus a rich
- *    `cells` list carrying each block's permutation states.
+ *    so it round-trips straight back into the `schematic` tool, plus a
+ *    readable `cells` list grouping non-air blocks by permutation state.
  *
  * Readback uses the scripting block-query path (`Dimension.getBlock`): one
  * structural call per cell, no commands, full block state captured. It is
@@ -133,7 +133,7 @@ function summarizeEntities(
 export class ScanTool extends BaseTool {
   readonly name = "scan";
   readonly description =
-    "See and understand an existing area. heightmap and structure return rendered PNG IMAGES by default (real block colors, you + nearby mobs marked, world-coordinate axis labels) plus a compact text summary. Actions: heightmap(cheap surface sweep — run first: top-down hillshaded color map; views:['iso'] for a 3D terrain view; lists surface materials and entities), column(non-destructive vertical readback of one x/z column), probe(bounded non-destructive voxel readback; output feeds straight into `schematic`: keep paletteStates, size, origin and air_mode with palette/voxels, or use states-bearing regions relative to origin; includes per-cell states; image:true adds a render), structure(show a bounded area around the player or a point: 3D ISO image and factual sample counts by default; retains bounds warnings; analysis:true adds heuristic windows/doors/holes estimates, ascii:true adds an ASCII cross-section; views adds top/plan and north/south/east/west elevations from the SAME probe (up to 4 images, no re-scan), cut_y slices the build to show a floor plan / interior; detail:true adds ASCII per-level FLOOR PLANS; coarse:2-3 for a low-res whole-building pass). Use images to check shape, symmetry, orientation and 'does it look right' after building. For structure text-only maps use image:false,ascii:true; heightmap image:false includes ASCII maps. Uses the scripting block-query path (no commands); captures full block state. palette is optional — supply it to filter to blocks of interest.";
+    "See and understand an existing area. heightmap and structure return rendered PNG IMAGES by default (real block colors, you + nearby mobs marked, world-coordinate axis labels) plus a compact text summary. Actions: heightmap(cheap surface sweep — run first: top-down hillshaded color map; views:['iso'] for a 3D terrain view; lists surface materials and entities), column(non-destructive vertical readback of one x/z column), probe(bounded non-destructive voxel readback; output feeds straight into `schematic`: keep paletteStates, size, origin and air_mode with palette/voxels, or use states-bearing regions relative to origin; cells groups non-air blocks by block+states with [x,y,z] positions (air is omitted there but kept in voxels/regions); image:true adds a render), structure(show a bounded area around the player or a point: 3D ISO image and factual sample counts by default; retains bounds warnings; analysis:true adds heuristic windows/doors/holes estimates, ascii:true adds an ASCII cross-section; views adds top/plan and north/south/east/west elevations from the SAME probe (up to 4 images, no re-scan), cut_y slices the build to show a floor plan / interior; detail:true adds ASCII per-level FLOOR PLANS; coarse:2-3 for a low-res whole-building pass). Use images to check shape, symmetry, orientation and 'does it look right' after building. For structure text-only maps use image:false,ascii:true; heightmap image:false includes ASCII maps. Uses the scripting block-query path (no commands); captures full block state. palette is optional — supply it to filter to blocks of interest.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -1230,17 +1230,38 @@ export class ScanTool extends BaseTool {
       if (regionsTruncated) break;
     }
 
-    // Rich per-cell list (states passthrough). Capped so a big probe can't
+    // Readable non-air block list grouped by permutation: one entry per
+    // block+states with absolute [x,y,z] positions (states omitted when empty).
+    // Known air stays in palette/voxels/regions. Capped so a big probe can't
     // token-bomb; schematic round-trip uses palette/voxels/regions, not this.
-    const kept = points.filter((p) => p.block);
+    const kept = points.filter(
+      (p) => p.block && !ScanTool.AIR_IDS.has(p.block)
+    );
     const cellsTruncated = kept.length > ScanTool.MAX_ECHOED_CELLS;
-    const cellStates = kept.slice(0, ScanTool.MAX_ECHOED_CELLS).map((p) => ({
-      x: p.x,
-      y: p.y,
-      z: p.z,
-      block: p.block,
-      states: p.states,
-    }));
+    const groups = new Map<
+      number,
+      {
+        block: string;
+        states?: BlockStates;
+        positions: Array<[number, number, number]>;
+      }
+    >();
+    for (const p of kept) {
+      const pi = idxOf(p);
+      let group = groups.get(pi);
+      if (!group) {
+        group = {
+          block: palette[pi]!,
+          ...(Object.keys(paletteStates[pi]!).length > 0
+            ? { states: paletteStates[pi]! }
+            : {}),
+          positions: [],
+        };
+        groups.set(pi, group);
+      }
+      group.positions.push([p.x, p.y, p.z]);
+    }
+    const cellStates = [...groups.values()];
 
     return {
       // Both voxel and region coordinates are relative to this origin.
