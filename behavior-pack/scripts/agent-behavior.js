@@ -1,14 +1,14 @@
 import { system, world } from "@minecraft/server";
 import { observeItem } from "./agent-items.js";
-import { safeMove } from "./agent-observation.js";
-import { checkDefense, checkProtectionActive, checkProtectionStep, protectionTarget, isDefenseVisibilityFailure, trackProtection, witnessed, } from "./agent-protection.js";
+import { safeMove, direction } from "./agent-observation.js";
+import { checkDefense, checkProtectionActive, checkProtectionStep, protectionTarget, isDefenseVisibilityFailure, trackProtection, witnessed, incomingThreats, protectionView, } from "./agent-protection.js";
 import { pointInSight } from "./entity-visual.js";
 /** A bounded local feedback loop, never a queued script of unchecked attacks. */
 export function startProtectionBehavior(p, agent, owner, input, result) {
     const b = input.behavior;
     if (!b ||
         !input.guard ||
-        !["engage", "recover", "escort", "escape"].includes(b.kind))
+        !["engage", "recover", "escort", "escape", "guard", "regroup"].includes(b.kind))
         throw new Error("INVALID_BEHAVIOR");
     checkProtectionActive(agent, owner, b.registration);
     if (b.kind === "engage" &&
@@ -20,10 +20,22 @@ export function startProtectionBehavior(p, agent, owner, input, result) {
     if (b.kind === "escape" &&
         !["backward", "left", "right"].includes(b.escape_direction ?? ""))
         throw new Error("INVALID_ESCAPE_DIRECTION");
+    if (b.maneuver !== undefined &&
+        ((b.kind !== "guard" && (b.kind !== "engage" || b.style !== "melee")) ||
+            !["sidestep_left", "sidestep_right", "backstep"].includes(b.maneuver)))
+        throw new Error("INVALID_DEFENSIVE_MANEUVER");
+    if (b.kind === "guard" && !b.maneuver)
+        throw new Error("INVALID_DEFENSIVE_MANEUVER");
     const consumes = b.kind === "recover" || (b.kind === "escape" && !!input.guard.item);
+    const watchStart = b.kind === "guard" ? protectionView(agent, owner) : undefined;
     const start = system.currentTick, ev = result.evidence;
     ev["behavior"] = b.kind;
     ev["stage"] = "equip";
+    if (b.maneuver) {
+        ev["maneuver"] = b.maneuver;
+        ev["defensive_steps"] = 0;
+    }
+    ev["observed_health_lost"] = 0;
     ev["strikes"] = 0;
     ev["observed_target_damage"] = 0;
     ev["shots_released"] = 0;
@@ -82,6 +94,8 @@ export function startProtectionBehavior(p, agent, owner, input, result) {
     const health = () => p.getComponent("minecraft:health")?.currentValue ?? 0;
     const hunger = () => p.getComponent("minecraft:player.hunger")?.currentValue ?? 20;
     let using = false, released = false, chargeTick = 0, nextStrike = start + 2;
+    let reactionUntil = 0, nextReaction = start;
+    let previousSelfHealth = health();
     let previousHealth;
     let visibilityLostAt;
     // Supplied from the model's observation, never from hidden live coordinates.
@@ -134,6 +148,53 @@ export function startProtectionBehavior(p, agent, owner, input, result) {
         p.moveRelative(strafe, forward, 1);
         return true;
     };
+    const protectedStep = (forward, strafe) => {
+        if (p.isOnGround === false)
+            return step(forward, strafe);
+        const d = direction(p.getRotation().y);
+        checkProtectionStep(agent, owner, b.registration, {
+            x: p.location.x + (d.x * forward + d.z * strafe) * 0.8,
+            y: p.location.y,
+            z: p.location.z + (d.z * forward - d.x * strafe) * 0.8,
+        }, b.kind === "engage" ? input.guard.defense : undefined, b.kind === "regroup");
+        return step(forward, strafe);
+    };
+    // Jev chooses the maneuver; native code only tests the chosen condition.
+    const react = (tick) => {
+        if (!b.maneuver)
+            return "idle";
+        const threat = incomingThreats(agent, owner).threats.find((t) => t.threatened_actor === "guardian" &&
+            t.urgency === "high" &&
+            t.expires_tick >= tick);
+        if (!threat) {
+            reactionUntil = 0;
+            return "idle";
+        }
+        if (tick >= reactionUntil) {
+            if (tick < nextReaction)
+                return "idle";
+            reactionUntil = tick + 4;
+            nextReaction = tick + 20;
+            ev["threat_triggers"] = Number(ev["threat_triggers"] ?? 0) + 1;
+            ev["last_threat"] = threat;
+        }
+        const grounded = p.isOnGround !== false;
+        const forward = b.maneuver === "backstep" ? -1 : 0;
+        const strafe = b.maneuver === "sidestep_left"
+            ? -1
+            : b.maneuver === "sidestep_right"
+                ? 1
+                : 0;
+        if (!protectedStep(forward, strafe)) {
+            ev["defensive_blocked"] = true;
+            return "blocked";
+        }
+        if (grounded) {
+            ev["defensive_steps"] = Number(ev["defensive_steps"] ?? 0) + 1;
+            ev["stage"] = "react_to_threat";
+        }
+        return "moving";
+    };
     return {
         cancel,
         check: () => {
@@ -141,6 +202,35 @@ export function startProtectionBehavior(p, agent, owner, input, result) {
             // Ownership and expiry apply to every behavior. Self-recovery needs no
             // target coordinates; combat still uses the full checkDefense below.
             checkProtectionActive(agent, owner, b.registration);
+            const currentHealth = health();
+            ev["observed_health_lost"] =
+                Number(ev["observed_health_lost"]) +
+                    Math.max(0, previousSelfHealth - currentHealth);
+            previousSelfHealth = currentHealth;
+            if (b.kind === "guard") {
+                if (elapsed >= 70)
+                    return complete("threat_watch_complete");
+                // Aim while waiting, then preserve the current movement frame for the burst.
+                if (tick >= reactionUntil)
+                    trackProtection(agent, owner, true);
+                ev["stage"] = "watch_threats";
+                const response = react(tick);
+                if (response === "blocked")
+                    return complete("defensive_route_blocked");
+                if (response === "moving")
+                    return false;
+                p.stopMoving();
+                if (ev["threat_triggers"])
+                    return complete("threat_response_complete");
+                const view = protectionView(agent, owner);
+                if (view &&
+                    watchStart &&
+                    (view.observed_damage > watchStart.observed_damage ||
+                        (view.observed_self_damage ?? 0) >
+                            (watchStart.observed_self_damage ?? 0)))
+                    return complete("threat_watch_interrupted");
+                return false;
+            }
             if (b.kind === "escape" && elapsed < 20) {
                 ev["stage"] = "escape";
                 const forward = b.escape_direction === "backward" ? -1 : 0;
@@ -149,16 +239,8 @@ export function startProtectionBehavior(p, agent, owner, input, result) {
                     : b.escape_direction === "right"
                         ? 1
                         : 0;
-                const yaw = (p.getRotation().y * Math.PI) / 180;
-                checkProtectionStep(agent, owner, b.registration, {
-                    x: p.location.x +
-                        (-Math.sin(yaw) * forward + Math.cos(yaw) * strafe) * 0.8,
-                    y: p.location.y,
-                    z: p.location.z +
-                        (Math.cos(yaw) * forward + Math.sin(yaw) * strafe) * 0.8,
-                });
                 const grounded = p.isOnGround !== false;
-                if (!step(forward, strafe))
+                if (!protectedStep(forward, strafe))
                     throw new Error("NO_SAFE_STEP");
                 if (grounded)
                     ev["escape_steps"] = Number(ev["escape_steps"] ?? 0) + 1;
@@ -198,18 +280,31 @@ export function startProtectionBehavior(p, agent, owner, input, result) {
                     throw new Error("CONSUMPTION_NOT_VERIFIED");
                 return false;
             }
-            if (b.kind === "escort") {
+            if (b.kind === "escort" || b.kind === "regroup") {
                 const target = protectionTarget(agent, owner, b.registration);
                 const distance = Math.hypot(p.location.x - target.location.x, p.location.z - target.location.z);
                 ev["remaining_distance"] = distance;
                 if (distance <= Math.min(8, Math.max(2, b.follow_distance ?? 3)))
-                    return complete("escort_distance_reached");
+                    return complete(`${b.kind}_distance_reached`);
                 if (elapsed >= 20)
-                    return complete("escort_window_complete");
+                    return complete(`${b.kind}_window_complete`);
                 ev["stage"] = "approach";
                 p.lookAtLocation(target.getHeadLocation());
-                if (elapsed > 2 && !step(1)) {
-                    if (!step(0, 1) && !step(0, -1))
+                const approach = (forward, strafe) => {
+                    if (b.kind !== "regroup")
+                        return step(forward, strafe);
+                    try {
+                        return protectedStep(forward, strafe);
+                    }
+                    catch (e) {
+                        if (e instanceof Error &&
+                            ["NO_REGROUP_PROGRESS", "ESCAPE_LEASH_EXCEEDED"].includes(e.message))
+                            return false;
+                        throw e;
+                    }
+                };
+                if (elapsed > 2 && !approach(1, 0)) {
+                    if (!approach(0, 1) && !approach(0, -1))
                         throw new Error("NO_SAFE_STEP");
                 }
                 return false;
@@ -273,9 +368,20 @@ export function startProtectionBehavior(p, agent, owner, input, result) {
             const range = b.style === "bow" ? 16 : 3;
             const aimed = p.getEntitiesFromViewDirection({ maxDistance: range })[0]?.entity.id ===
                 target.id;
+            const response = react(tick);
+            if (response === "blocked")
+                return complete("defensive_route_blocked");
+            if (response === "moving")
+                return false;
             if (b.style === "melee" && distance > 2.6) {
                 ev["stage"] = "approach";
-                if (!step(1) && !step(0, 1) && !step(0, -1))
+                if (b.maneuver) {
+                    if (!protectedStep(1, 0)) {
+                        ev["defensive_blocked"] = true;
+                        return complete("defensive_route_blocked");
+                    }
+                }
+                else if (!step(1) && !step(0, 1) && !step(0, -1))
                     throw new Error("NO_SAFE_STEP");
                 return false;
             }
@@ -288,11 +394,19 @@ export function startProtectionBehavior(p, agent, owner, input, result) {
                     throw new Error("BOW_AIM_LOST");
                 }
                 // A blocked swing never hits an intervening player. Reposition and aim again locally.
-                if (elapsed > 4 && elapsed % 8 < 4 && !step(0, 1))
+                if (!b.maneuver && elapsed > 4 && elapsed % 8 < 4 && !step(0, 1))
                     step(0, -1);
                 return false;
             }
             if (b.style === "bow") {
+                const incoming = incomingThreats(agent, owner).threats;
+                if (incoming.some((t) => t.threatened_actor === "guardian" &&
+                    t.kind === "melee_approach" &&
+                    t.urgency === "high" &&
+                    t.expires_tick >= tick)) {
+                    ev["interrupted_for"] = "incoming_melee";
+                    return complete("bow_interrupted_by_melee");
+                }
                 if (!ammo())
                     throw new Error("NO_AMMUNITION");
                 ev["stage"] = "charge";

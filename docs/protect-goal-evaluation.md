@@ -953,3 +953,407 @@ reported input tokens and median latency 207.6 ms across the focused fixtures
 and paired encounters. All harness cleanup succeeded. Independent checks found
 no remaining managed agents, temporary API key or measurement preload. Containers
 remain running with the tested code.
+
+## Defensive melee capability and comparison (2026-09-28)
+
+Implemented an experimental Jev-selected melee item + lateral movement +
+counterattack bundle. Native movement runs between swings under the existing
+bounded engagement receipt, with grounded floor, ward contact and prospective
+leash checks. Attacks retain all previous evidence/item/LOS/first-hit guards.
+Blocked routes return control to Jev. Recent combat feedback retains eight
+measured intervals within the goal; it does not train model weights or persist
+an adapted policy across goals.
+
+The final production default is **`defensive_movement:false`**. The maneuver
+works physically, but this evaluation did not establish a defensive benefit.
+Both comparison modes still use real Jev. Each encounter explicitly supplied
+true or false, so the later default-only rollout change does not change their
+executed policy. Existing direct engagement remains the default.
+
+### Correctness and acceptance
+
+- Found and fixed a pre-existing coordinate mismatch: native positive strafe
+  moves right (+X at yaw 0), while the floor checker sampled the opposite side.
+  Ground affordances and prospective leash projections now agree with native
+  movement. This correction applies independently of the experimental option.
+- Native obstacle fixture: a left wall produced left=false/right=true, and
+  positive strafe moved X from 24.5 to 25.78846. With the wall on the right,
+  negative strafe moved X from 24.5 to 23.21154 and the affordances reversed.
+- Real Jev selected `melee_0_sidestep_left`; the same running receipt equipped
+  the iron sword, issued 10 grounded movement steps, struck once, and observed
+  7 target HP lost. Readback at tick 11 placed X at 22.71935 from 24.5. This
+  proves execution, not that an incoming attack was dodged. The fixture then
+  cancels the goal; it does not assert eventual victory from that receipt.
+- Existing critical empty-inventory escape and airborne landing-recovery
+  fixtures passed with the corrected native build in
+  `/tmp/jev-defense-verified/native-acceptance.json`.
+- Final new acceptance reports: `/tmp/jev-defense-result/native-acceptance.json`.
+- Unit coverage includes opt-in/default-off behavior, real item/evidence binding,
+  stale maneuver identity, airborne selection with grounded execution, bounded
+  model option counts, all four cardinal strafe projections, prospective leash
+  crossing, blocked ground, revocation, lost sight, health, item changes,
+  cancellation, idempotency, and bounded measured feedback.
+
+### Single-enemy comparison
+
+Alternated three baseline (`false`) and three enabled (`true`) trials through
+`tests/bds/protect-wave.ts`, using `PROTECT_ENCOUNTER=single` and explicit
+`PROTECT_DEFENSIVE_MOVEMENT`. Same arena, iron armor, sword/bow/ammunition,
+potions, normal difficulty, no natural regeneration, and 45-second observation
+window. Both characters survived every full harness window; every husk was
+eliminated and no controller escalated. Sampled elimination times are upper
+bounds. Healing makes final HP different from cumulative damage.
+
+| Trial          | Enemy absent by (s) | Ward final HP | Guardian final HP | Defensive steps | Jev calls |
+| -------------- | ------------------: | ------------: | ----------------: | --------------: | --------: |
+| single-1-false |                8.67 |         17.24 |             20.00 |               0 |         3 |
+| single-1-true  |               16.56 |         10.34 |             17.10 |               9 |         7 |
+| single-2-false |                8.44 |         17.24 |             20.00 |               0 |         3 |
+| single-2-true  |                9.26 |         15.86 |             17.24 |               0 |         5 |
+| single-3-false |               10.09 |         15.86 |             19.86 |               0 |         7 |
+| single-3-true  |               14.16 |          8.96 |             19.86 |               0 |         5 |
+
+Observed average ward damage was **3.22 HP baseline vs 8.28 HP enabled**;
+guardian damage was **1.38 vs 4.60 HP**. Average sampled elimination time was
+**9.07 vs 13.32 seconds**. Enabling an option does not force Jev to choose it:
+only enabled trial 1 recorded completed movement steps. Trial 2 had no sampled
+maneuver receipt; trial 3 selected a maneuver but it failed before stepping.
+Trials 1 and 3 exposed `TARGET_NOT_VISIBLE` from the stricter ward-visibility
+check used for movement. The first interrupted bundle had already moved and
+struck twice; the third stopped before moving or striking. These interruptions
+add decision/recovery time. They must be improved before promoting the strategy.
+
+This is a small, non-seeded policy comparison, not evidence of causal or
+statistically reliable superiority. No successful-dodge rate is claimed. We
+retain the feature as opt-in, and defer persistent adaptation until useful
+maneuvers have credible outcome evidence. Next work should improve ward contact
+while circling and counterattack timing, then repeat the comparison before
+adding projectile avoidance or persistent learning.
+
+### Artifacts and validation
+
+- `/tmp/jev-defense-result/runs.json`, `summary.json`, `metrics.json`,
+  `source-hashes.json`, and `deployed-checks.json` record the final run.
+- Real Jev: **31 requests, all HTTP 200, 99,385 reported input tokens,
+  median latency 210.5 ms**, including the acceptance call and escort preflights.
+- Intermediate attempts are retained under `/tmp/jev-defense*`: initial
+  knockback omitted maneuver options; another run offered them but Jev chose
+  direct engagement; an intermediate native build exposed the strafe mismatch.
+  Those encounters are excluded from this comparison. An obstacle fixture also
+  initially failed on duplicate clearing and left a wall for the next attempt;
+  it now clears owned fixture walls before and after and tolerates already-air.
+- The temporary Jev credential and metrics preload were removed after testing.
+  All test agents, encounters and arena fixtures were cleaned up. The local
+  Docker stack remains running; no LAN/live deployment was performed.
+
+## Incoming-threat state and conditional responses (September 2026)
+
+Replaced unconditional cooldown sidestepping with Jev-selected, pre-armed
+responses. Native perception estimates visible projectile contact and confirmed
+melee attackers' approach. It supplies actor-specific urgency and expiry to
+Jev and evaluates the chosen response each tick. Passive watch can react without
+attacking; predictions never manufacture retaliation evidence. New observed
+damage interrupts a passive watch for a fresh decision. Movement remains
+experimental and disabled by default.
+
+The first live trial exposed repeated reassessment during a quiet watch: Jev
+interpreted absent threats as a reason not to select a direction. Clarifying
+that these options remain stationary and arm a response to a future threat
+resolved the measured case. No model responses were stubbed and no rules
+fallback selected a maneuver. Further test fixes used the actual goal-status
+telemetry, waited for a fresh post-action frame before reading hurt events,
+and allowed a legitimate direct-melee choice instead of requiring every
+combat decision to select a maneuver.
+
+Final container acceptance used the deployed pack and real Jev:
+
+- Jev chose a left sidestep while no aggression or incoming threat existed.
+  The native guard was running before the attacker released its arrow.
+- The projectile forecast triggered at tick 1516, estimating contact in 71 ms.
+  The actual hurt event occurred at tick 1518 (100 ms later at 20 ticks/sec).
+  Native movement issued two grounded steps and moved approximately 0.25
+  blocks before receipt completion. This guard receipt issued zero strikes and
+  zero shots. The guardian nevertheless took 9.98 damage: **detection preceded
+  damage, but the movement did not dodge the arrow**.
+- The melee acceptance verified real Jev selection and authorized sword
+  counterattacks with defensive movement enabled. Jev may legitimately select
+  direct melee; this acceptance does not assert that it always chooses a
+  conditional maneuver.
+
+These forecasts are incomplete estimates, not attack animation detection.
+The short linear projectile model omits gravity/drag and does not guarantee
+that a warning arrives early enough to escape. Melee contact estimates reach,
+not the next swing. Tests reject neutral proximity, receding/missing/hidden
+projectiles, expired evidence and stale choices. They also cover grounded
+movement, blocked routes, cancellation, ownership, passive-watch interruption
+and separation of forecast state from attack permission.
+
+Automated validation: 516 tests passed; bridge and test type checks, lint,
+formatting, bridge build and pack compilation passed. Generated pack scripts
+were rebuilt and checked against the container. This measures operation and
+safety constraints, not a learned policy or a demonstrated reduction in damage.
+
+The final single-husk encounter ran for the complete 45-second window. The
+husk was first observed defeated at 10.31 seconds. Both characters survived:
+ward health 13.10/20 (6.90 damage), guardian health 17.24/20 (2.76 damage).
+Jev used direct sword engagement; this encounter recorded zero defensive
+triggers/steps and therefore does not demonstrate a melee-dodging benefit.
+It used 14 model calls. Across the final acceptance and encounter run, all
+18 Jev requests returned HTTP 200, with 49,956 input tokens and median measured
+request latency 218.8 ms. One encounter is not a controlled efficacy comparison.
+
+Artifacts: `/tmp/jev-threat/native-acceptance.json`,
+`/tmp/guardian_wave_mulj851j/report.json`, and `/tmp/jev-threat/metrics.json`.
+Fixtures were removed, game settings restored, and the temporary Jev key and
+measurement preload removed from the bridge. The container remains running.
+
+## Two-enemy follow-up (September 2026)
+
+Ran two independent local Docker encounters against two husks, using the same
+normal difficulty, iron armor, sword/bow/potion inventory, disabled natural
+regeneration, and `defensive_movement:true` as the single-enemy test. All
+choices came from real Jev. No combat implementation changes were made between
+these trials.
+
+| Trial  | Outcome                                   | Enemy defeats                           | Ward final health | Guardian final health  | Model calls |
+| ------ | ----------------------------------------- | --------------------------------------- | ----------------- | ---------------------- | ----------- |
+| Pair 1 | Ward died at 18.02 s                      | 0 of 2                                  | 0/20              | 8.68/20 after healing  | 12          |
+| Pair 2 | Both survived the 45 s observation window | 2 of 2, first observed clear at 12.48 s | 11.72/20          | 17.10/20 after healing | 14          |
+
+Pair 1 recorded no strikes or released arrows. Its bow engagement failed after
+21 ticks with `DEFENSE_LEASH_OR_HEALTH`. Position samples show knockback
+separating the characters until they were at opposite arena edges. Later
+choices consumed two healing potions and attempted a guard maneuver that
+failed with `ESCAPE_LEASH_EXCEEDED`. One threat trigger produced no grounded
+defensive step. The controller remained active, but did not restore protection
+before the ward died. These receipts support a failure in positioning and
+recovery under pressure; they do not establish that a different initial weapon
+choice would necessarily have won.
+
+Pair 2 recorded six sword strikes and defeated both enemies. One initial
+engagement lost recent ward contact after two strikes; subsequent decisions
+recovered. Jev then selected a sword/backstep bundle: a confirmed melee
+approach triggered one grounded backward step, and that same native receipt
+recorded three strikes and `target_dead`. Another backstep bundle registered
+a threat but no grounded movement before its killing strike. This verifies
+conditional melee movement and counterattack in a real Jev-selected receipt,
+not damage avoidance or a reliable win rate.
+
+Do not interpret protection `observed_damage` as total actual damage: these
+first-person counters can miss damage when contact is lost. The table uses
+actual final actor health; guardian health includes potion recovery.
+
+All 26 Jev requests returned HTTP 200, using 97,749 input tokens with median
+measured latency 234.7 ms. The failed fight was not an API quota/availability
+failure. Two trials are too few to estimate reliability. Larger waves were
+not run because the two-enemy scenario already failed once.
+
+Next improvements to evaluate: restore proximity promptly after knockback,
+exclude defensive directions that already violate the ward leash before
+presenting them to Jev, and improve action selection while both actors are
+under melee pressure. Keep native attack and movement guards intact.
+
+Artifacts: `/tmp/jev-multi-enemy/summary.json`,
+`/tmp/guardian_wave_muljn8ak/report.json`,
+`/tmp/guardian_wave_muljo6hv/report.json`, and
+`/tmp/jev-multi-enemy/metrics.json`. Both fixtures cleaned up successfully;
+no managed actors remain. The temporary Jev key and measurement preload were
+removed, and the deployed sources still match the checkout. The container
+remains running for further testing.
+
+## Enemy details, offensive choices and regrouping
+
+Implemented visible health/max health, velocity and facing in observations.
+Jev receives confirmed enemies' distance to both actors, remaining health (or
+unknown), recent damage evidence, and the guardian's separation and combat
+eligibility. It can choose a permitted attack instead of regrouping. Regroup
+allows checked steps that reduce an exceeded leash, without granting attacks
+outside it. Defensive choices prefilter their initial step against the leash.
+Fresh imminent melee pressure suppresses bow choices or interrupts an already
+started charge without release, then returns the decision to Jev.
+
+All 524 automated tests passed, including choosing offense with a low-health
+enemy while regroup is available, unknown/hidden readbacks, both sides of an
+exceeded leash, blocked and cancelled regrouping, stale choices, question-tree
+bounds, and cancellation of an already-started bow charge. Build, pack build,
+bridge/test type checks, lint, formatting and generated/deployed pack checks
+passed.
+
+Real-Jev acceptance confirmed two successive native regroup windows from an
+initial 14-block separation. The guardian ended at z=27.84 with the stationary
+ward at z=34.5, back inside the ten-block leash, without attacking. The visible
+ward readback included health/max health 20, velocity and facing. Projectile
+response and guarded melee acceptance also passed with the new implementation.
+
+An additional ranged fixture initially failed because no attack became
+eligible; its next run selected the bow but lost visibility before execution.
+The layout placed the ward very close to the guardian after knockback, making
+the shooter vulnerable to leaving the camera cone while tracking the ward.
+Moving the guardian farther back, setting the fixture's follow distance to six,
+and placing the shooter nearer the ward's sight line produced a passing real
+Jev bow choice and shot (attacker health 9.07/20). This was a fixture geometry
+adjustment, not a relaxation of visibility checks. The two-husk comparisons
+below retain their original default distances and loadout.
+
+Four fresh two-husk trials ran in order: enabled, disabled, disabled, enabled.
+Both modes use the new enemy state, regrouping and bow-pressure checks; only
+conditional defensive movement differs.
+
+| Mode/trial | Outcome                                        | Last enemy first observed defeated | Ward final health | Guardian final health | Defensive steps | Regroups |
+| ---------- | ---------------------------------------------- | ---------------------------------- | ----------------- | --------------------- | --------------- | -------- |
+| Enabled 1  | Both alive through 45 s                        | 17.60 s                            | 7.58/20           | 16.96/20              | 6               | 0        |
+| Disabled 1 | Guardian died at 9.37 s; both enemies remained | —                                  | 2.66/20           | 0/20                  | 0               | 0        |
+| Disabled 2 | Ward died at 26.90 s; one enemy remained       | —                                  | 0/20              | 4.54/20               | 0               | 0        |
+| Enabled 2  | Both alive through 45 s                        | 13.24 s                            | 13.10/20          | 17.10/20              | 8               | 1        |
+
+Both successful runs recorded six sword strikes. In enabled trial 2 the sampled
+sequence was direct melee, sword/backstep counterattacks, healing, then
+regrouping after both enemies were defeated. This demonstrates offense followed
+by positional recovery instead of always returning first. The isolated live
+regroup acceptance separately verifies recovery from outside the leash.
+Neither two-enemy comparison selected a bow, so native bow-pressure cancellation
+is validated by the focused native test rather than these encounter receipts.
+
+Disabled trial 1 recorded repeated unattributed 5.22-damage melee hits and no
+successful strikes; the guardian died while attempting escape. Disabled trial 2
+recorded five strikes and a late regroup choice, but lost the ward with one
+attacker remaining. These cases still expose incomplete first-person awareness
+and difficult recovery decisions under pressure. The arena/loadout was matched,
+but encounters were not seeded or identical replays. Four fights do not
+establish a reliable survival advantage or prove that commanded movement
+avoided damage. Keep defensive movement opt-in.
+
+The final acceptance/comparison run recorded 46 Jev attempts: 44 HTTP 200
+responses and two requests aborted during fixture cancellation. Returned usage
+was 173,629 input tokens; median recorded attempt latency was 218.8 ms. No
+quota or HTTP service errors explain the encounter failures.
+
+Evidence: `/tmp/jev-regroup/native-acceptance.json`,
+`/tmp/jev-regroup/summary.json`, `/tmp/jev-regroup/metrics.json` and the four
+referenced encounter reports. Earlier acceptance attempts remain archived under
+`/tmp/jev-regroup/attempt1` and `attempt2`. All encounter cleanups succeeded,
+no managed actors remain, and the temporary key/preload were removed. The
+installed pack and controller sources match the checkout; the local container
+remains running.
+
+## Expanded multi-enemy follow-up
+
+Ran four additional real-Jev Docker encounters without changing the combat
+implementation: two trials with two husks, followed by two with three husks.
+All used `defensive_movement:true`, the same normal difficulty, iron armor,
+sword/bow/two-potion inventory and disabled natural regeneration. Added an
+explicit `PROTECT_ENCOUNTER=trio` fixture and retained spawned and observed entity
+snapshots in reports, including equipment and baby/variant readback.
+
+| Trial  | Outcome            | Enemy defeats | Clear/death time | Ward health | Guardian health |
+| ------ | ------------------ | ------------- | ---------------- | ----------- | --------------- |
+| Pair 1 | Both survived 45 s | 2/2           | Clear by 19.00 s | 8.96/20     | 16.96/20        |
+| Pair 2 | Both survived 45 s | 2/2           | Clear by 16.18 s | 11.72/20    | 15.58/20        |
+| Trio 1 | Ward died          | 2/3           | 25.70 s          | 0/20        | 5.92/20         |
+| Trio 2 | Ward died          | 2/3           | 23.70 s          | 0/20        | 3.30/20         |
+
+The successful pair runs recorded six strikes each, nine/one defensive steps,
+and one completed regroup each. Both trio runs also recorded six strikes and
+two kills, but no threat-triggered defensive movement. Merely enabling a
+maneuver does not mean Jev selects it or its condition occurs during execution.
+Both trio runs left one attacker alive when the ward died. Reinforcement tests
+were not started because neither three-enemy trial succeeded.
+
+A concrete remaining restriction is the existing critical-health cutoff:
+`protectPlan` omits attacks at guardian health <=6, and native `checkDefense`
+also rejects them. Thus richer enemy details do not let Jev choose offensive
+defense at every health level. Both failed trio runs ended below this cutoff.
+This is not the only constraint: trio 1 ended with roughly 10.37 blocks of
+separation (outside the ten-block leash), an escape failed its leash check,
+and the following regroup ended because the ward died. Trio 2 included late
+recovery/search and two regroups without saving the ward. These observations
+justify reviewing critical-health decision eligibility and contact/position
+recovery; they do not prove that allowing another attack would have won.
+
+All 59 Jev calls returned HTTP 200, with 251,299 input tokens and median latency
+219.6 ms. No service or quota failure explains these losses. These are small,
+unseeded samples, not an established success rate. All four fixtures cleaned
+up successfully; no managed agents remain, and the temporary key and metrics
+preload were removed. Installed code still matches the checkout. The local
+container remains available for further testing.
+
+Evidence: `/tmp/jev-multi-expanded/summary.json`,
+`/tmp/jev-multi-expanded/metrics.json` and reports under
+`/tmp/guardian_wave_mulm6mis`, `/tmp/guardian_wave_mulm86dh`,
+`/tmp/guardian_wave_mulm9od8`, `/tmp/guardian_wave_mulmas6y`.
+The harness change passed test type checking, lint and formatting.
+
+## Low-health offense: implementation and live retest
+
+Removed the 6-HP attack exclusion from attack generation, Jev's root activity
+eligibility and native `checkDefense`. The critical-health state remains visible
+and excludes idle watch, but no longer overrides Jev's choice among offense,
+healing, escape, regroup and conditional defense. Instructions explicitly compare
+both actors' health, visible enemy health, incoming threats, observed damage and
+available items. A chosen engagement can continue below the former cutoff.
+Native execution still rejects dead guardians, invalid targets, stale aggression,
+visibility loss, inventory changes and pursuit outside the leash.
+
+Automated regression coverage includes offense/recovery/escape selection at
+critical health, attacking without an available escape, preserving eligibility
+as health falls, and continued native melee/bow execution across the old cutoff.
+Death still interrupts engagement. All 527 tests passed (5,165 assertions), along
+with pack compilation, production/test type checking, lint, formatting and build.
+Generated behavior-pack scripts were rebuilt and deployed; installed pack and
+controller source checksums matched the checkout.
+
+Three focused real-Jev acceptance checks passed:
+
+- At 4 HP, the guardian selected a sword attack and killed a confirmed attacker
+  with 1 HP remaining, without healing. This passed on both acceptance runs;
+  the second also included an earlier escape, illustrating that offense is a
+  choice rather than a forced response.
+- With no identified attacker and no inventory, Jev escaped within the leash.
+- An airborne critical guardian waited for landing and then executed Jev's escape.
+
+The initial acceptance run exposed an obsolete test assumption: an unarmed
+critical guardian was required to escape despite witnessed aggression. Jev
+instead chose a legal empty-hand engagement and landed five strikes. The escape
+fixture now uses damage without an identified attacker, preserving the test of
+escape behavior without forcing a combat preference. The original failed
+assertion and successful landing/offense checks are archived under
+`/tmp/jev-low-health/initial-acceptance/`.
+
+Repeated the three-husk encounter three times with the existing normal-difficulty
+arena, full iron armor, sword/bow/two-healing-potion inventory, disabled natural
+regeneration and `defensive_movement:true`. All nine husks were adults without
+visible equipment. Trials stop on either actor's death or after 45 seconds.
+
+| Trial | Outcome       | Enemy defeats | Death time | Ward health | Guardian health | Strikes |
+| ----- | ------------- | ------------- | ---------- | ----------- | --------------- | ------- |
+| 1     | Ward died     | 0/3           | 18.37 s    | 0/20        | 2.06/20         | 2       |
+| 2     | Guardian died | 0/3           | 22.51 s    | 11.72/20    | 0/20            | 1       |
+| 3     | Guardian died | 2/3           | 34.08 s    | 4.82/20     | 0/20            | 10      |
+
+The change works, but these **0/3 wins do not demonstrate a survival improvement**.
+Trial 1 spent substantial time searching/reacquiring. Trial 2 included an
+`AGGRESSION_EXPIRED` engagement, two heals and three completed regroup windows
+while remaining under attack. Trial 3 demonstrated the new low-health offense:
+Jev selected melee around 4.54 HP and killed a second enemy while remaining below
+6 HP. At 1.78 HP it selected another melee engagement and landed three strikes
+on the last enemy. That engagement reported `DEFENSE_PLAYER_NOT_RECENTLY_SEEN`
+during reacquisition and ultimately stopped with `AGGRESSION_EXPIRED`; the
+remaining enemy survived and the guardian died. Two escape attempts also failed
+with `NO_SAFE_STEP`. No threat-triggered defensive steps were recorded in these
+three trials. Visibility/contact recovery, renewed witnessed aggression and
+positioning remain relevant constraints; the old low-health ban is no longer
+responsible. These small, unseeded trials do not establish a comparative win rate.
+
+The final acceptance-plus-encounter run made 45 Jev attempts: 42 HTTP 200 responses
+and three requests aborted during acceptance-fixture cancellation. Successful
+requests had median latency 231.6 ms; reported input usage was 167,837 tokens.
+The initial acceptance run made ten attempts (eight HTTP 200, two fixture
+cancellations; 22,823 input tokens). No service/quota error explains the combat
+losses. Cleanup completed for all encounters. No managed actors, temporary Jev
+key or metrics preload remain. The local Docker stack remains running.
+
+Evidence: `/tmp/jev-low-health/native-acceptance.json`,
+`/tmp/jev-low-health/summary.json`, `/tmp/jev-low-health/metrics.json`,
+`/tmp/jev-low-health/deployed-checks.json`, and encounter reports under
+`/tmp/guardian_wave_mulmrq4j`, `/tmp/guardian_wave_mulmsp9t`,
+`/tmp/guardian_wave_mulmtrpn`.

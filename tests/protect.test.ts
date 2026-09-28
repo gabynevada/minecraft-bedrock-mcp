@@ -18,6 +18,7 @@ import type {
 const goal = protectGoalSchema.parse({
   type: "protect",
   player_entity_id: "ward",
+  defensive_movement: true,
 });
 function view(): AgentObservation {
   return {
@@ -198,20 +199,61 @@ test("ranged choices bind real bow and ammo; unavailable items are not invented"
     protectPlan(goal, v).branches["attacker_0"]?.["bow_1"]
   ).toBeUndefined();
 });
-test("critical health selects known recovery; unknown potions do not become healing", () => {
+test("critical health lets Jev choose offense, recovery or escape using real inventory", () => {
   const v = view();
   damage(v);
   v.self.health = 5;
+  v.visible[0]!.health = 2;
+  v.visible[1]!.health = 3;
   const p = protectPlan(goal, v);
-  expect(resolveProtect(p, modelResponse(p)).item?.fingerprint).toBe("healing");
-  expect(p.branches["attacker_0"]).toBeUndefined();
+  expect(p.state).toMatchObject({
+    critical_health: true,
+    positioning: { combat_permitted: true },
+  });
+  expect(Object.keys(p.questions["activity"]!.options)).toEqual([
+    "recover",
+    "attacker_0",
+    "escape",
+  ]);
+  for (const activity of ["recover", "attacker_0", "escape"]) {
+    const response = modelResponse(p);
+    response.answers["activity"] = { choice: activity, confidence: 1 };
+    expect(resolveProtect(p, response).phase).toBe(
+      activity === "attacker_0" ? "engage" : activity
+    );
+  }
+  // Unknown potions do not become healing; a trapped guardian can still fight.
   delete v.inventory.slots[3]!.capability;
   expect(protectPlan(goal, v).branches["recover"]).toBeUndefined();
-  expect(
-    Object.keys(protectPlan(goal, v).questions["activity"]!.options)
-  ).toEqual(["escape"]);
   v.movement = { forward: false, backward: false, left: false, right: false };
+  const trapped = protectPlan(goal, v);
+  expect(trapped.reason).toBeUndefined();
+  expect(Object.keys(trapped.questions["activity"]!.options)).toEqual([
+    "attacker_0",
+  ]);
+  expect(resolveProtect(trapped, modelResponse(trapped)).phase).toBe("engage");
+  v.protection!.events = [];
   expect(protectPlan(goal, v).reason).toBe("PROTECTOR_HEALTH_LOW");
+});
+test("low health does not relax aggression, visibility, item or pursuit checks", () => {
+  const v = view();
+  damage(v);
+  const selected = protectPlan(goal, v).branches["attacker_0"]!["melee_0"]!;
+  v.self.health = 0.5;
+  expect(refreshProtectOption(protectPlan(goal, v), selected)?.phase).toBe(
+    "engage"
+  );
+  v.visible[0]!.position.z = goal.max_chase_distance + 1;
+  expect(refreshProtectOption(protectPlan(goal, v), selected)).toBeUndefined();
+  v.visible[0]!.position.z = 3;
+  v.protection!.events[0]!.expires_at = Date.now() - 1;
+  expect(refreshProtectOption(protectPlan(goal, v), selected)).toBeUndefined();
+  v.protection!.events[0]!.expires_at = Date.now() + 10000;
+  v.inventory.slots = [];
+  expect(refreshProtectOption(protectPlan(goal, v), selected)).toBeUndefined();
+  v.inventory = view().inventory;
+  v.visible.pop();
+  expect(refreshProtectOption(protectPlan(goal, v), selected)).toBeUndefined();
 });
 test("noncritical recovery permits Jev to keep watch, while combat and critical health exclude idle", () => {
   const v = view();
@@ -230,7 +272,7 @@ test("noncritical recovery permits Jev to keep watch, while combat and critical 
   v.self.health = 5;
   expect(
     Object.keys(protectPlan(goal, v).questions["activity"]!.options)
-  ).toEqual(["recover", "escape"]);
+  ).toEqual(["recover", "attacker_0", "escape"]);
 });
 test("ambiguous permitted choices execute but incompatible choices and abstention stop", () => {
   const v = view();
@@ -1370,3 +1412,325 @@ for (const scenario of [
     }
   });
 }
+
+test("defensive melee is opt-in, evidence-bound and revalidated by maneuver", () => {
+  const v = view();
+  expect(goal.defensive_movement).toBe(true);
+  expect(protectPlan(goal, v).branches["attacker_0"]).toBeUndefined();
+  damage(v);
+  const p = protectPlan(goal, v);
+  const selected = p.branches["attacker_0"]!["melee_0_sidestep_left"]!;
+  expect(selected.input?.behavior?.maneuver).toBe("sidestep_left");
+  expect(selected.item?.slot).toBe(0);
+  expect(refreshProtectOption(p, selected)).toEqual(selected);
+  v.movement.left = false;
+  expect(refreshProtectOption(protectPlan(goal, v), selected)).toBeUndefined();
+  expect(
+    protectPlan(goal, v).branches["attacker_0"]!["melee_0_sidestep_right"]
+  ).toBeDefined();
+  v.on_ground = false;
+  expect(
+    Object.keys(protectPlan(goal, v).branches["attacker_0"]!).some((k) =>
+      k.includes("sidestep")
+    )
+  ).toBe(true);
+  expect(
+    protectPlan(goal, v).branches["attacker_0"]!["melee_0_sidestep_left"]!
+      .description
+  ).toContain("waits for landing");
+  v.on_ground = true;
+  expect(
+    Object.keys(
+      protectPlan({ ...goal, defensive_movement: false }, v).branches[
+        "attacker_0"
+      ]!
+    ).some((k) => k.includes("sidestep"))
+  ).toBe(false);
+  v.self.health = 6;
+  expect(
+    protectPlan(goal, v).branches["attacker_0"]!["melee_0_sidestep_right"]
+  ).toBeDefined();
+});
+
+test("defensive choices fit Jev branch limits even with a full inventory", () => {
+  const v = view();
+  damage(v);
+  v.inventory.slots = Array.from({ length: 12 }, (_, i) => ({
+    slot: i,
+    type: `minecraft:weapon_${i}`,
+    count: 1,
+    fingerprint: `fp_${i}`,
+    capability: i < 8 ? ("melee" as const) : ("bow" as const),
+  }));
+  v.inventory.slots.push({ slot: 12, type: "minecraft:arrow", count: 64 });
+  const p = protectPlan(goal, v);
+  expect(Object.keys(p.questions["attacker_0"]!.options)).toHaveLength(29);
+  const b = modelResponse(p);
+  b.answers["activity"] = { choice: "attacker_0", confidence: 1 };
+  b.answers["attacker_0"] = {
+    choice: "melee_5_sidestep_right",
+    confidence: 0.1,
+  };
+  expect(resolveProtect(p, b).input?.behavior?.maneuver).toBe("sidestep_right");
+});
+
+test("Jev sees measured recent combat outcomes, bounded to eight without stale receipt replay", async () => {
+  const v = view();
+  damage(v);
+  const abort = new AbortController();
+  const progress: import("../src/controller/protect-controller.js").ProtectProgress =
+    { phase: "watch", observed_damage: 0, questions: 0 };
+  let calls = 0;
+  await new ProtectController({
+    observe: async () => {
+      v.tick++;
+      return structuredClone(v);
+    },
+    act: async (input) => {
+      calls++;
+      v.protection!.observed_damage += 2;
+      v.protection!.observed_self_damage =
+        (v.protection!.observed_self_damage ?? 0) + 1;
+      return {
+        ...v.self,
+        action: {
+          action_id: input.request_id!,
+          action: "behavior",
+          state: "completed",
+          reason: null,
+          elapsed_ticks: 20,
+          evidence: {
+            strikes: 1,
+            defensive_steps: 5,
+            observed_target_damage: 6,
+          },
+        },
+      };
+    },
+  }).run(goal, v.protection!, {
+    signal: abort.signal,
+    maxActions: 12,
+    expiresAt: Date.now() + 10000,
+    generation: "g",
+    progress,
+    evaluate: async (state) => {
+      const feedback = (
+        state as {
+          feedback: {
+            recent_combat?: import("../src/controller/protect-controller.js").CombatOutcome[];
+          };
+        }
+      ).feedback;
+      if (calls) {
+        expect(feedback.recent_combat).toHaveLength(Math.min(calls, 8));
+        expect(
+          feedback.recent_combat![feedback.recent_combat!.length - 1]
+        ).toMatchObject({
+          maneuver: "sidestep_left",
+          protector_damage: 1,
+          ward_damage: 2,
+          strikes: 1,
+          defensive_steps: 5,
+        });
+        expect(
+          new Set(feedback.recent_combat!.map((e) => e.action_id)).size
+        ).toBe(feedback.recent_combat!.length);
+      }
+      if (calls === 9) abort.abort();
+      const b = modelResponse(protectPlan(goal, v));
+      b.answers["activity"] = { choice: "attacker_0", confidence: 1 };
+      b.answers["attacker_0"] = {
+        choice: "melee_0_sidestep_left",
+        confidence: 0.4,
+      };
+      return b;
+    },
+    onProgress: () => {},
+  });
+  expect(calls).toBe(9);
+  expect(progress.defensive_steps).toBe(45);
+  expect(progress.recent_combat).toHaveLength(8);
+});
+
+test("unproven defensive movement is opt-in and defaults to direct Jev engagement", () => {
+  const defaults = protectGoalSchema.parse({
+    type: "protect",
+    player_entity_id: "ward",
+  });
+  expect(defaults.defensive_movement).toBe(false);
+  const v = view();
+  damage(v);
+  const p = protectPlan(defaults, v);
+  expect(p.branches["attacker_0"]!["melee_0"]).toBeDefined();
+  expect(
+    Object.keys(p.branches["attacker_0"]!).some((k) => k.includes("sidestep"))
+  ).toBe(false);
+});
+
+test("incoming projectile permits a Jev movement choice but never creates retaliation permission", () => {
+  const v = view();
+  v.protection!.incoming = {
+    tick: v.tick,
+    complete: false,
+    threats: [
+      {
+        source_id: "arrow",
+        kind: "projectile_path",
+        threatened_actor: "guardian",
+        threatened_entity_id: "a",
+        urgency: "high",
+        observed_tick: v.tick,
+        expires_tick: v.tick + 2,
+        prediction: "estimated",
+        time_to_contact_ms: 200,
+        evidence: ["visible_projectile"],
+      },
+    ],
+  };
+  const p = protectPlan(goal, v);
+  expect(p.branches["attacker_0"]).toBeUndefined();
+  expect(p.branches["defend"]?.["left"]?.input?.behavior?.kind).toBe("guard");
+  expect(p.branches["defend"]?.["left"]?.evidence).toBeUndefined();
+  const b = modelResponse(p);
+  b.answers["activity"] = { choice: "defend", confidence: 1 };
+  b.answers["defend"] = { choice: "left", confidence: 0.5 };
+  const selected = resolveProtect(p, b);
+  expect(selected.input?.behavior?.maneuver).toBe("sidestep_left");
+  expect((p.state as { incoming_threats: unknown }).incoming_threats).toEqual(
+    v.protection!.incoming
+  );
+  v.movement.left = false;
+  expect(refreshProtectOption(protectPlan(goal, v), selected)).toBeUndefined();
+});
+
+test("Jev sees visible enemy health and can choose offense instead of regrouping", () => {
+  const v = view();
+  damage(v);
+  v.visible[0]!.position.z = 6;
+  Object.assign(v.visible[0]!, { health: 5, max_health: 20 });
+  Object.assign(v.visible[1]!, {
+    health: 3,
+    max_health: 20,
+    velocity: { x: 0, y: 0, z: 0.1 },
+    facing: { x: 0, y: 0, z: 1 },
+  });
+  const p = protectPlan(goal, v);
+  const state = p.state as {
+    confirmed_attackers: Record<string, unknown>[];
+    protected_player: { health: number };
+    positioning: { regroup_available: boolean };
+  };
+  expect(state.confirmed_attackers[0]).toMatchObject({
+    remaining_health: 3,
+    health_known: true,
+    max_health: 20,
+    velocity: { x: 0, y: 0, z: 0.1 },
+    distance_from_protected_player: Math.sqrt(17),
+    recent_damage: [
+      {
+        victim: "protected_player",
+        damage: 2,
+        cause: "entityAttack",
+        age_ticks: 0,
+      },
+    ],
+  });
+  expect(state.protected_player.health).toBe(5);
+  expect(state.positioning.regroup_available).toBe(true);
+  expect(p.questions["activity"]!.options["regroup"]).toBeDefined();
+  const batch = modelResponse(p);
+  batch.answers["activity"] = { choice: "attacker_0", confidence: 0.2 };
+  batch.answers["attacker_0"] = { choice: "melee_0", confidence: 0.2 };
+  expect(resolveProtect(p, batch).input?.behavior?.kind).toBe("engage");
+  batch.answers["activity"] = { choice: "regroup", confidence: 0.2 };
+  batch.answers["regroup"] = { choice: "approach", confidence: 0.2 };
+  expect(resolveProtect(p, batch).input?.behavior?.kind).toBe("regroup");
+  delete v.visible[1]!.health;
+  expect(
+    (protectPlan(goal, v).state as typeof state).confirmed_attackers[0]![
+      "remaining_health"
+    ]
+  ).toBeNull();
+});
+test("outside-leash recovery offers only decreasing steps and never retaliation", () => {
+  const v = view();
+  damage(v);
+  v.visible[0]!.position.z = 14;
+  let p = protectPlan(goal, v);
+  expect(p.branches["regroup"]?.["approach"]).toBeDefined();
+  expect(p.branches["attacker_0"]).toBeUndefined();
+  expect(p.branches["escape"]).toBeUndefined();
+  const chosen = p.branches["regroup"]!["approach"]!;
+  v.movement.forward = false;
+  p = protectPlan(goal, v);
+  expect(p.reason).toBe("NO_SAFE_STEP");
+  expect(refreshProtectOption(p, chosen)).toBeUndefined();
+});
+test("defensive variants exclude steps across the ward leash", () => {
+  const v = view();
+  damage(v);
+  v.visible[0]!.position.z = 10;
+  v.protection!.incoming = {
+    tick: 1,
+    complete: false,
+    threats: [
+      {
+        source_id: "enemy",
+        kind: "melee_approach",
+        threatened_actor: "guardian",
+        threatened_entity_id: "a",
+        urgency: "high",
+        observed_tick: 1,
+        expires_tick: 3,
+        prediction: "estimated",
+        time_to_contact_ms: 0,
+        evidence: ["confirmed_attacker"],
+      },
+    ],
+  };
+  const p = protectPlan(goal, v);
+  expect(p.branches["defend"]).toBeUndefined();
+  expect(p.branches["attacker_0"]?.["melee_0_backstep"]).toBeUndefined();
+  expect(p.branches["attacker_0"]?.["melee_0_sidestep_left"]).toBeUndefined();
+  expect(p.branches["attacker_0"]?.["melee_0"]).toBeDefined();
+  expect(p.branches["attacker_0"]?.["bow_1"]).toBeUndefined();
+  v.tick = 4;
+  expect(protectPlan(goal, v).branches["attacker_0"]?.["bow_1"]).toBeDefined();
+});
+test("regroup plus offense keeps the Jev question tree within limits", () => {
+  const v = view();
+  damage(v);
+  v.visible[0]!.position.z = 5;
+  v.self.health = 12;
+  for (const i of [2, 3]) {
+    v.visible.push({ ...v.visible[1]!, entity_id: `enemy${i}` });
+    v.protection!.events.push({
+      ...v.protection!.events[0]!,
+      event_id: `e${i}`,
+      attacker_id: `enemy${i}`,
+    });
+  }
+  v.protection!.incoming = {
+    tick: 1,
+    complete: false,
+    threats: [
+      {
+        source_id: "arrow",
+        kind: "projectile_path",
+        threatened_actor: "guardian",
+        threatened_entity_id: "a",
+        urgency: "high",
+        observed_tick: 1,
+        expires_tick: 3,
+        prediction: "estimated",
+        time_to_contact_ms: 100,
+        evidence: [],
+      },
+    ],
+  };
+  const p = protectPlan(goal, v);
+  expect(Object.keys(p.questions)).toHaveLength(8);
+  expect(
+    Object.values(p.questions).every((q) => Object.keys(q.options).length <= 32)
+  ).toBe(true);
+});

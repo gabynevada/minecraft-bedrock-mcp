@@ -349,11 +349,49 @@ before attacking or releasing an arrow. A recent observation of the protected
 player remains usable for up to two seconds while aiming, with a fresh native
 line-of-sight and leash check; it does not expose hidden coordinates.
 
+Protect goals can opt into experimental conditional defensive movement with
+`defensive_movement:true` (default false). Jev chooses a pre-armed left/right
+sidestep or backstep, either while watching or bundled with a melee item and
+counterattack. The guardian waits for a fresh, high-urgency threat to itself,
+then checks the condition each game tick and moves for at most four ticks,
+with at least one second between bursts. It does not wait for a new model call
+at the moment the threat appears. Floor, grounded state, ward contact, leash
+and attack authorization remain native checks; a blocked route returns control
+to Jev. New observed damage interrupts passive watching for a fresh decision.
+
+Protection observations and goal status include `incoming` threat estimates,
+passed to Jev as `incoming_threats`. These use visible projectile paths and
+confirmed melee aggressors' facing, range and closing speed. Each identifies
+the source, threatened actor, urgency, observed/expiry ticks, estimated contact
+time and evidence. Melee contact time estimates entry into reach, not a swing
+timer. Coverage is incomplete: hidden sources, unknown intent and motion
+outside the short prediction window are not reported. Projectiles use a short
+linear estimate, not a full gravity/drag simulation. No forecast grants
+permission to retaliate; passive guarding can move without attacking.
+
+Initial live comparisons did not establish a defensive benefit, so direct
+engagement remains the default. Receipts report `threat_triggers`, `last_threat`,
+commanded `defensive_steps`, blocked routes and observed health loss; these do
+not prove a successful dodge. Goal status supplies the last eight
+`recent_combat` outcomes to later decisions. This context is bounded to the
+goal and does not train Jev or persist a learned combat policy.
+
+Jev receives each visible confirmed attacker's remaining health (when available),
+velocity, facing, distance to both characters, and recent damage evidence.
+These are current observations, not hidden targeting intent. It can choose to
+finish an attacker instead of returning immediately. A `regroup` bundle is also
+available when separation needs correction: native steps must reduce distance
+and may re-enter an exceeded chase leash. This never permits attacking outside
+that leash. Defensive choices are filtered against the observed leash before
+selection. Imminent visible melee pressure interrupts a bow charge without
+releasing an arrow, then Jev selects the next bundle. Goal status counts
+`regroups` and `bow_interruptions`.
+
 Protect selects compatible action-and-item bundles from actual inventory. It
 supports standard swords/axes, ordinary bows with ordinary arrows, drinkable
 healing/strong-healing potions, and a bounded set of ordinary foods. Native item
 metadata identifies potion contents; custom labels cannot change mechanics.
-The internal `engage`, `recover`, `escort`, and `escape` behaviors combine equipping, tracking,
+The internal `engage`, `guard`, `regroup`, `recover`, `escort`, and `escape` behaviors combine equipping, tracking,
 movement, and use in one bounded native receipt. Engagement runs for at most
 3.5 seconds, recovery for 3.25 seconds, and escort for one second. Self-recovery
 can finish without sight of the ward, provided its assignment remains active.
@@ -390,9 +428,11 @@ No unchosen combat or recovery action executes during reassessment.
 When no attacker is currently eligible and health is noncritical, recovery is
 optional: Jev can choose escort/watch or another recovery item. Absence of a
 visible attacker is not evidence that combat has ended; Jev receives recent
-health changes and instructions to prioritize timely healing under pressure. Critical health still requires recovery when a
-supported item is available. A chosen engagement can aim at its last observed
-target position for up to one second while reacquiring visibility, without
+health changes and instructions to weigh timely healing against continued offense.
+Critical health (6 HP or less) is an urgent decision signal, not an attack ban:
+Jev can finish a confirmed attacker, heal, evade or regroup using both actors'
+health, visible enemy health, incoming threats and available items. A chosen
+engagement can aim at its last observed target position for up to one second while reacquiring visibility, without
 walking or attacking. Every movement, strike and bow release still requires
 the native defense checks. Hidden live positions never supply its aim.
 Known visibility/aim failures trigger fresh observations and Jev decisions
@@ -415,7 +455,7 @@ have their own expiry and victim identity; self-damage is reported separately as
 identify a retaliation target. Player retaliation remains opt-in, and the ward,
 the guardian itself and other registered guardians of the same ward are excluded.
 Self-defense keeps the existing reach, line-of-sight, ward-contact, leash and
-critical-health attack checks.
+living-protector checks. Low health alone does not invalidate an attack.
 
 Jev can select `escape` or an escape-then-recover bundle during a confirmed threat
 or at critical health. It chooses backward, left or right from checked ground
@@ -428,8 +468,8 @@ verified item `recoveries`. Escape is offered at critical health even with no
 healing items, so the controller can ask Jev to create space instead of immediately
 stopping for low health when a safe route is available.
 
-Fast observations include `on_ground`. If critical health leaves no healing or
-escape option while the guardian is airborne, the controller enters
+Fast observations include `on_ground`. If critical health leaves no permitted
+combat, recovery or movement option while the guardian is airborne, the controller enters
 `waiting_for_landing` and reobserves every 100 ms for at most 1.5 seconds or 12
 waits. It issues no movement or model request during that wait. Landing restores
 normal eligibility checks and Jev selection. Grounded or unknown ground state
@@ -477,7 +517,7 @@ receipt, and model-question counts.
 Protect uses short dry-ground steps and sidesteps around simple obstructions;
 it has no general pathfinder, swimming, or cross-dimension pursuit. Lost contact
 triggers a bounded search at the last observed position. Persistent obstruction,
-low health without a recovery item, unavailable targets, or exhausted budgets
+low health without any permitted response, unavailable targets, or exhausted budgets
 stop with an explicit reason. Arriving or defeating one attacker does not complete
 protection. It cannot prevent the first hit, detect every blocked attack, guarantee
 survival, or treat unobserved damage as globally known. Polling and native action

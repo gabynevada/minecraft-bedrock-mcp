@@ -1,4 +1,5 @@
 import { world, system } from "@minecraft/server";
+import { projectileContact, meleeContact } from "./threat-estimation.js";
 import { pointInSight } from "./entity-visual.js";
 const records = new Map();
 let subscribed = false, sequence = 0;
@@ -62,6 +63,7 @@ function subscribe() {
                 r.events.shift();
                 r.incomplete = true;
             }
+            delete r.incoming;
             r.events.push({
                 event_id: `combat-${system.currentTick}-${++sequence}`,
                 tick: system.currentTick,
@@ -214,6 +216,7 @@ export function protectionView(agent, owner) {
         events: r.events.map((e) => ({ ...e })),
         observed_damage: r.damage,
         observed_self_damage: r.selfDamage,
+        incoming: incomingThreats(agent, owner),
         incomplete: r.incomplete,
         tracking: {
             state: r.tracking.state,
@@ -233,6 +236,8 @@ export function checkDefense(agent, owner, guard, attacker) {
         guard.registration !== r.config.registration ||
         attacker !== guard.attacker_id)
         throw new Error("DEFENSE_NOT_AUTHORIZED");
+    if ((r.player.getComponent("minecraft:health")?.currentValue ?? 0) <= 0)
+        throw new Error("DEFENSE_PROTECTOR_DEAD");
     const currentVictim = world.getEntity(r.victim);
     if (currentVictim?.isValid && witnessed(r.player, currentVictim))
         r.lastSeen = Date.now();
@@ -264,9 +269,8 @@ export function checkDefense(agent, owner, guard, attacker) {
             other.victim === r.victim &&
             other.player.id === target.id))
         throw new Error("DEFENSE_TARGET_EXCLUDED");
-    if (Math.hypot(r.player.location.x - victim.location.x, r.player.location.y - victim.location.y, r.player.location.z - victim.location.z) > r.config.max_chase_distance ||
-        (r.player.getComponent("minecraft:health")?.currentValue ?? 0) <= 6)
-        throw new Error("DEFENSE_LEASH_OR_HEALTH");
+    if (Math.hypot(r.player.location.x - victim.location.x, r.player.location.y - victim.location.y, r.player.location.z - victim.location.z) > r.config.max_chase_distance)
+        throw new Error("DEFENSE_LEASH_EXCEEDED");
 }
 export function isDefenseVisibilityFailure(reason) {
     return [
@@ -301,10 +305,105 @@ export function protectionTarget(agent, owner, registration) {
     return victim;
 }
 /** Escape is non-attacking movement, still constrained to the observed ward's leash. */
-export function checkProtectionStep(agent, owner, registration, next) {
-    const victim = protectionTarget(agent, owner, registration);
+export function checkProtectionStep(agent, owner, registration, next, combat, regroup = false) {
+    checkProtectionActive(agent, owner, registration);
+    if (combat)
+        checkDefense(agent, owner, combat, combat.attacker_id);
+    const victim = combat
+        ? world.getEntity(records.get(agent).victim)
+        : protectionTarget(agent, owner, registration);
     const r = records.get(agent);
+    const distance = (point) => Math.hypot(point.x - victim.location.x, point.y - victim.location.y, point.z - victim.location.z);
+    const nextDistance = distance(next);
     if (!Object.values(next).every(Number.isFinite) ||
-        Math.hypot(next.x - victim.location.x, next.y - victim.location.y, next.z - victim.location.z) > r.config.max_chase_distance)
+        (nextDistance > r.config.max_chase_distance &&
+            !(regroup && nextDistance < distance(r.player.location) - 0.01)))
         throw new Error("ESCAPE_LEASH_EXCEEDED");
+    if (regroup && nextDistance >= distance(r.player.location) - 0.01)
+        throw new Error("NO_REGROUP_PROGRESS");
+}
+/** Bounded current-view estimates. No AI target reads, damage cancellation or aggression fabrication. */
+export function incomingThreats(agent, owner) {
+    const r = records.get(agent), tick = system.currentTick;
+    const frame = { tick, complete: false, threats: [] };
+    if (!r || r.owner !== owner || !active(r))
+        return frame;
+    if (r.incoming?.tick === tick)
+        return r.incoming;
+    r.incoming = frame;
+    const victim = world.getEntity(r.victim);
+    const actors = [{ entity: r.player, role: "guardian" }];
+    const targets = actors;
+    if (victim?.isValid && witnessed(r.player, victim))
+        targets.push({ entity: victim, role: "ward" });
+    const confirmed = r.events.filter((e) => e.cause === "entityAttack" &&
+        e.expires_at > Date.now() &&
+        e.attacker_id &&
+        (e.victim_id === r.victim || e.victim_id === r.player.id));
+    const candidates = new Map();
+    for (const event of confirmed.slice(-16)) {
+        const e = world.getEntity(event.attacker_id);
+        if (e?.isValid)
+            candidates.set(e.id, e);
+    }
+    for (const e of r.player.dimension.getEntities({
+        location: r.player.location,
+        maxDistance: 24,
+        closest: 48,
+    }))
+        candidates.set(e.id, e);
+    for (const e of candidates.values()) {
+        if (e.id === r.player.id || e.id === r.victim || !witnessed(r.player, e))
+            continue;
+        try {
+            const projectile = !!e.getComponent("minecraft:projectile");
+            if (!projectile && !confirmed.some((a) => a.attacker_id === e.id))
+                continue;
+            const velocity = e.getVelocity();
+            for (const { entity, role } of targets) {
+                const speed = entity.getVelocity();
+                const contact = projectile
+                    ? projectileContact(e.location, velocity, entity.location, speed)
+                    : meleeContact(e.location, velocity, e.getViewDirection(), entity.location, speed);
+                if (contact === undefined)
+                    continue;
+                const end = projectile
+                    ? {
+                        x: e.location.x + velocity.x * contact,
+                        y: e.location.y + velocity.y * contact,
+                        z: e.location.z + velocity.z * contact,
+                    }
+                    : entity.getHeadLocation();
+                const begin = projectile ? e.location : e.getHeadLocation();
+                if (Math.hypot(end.x - begin.x, end.y - begin.y, end.z - begin.z) >
+                    0.01 &&
+                    !pointInSight(e.dimension, begin, end))
+                    continue;
+                frame.threats.push({
+                    source_id: e.id,
+                    kind: projectile ? "projectile_path" : "melee_approach",
+                    threatened_actor: role,
+                    threatened_entity_id: entity.id,
+                    urgency: contact <= (projectile ? 8 : 4) ? "high" : "watch",
+                    observed_tick: tick,
+                    expires_tick: tick + 2,
+                    prediction: "estimated",
+                    time_to_contact_ms: Math.ceil(contact * 50),
+                    evidence: projectile
+                        ? ["visible_projectile", "linear_path_intersects_actor"]
+                        : [
+                            "confirmed_attacker",
+                            "facing_actor",
+                            contact === 0 ? "within_estimated_reach" : "closing_distance",
+                        ],
+                });
+            }
+        }
+        catch {
+            /* Unsupported motion readback is unknown, never safe or hostile. */
+        }
+    }
+    frame.threats.sort((a, b) => a.time_to_contact_ms - b.time_to_contact_ms);
+    frame.threats = frame.threats.slice(0, 8);
+    return frame;
 }

@@ -16,7 +16,9 @@ export interface AgentAppearance {
   skin_color?: { red: number; green: number; blue: number };
 }
 export interface NativeBehavior {
-  kind: "engage" | "recover" | "escort" | "escape";
+  kind: "engage" | "recover" | "escort" | "escape" | "guard" | "regroup";
+  /** Jev-selected evasive melee movement relative to the tracked attacker. */
+  maneuver?: "sidestep_left" | "sidestep_right" | "backstep";
   escape_direction?: "backward" | "left" | "right";
   registration: string;
   style?: "melee" | "bow";
@@ -138,6 +140,24 @@ export interface CombatEvidence {
   cause: string;
   damage: number;
 }
+export interface IncomingThreat {
+  source_id: string;
+  kind: "melee_approach" | "projectile_path";
+  threatened_actor: "guardian" | "ward";
+  threatened_entity_id: string;
+  urgency: "watch" | "high";
+  observed_tick: number;
+  expires_tick: number;
+  prediction: "estimated";
+  /** Melee: estimated time to reach, NOT time to the next swing. */
+  time_to_contact_ms: number;
+  evidence: string[];
+}
+export interface ThreatAssessment {
+  tick: number;
+  complete: false;
+  threats: IncomingThreat[];
+}
 export interface ProtectionView {
   registration: string;
   player_entity_id: string;
@@ -146,6 +166,7 @@ export interface ProtectionView {
   events: CombatEvidence[];
   observed_damage: number;
   observed_self_damage?: number;
+  incoming?: ThreatAssessment;
   incomplete: boolean;
   tracking?: {
     state: "tracking" | "searching";
@@ -186,6 +207,11 @@ export interface AgentObservation {
     position: Point;
     distance: number;
     bearing: number;
+    /** Current visible readback only; absent means unknown. */
+    health?: number;
+    max_health?: number;
+    velocity?: Point;
+    facing?: Point;
   }[];
   inventory: {
     selected_slot: number;
