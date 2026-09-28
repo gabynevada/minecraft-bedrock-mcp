@@ -83,6 +83,25 @@ export class AgentService {
       data: r.data,
     };
   }
+  jobActor(input: { agent?: string; agent_id?: string }): AgentTask {
+    const ctx = agentContext.getStore()!;
+    return {
+      type: "agentOp",
+      id: randomUUID(),
+      identity: input.agent_id ?? input.agent ?? "",
+      generation: this.bridge.agentGeneration ?? "",
+      expires: Date.now() + 9000,
+      owner: ctx.controllerKey,
+      ...(ctx.access ? { access: ctx.access } : {}),
+      op: "command",
+      profile: this.profile(ctx),
+      input: {
+        action: "status",
+        ...(input.agent ? { agent: input.agent } : {}),
+        ...(input.agent_id ? { agent_id: input.agent_id } : {}),
+      },
+    };
+  }
   async closed(ctx: AgentContext): Promise<void> {
     const session = this.controllers.get(ctx.controllerKey);
     this.controllers.delete(ctx.controllerKey);
@@ -170,7 +189,13 @@ export class AgentService {
       }
       const deadline =
         Date.now() + (ctx.sequence ? 31000 : (input.wait_ms ?? 1000));
+      // Reads are snapshots. Job step IDs are private, short-lived receipts;
+      // polling them as standalone actions races the next native step.
+      const waitForAction = !["status", "list", "inventory"].includes(
+        input.action
+      );
       while (
+        waitForAction &&
         snapshot?.action &&
         ["queued", "running"].includes(snapshot.action.state) &&
         Date.now() < deadline &&
@@ -192,6 +217,7 @@ export class AgentService {
         snapshot = result.data as AgentSnapshot | undefined;
       }
       if (
+        waitForAction &&
         ctx.sequence &&
         snapshot?.action &&
         ["queued", "running"].includes(snapshot.action.state)

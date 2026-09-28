@@ -54,6 +54,15 @@ export abstract class BaseTool implements Tool {
   abstract readonly inputSchema: InputSchema;
 
   protected world: World | null = null;
+  protected batchExecutor?: (
+    commands: string[],
+    stop: boolean
+  ) => Promise<ToolCallResult>;
+  public setBatchExecutor(
+    executor: (commands: string[], stop: boolean) => Promise<ToolCallResult>
+  ): void {
+    this.batchExecutor = executor;
+  }
   private commandExecutor?: (command: string) => Promise<ToolCallResult>;
 
   constructor() {}
@@ -188,6 +197,18 @@ export abstract class BaseTool implements Tool {
     commands: string[],
     stopOnError: boolean = false
   ): Promise<ToolCallResult> {
+    if (this.batchExecutor) {
+      const result = await this.batchExecutor(commands, stopOnError);
+      const d = result.data as Record<string, unknown> | undefined;
+      return {
+        ...result,
+        data: {
+          ...d,
+          successful: d?.["succeeded"],
+          totalCommands: commands.length,
+        },
+      };
+    }
     const results: ToolCallResult[] = [];
     const failures: Array<{ i: number; message: string }> = [];
     let succeeded = 0;

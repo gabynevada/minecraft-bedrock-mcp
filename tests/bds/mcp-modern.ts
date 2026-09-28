@@ -39,10 +39,10 @@ try {
   await first.connect();
   await second.connect();
   await admin.callTool("agent", { action: "remove", agent: name });
-  assert.equal((await admin.listTools()).length, 19);
+  assert.equal((await admin.listTools()).length, 20);
   assert.deepEqual(
     (await first.sdk.listTools()).tools.map((t) => t.name).sort(),
-    ["agent", "observe"]
+    ["agent", "jobs", "observe"]
   );
   passed("modern SDK discovery preserves admin and restricted catalogs");
   const created = await agent(first, {
@@ -68,7 +68,7 @@ try {
   await Bun.sleep(67_000);
   assert.deepEqual(
     (await first.sdk.listTools()).tools.map((t) => t.name).sort(),
-    ["agent", "observe"]
+    ["agent", "jobs", "observe"]
   );
   const joined = await agent(first, { action: "join", agent: name });
   assert.equal(joined.entity_id, created.entity_id);

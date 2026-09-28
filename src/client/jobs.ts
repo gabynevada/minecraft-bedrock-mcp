@@ -1,0 +1,226 @@
+import { randomUUID } from "node:crypto";
+import type { Client } from "@modelcontextprotocol/client";
+import type {
+  JobInput,
+  JobOperation,
+  JobReceipt,
+  JobSummary,
+} from "../jobs/protocol.js";
+export type { JobOperation, JobSummary } from "../jobs/protocol.js";
+export class JobError extends Error {}
+const delay = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+export class JobsClient {
+  constructor(private sdk: Pick<Client, "callTool">) {}
+  async call<T>(input: JobInput): Promise<T> {
+    let attempts = 0;
+    for (;;) {
+      let result;
+      try {
+        result = await this.sdk.callTool({
+          name: "jobs",
+          arguments: input as unknown as Record<string, unknown>,
+        });
+      } catch (e) {
+        if (++attempts >= 5) throw e;
+        await delay(Math.min(2000, 200 * 2 ** attempts));
+        continue;
+      }
+      const body = result.structuredContent as
+        | { success?: boolean; message?: string; data?: T }
+        | undefined;
+      if (!body || body.success !== true) {
+        if (
+          body?.message?.startsWith("JOB_TRANSPORT_UNAVAILABLE") &&
+          ++attempts < 5
+        ) {
+          await delay(Math.min(2000, 200 * 2 ** attempts));
+          continue;
+        }
+        const details = Array.isArray(result.content)
+          ? result.content
+              .filter((x) => x.type === "text")
+              .map((x) => x.text)
+              .join("\n")
+          : "";
+        throw new JobError(
+          body?.message ?? (details || "Invalid jobs response")
+        );
+      }
+      return body.data as T;
+    }
+  }
+  async create(
+    options: Pick<JobInput, "kind" | "agent" | "agent_id" | "on_error">
+  ): Promise<MinecraftJob> {
+    const cap = await this.call<{ generation: string; server_time: number }>({
+      action: "capabilities",
+    });
+    const key = {
+      job_id: `${cap.server_time}_${randomUUID()}`,
+      generation: cap.generation,
+    };
+    const state = await this.call<JobSummary>({
+      action: "create",
+      ...options,
+      ...key,
+    });
+    return new MinecraftJob(this, state);
+  }
+  async resume(key: {
+    job_id: string;
+    generation: string;
+  }): Promise<MinecraftJob> {
+    return new MinecraftJob(
+      this,
+      await this.call<JobSummary>({ action: "status", ...key })
+    );
+  }
+}
+export class MinecraftJob {
+  constructor(
+    private client: JobsClient,
+    public summary: JobSummary
+  ) {}
+  get key() {
+    return { job_id: this.summary.job_id, generation: this.summary.generation };
+  }
+  private async call(
+    action: JobInput["action"],
+    extra: Partial<JobInput> = {}
+  ) {
+    this.summary = await this.client.call<JobSummary>({
+      action,
+      ...this.key,
+      ...extra,
+    });
+    return this.summary;
+  }
+  status() {
+    return this.call("status");
+  }
+  seal() {
+    return this.call("seal");
+  }
+  cancel() {
+    return this.call("cancel");
+  }
+  results(after = -1) {
+    return this.client.call<
+      JobSummary & { results: JobReceipt[]; truncated: boolean }
+    >({ action: "results", ...this.key, after });
+  }
+  /** A single writer owns the append sequence. Retrying this upload never re-executes it. */
+  async append(operations: JobOperation[]): Promise<JobSummary> {
+    const sequence = this.summary.next_sequence;
+    for (;;) {
+      try {
+        return await this.call("append", { sequence, operations });
+      } catch (e) {
+        if (!(e instanceof JobError) || e.message !== "BACKPRESSURE") throw e;
+        await delay(100);
+        await this.status();
+        if (["failed", "cancelled", "completed"].includes(this.summary.state))
+          throw new JobError(`Job ${this.summary.state}`);
+      }
+    }
+  }
+  async write(
+    source: Iterable<JobOperation> | AsyncIterable<JobOperation>,
+    options: { batchSize?: number; maxBufferedBatches?: number } = {}
+  ): Promise<void> {
+    const size =
+      options.batchSize ?? (this.summary.kind === "agent" ? 64 : 512);
+    const buffers = options.maxBufferedBatches ?? 4;
+    if (
+      !Number.isInteger(size) ||
+      size < 1 ||
+      size > 1024 ||
+      !Number.isInteger(buffers) ||
+      buffers < 1 ||
+      size * buffers > 4096
+    )
+      throw new Error(
+        "batchSize 1..1024; maxBufferedBatches >=1; product <=4096"
+      );
+    let page: JobOperation[] = [];
+    let bytes = 0;
+    const flush = async () => {
+      if (!page.length) return;
+      while (this.summary.buffered + page.length > size * buffers) {
+        await delay(100);
+        await this.status();
+        if (["failed", "cancelled", "completed"].includes(this.summary.state))
+          throw new JobError(`Job ${this.summary.state}`);
+      }
+      await this.append(page);
+      page = [];
+      bytes = 0;
+    };
+    for await (const operation of source) {
+      const length = JSON.stringify(operation).length * 3;
+      if (length > 200_000)
+        throw new Error("Operation exceeds upload page byte limit");
+      if (page.length >= size || bytes + length > 200_000) await flush();
+      page.push(operation);
+      bytes += length;
+    }
+    await flush();
+  }
+  async wait(
+    options: {
+      pollMs?: number;
+      signal?: AbortSignal;
+      onProgress?: (s: JobSummary) => void;
+    } = {}
+  ): Promise<JobSummary> {
+    for (;;) {
+      options.signal?.throwIfAborted();
+      const s = await this.status();
+      options.onProgress?.(s);
+      if (["completed", "failed", "cancelled"].includes(s.state)) return s;
+      await delay(options.pollMs ?? 250);
+    }
+  }
+}
+/** Opt-in compression of consecutive matching X-adjacent set operations. */
+export function* coalesceSets(
+  source: Iterable<JobOperation>
+): Generator<JobOperation> {
+  let run: Extract<JobOperation, { type: "set" }> | undefined;
+  let end = 0;
+  const flush = (): JobOperation =>
+    end === run!.position.x
+      ? run!
+      : {
+          type: "fill",
+          from: run!.position,
+          to: { ...run!.position, x: end },
+          block: run!.block,
+          ...(run!.states ? { states: run!.states } : {}),
+        };
+  for (const op of source) {
+    if (
+      run &&
+      op.type === "set" &&
+      op.position.x === end + 1 &&
+      op.position.y === run.position.y &&
+      op.position.z === run.position.z &&
+      op.block === run.block &&
+      JSON.stringify(op.states) === JSON.stringify(run.states) &&
+      end - run.position.x < 4095
+    ) {
+      end++;
+      continue;
+    }
+    if (run) {
+      yield flush();
+      run = undefined;
+    }
+    if (op.type === "set") {
+      run = op;
+      end = op.position.x;
+    } else yield op;
+  }
+  if (run) yield flush();
+}

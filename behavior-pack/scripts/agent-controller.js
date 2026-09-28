@@ -307,22 +307,22 @@ function rename(m, name, result) {
     result.evidence["display_name"] = name;
     result.evidence["player_name"] = p?.name;
 }
-function start(m, input, dequeued = false) {
+function start(m, input, dequeued = false, jobStep = false) {
     const id = input.request_id;
     if (!id)
         return error("REQUEST_ID_REQUIRED");
     const { wait_ms: _wait, agent: _agent, agent_id: _agentId, ...payload } = input;
     const signature = JSON.stringify(payload);
     const old = m.history.get(id);
-    if (old && !dequeued) {
+    if (old && !dequeued && !jobStep) {
         if (old.signature !== signature)
             error("REQUEST_ID_CONFLICT");
         return old.result;
     }
-    if (!dequeued && m.seen.has(id))
+    if (!jobStep && !dequeued && m.seen.has(id))
         return error("ACTION_EXPIRED");
     const remember = m.seen.size < 4096;
-    if (!remember && !["stop", "leave"].includes(input.action))
+    if (!jobStep && !remember && !["stop", "leave"].includes(input.action))
         return error("ACTION_HISTORY_FULL");
     if ((m.current || m.batch) &&
         !dequeued &&
@@ -354,8 +354,9 @@ function start(m, input, dequeued = false) {
         elapsed_ticks: 0,
         evidence: {},
     };
-    m.history.set(id, { signature, result });
-    if (remember)
+    if (!jobStep)
+        m.history.set(id, { signature, result });
+    if (!jobStep && remember)
         m.seen.add(id);
     if (m.history.size > 128)
         m.history.delete(m.history.keys().next().value);
@@ -809,7 +810,7 @@ function start(m, input, dequeued = false) {
     }
     return result;
 }
-export function handleAgent(task) {
+export function handleAgent(task, jobStep = false) {
     try {
         if (task.generation !== agentGeneration)
             error("WORLD_RESTARTED");
@@ -1070,7 +1071,7 @@ export function handleAgent(task) {
             managed.owner = task.owner;
             managed.renewed = Date.now();
             managed.released = null;
-            action = start(managed, input);
+            action = start(managed, input, false, jobStep);
             if (input.action === "create" && action.state === "failed") {
                 if (managed.player?.isValid)
                     managed.player.disconnect();
@@ -1141,7 +1142,9 @@ system.runInterval(() => {
                 };
                 batch.index++;
                 try {
-                    batch.results.push(start(m, step, true));
+                    // The parent batch owns retries and retains its child evidence.
+                    // Private step IDs must not consume the standalone receipt budget.
+                    batch.results.push(start(m, step, true, true));
                 }
                 catch (e) {
                     batch.result.state = "failed";
@@ -1181,3 +1184,28 @@ system.runInterval(() => {
         }
     }
 }, 1);
+/** Transfer an idle owned character to a pack-resident job lease. */
+export function acquireAgentJob(task, owner) {
+    const result = handleAgent({
+        ...task,
+        input: { ...task.input, action: "status" },
+    });
+    if (result.statusCode < 0)
+        throw new Error(result.statusMessage);
+    const state = result.data;
+    const m = agents.get(state.agent_id);
+    if (m.owner && m.owner !== task.owner)
+        throw new Error("CONTROL_IN_USE");
+    if (m.current || m.batch || m.queue.length)
+        throw new Error("AGENT_BUSY");
+    player(m);
+    m.owner = owner;
+    m.renewed = Date.now();
+    m.released = null;
+    return {
+        ...task,
+        owner,
+        identity: m.identity,
+        input: { action: "status", agent_id: m.identity },
+    };
+}

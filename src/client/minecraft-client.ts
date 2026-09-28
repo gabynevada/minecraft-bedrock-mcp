@@ -1,3 +1,4 @@
+import { JobsClient } from "./jobs.js";
 import { randomUUID } from "node:crypto";
 import {
   Client,
@@ -12,6 +13,7 @@ export class MinecraftClient {
       versionNegotiation: { mode: { pin: "2026-07-28" } },
     }
   );
+  readonly jobs = new JobsClient(this.sdk);
   readonly controllerId: string;
   constructor(
     private readonly options: {

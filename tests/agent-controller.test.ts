@@ -104,7 +104,10 @@ await mock.module("@minecraft/server-gametest", () => ({
 }));
 let controller: {
   agentGeneration: string;
-  handleAgent(task: AgentTask): {
+  handleAgent(
+    task: AgentTask,
+    jobStep?: boolean
+  ): {
     id: string;
     statusCode: number;
     statusMessage: string;
@@ -128,26 +131,30 @@ function call(
   input: AgentInput,
   owner = "owner",
   op: AgentTask["op"] = "command",
-  access?: AgentTask["access"]
+  access?: AgentTask["access"],
+  jobStep = false
 ) {
-  return controller.handleAgent({
-    type: "agentOp",
-    id: "task",
-    identity: input.agent_id ?? input.agent ?? "",
-    owner,
-    ...(access ? { access } : {}),
-    generation: controller.agentGeneration,
-    expires: Date.now() + 10000,
-    op,
-    profile: {
-      mode: "manual",
-      name: "Default",
-      spawn: { x: 24, y: -60, z: 20 },
-      dimension: "overworld",
-      gamemode: "survival",
+  return controller.handleAgent(
+    {
+      type: "agentOp",
+      id: "task",
+      identity: input.agent_id ?? input.agent ?? "",
+      owner,
+      ...(access ? { access } : {}),
+      generation: controller.agentGeneration,
+      expires: Date.now() + 10000,
+      op,
+      profile: {
+        mode: "manual",
+        name: "Default",
+        spawn: { x: 24, y: -60, z: 20 },
+        dimension: "overworld",
+        gamemode: "survival",
+      },
+      input,
     },
-    input,
-  });
+    jobStep
+  );
 }
 const data = (r: ReturnType<typeof call>) => r.data as AgentSnapshot;
 function advance(count: number) {
@@ -675,4 +682,100 @@ test("cancelling a batch preserves unrelated queued work", () => {
     data(call({ action: "status", agent: "CancelBatch", action_id: "cb-next" }))
       .action?.state
   ).toBe("completed");
+});
+
+test("50,000 job steps keep character receipts bounded and ordinary retry protection intact", () => {
+  call({
+    action: "create",
+    name: "StreamBuilder",
+    request_id: "create-stream",
+  });
+  advance(2);
+  for (let i = 0; i < 50_000; i++) {
+    const r = call(
+      {
+        action: "turn",
+        agent: "StreamBuilder",
+        yaw: 0,
+        request_id: `job:stream:${i}`,
+      },
+      "owner",
+      "command",
+      undefined,
+      true
+    );
+    if (r.statusCode < 0) throw new Error(r.statusMessage);
+    advance(10);
+  }
+  const r = call({
+    action: "turn",
+    agent: "StreamBuilder",
+    yaw: 0,
+    request_id: "ordinary-after-job",
+  });
+  expect(r.statusCode).toBe(0);
+  advance(10);
+  expect(
+    data(
+      call({
+        action: "turn",
+        agent: "StreamBuilder",
+        yaw: 0,
+        request_id: "ordinary-after-job",
+      })
+    ).action?.state
+  ).toBe("completed");
+  expect(
+    call({
+      action: "turn",
+      agent: "StreamBuilder",
+      yaw: 30,
+      request_id: "ordinary-after-job",
+    }).statusMessage
+  ).toBe("REQUEST_ID_CONFLICT");
+});
+
+test("50,000 steps through ordinary agent batches share parent receipts", () => {
+  call({
+    action: "create",
+    name: "BatchStream",
+    request_id: "create-batch-stream",
+  });
+  advance(2);
+  let last: AgentInput | undefined;
+  for (let offset = 0; offset < 50_000; offset += 64) {
+    last = {
+      action: "batch",
+      agent: "BatchStream",
+      request_id: `page-${offset}`,
+      steps: Array.from({ length: Math.min(64, 50_000 - offset) }, () => ({
+        action: "move" as const,
+        forward: 0,
+        duration_ms: 50,
+      })),
+    };
+    const result = call(last);
+    if (result.statusCode < 0) throw new Error(result.statusMessage);
+    const action = data(result).action!;
+    for (let ticks = 0; action.state === "running" && ticks < 200; ticks++)
+      advance(1);
+    if (action.state !== "completed") throw new Error(JSON.stringify(action));
+  }
+  expect(data(call(last!)).action?.state).toBe("completed");
+  expect(
+    call({
+      action: "batch",
+      agent: "BatchStream",
+      request_id: "page-0",
+      steps: [{ action: "turn", yaw: 0 }],
+    }).statusMessage
+  ).toBe("ACTION_EXPIRED");
+  expect(
+    call({
+      action: "turn",
+      agent: "BatchStream",
+      yaw: 0,
+      request_id: "after-batches",
+    }).statusCode
+  ).toBe(0);
 });

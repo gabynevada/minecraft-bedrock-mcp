@@ -1,0 +1,286 @@
+import { JOB_LIMITS as L } from "./job-protocol.js";
+import type {
+  JobOperation,
+  JobReceipt,
+  JobSummary,
+  JobTask,
+  OperationResult,
+} from "./job-protocol.js";
+export interface RunningOperation {
+  poll(): OperationResult | undefined;
+  cancel(): OperationResult | void;
+}
+export interface JobRuntime {
+  acquire(task: JobTask): unknown;
+  heartbeat?(context: unknown): void;
+  start(
+    operation: JobOperation,
+    index: number,
+    context: unknown
+  ): RunningOperation;
+  release(context: unknown): void;
+}
+interface Job {
+  id: string;
+  scope: string;
+  kind: "commands" | "agent";
+  signature: string;
+  state: JobSummary["state"];
+  sealed: boolean;
+  stop: boolean;
+  accepted: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  sequence: number;
+  bytes: number;
+  queue: Array<{ op: JobOperation; bytes: number }>;
+  receipts: Map<number, string>;
+  results: JobReceipt[];
+  failures: JobReceipt[];
+  current?: RunningOperation | undefined;
+  context?: unknown;
+  created: number;
+  touched: number;
+  ended?: number;
+  reason?: string;
+}
+/** Pure pack-resident scheduler. No promises or transport lifetime owns a job. */
+export class JobEngine {
+  private jobs = new Map<string, Job>();
+  private rotation = 0;
+  constructor(
+    readonly generation: string,
+    private runtime: JobRuntime,
+    private now = Date.now
+  ) {}
+  private terminal(j: Job) {
+    return ["completed", "failed", "cancelled"].includes(j.state);
+  }
+  private summary(j: Job): JobSummary {
+    return {
+      job_id: j.id,
+      generation: this.generation,
+      kind: j.kind,
+      state: j.state,
+      sealed: j.sealed,
+      accepted: j.accepted,
+      completed: j.completed,
+      succeeded: j.succeeded,
+      failed: j.failed,
+      skipped: this.terminal(j) ? j.accepted - j.completed : 0,
+      next_sequence: j.sequence,
+      buffered: j.queue.length,
+      available: L.buffered - j.queue.length,
+      available_bytes: L.bytes - j.bytes,
+      elapsed_ms: (j.ended ?? this.now()) - j.created,
+      failures: j.failures,
+      ...(j.reason ? { reason: j.reason } : {}),
+    };
+  }
+  private end(j: Job, state: JobSummary["state"], reason?: string) {
+    if (this.terminal(j)) return;
+    const cancelled = j.current?.cancel();
+    if (cancelled && j.queue.length) this.record(j, cancelled);
+    j.current = undefined;
+    this.runtime.release(j.context);
+    j.state = state;
+    j.ended = this.now();
+    if (reason) j.reason = reason;
+    j.queue = [];
+    j.bytes = 0;
+  }
+  private record(j: Job, result: OperationResult): void {
+    const entry = j.queue.shift()!;
+    j.bytes -= entry.bytes;
+    j.results.push({ ...result, index: j.completed++ });
+    if (j.results.length > L.results) j.results.shift();
+    if (result.success) j.succeeded++;
+    else {
+      j.failed++;
+      if (j.failures.length < 50)
+        j.failures.push({ ...result, index: j.completed - 1 });
+    }
+  }
+  handle(task: JobTask): OperationResult {
+    try {
+      return { success: true, data: this.dispatch(task) };
+    } catch (e) {
+      return {
+        success: false,
+        message: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }
+  private dispatch(task: JobTask): unknown {
+    const a = task.input;
+    if (a.action === "capabilities")
+      return {
+        generation: this.generation,
+        server_time: this.now(),
+        limits: L,
+      };
+    if (a.generation !== this.generation)
+      throw new Error(
+        "WORLD_RESTARTED: outcome unknown; do not replay mutations"
+      );
+    if (!a.job_id) throw new Error("JOB_ID_REQUIRED");
+    let j = this.jobs.get(a.job_id);
+    if (j && j.scope !== task.scope) throw new Error("JOB_NOT_FOUND");
+    if (a.action === "create") {
+      const signature = JSON.stringify([
+        a.kind,
+        a.agent,
+        a.agent_id,
+        a.on_error ?? "stop",
+      ]);
+      if (j) {
+        if (j.signature !== signature) throw new Error("JOB_ID_CONFLICT");
+        return this.summary(j);
+      }
+      // IDs include creation time: forgotten IDs can never be recreated/replayed.
+      const born = Number(a.job_id.split("_")[0]);
+      if (
+        !/^\d{13}_[a-zA-Z0-9-]{8,64}$/.test(a.job_id) ||
+        this.now() - born > 30_000 ||
+        born > this.now() + 5000
+      )
+        throw new Error("JOB_ID_EXPIRED");
+      if (
+        this.jobs.size >= L.retained ||
+        [...this.jobs.values()].filter((x) => !this.terminal(x)).length >=
+          L.active
+      )
+        throw new Error("JOB_CAPACITY");
+      const context = this.runtime.acquire(task);
+      j = {
+        id: a.job_id,
+        scope: task.scope,
+        kind: a.kind!,
+        signature,
+        state: "open",
+        sealed: false,
+        stop: a.on_error !== "continue",
+        accepted: 0,
+        completed: 0,
+        succeeded: 0,
+        failed: 0,
+        sequence: 0,
+        bytes: 0,
+        queue: [],
+        receipts: new Map(),
+        results: [],
+        failures: [],
+        context,
+        created: this.now(),
+        touched: this.now(),
+      };
+      this.jobs.set(j.id, j);
+      return this.summary(j);
+    }
+    if (!j)
+      throw new Error(
+        "JOB_NOT_FOUND: expired or lost; outcome unknown, do not replay"
+      );
+    j.touched = this.now();
+    if (a.action === "append") {
+      const seq = a.sequence!;
+      if (!Number.isSafeInteger(seq) || seq < 0 || !task.hash)
+        throw new Error("INVALID_APPEND");
+      if (seq < j.sequence) {
+        if (!j.receipts.has(seq)) throw new Error("APPEND_RECEIPT_EXPIRED");
+        if (j.receipts.get(seq) !== task.hash)
+          throw new Error("APPEND_CONFLICT");
+        return this.summary(j);
+      }
+      if (seq !== j.sequence) throw new Error("APPEND_OUT_OF_ORDER");
+      if (j.sealed || this.terminal(j)) throw new Error("JOB_CLOSED");
+      const ops = a.operations ?? [];
+      if (!ops.length || ops.length > L.append) throw new Error("APPEND_LIMIT");
+      if (j.accepted + ops.length > L.operations)
+        throw new Error("JOB_OPERATION_LIMIT");
+      if (ops.some((op) => (op.type === "agent") !== (j!.kind === "agent")))
+        throw new Error("OPERATION_FORBIDDEN");
+      // Conservative UTF-8 bound, including surrogate pairs, on both runtimes.
+      const entries = ops.map((op) => ({
+        op,
+        bytes: JSON.stringify(op).length * 3,
+      }));
+      const bytes = entries.reduce((n, x) => n + x.bytes, 0);
+      if (bytes > L.bytes) throw new Error("APPEND_BYTES_LIMIT");
+      if (j.queue.length + ops.length > L.buffered || j.bytes + bytes > L.bytes)
+        throw new Error("BACKPRESSURE");
+      j.queue.push(...entries);
+      j.bytes += bytes;
+      j.accepted += ops.length;
+      j.receipts.set(seq, task.hash);
+      j.sequence++;
+      if (j.receipts.size > L.receipts)
+        j.receipts.delete(j.receipts.keys().next().value!);
+    } else if (a.action === "seal") {
+      j.sealed = true;
+    } else if (a.action === "cancel") this.end(j, "cancelled", "CANCELLED");
+    else if (a.action === "results") {
+      const after = a.after ?? -1;
+      return {
+        ...this.summary(j),
+        results: j.results.filter((r) => r.index > after),
+        truncated: j.results.length > 0 && after < j.results[0]!.index - 1,
+      };
+    } else if (a.action !== "status") throw new Error("INVALID_ACTION");
+    return this.summary(j);
+  }
+  tick(): void {
+    const start = this.now();
+    const jobs: Job[] = [];
+    for (const j of this.jobs.values()) {
+      if (!this.terminal(j)) jobs.push(j);
+      else if (this.now() - j.ended! > L.retentionMs) this.jobs.delete(j.id);
+    }
+    let count = 0;
+    let operations = 0;
+    // Round-robin visits preserve per-job order without starving other jobs or poll traffic.
+    for (
+      let n = 0;
+      n < L.perTick * jobs.length &&
+      operations < L.perTick &&
+      this.now() - start < L.tickBudgetMs;
+      n++
+    ) {
+      const j = jobs[this.rotation++ % jobs.length]!;
+      if (this.terminal(j)) {
+        if (++count >= jobs.length) break;
+        continue;
+      }
+      if (!j.sealed && this.now() - j.touched > L.uploadIdleMs) {
+        this.end(j, "cancelled", "UPLOAD_IDLE");
+        continue;
+      }
+      try {
+        this.runtime.heartbeat?.(j.context);
+        if (!j.current && j.queue.length) {
+          j.state = "running";
+          j.current = this.runtime.start(
+            j.queue[0]!.op,
+            j.completed,
+            j.context
+          );
+        }
+        const result = j.current?.poll();
+        if (result) {
+          operations++;
+          this.record(j, result);
+          j.current = undefined;
+          if (!result.success && j.stop)
+            this.end(j, "failed", result.message ?? "OPERATION_FAILED");
+          count = 0;
+        } else count++;
+        if (!this.terminal(j) && !j.queue.length && j.sealed)
+          this.end(j, j.failed ? "failed" : "completed");
+        if (count >= jobs.length) break;
+      } catch (e) {
+        this.end(j, "failed", String(e));
+      }
+    }
+  }
+}

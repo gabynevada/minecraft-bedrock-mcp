@@ -1,3 +1,4 @@
+import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 /**
@@ -804,6 +805,8 @@ function handleScoreboardOp(task) {
 }
 async function executeTask(task) {
     switch (task.type) {
+        case "jobOp":
+            return Promise.resolve(handleJob(task));
         case "agentOp": {
             const result = handleAgent(task);
             const state = result.data;

@@ -1,3 +1,5 @@
+import { JobService } from "./jobs/service.js";
+import { JobsTool } from "./tools/core/jobs.js";
 import { httpLifecycleFromEnv } from "./transport/mcp-http-config.js";
 import { z } from "zod";
 import { AgentService } from "./agent/service.js";
@@ -196,8 +198,10 @@ export class MinecraftPackMCPServer {
   }
 
   private initializeTools(): void {
+    const jobs = new JobService(this.bridge, this.agents);
     this.tools = [
       new AgentTool(this.agents),
+      new JobsTool(jobs),
       new ExecuteCommandTool(),
       new WorldTool(),
       new PlayerTool(),
@@ -221,6 +225,7 @@ export class MinecraftPackMCPServer {
     this.gameplayTools = [
       new AgentTool(this.agents, true),
       new ObserveTool(this.agents),
+      new JobsTool(jobs, true),
     ];
 
     const commandExecutor = (command: string): Promise<ToolCallResult> =>
@@ -228,6 +233,7 @@ export class MinecraftPackMCPServer {
 
     this.tools.forEach((t) => {
       t.setCommandExecutor(commandExecutor);
+      t.setBatchExecutor((commands, stop) => jobs.commands(commands, stop));
       if (t instanceof PlayerTool)
         t.setSelfResolver((selector) => this.agents.self(selector));
       if (t instanceof LookTool)

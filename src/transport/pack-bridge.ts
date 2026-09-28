@@ -1,3 +1,4 @@
+import type { JobTask } from "../jobs/protocol.js";
 import { agentContext } from "../agent/context.js";
 import type { AgentTask } from "../agent/protocol.js";
 /**
@@ -154,6 +155,7 @@ export interface TaskScoreboardOp {
 }
 
 export type Task =
+  | JobTask
   | AgentTask
   | TaskCmd
   | TaskPlayerOp
@@ -233,6 +235,7 @@ type ConnectCb = () => void;
 type PlayerCb = (name: string) => void;
 
 interface Pending {
+  bytes: number;
   resolve: (r: TaskResult) => void;
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -348,6 +351,14 @@ export class PackBridge {
       return Promise.reject(new Error("Pack not connected"));
     }
 
+    const bytes = Buffer.byteLength(JSON.stringify(task));
+    if (bytes > 2_097_152) return Promise.reject(new Error("TASK_BYTES_LIMIT"));
+    const pendingBytes = [...this.pending.values()].reduce(
+      (n, p) => n + p.bytes,
+      0
+    );
+    if (this.pending.size >= 512 || pendingBytes + bytes > 8_388_608)
+      return Promise.reject(new Error("BRIDGE_BACKPRESSURE"));
     const signal = agentContext.getStore()?.signal;
     if (signal?.aborted) return Promise.reject(new Error("REQUEST_CANCELLED"));
     return new Promise<TaskResult>((resolve, reject) => {
@@ -372,6 +383,7 @@ export class PackBridge {
 
       signal?.addEventListener("abort", abort, { once: true });
       this.pending.set(task.id, {
+        bytes,
         resolve: (result) => {
           cleanup();
           resolve(result);
