@@ -93,7 +93,7 @@ async function main(): Promise<number> {
   const client = new McpTestClient(MCP_URL, TOKEN);
   for (let i = 0; ; i++) {
     try {
-      await client.initialize();
+      await client.connect();
       break;
     } catch (e) {
       if (i >= 60) {

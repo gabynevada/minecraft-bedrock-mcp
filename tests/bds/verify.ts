@@ -58,7 +58,7 @@ async function main(): Promise<number> {
 
   const client = new McpTestClient(MCP_URL, TOKEN);
   try {
-    await client.initialize();
+    await client.connect();
   } catch (e) {
     console.error(
       `Could not reach the MCP server at ${MCP_URL}: ${

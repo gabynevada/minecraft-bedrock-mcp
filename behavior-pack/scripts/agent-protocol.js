@@ -1,6 +1,7 @@
 /** Restricted gameplay policy shared verbatim by bridge and pack. */
 export const gameplayActions = [
     "create",
+    "release",
     "list",
     "join",
     "rename",
@@ -32,6 +33,7 @@ export function gameplayPolicyError(input) {
         for (const step of input.steps) {
             if ([
                 "create",
+                "release",
                 "list",
                 "join",
                 "status",

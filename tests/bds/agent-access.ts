@@ -60,9 +60,9 @@ async function check(name: string, fn: () => Promise<void>) {
   }
 }
 try {
-  await admin.initialize();
-  await a.initialize();
-  await b.initialize();
+  await admin.connect();
+  await a.connect();
+  await b.connect();
   await command("tickingarea remove access_fixture", true);
   await command("tickingarea add 20 -64 16 31 -40 28 access_fixture true");
   await new Promise((r) => setTimeout(r, 500));
@@ -142,7 +142,7 @@ try {
       );
       const another = team();
       try {
-        await another.initialize();
+        await another.connect();
         assert(
           (
             await call(
@@ -278,7 +278,7 @@ try {
       );
       await a.close();
       a = team();
-      await a.initialize();
+      await a.connect();
       const after = await agent(a, { action: "join", agent: names[0] });
       assert.equal(after.entity_id, first.entity_id);
       assert(Math.abs(after.position!.x - before.position!.x) < 0.1);
@@ -318,7 +318,7 @@ try {
               process.env["MCP_BRIDGE_TOKEN"] ?? "e2e-token"
             );
             try {
-              await next.initialize();
+              await next.connect();
               const r = await next.callTool("agent", {
                 action: "status",
                 agent: names[0],
@@ -341,7 +341,7 @@ try {
         };
         await ready();
         a = team();
-        await a.initialize();
+        await a.connect();
         const bridgeResume = await agent(a, {
           action: "join",
           agent: names[0],
@@ -365,7 +365,7 @@ try {
         ]);
         await ready(before.generation);
         a = team();
-        await a.initialize();
+        await a.connect();
         const restored = await agent(a, { action: "status", agent: names[0] });
         assert.equal(restored.agent_id, first.agent_id);
         assert.equal(restored.lifecycle, "absent");
@@ -376,7 +376,7 @@ try {
           "/mcp/agent"
         );
         try {
-          await other.initialize();
+          await other.connect();
           assert(
             (
               await call(
@@ -410,7 +410,7 @@ try {
           url,
           process.env["MCP_BRIDGE_TOKEN"] ?? "e2e-token"
         );
-        await admin.initialize();
+        await admin.connect();
         assert.equal(
           (await agent(a, { action: "join", agent: names[0] })).entity_id,
           recovered.entity_id

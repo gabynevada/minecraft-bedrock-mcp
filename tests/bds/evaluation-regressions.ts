@@ -69,7 +69,7 @@ async function check(name: string, fn: () => Promise<void>): Promise<void> {
     console.error(`FAIL ${name}: ${message}`);
   }
 }
-await client.initialize();
+await client.connect();
 try {
   await check(
     "MCP failures carry isError and structured error data",

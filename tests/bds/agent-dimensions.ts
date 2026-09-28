@@ -30,8 +30,8 @@ const command = (command: string) =>
 const data = (r: ToolCallOutcome): unknown =>
   (r.raw.result!["structuredContent"] as { data: unknown }).data;
 try {
-  await admin.initialize();
-  await agent.initialize();
+  await admin.connect();
+  await agent.connect();
   await call(agent, "agent", {
     action: "create",
     name: "McpAgentA",

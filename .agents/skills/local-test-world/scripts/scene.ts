@@ -104,7 +104,7 @@ async function checked(
 }
 
 try {
-  await client.initialize();
+  await client.connect();
   // Removal can fail on the first run because the area is absent. A checked
   // add immediately afterwards establishes the desired single named area;
   // a real removal failure (leaving a duplicate) makes that add fail too.

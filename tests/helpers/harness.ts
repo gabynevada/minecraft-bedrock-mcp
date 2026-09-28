@@ -95,7 +95,7 @@ export async function startHarness(
   await pack.start();
 
   const client = new McpTestClient(`http://127.0.0.1:${mcpPort}`, TEST_TOKEN);
-  await client.initialize();
+  await client.connect();
 
   const stop = async (): Promise<void> => {
     await client.close();

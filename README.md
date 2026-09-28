@@ -37,13 +37,19 @@ which exposes:
 
 ### 3. AI Assistant Setup
 
-Use the repo `.mcp.json` from an MCP client that supports project MCP config.
+This bridge requires **MCP 2026-07-28**. Upgrade your MCP host before deploying;
+initialization-based clients are rejected with a supported-version diagnostic.
+Use the repo `.mcp.json` from a host supporting this revision and project config.
+The included modern client works with `MCP_BRIDGE_TOKEN=... bun tools/mcp-client.ts`.
+See [transport architecture and migration](docs/mcp-modern-architecture.md).
 The client environment must include `MCP_BRIDGE_TOKEN` matching `.env`. It
 connects to `http://localhost:8060/mcp` by default; set `MCP_URL` (e.g.
 `http://<VM_IP>:8060/mcp`) in the client environment to use a remote bridge.
 For Codex, copy `.codex/config.example.toml` to `.codex/config.toml` and edit
 the `url`. A remote bridge must allow the client's Host header via
-`MCP_ALLOWED_HOSTS` (the VMware scripts default it to the VM's LAN /24).
+`MCP_ALLOWED_HOSTS`, e.g. `192.168.1.*,minecraft-bedrock.localdomain`.
+Set a distinct stable `X-MCP-Controller-Id` header per worker; omitting it shares
+that credential's default controller. This is independent of persistent player names.
 
 For manual MCP client configuration:
 
@@ -120,7 +126,7 @@ equipment. `join` resumes the same logical identity at its configured spawn;
 an optional `spawn` changes that location. `remove` disconnects the player and
 deletes its saved record/equipment. Records are stored in the world save and
 survive bridge and world restarts. Replacing/resetting the world removes them.
-No player is automatically spawned by opening an MCP session.
+No player is automatically spawned by discovering or calling MCP.
 
 Skin settings are exposed through `appearance`:
 
@@ -156,11 +162,11 @@ Death follows world drop/keep-inventory rules and never restores a stale snapsho
 
 Each player has a queue of up to 16 waiting actions. Different players run
 concurrently; same-player actions run serially. `stop` cancels active and queued
-work immediately. A separate MCP session can observe but cannot mutate a player
-through `agent` while another session holds its control lease. Administrative
+work immediately. A separate application controller can observe but cannot mutate a player
+through `agent` while another controller holds its control lease. Administrative
 `player`/command operations retain shared bridge privileges and bypass this
-gameplay queue. Subagents sharing a session share
-that permission. Session teardown cancels work; after 60 seconds without control,
+gameplay queue. Subagents sharing a controller share
+that permission. Explicit release or controller idle cleanup cancels work; after 60 seconds without control,
 the pack attempts to save and suspend the player. A bridge outage expires control
 in 15 seconds, followed by the same grace period. Unsupported equipment keeps the
 player present with a reported suspension error.
@@ -227,8 +233,8 @@ agent credentials, the restricted endpoint rejects all authentication attempts.
 Configure the gameplay client with URL `http://localhost:8060/mcp/agent` and
 `Authorization: Bearer <builders-token>`. Give gameplay workers only this
 connection and credential. Keep the admin connection for setup and recovery.
-The endpoints reject each other's credentials; every HTTP request also checks
-that its session belongs to the same owner and endpoint.
+The endpoints reject each other's credentials. Every request authenticates
+independently; controller IDs are scoped to the authenticated owner and endpoint.
 
 A gameplay worker can call:
 
@@ -277,7 +283,7 @@ crafting, container transfer, item dropping, and armor management remain outside
 the current gameplay surface.
 
 Owner identities are persisted with characters in the world save, independently
-of temporary controller sessions. `list`, `status`, inventory, observation and
+of temporary controller leases. `list`, `status`, inventory, observation and
 all actions are limited to the authenticated owner's characters. A name or
 `agent_id` is a selector, never authorization. Subagents sharing a credential can
 create and control separate characters; separate credentials provide isolation.
@@ -291,17 +297,18 @@ nest batches. The bridge and pack both enforce gameplay action restrictions;
 the pack also enforces persistent ownership and quotas before returning data or
 running native actions.
 
-**Disconnect does not despawn a restricted character.** Actions stop and control
+**Releasing control does not despawn a restricted character.** Call
+`agent {"action":"release"}` for immediate release of this controller's players. Actions stop and control
 is released, but the character remains physically in the world, subject to normal
 damage and death, preserving its live inventory and location. After an unclean
-connection loss, the old session may retain its lease until transport idle expiry
-(default ten minutes); `CONTROL_IN_USE` is retryable after release. `join` reclaims
+connection loss, the application controller may retain its lease until idle cleanup
+(default 60 seconds plus up to 5 seconds for a sweep); `CONTROL_IN_USE` is retryable after release. `join` reclaims
 a live owned character without moving it. Native `respawn` is allowed only after
 death. The restricted caller cannot use suspension/rejoining as teleportation.
 
 After a world/pack restart, ownership still exists, but an absent character returns
 `AGENT_RECOVERY_REQUIRED` on `join`. An administrator must recover it with `agent
-join` at a safe spawn and release that admin session before gameplay resumes.
+join` at a safe spawn and release that admin controller before gameplay resumes.
 Admin `leave`/`remove` remain available for deliberate shutdown or cleanup. Full
 inventory/location recovery across world restarts is not implemented; supported
 visible equipment can be saved by an admin `leave` before shutdown as described
@@ -535,3 +542,5 @@ GPL-3.0
 
 - [Official MCP Specification](https://modelcontextprotocol.io)
 - [Minecraft Wiki](https://minecraft.wiki)
+
+Run `bun tests/bds/mcp-modern.ts` against the disposable stack for modern SDK, idle recovery, control handoff, cancellation, and bridge-restart acceptance checks.

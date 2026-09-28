@@ -18,6 +18,7 @@ export interface AgentAppearance {
 export interface AgentInput {
   action:
     | "create"
+    | "release"
     | "list"
     | "inventory"
     | "remove"
@@ -71,7 +72,7 @@ export interface AgentTask {
   owner: string;
   /** Trusted bridge policy, separate from ephemeral controller lease. */
   access?: { role: "admin" | "agent"; principal: string; maxAgents?: number };
-  op: "command" | "lease" | "release" | "perception";
+  op: "command" | "lease" | "release" | "cancel" | "perception";
   profile: AgentProfile;
   input: AgentInput;
 }
@@ -110,6 +111,7 @@ export interface AgentSnapshot {
 /** Restricted gameplay policy shared verbatim by bridge and pack. */
 export const gameplayActions = [
   "create",
+  "release",
   "list",
   "join",
   "rename",
@@ -140,6 +142,7 @@ export function gameplayPolicyError(input: AgentInput): string | undefined {
       if (
         [
           "create",
+          "release",
           "list",
           "join",
           "status",

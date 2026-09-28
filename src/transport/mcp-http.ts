@@ -1,63 +1,21 @@
-import { z } from "zod";
-import type { AgentContext } from "../agent/context.js";
-/**
- * mcp-http.ts — Streamable HTTP MCP transport with a multi-session manager.
- *
- * This replaces the single stdio transport so that MULTIPLE AI agents can
- * connect concurrently and collaboratively drive ONE shared Minecraft world.
- *
- * ── Shared-world model ──────────────────────────────────────────────────────
- *
- * Each connecting client gets its own independent MCP session:
- *   - one `StreamableHTTPServerTransport` (keyed by an `Mcp-Session-Id`), and
- *   - one fresh `McpServer` with its authenticated role's tool set.
- *
- * All those per-session `McpServer` instances funnel into the SAME shared
- * `PackBridge` singleton (constructed once in server-pack.ts and closed over by
- * the injected `registerTools` callback). The bridge owns the only connection
- * to the behavior pack running in BDS.
- *
- * Concurrency safety comes from the bridge itself: every tool invocation, no
- * matter which session issued it, enqueues a `Task` with a unique id onto the
- * bridge's single task queue. The pack drains that queue and POSTs results back
- * correlated strictly by task id, so requests from different agents interleave
- * safely without any cross-session state in this transport layer. This module
- * therefore only manages session lifecycle (create / route / tear down) and
- * never touches world state directly.
- *
- * Usage (from server-pack.ts):
- *   const http = new McpHttpServer({
- *     port: 8060,
- *     token: process.env.MCP_TOKEN ?? "",
- *     registerTools: (mcp) => registerAllTools(mcp, sharedBridge),
- *   });
- *   http.start();
- */
-
-import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { randomUUID } from "node:crypto";
-
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-
-// ─── Configuration ────────────────────────────────────────────────────────────
-
-/** Hard cap on concurrent sessions; further inits get HTTP 503. */
-const MAX_SESSIONS = 32;
-
-/** Default hosts permitted by DNS-rebinding protection. */
-const DEFAULT_ALLOWED_HOSTS: string[] = ["127.0.0.1", "localhost"];
-
-/** Default idle TTL: a session with no requests for this long is terminated. */
-const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
-
-/** Default interval between idle-session sweeps. */
-const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
-
-const MCP_PATH = "/mcp";
-const AGENT_PATH = "/mcp/agent";
+import { z } from "zod";
+import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import {
+  toNodeHandler,
+  type NodeIncomingMessageLike,
+} from "@modelcontextprotocol/node";
+import type { AgentContext } from "../agent/context.js";
+import {
+  httpLifecycleSchema,
+  type HttpLifecycleOptions,
+} from "./mcp-http-config.js";
 const credentialSchema = z.record(
   z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   z
@@ -98,73 +56,44 @@ function expandAllowedHost(host: string, port: number): string[] {
   return trimmed.includes(":") ? [trimmed] : [trimmed, `${trimmed}:${port}`];
 }
 
-// ─── Public API ───────────────────────────────────────────────────────────────
-
-export interface McpHttpServerOptions {
-  /** TCP port to listen on. */
+export interface McpHttpServerOptions extends HttpLifecycleOptions {
   port: number;
-  /** Shared bearer token; every /mcp request must send `Authorization: Bearer <token>`. */
   token: string;
   agentCredentials?: AgentCredentials;
-  /**
-   * Injected callback. Invoked once per NEW session with a fresh `McpServer`.
-   * The implementation (server-pack.ts) registers the role-appropriate tool set,
-   * delegating to the shared tool instances + shared PackBridge.
-   */
   registerTools: (server: McpServer, context: AgentContext) => void;
-  onInitialized?: (context: AgentContext) => void;
-  onClosed?: (context: AgentContext) => Promise<void>;
-  /** Extra hostnames allowed in addition to 127.0.0.1 / localhost. */
+  onControllerOpened?: (context: AgentContext) => void;
+  onControllerClosed?: (context: AgentContext) => Promise<void>;
   allowedHosts?: string[];
-  /** Allowed `Origin` header values for DNS-rebinding protection. */
   allowedOrigins?: string[];
-  /**
-   * Reap a session after it has had no requests for this many ms. A client
-   * that goes away without sending DELETE (process killed, network drop)
-   * otherwise pins its transport + McpServer until the MAX_SESSIONS cap is
-   * hit. Set <= 0 to disable reaping. Default 600000 (10 min).
-   */
-  idleTimeoutMs?: number;
-  /** Interval between idle-session sweeps. Default 60000 (1 min). */
-  sweepIntervalMs?: number;
 }
-
-interface Session {
-  access: NonNullable<AgentContext["access"]>;
-  transport: StreamableHTTPServerTransport;
-  server: McpServer;
-  /** Epoch ms of the last request routed to this session; drives reaping. */
-  lastActivity: number;
+interface Controller {
+  context: AgentContext;
   activeRequests: number;
-  /** Idempotent teardown: deletes the map entry and closes the McpServer. */
-  close: (reason: string) => void;
+  lastActivity: number;
 }
 
+/** Modern MCP is stateless. Only application-level Minecraft controllers expire. */
 export class McpHttpServer {
-  private readonly port: number;
-  private readonly token: string;
   private readonly credentials: z.output<typeof credentialSchema>;
-  private readonly registerTools: (
-    server: McpServer,
-    context: AgentContext
-  ) => void;
-  private readonly onInitialized: ((context: AgentContext) => void) | undefined;
-  private readonly onClosed:
-    | ((context: AgentContext) => Promise<void>)
-    | undefined;
-  private readonly closing = new Set<Promise<void>>();
   private readonly allowedHosts: string[];
-  private readonly allowedOrigins: string[] | undefined;
-  private readonly idleTimeoutMs: number;
-  private readonly sweepIntervalMs: number;
-
-  private readonly sessions = new Map<string, Session>();
+  private readonly allowedOrigins: string[];
+  private readonly lifecycle: z.output<typeof httpLifecycleSchema>;
+  private readonly controllers = new Map<string, Controller>();
+  private inFlight = 0;
+  private readonly pendingControllers = new Map<string, number>();
+  private readonly closing = new Set<Promise<void>>();
+  private readonly request = new AsyncLocalStorage<{
+    access: NonNullable<AgentContext["access"]>;
+    controllerId: string;
+    profileId: string;
+    res: ServerResponse;
+  }>();
+  private readonly handler;
+  private readonly nodeHandler;
   private httpServer: ReturnType<typeof createServer> | null = null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(opts: McpHttpServerOptions) {
-    this.port = opts.port;
-    this.token = opts.token;
+  constructor(private readonly opts: McpHttpServerOptions) {
     this.credentials = credentialSchema.parse(opts.agentCredentials ?? {});
     const tokens = [
       opts.token,
@@ -172,447 +101,237 @@ export class McpHttpServer {
     ];
     if (tokens.some((t) => !t.trim()) || new Set(tokens).size !== tokens.length)
       throw new Error("MCP credentials must be nonempty and distinct");
-    this.registerTools = opts.registerTools;
-    this.onInitialized = opts.onInitialized;
-    this.onClosed = opts.onClosed;
-    // The SDK's DNS-rebinding check matches the *full* Host header, which
-    // includes the port (e.g. "localhost:8060"). Accept both the bare host
-    // and the host:port form for every allowed host. For a trusted LAN, allow
-    // compact /24 forms such as "192.168.1.*" or "192.168.1.0/24".
-    const baseHosts = [...DEFAULT_ALLOWED_HOSTS, ...(opts.allowedHosts ?? [])];
     this.allowedHosts = [
-      ...new Set(baseHosts.flatMap((h) => expandAllowedHost(h, opts.port))),
+      ...new Set(
+        ["localhost", "127.0.0.1", ...(opts.allowedHosts ?? [])].flatMap(
+          (host) => expandAllowedHost(host, opts.port)
+        )
+      ),
     ];
-    this.allowedOrigins = opts.allowedOrigins;
-    this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-    this.sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
+    this.allowedOrigins =
+      opts.allowedOrigins ??
+      this.allowedHosts.flatMap((host) => [
+        `http://${host}`,
+        `https://${host}`,
+      ]);
+    this.lifecycle = httpLifecycleSchema.parse(opts);
+    this.handler = createMcpHandler(
+      () => {
+        const request = this.request.getStore();
+        if (!request) throw new Error("Missing authenticated request context");
+        const key = JSON.stringify([
+          request.access.role,
+          request.access.principal,
+          request.controllerId,
+        ]);
+        let controller = this.controllers.get(key);
+        if (!controller) {
+          const context: AgentContext = {
+            access: request.access,
+            controllerKey: randomUUID(),
+            agentId: request.profileId,
+            initialized: true,
+            closed: false,
+          };
+          controller = { context, activeRequests: 0, lastActivity: Date.now() };
+          const created = controller;
+          context.releaseController = () => this.closeController(key, created);
+          this.controllers.set(key, controller);
+          this.opts.onControllerOpened?.(context);
+        }
+        controller.activeRequests++;
+        controller.lastActivity = Date.now();
+        const current = controller;
+        let finished = false;
+        const release = (): void => {
+          if (finished) return;
+          finished = true;
+          request.res.off("finish", release);
+          request.res.off("close", release);
+          current.activeRequests--;
+          current.lastActivity = Date.now();
+        };
+        request.res.once("finish", release);
+        request.res.once("close", release);
+        const server = new McpServer({
+          name: "minecraft-bedrock-pack-mcp",
+          version: "2.0.0",
+        });
+        this.opts.registerTools(server, current.context);
+        return server;
+      },
+      { legacy: "reject", keepAliveMs: this.lifecycle.keepAliveMs }
+    );
+    this.nodeHandler = toNodeHandler(this.handler, {
+      onerror: (error) => console.error("MCP request failed", error),
+    });
   }
-
-  // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   start(): void {
     this.httpServer = createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch((error: unknown) => {
+        console.error("MCP request failed", error);
+        if (!res.headersSent)
+          this.sendJson(res, 500, { error: "Internal server error" });
+        else res.destroy();
+      });
     });
-    this.httpServer.listen(this.port, () => {
+    this.httpServer.listen(this.opts.port, () => {
       console.error(
-        `MCP Streamable HTTP server listening on http://127.0.0.1:${this.port}${MCP_PATH}`
+        `MCP 2026-07-28 listening on port ${this.opts.port} (POST /mcp, /mcp/agent)`
       );
     });
-    if (this.idleTimeoutMs > 0) {
-      this.sweepTimer = setInterval(() => {
-        this.reapIdleSessions();
-      }, this.sweepIntervalMs);
-      // Don't let the reaper alone keep the event loop alive.
-      this.sweepTimer.unref?.();
+    this.sweepTimer = setInterval(
+      () => this.reapControllers(),
+      this.lifecycle.sweepIntervalMs
+    );
+    this.sweepTimer.unref();
+  }
+
+  private closeController(key: string, controller: Controller): Promise<void> {
+    if (this.controllers.get(key) !== controller) return Promise.resolve();
+    this.controllers.delete(key);
+    controller.context.closed = true;
+    const pending = Promise.resolve()
+      .then(() => this.opts.onControllerClosed?.(controller.context))
+      .catch((error: unknown) =>
+        console.error("Controller cleanup failed", error)
+      );
+    this.closing.add(pending);
+    void pending.finally(() => this.closing.delete(pending));
+    return pending;
+  }
+
+  private reapControllers(): void {
+    for (const [key, controller] of this.controllers) {
+      if (
+        controller.activeRequests === 0 &&
+        Date.now() - controller.lastActivity > this.lifecycle.controllerIdleMs
+      )
+        void this.closeController(key, controller);
     }
   }
 
   async stop(): Promise<void> {
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
-    // Snapshot: each close() mutates the sessions map.
-    // oxlint-disable-next-line unicorn/no-useless-spread
-    for (const session of [...this.sessions.values()]) {
-      session.close("server stopping");
-    }
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    await this.handler.close();
+    for (const [key, controller] of this.controllers)
+      void this.closeController(key, controller);
     await Promise.all(this.closing);
     await new Promise<void>((resolve) => {
-      if (!this.httpServer) {
-        resolve();
-        return;
-      }
+      if (!this.httpServer) return resolve();
       this.httpServer.close(() => resolve());
+      this.httpServer.closeAllConnections();
     });
     this.httpServer = null;
   }
-
-  // ── Request routing ────────────────────────────────────────────────────────
 
   private async handleRequest(
     req: IncomingMessage,
     res: ServerResponse
   ): Promise<void> {
-    const url = req.url ?? "/";
-    const method = req.method ?? "GET";
-
-    // Match exact endpoint paths while permitting query strings.
-    const path = url.split("?")[0] ?? "/";
-    if (path !== MCP_PATH && path !== AGENT_PATH) {
-      this.sendJson(res, 404, {
-        jsonrpc: "2.0",
-        error: { code: -32601, message: "Not found" },
-        id: null,
+    const path = req.url?.split("?")[0];
+    if (path !== "/mcp" && path !== "/mcp/agent") {
+      this.sendJson(res, 404, { error: "Not found" });
+      return;
+    }
+    if (!this.allowedHosts.includes(req.headers.host ?? "")) {
+      this.sendJson(res, 403, {
+        error: `Invalid Host header: ${req.headers.host ?? ""}`,
       });
       return;
     }
-
-    const access = this.authenticate(req, path);
+    if (
+      req.headers.origin !== undefined &&
+      !this.allowedOrigins.includes(req.headers.origin)
+    ) {
+      this.sendJson(res, 403, { error: "Invalid Origin header" });
+      return;
+    }
+    const token = req.headers.authorization;
+    let access: AgentContext["access"];
+    if (path === "/mcp" && token === `Bearer ${this.opts.token}`)
+      access = { role: "admin", principal: "admin" };
+    if (path === "/mcp/agent") {
+      for (const [principal, credential] of Object.entries(this.credentials))
+        if (token === `Bearer ${credential.token}`)
+          access = {
+            role: "agent",
+            principal,
+            maxAgents: credential.max_agents,
+            ...(credential.spawn ? { spawn: credential.spawn } : {}),
+          };
+    }
     if (!access) {
-      const remote = req.socket.remoteAddress ?? "unknown";
-      console.error(`Auth failure: rejected /mcp request from ${remote}`);
-      // Advertise plain bearer auth (RFC 6750) so MCP clients report a clean
-      // "unauthorized" instead of starting an OAuth discovery cascade (which
-      // surfaces as a confusing ZodError/404). Distinguish a missing header
-      // (invalid_request) from a present-but-wrong token (invalid_token).
-      const hasAuthHeader = typeof req.headers["authorization"] === "string";
-      const authError = hasAuthHeader ? "invalid_token" : "invalid_request";
       res.setHeader(
         "WWW-Authenticate",
-        `Bearer realm="minecraft-bedrock-mcp", error="${authError}"`
+        `Bearer realm="minecraft-bedrock-mcp", error="${token ? "invalid_token" : "invalid_request"}"`
       );
-      this.sendJson(res, 401, {
-        jsonrpc: "2.0",
-        error: { code: -32001, message: "Unauthorized" },
-        id: null,
-      });
+      this.sendJson(res, 401, { error: "Unauthorized" });
       return;
     }
-
-    const sid = this.sessionHeader(req);
-    const existing = sid ? this.sessions.get(sid) : undefined;
-    if (
-      existing &&
-      (existing.access.role !== access.role ||
-        existing.access.principal !== access.principal)
-    ) {
-      this.sendJson(res, 403, {
-        error: "Session belongs to another credential or endpoint",
-      });
-      return;
-    }
-    try {
-      if (method === "POST") {
-        await this.handlePost(req, res, access);
-        return;
-      }
-      if (method === "GET") {
-        this.handleSessionScoped(req, res);
-        return;
-      }
-      if (method === "DELETE") {
-        await this.handleDelete(req, res);
-        return;
-      }
+    if (req.method !== "POST") {
+      res.setHeader("Allow", "POST");
       this.sendJson(res, 405, {
-        jsonrpc: "2.0",
-        error: { code: -32600, message: "Method not allowed" },
-        id: null,
-      });
-    } catch (err) {
-      console.error(`Unhandled /mcp error: ${String(err)}`);
-      if (!res.headersSent) {
-        this.sendJson(res, 500, {
-          jsonrpc: "2.0",
-          error: { code: -32603, message: "Internal server error" },
-          id: null,
-        });
-      }
-    }
-  }
-
-  // ── POST: initialize (new session) or route to existing session ────────────
-
-  private async handlePost(
-    req: IncomingMessage,
-    res: ServerResponse,
-    access: NonNullable<AgentContext["access"]>
-  ): Promise<void> {
-    const sessionId = this.sessionHeader(req);
-
-    let body: unknown;
-    try {
-      body = await this.readBody(req);
-    } catch {
-      this.sendJson(res, 400, {
-        jsonrpc: "2.0",
-        error: { code: -32700, message: "Parse error: invalid JSON body" },
-        id: null,
+        error:
+          "MCP 2026-07-28 accepts POST; protocol sessions are not supported",
       });
       return;
     }
-
-    // Existing session → route straight to its transport.
-    if (sessionId) {
-      const session = this.sessions.get(sessionId);
-      if (!session) {
-        // Completely unknown ID — stale from a previous server restart,
-        // explicit DELETE, idle timeout, etc. Per Streamable HTTP, clients
-        // should respond to 404 by initializing a fresh session without this
-        // stale session header.
-        this.sendJson(res, 404, {
-          jsonrpc: "2.0",
-          error: { code: -32600, message: "Unknown or expired session id" },
-          id: null,
-        });
-        return;
-      }
-      session.lastActivity = Date.now();
-      session.activeRequests++;
-      try {
-        await session.transport.handleRequest(req, res, body);
-      } finally {
-        session.activeRequests--;
-        session.lastActivity = Date.now();
-      }
-      return;
-    }
-
-    // No session id → only an initialize request may create one.
-    if (!isInitializeRequest(body)) {
-      this.sendJson(res, 400, {
-        jsonrpc: "2.0",
-        error: {
-          code: -32600,
-          message:
-            "Bad Request: no Mcp-Session-Id and not an initialize request",
-        },
-        id: null,
-      });
-      return;
-    }
-
-    if (this.sessions.size >= MAX_SESSIONS) {
-      console.error(
-        `Session cap reached (${MAX_SESSIONS}); rejecting new initialize request`
-      );
-      this.sendJson(res, 503, {
-        jsonrpc: "2.0",
-        error: {
-          code: -32000,
-          message: `Too many concurrent sessions (max ${MAX_SESSIONS})`,
-        },
-        id: null,
-      });
-      return;
-    }
-
-    await this.createSession(req, res, body, access);
-  }
-
-  private async createSession(
-    req: IncomingMessage,
-    res: ServerResponse,
-    body: unknown,
-    access: NonNullable<AgentContext["access"]>
-  ): Promise<void> {
-    const header = req.headers["x-mcp-agent-id"];
+    const controllerId = req.headers["x-mcp-controller-id"] ?? "default";
+    const profileId = req.headers["x-mcp-agent-id"] ?? "default";
     if (
-      header !== undefined &&
-      (typeof header !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(header))
+      typeof controllerId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,64}$/.test(controllerId) ||
+      typeof profileId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,64}$/.test(profileId)
     ) {
-      this.sendJson(res, 400, { error: "Invalid X-MCP-Agent-Id" });
+      this.sendJson(res, 400, {
+        error: "Invalid controller or profile identity",
+      });
       return;
     }
-    const context: AgentContext = {
-      access,
-      sessionKey: randomUUID(),
-      agentId: typeof header === "string" ? header : randomUUID(),
-      initialized: false,
-      closed: false,
-    };
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-      enableDnsRebindingProtection: true,
-      allowedHosts: this.allowedHosts,
-      ...(this.allowedOrigins ? { allowedOrigins: this.allowedOrigins } : {}),
-      onsessioninitialized: (sid: string) => {
-        this.sessions.set(sid, {
-          access,
-          transport,
-          server,
-          lastActivity: Date.now(),
-          activeRequests: 0,
-          close: teardown,
-        });
-        console.error(
-          `Session created: ${sid} (active sessions: ${this.sessions.size})`
-        );
-      },
-    });
-
-    const server = new McpServer(
-      { name: "minecraft-bedrock-pack-mcp", version: "1.0.0" },
-      { capabilities: { tools: {} } }
+    const key = JSON.stringify([access.role, access.principal, controllerId]);
+    this.reapControllers();
+    const existing = this.controllers.get(key);
+    if (existing && existing.context.agentId !== profileId) {
+      this.sendJson(res, 409, {
+        error: "Controller profile cannot change while active",
+      });
+      return;
+    }
+    const occupied = new Set([
+      ...this.controllers.keys(),
+      ...this.pendingControllers.keys(),
+    ]);
+    if (
+      this.inFlight >= this.lifecycle.maxInFlight ||
+      (!occupied.has(key) && occupied.size >= this.lifecycle.maxControllers)
+    ) {
+      res.setHeader("Retry-After", "5");
+      this.sendJson(res, 503, { error: "MCP capacity reached; retry later" });
+      return;
+    }
+    this.inFlight++;
+    this.pendingControllers.set(
+      key,
+      (this.pendingControllers.get(key) ?? 0) + 1
     );
-    this.registerTools(server, context);
-    server.server.oninitialized = () => {
-      if (!context.closed && !context.initialized) {
-        context.initialized = true;
-        this.onInitialized?.(context);
-      }
-    };
-
-    // Single idempotent teardown for this session. The SDK's `connect()`
-    // wraps our `transport.onclose`, and `server.close()` calls
-    // `transport.close()` which fires `onclose` again — without the `closed`
-    // guard that recursed infinitely (RangeError: Maximum call stack size
-    // exceeded). The guard makes the re-entry a no-op so close resolves once.
-    let closed = false;
-    const teardown = (reason: string): void => {
-      if (closed) return;
-      closed = true;
-      context.closed = true;
-      if (context.initialized && this.onClosed) {
-        const pending = this.onClosed(context).catch((e: unknown) =>
-          console.error("Session cleanup failed", e)
-        );
-        this.closing.add(pending);
-        void pending.finally(() => this.closing.delete(pending));
-      }
-      const sid = transport.sessionId;
-      if (sid) this.sessions.delete(sid);
-      console.error(
-        `Session closed: ${sid ?? "(uninitialized)"} — ${reason} (active sessions: ${this.sessions.size})`
+    req.socket.setKeepAlive(true, 30_000);
+    try {
+      await this.request.run({ access, controllerId, profileId, res }, () =>
+        this.nodeHandler(req as unknown as NodeIncomingMessageLike, res)
       );
-      void server.close().catch((err: unknown) => {
-        console.error(`Error closing McpServer for ${sid}: ${String(err)}`);
-      });
-    };
-
-    transport.onclose = (): void => teardown("transport onclose");
-
-    // The concrete transport's accessor types are `(() => void) | undefined`
-    // while the `Transport` interface declares them as exact-optional, so under
-    // `exactOptionalPropertyTypes` the structural check fails. The transport is
-    // a valid Transport at runtime; narrow via the interface for the call.
-    await server.connect(transport as unknown as Transport);
-    await transport.handleRequest(req, res, body);
-  }
-
-  // ── GET: SSE stream for an existing session ────────────────────────────────
-
-  private handleSessionScoped(req: IncomingMessage, res: ServerResponse): void {
-    const sessionId = this.sessionHeader(req);
-    const session = sessionId ? this.sessions.get(sessionId) : undefined;
-    if (!session) {
-      this.sendJson(res, sessionId ? 404 : 400, {
-        jsonrpc: "2.0",
-        error: { code: -32600, message: "Unknown or missing session id" },
-        id: null,
-      });
-      return;
-    }
-    session.lastActivity = Date.now();
-    void session.transport.handleRequest(req, res);
-  }
-
-  // ── DELETE: explicit session teardown ──────────────────────────────────────
-
-  private async handleDelete(
-    req: IncomingMessage,
-    res: ServerResponse
-  ): Promise<void> {
-    const sessionId = this.sessionHeader(req);
-    const session = sessionId ? this.sessions.get(sessionId) : undefined;
-    if (!sessionId || !session) {
-      this.sendJson(res, sessionId ? 404 : 400, {
-        jsonrpc: "2.0",
-        error: { code: -32600, message: "Unknown or missing session id" },
-        id: null,
-      });
-      return;
-    }
-    // Let the transport process the DELETE (it fires onclose → teardown);
-    // call close() too so cleanup is guaranteed regardless of onclose timing.
-    // teardown is idempotent, so the double path is safe.
-    await session.transport.handleRequest(req, res);
-    session.close("client DELETE");
-  }
-
-  // ── Idle-session reaper ────────────────────────────────────────────────────
-
-  /**
-   * Terminates idle sessions. MCP Streamable HTTP permits servers to terminate
-   * sessions at any time; subsequent requests with that session ID receive 404
-   * so clients know to initialize a fresh session.
-   */
-  private reapIdleSessions(): void {
-    const now = Date.now();
-    // Snapshot: close() mutates the sessions map.
-    // oxlint-disable-next-line unicorn/no-useless-spread
-    for (const [id, session] of [...this.sessions]) {
-      if (session.activeRequests > 0) continue;
-      const idleMs = now - session.lastActivity;
-      if (idleMs <= this.idleTimeoutMs) continue;
-      console.error(
-        `Session ${id} idle ${Math.round(idleMs / 1000)}s — terminating`
-      );
-      session.close("idle timeout");
+    } finally {
+      this.inFlight--;
+      const remaining = (this.pendingControllers.get(key) ?? 1) - 1;
+      if (remaining) this.pendingControllers.set(key, remaining);
+      else this.pendingControllers.delete(key);
     }
   }
 
-  // ── Helpers ────────────────────────────────────────────────────────────────
-
-  private authenticate(
-    req: IncomingMessage,
-    path: string
-  ): NonNullable<AgentContext["access"]> | undefined {
-    const header = req.headers["authorization"];
-    if (typeof header !== "string" || !header.startsWith("Bearer ")) return;
-    const presented = header.slice(7);
-    if (path === MCP_PATH) {
-      if (timingSafeEqualStr(presented, this.token))
-        return { role: "admin", principal: "admin" };
-      return;
-    }
-    for (const [principal, credential] of Object.entries(this.credentials)) {
-      if (timingSafeEqualStr(presented, credential.token))
-        return {
-          role: "agent",
-          principal,
-          maxAgents: credential.max_agents,
-          ...(credential.spawn ? { spawn: credential.spawn } : {}),
-        };
-    }
-    return undefined;
+  private sendJson(res: ServerResponse, status: number, body: unknown): void {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body));
   }
-
-  private sessionHeader(req: IncomingMessage): string | undefined {
-    const raw = req.headers["mcp-session-id"];
-    if (typeof raw === "string" && raw.length > 0) return raw;
-    if (Array.isArray(raw) && raw.length > 0) return raw[0];
-    return undefined;
-  }
-
-  private readBody(req: IncomingMessage): Promise<unknown> {
-    return new Promise<unknown>((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        if (raw.length === 0) {
-          resolve(undefined);
-          return;
-        }
-        try {
-          resolve(JSON.parse(raw));
-        } catch (e) {
-          reject(e instanceof Error ? e : new Error(String(e)));
-        }
-      });
-      req.on("error", reject);
-    });
-  }
-
-  private sendJson(res: ServerResponse, status: number, data: unknown): void {
-    const payload = JSON.stringify(data);
-    res.writeHead(status, {
-      "Content-Type": "application/json",
-      "Content-Length": Buffer.byteLength(payload),
-    });
-    res.end(payload);
-  }
-}
-
-/** Length-aware constant-time-ish string comparison. */
-function timingSafeEqualStr(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
 }
