@@ -1,3 +1,4 @@
+import { entityIsoBoxes } from "./entity-model.js";
 /**
  * Image views of scan data, as PNGs the model can look at directly.
  *
@@ -66,6 +67,20 @@ export interface SceneEntity {
   y: number;
   z: number;
   name?: string;
+  visual?: EntityVisual;
+}
+
+export interface EntityVisual {
+  yaw?: number;
+  width?: number;
+  height?: number;
+  baby?: boolean;
+  color?: number;
+  variant?: number;
+  sheared?: boolean;
+  equipment?: Partial<
+    Record<"head" | "chest" | "legs" | "feet" | "mainhand" | "offhand", string>
+  >;
 }
 
 export interface ScenePlayer {
@@ -196,7 +211,7 @@ export function viewCaption(
   const cam = isoCamera(view);
   const opposite = { se: "NW", sw: "NE", ne: "SW", nw: "SE" }[cam];
   return (
-    `3D, camera ${cam.toUpperCase()} looking ${opposite}; compass shows N/E; ` +
+    `3D, camera ${cam.toUpperCase()} looking ${opposite}; compass shows N/E; entities use schematic models (generic player skins); ` +
     (source === "terrain"
       ? "columns = surface height"
       : `glass/water translucent${cut ? "; blocks above the cut removed" : ""}`)
@@ -385,12 +400,26 @@ export function renderTerrainViews(input: TerrainViewInput): RenderedImage[] {
     for (const e of input.entities ?? []) {
       if (e.x < minX || e.x > maxX + 1 || e.z < minZ || e.z > maxZ + 1)
         continue;
-      const b = markerBox(e, entityKind(e.typeId), 0.7, 0.9);
-      if (b) boxes.push(b);
+      const surface = at(Math.floor(e.x), Math.floor(e.z))?.y;
+      if (surface !== undefined && e.y + 0.5 < surface + 1) {
+        markerBox(e, entityKind(e.typeId), 0.7, 0.9); // admin map pin for covered entities
+      } else {
+        // Terrain columns use a flat ordering layer (cy=0), regardless of world Y.
+        boxes.push(
+          ...entityIsoBoxes(e).map((b) => ({ ...b, cy: 0.5 + b.cy - e.y }))
+        );
+      }
     }
     if (input.player) {
       const b = markerBox(input.player, "self", 0.8, 2);
-      if (b) boxes.push(b);
+      if (b)
+        boxes.push(
+          ...entityIsoBoxes({
+            typeId: "minecraft:player",
+            ...input.player,
+            visual: { yaw: input.player.yaw ?? 0 },
+          }).map((part) => ({ ...part, cy: 0.5 + part.cy - input.player!.y }))
+        );
     }
     out.push(
       renderIso({
@@ -626,8 +655,23 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
         ...(kind === "self" ? { top: [235, 35, 35] as RGB } : {}),
       });
     };
-    for (const e of input.entities ?? [])
-      marker(e, entityKind(e.typeId), 0.7, 0.9);
+    for (const e of input.entities ?? []) {
+      if (
+        !inside(
+          Math.floor(sample(e.x, origin.x)),
+          Math.floor(sample(e.y, origin.y)),
+          Math.floor(sample(e.z, origin.z))
+        )
+      )
+        continue;
+      for (const box of entityIsoBoxes(e, SC, origin)) {
+        if (input.cutY !== undefined) {
+          box.y1 = Math.min(box.y1, (input.cutY + 1 - origin.y) / SC);
+          if (box.y0 >= box.y1) continue;
+        }
+        boxes.push(box);
+      }
+    }
     if (input.player) marker(input.player, "self", 0.8, 1.8);
     return renderIso({
       boxes,

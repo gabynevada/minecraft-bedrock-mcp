@@ -518,3 +518,46 @@ test("released restricted character remains physical after normal suspension gra
     clock.mockRestore();
   }
 });
+
+test("visual readback excludes inventory and partial visibility samples head/bounds", async () => {
+  const { entityVisual, entityInSight } =
+    await import("../behavior-pack/src/entity-visual.js");
+  const calls: string[] = [];
+  const p = {
+    getAABB: () => ({
+      center: { x: 0, y: 0.9, z: 4 },
+      extent: { x: 0.3, y: 0.9, z: 0.3 },
+    }),
+    getHeadLocation: () => ({ x: 0, y: 1.6, z: 4 }),
+    getRotation: () => ({ x: 0, y: 90 }),
+    getComponent: (id: string) => {
+      calls.push(id);
+      if (id === "minecraft:equippable")
+        return {
+          getEquipment: (slot: string) =>
+            slot === "Head"
+              ? {
+                  typeId: "minecraft:diamond_helmet",
+                  nameTag: "private",
+                  lore: ["secret"],
+                }
+              : undefined,
+        };
+      if (id === "minecraft:color") return { value: 14 };
+      return undefined;
+    },
+    dimension: {
+      getBlockFromRay: (_eye: unknown, dir: { y: number }) =>
+        dir.y < 0 ? {} : undefined,
+    },
+  };
+  const e = p as unknown as Parameters<typeof entityVisual>[0];
+  const visual = entityVisual(e);
+  expect(visual.height).toBe(1.8);
+  expect(visual.equipment).toEqual({ head: "minecraft:diamond_helmet" });
+  expect(visual.color).toBe(14);
+  expect(calls).not.toContain("minecraft:inventory");
+  expect(entityInSight(e, { x: 0, y: 1.5, z: 0 })).toBe(true);
+  p.dimension.getBlockFromRay = () => ({});
+  expect(entityInSight(e, { x: 0, y: 1.5, z: 0 })).toBe(false);
+});

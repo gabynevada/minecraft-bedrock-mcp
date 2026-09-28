@@ -536,3 +536,29 @@ describe("volume structure interpretation", () => {
     expect(result.summary).not.toContain("Next:");
   });
 });
+
+test("terrain models are drawn above negative-Y ground columns", () => {
+  const columns = Array.from({ length: 25 }, (_, i) => ({
+    x: i % 5,
+    z: Math.floor(i / 5),
+    y: -61,
+    blockName: "minecraft:grass_block",
+  }));
+  const [img] = renderTerrainViews({
+    bounds: { x: 0, z: 0, x2: 4, z2: 4 },
+    columns,
+    views: ["iso"],
+    entities: [
+      {
+        typeId: "minecraft:player",
+        x: 2.5,
+        y: -60,
+        z: 2.5,
+        visual: { equipment: { head: "minecraft:diamond_helmet" } },
+      },
+    ],
+  });
+  expect(
+    countPx(decodePng(img!.png), (c) => c[1] > 150 && c[2] > 150 && c[0] < 100)
+  ).toBeGreaterThan(10);
+});

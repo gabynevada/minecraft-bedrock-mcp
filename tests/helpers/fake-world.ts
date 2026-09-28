@@ -1,3 +1,4 @@
+import type { EntityVisual } from "../../src/utils/render/views.js";
 /**
  * In-memory Minecraft world model for full-stack integration tests.
  *
@@ -51,6 +52,7 @@ export interface FakePlayerState {
 }
 
 export interface FakeEntityState {
+  visual?: EntityVisual;
   id: string;
   typeId: string;
   location: Vec3;
@@ -643,6 +645,12 @@ export class FakeWorld {
         typeId: e.typeId,
         location: { ...e.location },
         nameTag: e.nameTag,
+        visual: e.visual ?? {
+          yaw: 0,
+          baby: false,
+          sheared: false,
+          equipment: {},
+        },
       }));
       return ok(task.id, { entities: list, count: pool.length, truncated });
     }

@@ -81,7 +81,7 @@ function describeImages(
   const legend = markerLegend(kinds);
   return (
     `\nImages (attached below):\n${lines.join("\n")}` +
-    (legend ? `\n  Markers: ${legend}` : "") +
+    (legend ? `\n  Map markers/pins only: ${legend}` : "") +
     (ignored.length ? `\n  Ignored unknown views: ${ignored.join(", ")}` : "")
   );
 }
@@ -802,6 +802,7 @@ export class ScanTool extends BaseTool {
           typeId: string;
           location: { x: number; y: number; z: number };
           nameTag?: string;
+          visual?: SceneEntity["visual"];
         }>;
         truncated?: boolean;
       };
@@ -813,6 +814,7 @@ export class ScanTool extends BaseTool {
           typeId: e.typeId,
           ...p,
           ...(e.nameTag ? { name: e.nameTag } : {}),
+          ...(e.visual ? { visual: e.visual } : {}),
         });
       }
       return { entities, truncated: data.truncated === true };
