@@ -166,6 +166,22 @@ export class BatchTool extends BaseTool {
       );
     }
 
+    if (this.batchExecutor) {
+      const bounds = BatchTool.boundsOf(commands);
+      const run = () =>
+        this.batchExecutor!(commands, args.stop_on_error === true);
+      if (!bounds) return run();
+      return withLoadedRegion(this.world, bounds, async (context) => {
+        const result = await run();
+        return {
+          ...result,
+          data: {
+            ...(result.data as Record<string, unknown>),
+            chunkLoaded: context.chunkLoaded,
+          },
+        };
+      });
+    }
     const stopOnError = args.stop_on_error === true;
     const results: Array<{
       i: number;

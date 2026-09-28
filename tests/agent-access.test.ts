@@ -43,9 +43,13 @@ afterAll(async () => {
 
 test("restricted discovery exposes only gameplay and observation with no spawn/lifecycle escape", async () => {
   const all = await admin.listTools();
-  expect(all).toHaveLength(19);
+  expect(all).toHaveLength(20);
   const limited = await agent.listToolDefinitions();
-  expect(limited.map((t) => t.name).sort()).toEqual(["agent", "observe"]);
+  expect(limited.map((t) => t.name).sort()).toEqual([
+    "agent",
+    "jobs",
+    "observe",
+  ]);
   const tool = limited.find((t) => t.name === "agent")!;
   expect(JSON.stringify(tool.inputSchema)).not.toContain('"spawn"');
   expect(JSON.stringify(tool.inputSchema)).not.toContain('"leave"');

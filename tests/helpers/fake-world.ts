@@ -1,3 +1,4 @@
+import { JobEngine } from "../../src/jobs/engine.js";
 import type { EntityVisual } from "../../src/utils/render/views.js";
 /**
  * In-memory Minecraft world model for full-stack integration tests.
@@ -151,6 +152,42 @@ export function makePlayer(
  * drop-in behavioural equivalent of `executeTask` in behavior-pack/src/main.ts.
  */
 export class FakeWorld {
+  readonly jobs = new JobEngine("fake-generation", {
+    acquire: () => undefined,
+    start: (op) => ({
+      poll: () => {
+        const r =
+          op.type === "command"
+            ? this.executeTask({ type: "cmd", id: "job", cmd: op.command })
+            : op.type === "set"
+              ? this.executeTask({
+                  type: "blockWriteOp",
+                  id: "job",
+                  op: "set",
+                  blockId: op.block,
+                  location: op.position,
+                  ...(op.states ? { blockStates: op.states } : {}),
+                })
+              : op.type === "fill"
+                ? this.executeTask({
+                    type: "blockWriteOp",
+                    id: "job",
+                    op: "fill",
+                    blockId: op.block,
+                    from: op.from,
+                    to: op.to,
+                    ...(op.states ? { blockStates: op.states } : {}),
+                  })
+                : {
+                    statusCode: -1,
+                    statusMessage: "Fake gameplay unsupported",
+                  };
+        return { success: r.statusCode >= 0, message: r.statusMessage };
+      },
+      cancel: () => {},
+    }),
+    release: () => {},
+  });
   readonly worldName: string;
   private blocks = new Map<string, StoredBlock>();
   players: FakePlayerState[];
@@ -203,6 +240,15 @@ export class FakeWorld {
 
   executeTask(task: Task): TaskResult {
     switch (task.type) {
+      case "jobOp": {
+        const r = this.jobs.handle(task);
+        return {
+          id: task.id,
+          statusCode: r.success ? 0 : -1,
+          statusMessage: r.message ?? "Job state",
+          data: r.data,
+        };
+      }
       case "cmd":
         return this.handleCmd(task.id, task.cmd);
       case "playerOp":

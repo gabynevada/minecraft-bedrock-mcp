@@ -605,3 +605,45 @@ test("cancelled request removes undelivered pack tasks", async () => {
     await bridge.stop();
   }
 });
+
+test("bridge bounds queued bytes and releases capacity when requests cancel", async () => {
+  const { agentContext } = await import("../src/agent/context.js");
+  const bridge = new PackBridge(9992);
+  bridge.start();
+  try {
+    await fetch("http://localhost:9992/api/hello", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ worldName: "test", players: [] }),
+    });
+    await expect(bridge.runCommand("x".repeat(2_097_152))).rejects.toThrow(
+      "TASK_BYTES_LIMIT"
+    );
+    const abort = new AbortController();
+    const context = {
+      controllerKey: "budget",
+      agentId: "budget",
+      initialized: true,
+      closed: false,
+      signal: abort.signal,
+    };
+    const pending = agentContext.run(context, () =>
+      Array.from({ length: 8 }, () => bridge.runCommand("x".repeat(1_000_000)))
+    );
+    const settled = Promise.allSettled(pending);
+    await expect(bridge.runCommand("x".repeat(1_000_000))).rejects.toThrow(
+      "BRIDGE_BACKPRESSURE"
+    );
+    abort.abort();
+    await settled;
+    const nextAbort = new AbortController();
+    const next = agentContext.run(
+      { ...context, signal: nextAbort.signal },
+      () => bridge.runCommand("x".repeat(1_000_000))
+    );
+    nextAbort.abort();
+    await expect(next).rejects.toThrow("REQUEST_CANCELLED");
+  } finally {
+    bridge.stop();
+  }
+});

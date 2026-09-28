@@ -350,3 +350,30 @@ test("a late create response releases its lease if the application controller al
   expect((await creating).success).toBe(false);
   expect(calls[calls.length - 1]?.op).toBe("release");
 });
+
+test("status and vision snapshots do not poll private running job steps", async () => {
+  const h = setup();
+  const initial = await h.invoke({ action: "status", agent: "Builder" });
+  h.setResponse({
+    ...(initial.data as AgentSnapshot),
+    action: {
+      action_id: "job:bulk:9000",
+      action: "move",
+      state: "running",
+      reason: null,
+      elapsed_ticks: 0,
+      evidence: {},
+    },
+  });
+  h.calls.length = 0;
+  h.ctx.sequence = true;
+  const result = await h.invoke({ action: "status", agent: "Builder" });
+  expect(result.success).toBe(true);
+  expect(h.calls).toHaveLength(1);
+  const snapshot = await agentContext.run(h.ctx, () =>
+    h.service.selfState({ agent: "Builder" })
+  );
+  expect(snapshot.player_name).toBe("Original");
+  expect(h.calls).toHaveLength(2);
+  expect(h.calls.every((c) => c.input.action_id === undefined)).toBe(true);
+});

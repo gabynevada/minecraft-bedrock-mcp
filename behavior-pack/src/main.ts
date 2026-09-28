@@ -1,3 +1,5 @@
+import { handleJob } from "./job-runtime.js";
+import type { JobTask } from "./job-protocol.js";
 import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 import type { AgentTask, AgentSnapshot } from "./agent-protocol.js";
@@ -181,6 +183,7 @@ interface TaskScoreboardOp {
 }
 
 type Task =
+  | JobTask
   | AgentTask
   | TaskCmd
   | TaskPlayerOp
@@ -1058,6 +1061,8 @@ function handleScoreboardOp(task: TaskScoreboardOp): TaskResult {
 
 async function executeTask(task: Task): Promise<TaskResult> {
   switch (task.type) {
+    case "jobOp":
+      return Promise.resolve(handleJob(task));
     case "agentOp": {
       const result = handleAgent(task);
       const state = result.data as AgentSnapshot | undefined;

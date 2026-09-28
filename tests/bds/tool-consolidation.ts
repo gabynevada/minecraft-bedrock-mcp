@@ -1,4 +1,4 @@
-/** Live checks for the consolidated 19-tool surface. Run after bds.sh pack --scene and bds.sh bridge. */
+/** Live checks for the consolidated 20-tool surface. Run after bds.sh pack --scene and bds.sh bridge. */
 import { shapeCases } from "../helpers/shape-cases.js";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -67,9 +67,9 @@ async function check(name: string, fn: () => Promise<void>): Promise<void> {
 }
 await client.connect();
 try {
-  await check("19 tools, no removed aliases", async () => {
+  await check("20 tools, no removed aliases", async () => {
     const names = await client.listTools();
-    assert.equal(names.length, 19);
+    assert.equal(names.length, 20);
     assert(names.includes("build_shape"));
     for (const old of [
       "spawn",

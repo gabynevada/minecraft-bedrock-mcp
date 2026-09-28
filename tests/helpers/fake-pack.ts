@@ -144,6 +144,7 @@ export class FakePack {
     while (this.running) {
       await sleep(this.pollIntervalMs);
       if (!this.running) break;
+      this.world.jobs.tick();
       try {
         if (!this.registered) {
           await this.hello();

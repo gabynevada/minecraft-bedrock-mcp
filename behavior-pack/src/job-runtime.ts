@@ -1,0 +1,281 @@
+import { gameplayPolicyError } from "./agent-protocol.js";
+import {
+  world,
+  system,
+  BlockVolume,
+  BlockPermutation,
+} from "@minecraft/server";
+import {
+  acquireAgentJob,
+  handleAgent,
+  agentGeneration,
+} from "./agent-controller.js";
+import type {
+  AgentAction,
+  AgentTask,
+  AgentSnapshot,
+  Point,
+} from "./agent-protocol.js";
+import { JobEngine } from "./job-engine.js";
+import type { JobRuntime, RunningOperation } from "./job-engine.js";
+import type { JobOperation, JobTask, OperationResult } from "./job-protocol.js";
+interface Context {
+  actor?: AgentTask;
+  area: string;
+  loaded: boolean;
+  renewed: number;
+}
+const dimension = () => world.getDimension("overworld");
+function actorCall(
+  c: Context,
+  op: AgentTask["op"],
+  input = c.actor!.input,
+  ephemeral = false
+) {
+  const r = handleAgent(
+    { ...c.actor!, op, input, expires: Date.now() + 9000 },
+    ephemeral
+  );
+  if (r.statusCode < 0) throw new Error(r.statusMessage);
+  return r.data as AgentSnapshot;
+}
+function bounds(op: JobOperation): Point[] {
+  if (op.type === "set") return [op.position];
+  if (op.type === "fill") return [op.from, op.to];
+  if (op.type !== "command") return [];
+  const tokens = op.command.replace(/^\//, "").trim().split(/\s+/);
+  const positions: Record<string, number[]> = {
+    setblock: [1],
+    fill: [1, 4],
+    summon: [2],
+    clone: [1, 4, 7],
+  };
+  const result: Point[] = [];
+  for (const offset of positions[tokens[0]] ?? []) {
+    const coords = tokens.slice(offset, offset + 3);
+    if (coords.length !== 3 || coords.some((x) => !/^-?\d+(\.\d+)?$/.test(x)))
+      return [];
+    result.push({
+      x: Math.floor(Number(coords[0])),
+      y: Math.floor(Number(coords[1])),
+      z: Math.floor(Number(coords[2])),
+    });
+  }
+  if (tokens[0] === "clone" && result.length === 3) {
+    const [a, b, c] = result;
+    result.push({
+      x: c.x + Math.abs(b.x - a.x),
+      y: c.y + Math.abs(b.y - a.y),
+      z: c.z + Math.abs(b.z - a.z),
+    });
+  }
+  return result;
+}
+function loaded(points: Point[]): boolean {
+  if (!points.length) return true;
+  const minX = Math.min(...points.map((p) => p.x)),
+    maxX = Math.max(...points.map((p) => p.x));
+  const minZ = Math.min(...points.map((p) => p.z)),
+    maxZ = Math.max(...points.map((p) => p.z));
+  const chunks =
+    (Math.floor(maxX / 16) - Math.floor(minX / 16) + 1) *
+    (Math.floor(maxZ / 16) - Math.floor(minZ / 16) + 1);
+  if (chunks > 64)
+    throw new Error(
+      "REGION_TOO_LARGE: partition work into at most 64 chunks per operation"
+    );
+  for (let x = Math.floor(minX / 16); x <= Math.floor(maxX / 16); x++)
+    for (let z = Math.floor(minZ / 16); z <= Math.floor(maxZ / 16); z++) {
+      try {
+        if (
+          !dimension().getBlock({ x: x * 16, y: points[0].y, z: z * 16 })
+            ?.isValid
+        )
+          return false;
+      } catch {
+        return false;
+      }
+    }
+  return true;
+}
+let sequence = 0;
+const runtime: JobRuntime = {
+  acquire(task) {
+    const c: Context = {
+      area: `mcpjob_${sequence++}`,
+      loaded: false,
+      renewed: 0,
+    };
+    if (task.input.kind === "agent") {
+      if (!task.actor) throw new Error("AGENT_CONTEXT_REQUIRED");
+      c.actor = acquireAgentJob(task.actor, `job:${task.input.job_id}`);
+    } else if (task.scope.startsWith("agent:"))
+      throw new Error("OPERATION_FORBIDDEN");
+    return c;
+  },
+  heartbeat(context) {
+    const c = context as Context;
+    if (c.actor && Date.now() - c.renewed > 3000) {
+      actorCall(c, "lease");
+      c.renewed = Date.now();
+    }
+  },
+  start(op, index, context): RunningOperation {
+    const c = context as Context;
+    let action: AgentAction | undefined;
+    let done: OperationResult | undefined;
+    let loadingAt: number | undefined;
+    let removedTick = -1;
+    return {
+      poll() {
+        if (done) return done;
+        try {
+          if (op.type === "agent") {
+            if (
+              ![
+                "navigate",
+                "move",
+                "turn",
+                "jump",
+                "equip",
+                "mine",
+                "place",
+                "interact",
+                "use",
+                "attack",
+                "respawn",
+              ].includes(op.input.action) ||
+              op.input.agent !== undefined ||
+              op.input.agent_id !== undefined ||
+              op.input.request_id !== undefined ||
+              gameplayPolicyError(op.input)
+            )
+              throw new Error("OPERATION_FORBIDDEN");
+            if (!action) {
+              const state = actorCall(
+                c,
+                "command",
+                {
+                  ...op.input,
+                  agent_id: c.actor!.identity,
+                  request_id: `${c.actor!.owner}:${index}`,
+                },
+                true
+              );
+              action = state.action!;
+            }
+            if (["running", "queued"].includes(action.state)) return undefined;
+            return {
+              success: action.state === "completed",
+              message: action.reason ?? action.state,
+              data: action.evidence,
+            };
+          }
+          const points = bounds(op);
+          if (!loaded(points)) {
+            if (loadingAt === undefined) {
+              if (c.loaded) {
+                dimension().runCommand(`tickingarea remove ${c.area}`);
+                c.loaded = false;
+                removedTick = system.currentTick;
+                return undefined;
+              }
+              if (removedTick === system.currentTick) return undefined;
+              c.area = `mcpjob_${sequence++}`;
+              const min = {
+                x: Math.min(...points.map((p) => p.x)),
+                y: Math.min(...points.map((p) => p.y)),
+                z: Math.min(...points.map((p) => p.z)),
+              };
+              const max = {
+                x: Math.max(...points.map((p) => p.x)),
+                y: Math.max(...points.map((p) => p.y)),
+                z: Math.max(...points.map((p) => p.z)),
+              };
+              dimension().runCommand(
+                `tickingarea add ${min.x} ${min.y} ${min.z} ${max.x} ${max.y} ${max.z} ${c.area}`
+              );
+              // Ticking-area commands can report zero while asynchronously loading.
+              // Verify block validity before mutating, and clean up this name either way.
+              c.loaded = true;
+              loadingAt = Date.now();
+            }
+            if (Date.now() - loadingAt > 10_000)
+              throw new Error("CHUNK_LOAD_TIMEOUT");
+            return undefined;
+          }
+          if (op.type === "command") {
+            const r = dimension().runCommand(op.command.replace(/^\//, ""));
+            done = {
+              success: r.successCount > 0,
+              message:
+                r.successCount > 0
+                  ? "ok"
+                  : "Command reported zero successful results",
+            };
+          } else {
+            const permutation = BlockPermutation.resolve(op.block, op.states);
+            if (op.type === "set")
+              dimension().setBlockPermutation(op.position, permutation);
+            else
+              dimension().fillBlocks(
+                new BlockVolume(op.from, op.to),
+                permutation
+              );
+            done = { success: true };
+          }
+        } catch (e) {
+          done = { success: false, message: String(e) };
+        }
+        return done;
+      },
+      cancel() {
+        if (action && ["running", "queued"].includes(action.state)) {
+          try {
+            actorCall(c, "cancel", {
+              ...c.actor!.input,
+              action_id: action.action_id,
+            });
+          } catch {
+            return { success: false, message: "CANCEL_OUTCOME_UNKNOWN" };
+          }
+        }
+        if (action)
+          return {
+            success: action.state === "completed",
+            message: action.reason ?? action.state,
+            data: action.evidence,
+          };
+        return undefined;
+      },
+    };
+  },
+  release(context) {
+    const c = context as Context;
+    if (c.actor) {
+      try {
+        actorCall(c, "release");
+      } catch {
+        /* watchdog */
+      }
+    }
+    if (c.loaded) {
+      try {
+        dimension().runCommand(`tickingarea remove ${c.area}`);
+      } catch {
+        /* best effort */
+      }
+    }
+  },
+};
+export const jobs = new JobEngine(agentGeneration, runtime);
+system.runInterval(() => jobs.tick(), 1);
+export function handleJob(task: JobTask) {
+  const result = jobs.handle(task);
+  return {
+    id: task.id,
+    statusCode: result.success ? 0 : -1,
+    statusMessage: result.message ?? "Job state",
+    data: result.data,
+  };
+}

@@ -41,7 +41,7 @@ describe("MCP transport surface", () => {
     expect(names).toContain("execute_command");
     expect(names).toContain("block_query");
     expect(names).toContain("scan");
-    expect(names.length).toBe(19);
+    expect(names.length).toBe(20);
     expect(names).toContain("look");
     expect(names).toContain("agent");
     // Removed transformations did not preserve the source structure.

@@ -1,3 +1,4 @@
+import { agentContext } from "../../agent/context.js";
 /**
  * Chunk-loading guard for block writes.
  *
@@ -150,7 +151,11 @@ export async function withLoadedRegion<T>(
   } finally {
     if (added) {
       try {
-        await world.runCommand(`tickingarea remove ${name}`);
+        const context = agentContext.getStore();
+        const remove = () => world.runCommand(`tickingarea remove ${name}`);
+        if (context)
+          await agentContext.run({ ...context, signal: undefined }, remove);
+        else await remove();
       } catch {
         // Leave it; ticking areas survive restarts but this is best-effort.
       } finally {

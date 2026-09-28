@@ -14,7 +14,9 @@ flowchart LR
     T --> A[Application controllers and control leases]
     T --> B[Shared pack queue]
     A --> B
-    B --> W[Bedrock world and persistent named players]
+    B --> J[Pack-resident jobs and bounded tick scheduler]
+    J --> W[Bedrock world and persistent named players]
+    B --> W
 ```
 
 - `/mcp` and `/mcp/agent` remain POST endpoints, with separate credentials and
@@ -70,6 +72,35 @@ no standalone connection whose loss removes the tool catalog. A server restart
 can interrupt a call; a subsequent request requires no prior transport state.
 Application leases may remain owned by the old process until the pack's watchdog
 expires. No vendor host reconnection behavior is assumed.
+
+## Bulk execution
+
+The `jobs` tool streams validated operations into a pack-resident queue. It is
+available on both endpoints; restricted credentials can submit only native
+character gameplay. Administrative jobs also support commands and typed block
+writes. Both bridge and pack enforce the execution boundary.
+
+A job belongs to an authenticated principal and role, independently of an HTTP
+controller. Character jobs acquire an exclusive native lease and renew it in the
+pack. Controller expiry, explicit controller release, and bridge restarts do not
+cancel accepted jobs. Use `jobs cancel`; unsealed jobs expire after two minutes
+without requests. World/script restarts discard jobs and change the generation,
+so old handles report an unknown outcome instead of replaying world mutations.
+
+Uploads carry monotonic sequence numbers and content hashes. Retained receipts
+make identical retries safe; forgotten sequence numbers are rejected. Timestamped
+job IDs cannot be recreated after retention expiry. Buffer credits bound queued
+operations and bytes; the scheduler shares a three-millisecond / 64-operation
+budget per tick. Transport admission additionally bounds pending work to 512
+tasks / 8 MiB. Results use bounded detail windows, exact outcome counts and a
+capped failure summary. See [streaming jobs](../README.md#streaming-large-jobs-from-code)
+for limits and client usage.
+
+HTTP cancellation of a job-management request does not roll back previously
+accepted operations. The synchronous `batch` wrapper explicitly cancels its
+native job on termination; long-running scripts should keep a job handle, stream
+input, seal it, and poll progress. Character job steps use their job's receipts
+rather than accumulating standalone character action IDs.
 
 ## Clients and deployment
 
