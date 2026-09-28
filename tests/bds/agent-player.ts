@@ -47,8 +47,8 @@ const check = async (name: string, fn: () => Promise<void>) => {
 };
 let builder: AgentSnapshot, farmer: AgentSnapshot;
 try {
-  await a.initialize();
-  await b.initialize();
+  await a.connect();
+  await b.connect();
   await call(
     a,
     "execute_command",

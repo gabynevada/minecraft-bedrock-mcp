@@ -7,10 +7,14 @@ export interface AgentContext {
     maxAgents?: number;
     spawn?: { x: number; y: number; z: number };
   };
-  sessionKey: string;
+  /** Opaque application lease owner; independent of HTTP/protocol sessions. */
+  controllerKey: string;
   agentId: string;
   initialized: boolean;
   closed: boolean;
   sequence?: boolean;
+  signal?: AbortSignal | undefined;
+  /** End this application controller, including its native leases. */
+  releaseController?: () => Promise<void>;
 }
 export const agentContext = new AsyncLocalStorage<AgentContext>();

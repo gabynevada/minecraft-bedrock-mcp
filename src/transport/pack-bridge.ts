@@ -1,3 +1,4 @@
+import { agentContext } from "../agent/context.js";
 import type { AgentTask } from "../agent/protocol.js";
 /**
  * PackBridge — HTTP-polling bridge between the Bun MCP server and a Minecraft
@@ -347,8 +348,19 @@ export class PackBridge {
       return Promise.reject(new Error("Pack not connected"));
     }
 
+    const signal = agentContext.getStore()?.signal;
+    if (signal?.aborted) return Promise.reject(new Error("REQUEST_CANCELLED"));
     return new Promise<TaskResult>((resolve, reject) => {
+      const cleanup = (): void => signal?.removeEventListener("abort", abort);
+      const abort = (): void => {
+        clearTimeout(timer);
+        this.pending.delete(task.id);
+        this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
+        cleanup();
+        reject(new Error("REQUEST_CANCELLED"));
+      };
       const timer = setTimeout(() => {
+        cleanup();
         this.pending.delete(task.id);
         this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
         reject(
@@ -358,7 +370,18 @@ export class PackBridge {
         );
       }, this.cmdTimeoutMs);
 
-      this.pending.set(task.id, { resolve, reject, timer });
+      signal?.addEventListener("abort", abort, { once: true });
+      this.pending.set(task.id, {
+        resolve: (result) => {
+          cleanup();
+          resolve(result);
+        },
+        reject: (error) => {
+          cleanup();
+          reject(error);
+        },
+        timer,
+      });
       this.taskQueue.push(task);
     });
   }

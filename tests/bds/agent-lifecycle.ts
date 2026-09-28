@@ -15,7 +15,7 @@ const connect = async () => {
       process.env["MCP_BRIDGE_TOKEN"] ?? "e2e-token"
     );
     try {
-      await client.initialize();
+      await client.connect();
       return client;
     } catch (e) {
       last = e;

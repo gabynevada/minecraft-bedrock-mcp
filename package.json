@@ -1,6 +1,6 @@
 {
   "name": "minecraft-bedrock-education-mcp",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "TypeScript-based MCP server for controlling Minecraft Bedrock Edition and Education Edition via WebSocket with hierarchical tools for player, agent, world, and building operations",
   "type": "module",
   "main": "dist/server-pack.js",
@@ -25,7 +25,9 @@
     "format:check": "oxfmt --check"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.1",
+    "@modelcontextprotocol/client": "^2.1.0",
+    "@modelcontextprotocol/node": "^2.1.0",
+    "@modelcontextprotocol/server": "^2.1.0",
     "ws": "^8.21.3",
     "zod": "^4.6.5"
   },

@@ -6,7 +6,7 @@ const c = new McpTestClient(
   "http://localhost:8060",
   process.env["MCP_BRIDGE_TOKEN"] ?? "e2e-token"
 );
-await c.initialize();
+await c.connect();
 const evidence: unknown[] = [];
 async function call(
   tool: string,

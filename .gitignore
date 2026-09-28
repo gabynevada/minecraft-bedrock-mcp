@@ -58,7 +58,7 @@ pids/
 .yarn-integrity
 
 # Documentation build output
-docs/
+docs/*
 
 # Temporary files
 tmp/
@@ -76,3 +76,6 @@ doc/
 
 # Local Codex MCP config (copy from .codex/config.example.toml)
 .codex/config.toml
+
+# Checked-in transport architecture
+!docs/mcp-modern-architecture.md

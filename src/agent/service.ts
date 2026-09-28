@@ -12,9 +12,9 @@ import type {
   AgentTask,
 } from "./protocol.js";
 
-/** Connections own control leases; the world owns named player records. */
+/** Application controllers own control leases; the world owns named player records. */
 export class AgentService {
-  private readonly sessions = new Map<
+  private readonly controllers = new Map<
     string,
     { context: AgentContext; agents: Set<string> }
   >();
@@ -43,7 +43,7 @@ export class AgentService {
     this.timer.unref();
   }
   opened(context: AgentContext): void {
-    this.sessions.set(context.sessionKey, { context, agents: new Set() });
+    this.controllers.set(context.controllerKey, { context, agents: new Set() });
   }
   private profile(ctx: AgentContext): AgentProfile {
     if (ctx.access?.role === "agent")
@@ -69,7 +69,7 @@ export class AgentService {
       type: "agentOp",
       id: randomUUID(),
       identity: input.agent_id ?? input.agent ?? "",
-      owner: ctx.sessionKey,
+      owner: ctx.controllerKey,
       ...(ctx.access ? { access: ctx.access } : {}),
       generation,
       expires: Date.now() + 9000,
@@ -84,8 +84,8 @@ export class AgentService {
     };
   }
   async closed(ctx: AgentContext): Promise<void> {
-    const session = this.sessions.get(ctx.sessionKey);
-    this.sessions.delete(ctx.sessionKey);
+    const session = this.controllers.get(ctx.controllerKey);
+    this.controllers.delete(ctx.controllerKey);
     if (!session) return;
     await Promise.all(
       [...session.agents].map(async (agent_id) => {
@@ -102,7 +102,7 @@ export class AgentService {
     this.syncing = true;
     try {
       await Promise.all(
-        [...this.sessions.values()].flatMap((s) =>
+        [...this.controllers.values()].flatMap((s) =>
           [...s.agents].map(async (agent_id) => {
             try {
               await this.send(s.context, "lease", {
@@ -121,11 +121,23 @@ export class AgentService {
   }
   async execute(input: AgentInput): Promise<ToolCallResult> {
     const ctx = agentContext.getStore();
-    if (!ctx?.initialized || ctx.closed || !this.sessions.has(ctx.sessionKey))
+    if (
+      !ctx?.initialized ||
+      ctx.closed ||
+      !this.controllers.has(ctx.controllerKey)
+    )
       return { success: false, message: "SESSION_NOT_INITIALIZED" };
     if (ctx.access?.role === "agent") {
       const reason = gameplayPolicyError(input);
       if (reason) return { success: false, message: reason };
+    }
+    if (input.action === "release") {
+      if (ctx.releaseController) await ctx.releaseController();
+      else {
+        await this.closed(ctx);
+        this.opened(ctx);
+      }
+      return { success: true, message: "Controller released its players" };
     }
     if (this.profile(ctx).mode === "off")
       return {
@@ -147,8 +159,8 @@ export class AgentService {
         result.success &&
         !["status", "list", "inventory"].includes(input.action)
       )
-        this.sessions.get(ctx.sessionKey)?.agents.add(snapshot.agent_id);
-      if (ctx.closed) {
+        this.controllers.get(ctx.controllerKey)?.agents.add(snapshot.agent_id);
+      if (ctx.closed || !this.controllers.has(ctx.controllerKey)) {
         if (snapshot?.agent_id)
           await this.send(ctx, "release", {
             action: "status",
@@ -162,7 +174,8 @@ export class AgentService {
         snapshot?.action &&
         ["queued", "running"].includes(snapshot.action.state) &&
         Date.now() < deadline &&
-        !ctx.closed
+        !ctx.closed &&
+        this.controllers.has(ctx.controllerKey)
       ) {
         await new Promise((resolve) => setTimeout(resolve, 150));
         if (generation !== this.bridge.agentGeneration)
@@ -196,6 +209,28 @@ export class AgentService {
           generation,
         },
       };
+    } finally {
+      const cancelId = request.request_id;
+      const cancelName = input.agent ?? input.name;
+      if (ctx.signal?.aborted && cancelId && (input.agent_id || cancelName)) {
+        // Cancellation is best effort once the pack has received a mutation.
+        // Address only this action, leaving other queued actions intact.
+        await agentContext.run({ ...ctx, signal: undefined }, async () => {
+          try {
+            await this.send(ctx, "cancel", {
+              action: "status",
+              ...(input.agent_id
+                ? { agent_id: input.agent_id }
+                : cancelName
+                  ? { agent: cancelName }
+                  : {}),
+              action_id: cancelId,
+            });
+          } catch {
+            /* Pack watchdog/timeouts remain the final bound. */
+          }
+        });
+      }
     }
   }
   async selfState(
@@ -237,7 +272,7 @@ export class AgentService {
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     await Promise.all(
-      [...this.sessions.values()].map((s) => this.closed(s.context))
+      [...this.controllers.values()].map((s) => this.closed(s.context))
     );
   }
 }

@@ -561,3 +561,118 @@ test("visual readback excludes inventory and partial visibility samples head/bou
   p.dimension.getBlockFromRay = () => ({});
   expect(entityInSight(e, { x: 0, y: 1.5, z: 0 })).toBe(false);
 });
+
+test("request cancellation stops only its action and preserves the next queued action", () => {
+  call({
+    action: "create",
+    name: "CancelBuilder",
+    request_id: "create-cancel",
+  });
+  call({
+    action: "move",
+    agent: "CancelBuilder",
+    forward: 1,
+    duration_ms: 1000,
+    request_id: "cancel-move",
+  });
+  call({
+    action: "turn",
+    agent: "CancelBuilder",
+    yaw: 90,
+    request_id: "keep-turn",
+  });
+  expect(
+    call(
+      { action: "status", agent: "CancelBuilder", action_id: "cancel-move" },
+      "intruder",
+      "cancel"
+    ).statusMessage
+  ).toBe("CONTROL_IN_USE");
+  call(
+    { action: "status", agent: "CancelBuilder", action_id: "cancel-move" },
+    "owner",
+    "cancel"
+  );
+  expect(
+    data(
+      call({
+        action: "status",
+        agent: "CancelBuilder",
+        action_id: "cancel-move",
+      })
+    ).action?.state
+  ).toBe("cancelled");
+  advance(12);
+  expect(
+    data(
+      call({ action: "status", agent: "CancelBuilder", action_id: "keep-turn" })
+    ).action?.state
+  ).toBe("completed");
+});
+
+test("request cancellation removes a queued action without stopping the running action", () => {
+  call({ action: "create", name: "CancelQueue", request_id: "create-queue" });
+  call({
+    action: "move",
+    agent: "CancelQueue",
+    forward: 1,
+    duration_ms: 1000,
+    request_id: "keep-move",
+  });
+  call({
+    action: "turn",
+    agent: "CancelQueue",
+    yaw: 90,
+    request_id: "cancel-turn",
+  });
+  call(
+    { action: "status", agent: "CancelQueue", action_id: "cancel-turn" },
+    "owner",
+    "cancel"
+  );
+  expect(
+    data(
+      call({ action: "status", agent: "CancelQueue", action_id: "keep-move" })
+    ).action?.state
+  ).toBe("running");
+  expect(
+    data(
+      call({ action: "status", agent: "CancelQueue", action_id: "cancel-turn" })
+    ).action?.state
+  ).toBe("cancelled");
+});
+
+test("cancelling a batch preserves unrelated queued work", () => {
+  call({ action: "create", name: "CancelBatch", request_id: "cb-create" });
+  call({
+    action: "batch",
+    agent: "CancelBatch",
+    request_id: "cb-batch",
+    steps: [
+      { action: "move", forward: 1, duration_ms: 5000 },
+      { action: "turn", yaw: 90 },
+    ],
+  });
+  advance(1);
+  call({
+    action: "turn",
+    agent: "CancelBatch",
+    yaw: 180,
+    request_id: "cb-next",
+  });
+  call(
+    { action: "status", agent: "CancelBatch", action_id: "cb-batch" },
+    "owner",
+    "cancel"
+  );
+  expect(
+    data(
+      call({ action: "status", agent: "CancelBatch", action_id: "cb-batch" })
+    ).action?.state
+  ).toBe("cancelled");
+  advance(12);
+  expect(
+    data(call({ action: "status", agent: "CancelBatch", action_id: "cb-next" }))
+      .action?.state
+  ).toBe("completed");
+});

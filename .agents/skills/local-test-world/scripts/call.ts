@@ -38,7 +38,7 @@ setTimeout(() => {
 
 const client = new McpTestClient(url, token);
 try {
-  await client.initialize();
+  await client.connect();
 } catch (err) {
   console.error(
     `Can't reach the MCP bridge at ${url} (bds.sh status): ${String(err)}`

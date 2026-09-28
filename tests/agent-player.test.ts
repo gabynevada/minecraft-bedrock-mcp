@@ -41,7 +41,7 @@ function setup(mode = "manual") {
   const service = new AgentService(bridge, { MCP_AGENT_MODE: mode });
   const ctx: AgentContext = {
     agentId: "connection",
-    sessionKey: "session",
+    controllerKey: "session",
     initialized: true,
     closed: false,
   };
@@ -300,7 +300,7 @@ test("restricted credentials ignore client-selected profiles and carry trusted p
     }
   );
   const context: AgentContext = {
-    sessionKey: "session",
+    controllerKey: "session",
     agentId: "admin",
     initialized: true,
     closed: false,
@@ -330,4 +330,23 @@ test("restricted credentials ignore client-selected profiles and carry trusted p
     ).toBe(false);
   }
   expect(calls).toHaveLength(before);
+});
+
+test("a late create response releases its lease if the application controller already closed", async () => {
+  const { bridge, service, ctx, invoke, calls } = setup();
+  const enqueue = bridge.enqueueTask;
+  let complete!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    complete = resolve;
+  });
+  bridge.enqueueTask = async (task) => {
+    if (task.type === "agentOp" && task.input.action === "create")
+      await delayed;
+    return enqueue(task);
+  };
+  const creating = invoke({ action: "create", name: "Builder" });
+  await service.closed(ctx);
+  complete();
+  expect((await creating).success).toBe(false);
+  expect(calls[calls.length - 1]?.op).toBe("release");
 });

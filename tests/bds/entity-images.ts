@@ -47,8 +47,8 @@ const pass = (s: string) => {
 };
 type Visible = { entity_id: string; type: string; appearance: EntityVisual };
 try {
-  await admin.initialize();
-  await agent.initialize();
+  await admin.connect();
+  await agent.connect();
   for (const name of names)
     await call(
       admin,

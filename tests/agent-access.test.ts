@@ -1,3 +1,4 @@
+import { modernRequest } from "./helpers/mcp-wire.js";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { MinecraftPackMCPServer } from "../src/server-pack.js";
 import { McpHttpServer } from "../src/transport/mcp-http.js";
@@ -10,32 +11,12 @@ const credentials = {
 let server: MinecraftPackMCPServer;
 let admin: McpTestClient;
 let agent: McpTestClient;
-const init = {
-  jsonrpc: "2.0",
-  id: 1,
-  method: "initialize",
-  params: {
-    protocolVersion: "2025-06-18",
-    capabilities: {},
-    clientInfo: { name: "access-test", version: "1" },
-  },
-};
-async function request(
-  path: string,
-  token: string,
-  method = "POST",
-  sid?: string,
-  body: unknown = init
-) {
+async function request(path: string, token: string, method = "POST") {
+  const wire = modernRequest("tools/list");
   return fetch(base + path, {
     method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      ...(sid ? { "Mcp-Session-Id": sid } : {}),
-    },
-    ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+    headers: { ...wire.headers, Authorization: `Bearer ${token}` },
+    ...(method === "POST" ? { body: wire.body } : {}),
   });
 }
 beforeAll(async () => {
@@ -51,8 +32,8 @@ beforeAll(async () => {
   );
   admin = new McpTestClient(base, "admin-token");
   agent = new McpTestClient(base, "team-token", "admin", "/mcp/agent");
-  await admin.initialize();
-  await agent.initialize();
+  await admin.connect();
+  await agent.connect();
 });
 afterAll(async () => {
   await admin.close();
@@ -134,34 +115,10 @@ test("credentials cannot cross endpoints", async () => {
     await r.text();
   }
 });
-test("all HTTP methods bind existing sessions to credential and role", async () => {
-  const a = await request("/mcp", "admin-token");
-  const adminSid = a.headers.get("mcp-session-id")!;
-  await a.text();
-  const b = await request("/mcp/agent", "team-token");
-  const teamSid = b.headers.get("mcp-session-id")!;
-  await b.text();
+test("authentication applies to every HTTP method", async () => {
   for (const method of ["POST", "GET", "DELETE"]) {
-    for (const [path, token, sid] of [
-      ["/mcp/agent", "team-token", adminSid],
-      ["/mcp", "admin-token", teamSid],
-      ["/mcp/agent", "other-token", teamSid],
-    ]) {
-      const r = await request(path!, token!, method, sid, {
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/list",
-      });
-      expect(r.status).toBe(403);
-      await r.text();
-    }
-  }
-  for (const [path, token, sid] of [
-    ["/mcp", "admin-token", adminSid],
-    ["/mcp/agent", "team-token", teamSid],
-  ]) {
-    const r = await request(path!, token!, "DELETE", sid);
-    expect(r.status).toBe(200);
+    const r = await request("/mcp/agent", "admin-token", method);
+    expect(r.status).toBe(401);
     await r.text();
   }
 });

@@ -1156,6 +1156,34 @@ export function handleAgent(task: AgentTask): {
         },
       };
     }
+    if (task.op === "cancel") {
+      if (managed.owner !== task.owner) error("CONTROL_IN_USE");
+      const id = input.action_id;
+      if (!id) error("ACTION_ID_REQUIRED");
+      const batch = managed.batch;
+      if (batch && batch.result.action_id === id) {
+        finish(managed, "cancelled", "REQUEST_CANCELLED");
+        batch.result.state = "cancelled";
+        batch.result.reason = "REQUEST_CANCELLED";
+        managed.batch = undefined;
+      } else if (managed.current?.result.action_id === id) {
+        finish(managed, "cancelled", "REQUEST_CANCELLED");
+      }
+      managed.queue = managed.queue.filter(
+        (queued) => queued.request_id !== id
+      );
+      const result = id ? managed.history.get(id)?.result : undefined;
+      if (result && ["queued", "running"].includes(result.state)) {
+        result.state = "cancelled";
+        result.reason = "REQUEST_CANCELLED";
+      }
+      return {
+        id: task.id,
+        statusCode: 0,
+        statusMessage: "Cancellation requested",
+        data: snapshot(managed),
+      };
+    }
     if (task.op === "release") {
       if (managed.owner === task.owner) {
         finish(managed, "cancelled", "SESSION_CLOSED");

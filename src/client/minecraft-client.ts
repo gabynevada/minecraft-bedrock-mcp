@@ -1,0 +1,51 @@
+import { randomUUID } from "node:crypto";
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from "@modelcontextprotocol/client";
+
+/** Stateless MCP client. Controller IDs are application selectors scoped to credentials. */
+export class MinecraftClient {
+  readonly sdk = new Client(
+    { name: "minecraft-bedrock-client", version: "2.0.0" },
+    {
+      versionNegotiation: { mode: { pin: "2026-07-28" } },
+    }
+  );
+  readonly controllerId: string;
+  constructor(
+    private readonly options: {
+      url: string;
+      token: string;
+      controllerId?: string;
+      profileId?: string;
+    }
+  ) {
+    this.controllerId = options.controllerId ?? randomUUID();
+  }
+  async connect(): Promise<void> {
+    await this.sdk.connect(
+      new StreamableHTTPClientTransport(new URL(this.options.url), {
+        requestInit: {
+          headers: {
+            Authorization: `Bearer ${this.options.token}`,
+            "X-MCP-Controller-Id": this.controllerId,
+            ...(this.options.profileId
+              ? { "X-MCP-Agent-Id": this.options.profileId }
+              : {}),
+          },
+        },
+      })
+    );
+  }
+  async close(): Promise<void> {
+    try {
+      await this.sdk.callTool({
+        name: "agent",
+        arguments: { action: "release" },
+      });
+    } finally {
+      await this.sdk.close();
+    }
+  }
+}

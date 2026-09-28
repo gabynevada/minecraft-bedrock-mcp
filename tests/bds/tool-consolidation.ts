@@ -65,7 +65,7 @@ async function check(name: string, fn: () => Promise<void>): Promise<void> {
     console.error(`FAIL ${name}: ${message}`);
   }
 }
-await client.initialize();
+await client.connect();
 try {
   await check("19 tools, no removed aliases", async () => {
     const names = await client.listTools();

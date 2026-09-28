@@ -41,6 +41,7 @@ const agentName = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
 const singleAgentSchema = z
   .discriminatedUnion("action", [
     z.object({ action: z.literal("list") }).strict(),
+    z.object({ action: z.literal("release") }).strict(),
     z.object({ action: z.literal("inventory"), ...selector }).strict(),
     z
       .object({
@@ -158,6 +159,7 @@ const singleAgentSchema = z
     if (
       a.action !== "create" &&
       a.action !== "list" &&
+      a.action !== "release" &&
       Number(a.agent !== undefined) + Number(a.agent_id !== undefined) !== 1
     )
       ctx.addIssue({
@@ -213,6 +215,7 @@ const batchSchema = z
         [
           "create",
           "list",
+          "release",
           "join",
           "leave",
           "remove",

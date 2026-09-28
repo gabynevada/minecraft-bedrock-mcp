@@ -1,16 +1,5 @@
-/**
- * Minimal Streamable-HTTP MCP client for integration tests.
- *
- * Deliberately a thin raw-JSON-RPC client (same technique as
- * `tests/mcp-http.test.ts`) rather than the SDK client transport: it keeps the
- * test stack dependency-free and makes the wire exchange easy to assert on.
- *
- * Handles the bits the SDK normally hides: bearer auth, the initialize
- * handshake + `notifications/initialized`, the session-id header, and the
- * fact that StreamableHTTPServerTransport may answer with either a plain JSON
- * body or an SSE frame depending on negotiated Accept.
- */
-
+import { randomUUID } from "node:crypto";
+/** Raw modern MCP client used to assert the wire format in integration tests. */
 interface JsonRpcResponse {
   jsonrpc: string;
   id: number | string | null;
@@ -45,7 +34,8 @@ export class McpTestClient {
   private readonly url: string;
   private readonly token: string;
   private readonly host: string;
-  private sessionId: string | undefined;
+  private connected = false;
+  private readonly controllerId = randomUUID();
   private nextId = 1;
 
   constructor(
@@ -60,51 +50,28 @@ export class McpTestClient {
     this.host = u.host;
   }
 
-  private headers(): Record<string, string> {
+  private headers(
+    method: string,
+    params: Record<string, unknown> = {}
+  ): Record<string, string> {
     const h: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       Host: this.host,
       Authorization: `Bearer ${this.token}`,
     };
-    if (this.sessionId) h["Mcp-Session-Id"] = this.sessionId;
+    h["MCP-Protocol-Version"] = "2026-07-28";
+    h["Mcp-Method"] = method;
+    h["X-MCP-Controller-Id"] = this.controllerId;
+    if (typeof params["name"] === "string") h["Mcp-Name"] = params["name"];
     if (this.agentId) h["X-MCP-Agent-Id"] = this.agentId;
     return h;
   }
 
-  /** Initialize handshake; captures the session id. */
-  async initialize(): Promise<void> {
-    const res = await fetch(this.url, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: this.nextId++,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-06-18",
-          capabilities: {},
-          clientInfo: { name: "integration-test-client", version: "1.0.0" },
-        },
-      }),
-    });
-    if (res.status !== 200) {
-      throw new Error(
-        `initialize failed: HTTP ${res.status} ${await res.text()}`
-      );
-    }
-    const sid = res.headers.get("mcp-session-id");
-    if (!sid) throw new Error("initialize returned no Mcp-Session-Id");
-    this.sessionId = sid;
-    await res.text();
-    await fetch(this.url, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        method: "notifications/initialized",
-      }),
-    });
+  /** Discover capabilities; modern MCP has no initialize handshake. */
+  async connect(): Promise<void> {
+    this.connected = true;
+    await this.rpc("server/discover", {});
   }
 
   async listToolDefinitions(): Promise<
@@ -166,17 +133,27 @@ export class McpTestClient {
     method: string,
     params: Record<string, unknown>
   ): Promise<JsonRpcResponse> {
-    if (!this.sessionId) {
-      throw new Error("call initialize() before issuing RPCs");
+    if (!this.connected) {
+      throw new Error("call connect() before issuing RPCs");
     }
     const res = await fetch(this.url, {
       method: "POST",
-      headers: this.headers(),
+      headers: this.headers(method, params),
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: this.nextId++,
         method,
-        params,
+        params: {
+          ...params,
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {
+              name: "integration-test-client",
+              version: "2.0.0",
+            },
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
       }),
     });
     const text = await res.text();
@@ -186,14 +163,14 @@ export class McpTestClient {
     return parseRpc(text);
   }
 
-  /** Explicit session teardown (DELETE). Best-effort. */
+  /** Release this application's gameplay leases; there is no HTTP session DELETE. */
   async close(): Promise<void> {
-    if (!this.sessionId) return;
+    if (!this.connected) return;
     try {
-      await fetch(this.url, { method: "DELETE", headers: this.headers() });
+      await this.callTool("agent", { action: "release" });
     } catch {
-      // server already stopped
+      // Server already stopped; controller idle timeout/pack watchdog cleans up.
     }
-    this.sessionId = undefined;
+    this.connected = false;
   }
 }

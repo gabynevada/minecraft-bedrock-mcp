@@ -570,3 +570,38 @@ describe("PackBridge HTTP transport", () => {
     await resolvePendingTasks();
   });
 });
+
+test("cancelled request removes undelivered pack tasks", async () => {
+  const { agentContext } = await import("../src/agent/context.js");
+  const bridge = new PackBridge(9991);
+  bridge.start();
+  try {
+    await fetch("http://localhost:9991/api/hello", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        packVersion: "test",
+        worldName: "test",
+        localPlayer: null,
+        players: [],
+      }),
+    });
+    const abort = new AbortController();
+    const task = agentContext.run(
+      {
+        controllerKey: "cancel",
+        agentId: "cancel",
+        initialized: true,
+        closed: false,
+        signal: abort.signal,
+      },
+      () => bridge.runCommand("say must-not-run")
+    );
+    abort.abort();
+    await expect(task).rejects.toThrow("REQUEST_CANCELLED");
+    const poll = await fetch("http://localhost:9991/api/poll");
+    expect(((await poll.json()) as { tasks: unknown[] }).tasks).toHaveLength(0);
+  } finally {
+    await bridge.stop();
+  }
+});

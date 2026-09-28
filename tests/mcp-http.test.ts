@@ -1,445 +1,299 @@
-/**
- * Integration tests for the Streamable HTTP MCP transport (Phase 5).
- *
- * These tests drive a real `McpHttpServer` on an ephemeral high port with a
- * trivial `registerTools` callback that registers ONE echo tool — no
- * Minecraft, no Docker, no PackBridge. They verify:
- *   - the auth gate (401 + WWW-Authenticate header, RFC 6750 plain bearer),
- *   - the initialize handshake (JSON or SSE framed),
- *   - per-session McpServer isolation with a shared backend counter,
- *   - explicit DELETE teardown and stale/unknown session rejection,
- *   - unknown-path 404.
- *
- * Everything is hermetic: localhost only, server always stopped in afterAll.
- */
-
-import { describe, test, expect, beforeAll, afterAll } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from "@modelcontextprotocol/client";
 import { McpHttpServer } from "../src/transport/mcp-http.js";
-
-// Use a port that won't collide with a running server or pack-bridge tests.
-const TEST_PORT = 9931;
-const BASE = `http://127.0.0.1:${TEST_PORT}`;
-const MCP_URL = `${BASE}/mcp`;
-const TOKEN = "test-secret-token";
-
-// Shared backend state: every per-session McpServer registers a tool that
-// mutates this single counter, demonstrating the shared-world model
-// (independent sessions, one shared backend).
-let echoCallCount = 0;
-
-function registerEchoTool(server: McpServer): void {
-  server.registerTool(
-    "echo",
-    {
-      title: "Echo",
-      description: "Echo back the provided text.",
-      inputSchema: { text: z.string().describe("Text to echo back") },
+import { httpLifecycleFromEnv } from "../src/transport/mcp-http-config.js";
+import { modernRequest } from "./helpers/mcp-wire.js";
+const port = 9931;
+const url = `http://localhost:${port}/mcp`;
+let calls = 0;
+const server = new McpHttpServer({
+  port,
+  token: "test-token",
+  controllerIdleMs: 100,
+  sweepIntervalMs: 20,
+  allowedHosts: ["192.168.1.*", "minecraft-bedrock.localdomain"],
+  registerTools(mcp, ctx) {
+    mcp.registerTool(
+      "echo",
+      { inputSchema: z.object({ text: z.string() }) },
+      ({ text }) => {
+        calls++;
+        return {
+          content: [{ type: "text", text: `${text}:${ctx.controllerKey}` }],
+        };
+      }
+    );
+  },
+});
+beforeAll(() => server.start());
+afterAll(() => server.stop());
+async function request(
+  method = "tools/list",
+  params: Record<string, unknown> = {},
+  headers: Record<string, string> = {}
+) {
+  const wire = modernRequest(method, params);
+  return fetch(url, {
+    method: "POST",
+    body: wire.body,
+    headers: {
+      ...wire.headers,
+      Authorization: "Bearer test-token",
+      ...headers,
     },
-    ({ text }: { text: string }) => {
-      echoCallCount += 1;
-      return {
-        content: [
-          { type: "text" as const, text: `echo:${text}#${echoCallCount}` },
-        ],
-      };
+  });
+}
+test("direct discovery and tools/list require no initialize or session", async () => {
+  for (const method of ["server/discover", "tools/list"]) {
+    const r = await request(method);
+    expect(r.status).toBe(200);
+    expect(r.headers.get("mcp-session-id")).toBeNull();
+    expect(await r.text()).toContain(
+      method === "tools/list" ? "echo" : "2026-07-28"
+    );
+  }
+});
+test("idle cleanup never makes the next tool call stale", async () => {
+  const args = { name: "echo", arguments: { text: "after-idle" } };
+  const first = await request("tools/call", args);
+  const before = await first.text();
+  await Bun.sleep(200);
+  const next = await request("tools/call", args);
+  expect(next.status).toBe(200);
+  const after = await next.text();
+  expect(after).toContain("after-idle");
+  expect(after).not.toBe(before); // New application controller, same working MCP endpoint.
+});
+test("official v2 SDK discovers and calls tools after inactivity", async () => {
+  const client = new Client(
+    { name: "sdk-test", version: "2" },
+    {
+      versionNegotiation: { mode: { pin: "2026-07-28" } },
     }
   );
-}
-
-// ─── SSE / JSON response parsing ─────────────────────────────────────────────
-
-interface JsonRpcResponse {
-  jsonrpc: string;
-  id: number | string | null;
-  result?: Record<string, unknown>;
-  error?: { code: number; message: string };
-}
-
-/**
- * The SDK's StreamableHTTPServerTransport answers a POST either with a plain
- * JSON body or with an SSE stream (`event: message\ndata: {...}\n\n`),
- * depending on the negotiated Accept header. Parse both robustly: pull the
- * first `data:` line's JSON if it looks like SSE, otherwise JSON.parse whole.
- */
-function parseRpc(raw: string): JsonRpcResponse {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    return JSON.parse(trimmed) as JsonRpcResponse;
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers: { Authorization: "Bearer test-token" } },
+    })
+  );
+  try {
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
+      "echo",
+    ]);
+    await Bun.sleep(200);
+    const result = await client.callTool({
+      name: "echo",
+      arguments: { text: "sdk" },
+    });
+    expect(JSON.stringify(result)).toContain("sdk:");
+  } finally {
+    await client.close();
   }
-  for (const line of trimmed.split(/\r?\n/)) {
-    const m = line.match(/^data:\s?(.*)$/);
-    if (m && m[1]) {
-      return JSON.parse(m[1]) as JsonRpcResponse;
-    }
-  }
-  throw new Error(`Could not parse RPC response from: ${raw}`);
-}
-
-interface RpcOptions {
-  token?: string | null;
-  sessionId?: string;
-  host?: string;
-}
-
-function headersFor(opts: RpcOptions): Record<string, string> {
-  const h: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream",
-    Host: opts.host ?? `127.0.0.1:${TEST_PORT}`,
-  };
-  if (opts.token !== null) {
-    h["Authorization"] = `Bearer ${opts.token ?? TOKEN}`;
-  }
-  if (opts.sessionId) h["Mcp-Session-Id"] = opts.sessionId;
-  return h;
-}
-
-async function rpcPost(
-  body: unknown,
-  opts: RpcOptions = {}
-): Promise<{ res: Response; rpc: JsonRpcResponse | null; sessionId?: string }> {
-  const res = await fetch(MCP_URL, {
-    method: "POST",
-    headers: headersFor(opts),
-    body: JSON.stringify(body),
-  });
-  const text = await res.text();
-  const sessionId = res.headers.get("mcp-session-id") ?? undefined;
-  let rpc: JsonRpcResponse | null = null;
-  if (text.length > 0) {
-    try {
-      rpc = parseRpc(text);
-    } catch {
-      rpc = null;
-    }
-  }
-  return { res, rpc, ...(sessionId ? { sessionId } : {}) };
-}
-
-const INIT_BODY = {
-  jsonrpc: "2.0",
-  id: 1,
-  method: "initialize",
-  params: {
-    protocolVersion: "2025-06-18",
-    capabilities: {},
-    clientInfo: { name: "test-client", version: "1.0.0" },
-  },
-};
-
-/** Full initialize handshake → returns the new session id. */
-async function initialize(): Promise<{
-  sessionId: string;
-  rpc: JsonRpcResponse;
-}> {
-  const { res, rpc, sessionId } = await rpcPost(INIT_BODY);
-  expect(res.status).toBe(200);
-  expect(rpc).not.toBeNull();
-  expect(sessionId).toBeDefined();
-  // Per spec the client must send `notifications/initialized` before use.
-  await fetch(MCP_URL, {
-    method: "POST",
-    headers: headersFor({ sessionId: sessionId! }),
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-    }),
-  });
-  return { sessionId: sessionId!, rpc: rpc! };
-}
-
-// ─── Setup ────────────────────────────────────────────────────────────────────
-
-let server: McpHttpServer;
-
-beforeAll(() => {
-  server = new McpHttpServer({
-    port: TEST_PORT,
-    token: TOKEN,
-    registerTools: registerEchoTool,
-  });
-  server.start();
 });
-
-afterAll(async () => {
-  await server.stop();
-});
-
-// ─── Tests ────────────────────────────────────────────────────────────────────
-
-describe("McpHttpServer Streamable HTTP transport", () => {
-  test("401 without any Authorization header (WWW-Authenticate present)", async () => {
-    const { res, rpc } = await rpcPost(INIT_BODY, { token: null });
-    expect(res.status).toBe(401);
-    const wwwAuth = res.headers.get("www-authenticate");
-    expect(wwwAuth).not.toBeNull();
-    expect(wwwAuth!.startsWith("Bearer")).toBe(true);
-    // No header sent → invalid_request.
-    expect(wwwAuth).toContain('error="invalid_request"');
-    expect(rpc?.error?.message).toBe("Unauthorized");
-  });
-
-  test("401 with a wrong bearer token (WWW-Authenticate present)", async () => {
-    const { res } = await rpcPost(INIT_BODY, { token: "not-the-token" });
-    expect(res.status).toBe(401);
-    const wwwAuth = res.headers.get("www-authenticate");
-    expect(wwwAuth).not.toBeNull();
-    expect(wwwAuth!.startsWith("Bearer")).toBe(true);
-    // Header present but wrong → invalid_token.
-    expect(wwwAuth).toContain('error="invalid_token"');
-  });
-
-  test("successful initialize with the correct token returns serverInfo", async () => {
-    const { sessionId, rpc } = await initialize();
-    expect(sessionId.length).toBeGreaterThan(0);
-    expect(rpc.result).toBeDefined();
-    const serverInfo = rpc.result?.["serverInfo"] as
-      | { name?: string }
-      | undefined;
-    expect(serverInfo).toBeDefined();
-    expect(serverInfo?.name).toBe("minecraft-bedrock-pack-mcp");
-  });
-
-  test("two concurrent sessions are distinct and share the backend counter", async () => {
-    const a = await initialize();
-    const b = await initialize();
-    expect(a.sessionId).not.toBe(b.sessionId);
-
-    const before = echoCallCount;
-
-    const callA = await rpcPost(
-      {
-        jsonrpc: "2.0",
-        id: 10,
-        method: "tools/call",
-        params: { name: "echo", arguments: { text: "from-A" } },
-      },
-      { sessionId: a.sessionId }
-    );
-    const callB = await rpcPost(
-      {
-        jsonrpc: "2.0",
-        id: 11,
-        method: "tools/call",
-        params: { name: "echo", arguments: { text: "from-B" } },
-      },
-      { sessionId: b.sessionId }
-    );
-
-    expect(callA.res.status).toBe(200);
-    expect(callB.res.status).toBe(200);
-
-    const textA = (
-      callA.rpc?.result?.["content"] as Array<{ text: string }> | undefined
-    )?.[0]?.text;
-    const textB = (
-      callB.rpc?.result?.["content"] as Array<{ text: string }> | undefined
-    )?.[0]?.text;
-
-    // Each session routed to its own McpServer but the SAME shared tool body.
-    expect(textA).toContain("echo:from-A");
-    expect(textB).toContain("echo:from-B");
-    // Both calls funnelled into the single shared counter.
-    expect(echoCallCount).toBe(before + 2);
-  });
-
-  test("DELETE tears down a session; stale id is then rejected", async () => {
-    const { sessionId } = await initialize();
-
-    const del = await fetch(MCP_URL, {
-      method: "DELETE",
-      headers: headersFor({ sessionId }),
-    });
-    // 200 or 204 are both acceptable "success" for a DELETE.
-    expect(del.status < 300).toBe(true);
-
-    // A subsequent non-initialize POST with the stale id must be rejected.
-    const stale = await rpcPost(
-      {
-        jsonrpc: "2.0",
-        id: 99,
-        method: "tools/list",
-        params: {},
-      },
-      { sessionId }
-    );
-    expect(stale.res.status).toBe(404);
-    expect(stale.rpc?.error).toBeDefined();
-  });
-
-  test("unknown session id on a non-initialize POST is rejected", async () => {
-    const { res, rpc } = await rpcPost(
-      {
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tools/list",
-        params: {},
-      },
-      { sessionId: "does-not-exist-0000" }
-    );
-    expect(res.status).toBe(404);
-    expect(rpc?.error).toBeDefined();
-  });
-
-  test("unknown session id on an initialize POST is rejected", async () => {
-    const { res, rpc } = await rpcPost(INIT_BODY, {
-      sessionId: "stale-session-0000",
-    });
-    expect(res.status).toBe(404);
-    expect(rpc?.error).toBeDefined();
-  });
-
-  test("unknown session id on a GET is rejected", async () => {
-    const res = await fetch(MCP_URL, {
-      method: "GET",
-      headers: headersFor({ sessionId: "ghost-session-1234" }),
-    });
-    expect(res.status).toBe(404);
-  });
-
-  test("unknown path returns 404", async () => {
-    const res = await fetch(`${BASE}/something-else`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${TOKEN}` },
-    });
-    expect(res.status).toBe(404);
-  });
-});
-
-// ─── Idle-session reaper ──────────────────────────────────────────────────────
-//
-// A dedicated server on its own port with a tiny idle TTL so the reaper fires
-// within the test. Verifies (a) an idle session is terminated (its id is then
-// rejected with 404) and (b) an active session is kept alive (lastActivity is touched
-// on every routed request, so it survives across several TTL windows).
-
-const REAP_PORT = 9932;
-const REAP_URL = `http://127.0.0.1:${REAP_PORT}/mcp`;
-const REAP_IDLE_MS = 250;
-const sleep = (ms: number): Promise<void> =>
-  new Promise((r) => setTimeout(r, ms));
-
-function reapHeaders(sessionId?: string): Record<string, string> {
-  const h: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream",
-    Host: `127.0.0.1:${REAP_PORT}`,
-    Authorization: `Bearer ${TOKEN}`,
-  };
-  if (sessionId) h["Mcp-Session-Id"] = sessionId;
-  return h;
-}
-
-async function reapInit(): Promise<string> {
-  const res = await fetch(REAP_URL, {
+test("legacy handshake fails with supported-version diagnostic", async () => {
+  const r = await fetch(url, {
     method: "POST",
-    headers: reapHeaders(),
-    body: JSON.stringify(INIT_BODY),
-  });
-  expect(res.status).toBe(200);
-  const sessionId = res.headers.get("mcp-session-id");
-  expect(sessionId).not.toBeNull();
-  await fetch(REAP_URL, {
-    method: "POST",
-    headers: reapHeaders(sessionId!),
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-    }),
-  });
-  return sessionId!;
-}
-
-/** A cheap routed request used both to keep a session warm and to probe it. */
-async function reapPing(sessionId: string): Promise<Response> {
-  return fetch(REAP_URL, {
-    method: "POST",
-    headers: reapHeaders(sessionId),
+    headers: {
+      Authorization: "Bearer test-token",
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 1,
-      method: "tools/list",
-      params: {},
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "old", version: "1" },
+      },
     }),
   });
-}
-
-describe("McpHttpServer idle-session reaper", () => {
-  let reapServer: McpHttpServer;
-
-  beforeAll(() => {
-    reapServer = new McpHttpServer({
-      port: REAP_PORT,
-      token: TOKEN,
-      registerTools: registerEchoTool,
-      idleTimeoutMs: REAP_IDLE_MS,
-      sweepIntervalMs: 50,
+  expect(r.status).toBe(400);
+  expect(await r.text()).toContain("2026-07-28");
+});
+test("GET and DELETE are rejected without affecting later calls", async () => {
+  for (const method of ["GET", "DELETE"]) {
+    const r = await fetch(url, {
+      method,
+      headers: { Authorization: "Bearer test-token" },
     });
-    reapServer.start();
-  });
-
-  afterAll(async () => {
-    await reapServer.stop();
-  });
-
-  test("an idle session is reaped and its id is then rejected", async () => {
-    const sessionId = await reapInit();
-
-    // While warm, the session id is valid.
-    const warm = await reapPing(sessionId);
-    expect(warm.status).toBe(200);
-
-    // Idle past the TTL plus a couple of sweep intervals.
-    await sleep(REAP_IDLE_MS + 300);
-
-    const stale = await reapPing(sessionId);
-    const body = await stale.text();
-    expect(stale.status).toBe(404);
-    expect(body).toContain("Unknown or expired session id");
-  });
-
-  test("an actively used session is NOT reaped across TTL windows", async () => {
-    const sessionId = await reapInit();
-
-    // Keep it warm with traffic more frequent than the TTL, for longer than
-    // the TTL — the reaper must never collect it while it stays active.
-    for (let i = 0; i < 6; i++) {
-      await sleep(Math.floor(REAP_IDLE_MS / 2));
-      const ping = await reapPing(sessionId);
-      expect(ping.status).toBe(200);
-    }
-  });
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("POST");
+    await r.text();
+  }
+  const r = await request();
+  expect(r.status).toBe(200);
+  await r.text();
+});
+test("authentication and host/origin checks precede execution", async () => {
+  const before = calls;
+  for (const [headers, status] of [
+    [{ Authorization: "Bearer wrong" }, 401],
+    [{ Host: `untrusted.local:${port}` }, 403],
+    [{ Origin: "https://evil.example" }, 403],
+    [{ "X-MCP-Controller-Id": "invalid id" }, 400],
+  ] as const) {
+    const r = await request(
+      "tools/call",
+      { name: "echo", arguments: { text: "bad" } },
+      headers
+    );
+    expect(r.status).toBe(status);
+    await r.text();
+  }
+  expect(calls).toBe(before);
+});
+test("explicit hostname and LAN allowlists accept intended hosts", async () => {
+  for (const host of [
+    `minecraft-bedrock.localdomain:${port}`,
+    `192.168.1.13:${port}`,
+  ]) {
+    const r = await request(
+      "tools/list",
+      {},
+      { Host: host, Origin: `http://${host}` }
+    );
+    expect(r.status).toBe(200);
+    await r.text();
+  }
+});
+test("metadata mismatch and unknown version reject without executing tools", async () => {
+  const before = calls;
+  for (const headers of [
+    { "Mcp-Method": "tools/list" },
+    { "MCP-Protocol-Version": "1900-01-01" },
+  ]) {
+    const r = await request(
+      "tools/call",
+      { name: "echo", arguments: { text: "bad" } },
+      headers
+    );
+    expect(r.status).toBe(400);
+    await r.text();
+  }
+  expect(calls).toBe(before);
+});
+test("configuration validates bounds instead of disabling cleanup accidentally", () => {
+  expect(httpLifecycleFromEnv({}).controllerIdleMs).toBe(60_000);
+  expect(
+    httpLifecycleFromEnv({ MCP_CONTROLLER_IDLE_MS: "120000" }).controllerIdleMs
+  ).toBe(120_000);
+  for (const value of ["-1", "0", "NaN", "1.5", "Infinity", "2147483648"])
+    expect(() =>
+      httpLifecycleFromEnv({ MCP_CONTROLLER_IDLE_MS: value })
+    ).toThrow();
 });
 
-describe("McpHttpServer allowed host expansion", () => {
-  let lanServer: McpHttpServer;
-
-  beforeAll(() => {
-    lanServer = new McpHttpServer({
-      port: 9932,
-      token: TOKEN,
-      allowedHosts: ["192.168.1.*"],
-      registerTools: registerEchoTool,
-    });
-    lanServer.start();
+test("aborting an HTTP call reaches the tool signal and releases capacity", async () => {
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
   });
-
-  afterAll(async () => {
-    await lanServer.stop();
+  let observed!: () => void;
+  const cancelled = new Promise<void>((resolve) => {
+    observed = resolve;
   });
-
-  test("accepts Host headers from a configured /24 wildcard", async () => {
-    const res = await fetch("http://127.0.0.1:9932/mcp", {
+  const bounded = new McpHttpServer({
+    port: 9933,
+    token: "test-token",
+    maxInFlight: 1,
+    registerTools(mcp) {
+      mcp.registerTool(
+        "wait",
+        { inputSchema: z.object({}) },
+        async (_args, ctx) => {
+          entered();
+          await new Promise<void>((resolve) =>
+            ctx.mcpReq.signal.addEventListener(
+              "abort",
+              () => {
+                observed();
+                resolve();
+              },
+              { once: true }
+            )
+          );
+          return { content: [{ type: "text", text: "cancelled" }] };
+        }
+      );
+    },
+  });
+  bounded.start();
+  try {
+    const wire = modernRequest("tools/call", { name: "wait" });
+    const abort = new AbortController();
+    const request = fetch("http://localhost:9933/mcp", {
       method: "POST",
-      headers: {
-        ...headersFor({ host: "192.168.1.13:9932" }),
-        Authorization: `Bearer ${TOKEN}`,
-      },
-      body: JSON.stringify(INIT_BODY),
-    });
+      ...wire,
+      headers: { ...wire.headers, Authorization: "Bearer test-token" },
+      signal: abort.signal,
+    }).catch(() => null);
+    await started;
+    const discover = modernRequest("server/discover");
+    const call = () =>
+      fetch("http://localhost:9933/mcp", {
+        method: "POST",
+        ...discover,
+        headers: { ...discover.headers, Authorization: "Bearer test-token" },
+      });
+    const full = await call();
+    expect(full.status).toBe(503);
+    await full.text();
+    abort.abort();
+    await Promise.race([
+      cancelled,
+      Bun.sleep(2000).then(() => {
+        throw new Error("Cancellation not delivered");
+      }),
+    ]);
+    await request;
+    await Bun.sleep(20);
+    const recovered = await call();
+    expect(recovered.status).toBe(200);
+    await recovered.text();
+  } finally {
+    await bounded.stop();
+  }
+});
 
-    expect(res.status).toBe(200);
+test("concurrent admission respects controller limit and cleanup restores capacity", async () => {
+  const bounded = new McpHttpServer({
+    port: 9934,
+    token: "test-token",
+    maxControllers: 1,
+    controllerIdleMs: 50,
+    sweepIntervalMs: 10,
+    registerTools: () => {},
   });
+  bounded.start();
+  const call = (id: string) => {
+    const wire = modernRequest("server/discover");
+    return fetch("http://localhost:9934/mcp", {
+      method: "POST",
+      ...wire,
+      headers: {
+        ...wire.headers,
+        Authorization: "Bearer test-token",
+        "X-MCP-Controller-Id": id,
+      },
+    });
+  };
+  try {
+    const responses = await Promise.all([call("a"), call("b"), call("c")]);
+    expect(responses.map((r) => r.status).sort((a, b) => a - b)).toEqual([
+      200, 503, 503,
+    ]);
+    await Promise.all(responses.map((r) => r.text()));
+    await Bun.sleep(100);
+    const next = await call("d");
+    expect(next.status).toBe(200);
+    await next.text();
+  } finally {
+    await bounded.stop();
+  }
 });

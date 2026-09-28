@@ -1,3 +1,4 @@
+import { httpLifecycleFromEnv } from "./transport/mcp-http-config.js";
 import { z } from "zod";
 import { AgentService } from "./agent/service.js";
 import { ObserveTool } from "./tools/core/observe.js";
@@ -17,8 +18,8 @@ import { agentContext, type AgentContext } from "./agent/context.js";
  *   - PackBridge      on  --port=        (default 8059) — behavior-pack API
  *   - MCP HTTP server on  --mcp-port=    (default 8060) — Streamable HTTP MCP
  *
- * Each MCP client gets its own session + fresh McpServer (created by
- * McpHttpServer), but every session shares the SAME PackBridge singleton and
+ * Each MCP request gets a fresh McpServer (created by McpHttpServer),
+ * but every request shares the SAME PackBridge singleton and
  * the SAME tool instances, so all agents collaboratively drive one world.
  *
  * Usage:
@@ -28,8 +29,8 @@ import { agentContext, type AgentContext } from "./agent/context.js";
  * It will connect automatically on world load — no /connect needed.
  */
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { McpServer } from "@modelcontextprotocol/server";
+import type { CallToolResult } from "@modelcontextprotocol/server";
 
 import { PackBridge } from "./transport/pack-bridge.js";
 import { McpHttpServer, type AgentCredentials } from "./transport/mcp-http.js";
@@ -117,13 +118,14 @@ export class MinecraftPackMCPServer {
     this.agents = new AgentService(this.bridge);
     initializeLocale(locale);
 
-    // Build the shared tool set ONCE; all MCP sessions delegate to it.
+    // Build the shared tool set ONCE; all MCP requests delegate to it.
     this.initializeTools();
 
     // Start the Streamable HTTP MCP listener. registerTools is invoked once
-    // per NEW session with a fresh McpServer; register the authenticated role
+    // per request with a fresh McpServer; register the authenticated role
     // tool set, delegating to shared services and one world bridge.
     this.mcpHttp = new McpHttpServer({
+      ...httpLifecycleFromEnv(),
       port: mcpPort,
       token,
       agentCredentials:
@@ -133,8 +135,8 @@ export class MinecraftPackMCPServer {
         ) as AgentCredentials),
       registerTools: (mcp, context): void =>
         this.registerAllTools(mcp, context),
-      onInitialized: (context) => this.agents.opened(context),
-      onClosed: (context) => this.agents.closed(context),
+      onControllerOpened: (context) => this.agents.opened(context),
+      onControllerClosed: (context) => this.agents.closed(context),
       ...(allowedHosts ? { allowedHosts } : {}),
       ...(allowedOrigins ? { allowedOrigins } : {}),
     });
@@ -269,7 +271,7 @@ export class MinecraftPackMCPServer {
 
   /**
    * Register the authenticated role's tool set onto the supplied McpServer. Called once per new
-   * MCP session by McpHttpServer. The McpServer is per-session; `this.tools`
+   * MCP request by McpHttpServer. The McpServer is per-request; `this.tools`
    * and `this.bridge` are shared singletons, so handlers naturally share state.
    */
   private registerAllTools(mcp: McpServer, context: AgentContext): void {
@@ -291,12 +293,13 @@ export class MinecraftPackMCPServer {
           description: tool.description,
           inputSchema: ["agent", "observe"].includes(tool.name)
             ? z.object(zodSchema).strict()
-            : zodSchema,
+            : z.object(zodSchema),
         },
-        async (args: Record<string, unknown>) => {
+        async (args: Record<string, unknown>, requestContext) => {
           try {
-            const result = await agentContext.run(context, () =>
-              tool.execute(args)
+            const result = await agentContext.run(
+              { ...context, signal: requestContext.mcpReq.signal },
+              () => tool.execute(args)
             );
             let text: string;
 
