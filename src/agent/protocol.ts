@@ -15,8 +15,20 @@ export interface AgentAppearance {
   arm_size?: "Slim" | "Wide";
   skin_color?: { red: number; green: number; blue: number };
 }
+export interface NativeBehavior {
+  kind: "engage" | "recover" | "escort" | "escape";
+  escape_direction?: "backward" | "left" | "right";
+  registration: string;
+  style?: "melee" | "bow";
+  follow_distance?: number;
+}
 export interface AgentInput {
+  /** Internal goal-controller action; intentionally absent from the public schema. */
+  behavior?: NativeBehavior;
+  guard?: ActionGuard;
+  item_use?: "consume" | "bow";
   action:
+    | "behavior"
     | "create"
     | "release"
     | "list"
@@ -72,9 +84,124 @@ export interface AgentTask {
   owner: string;
   /** Trusted bridge policy, separate from ephemeral controller lease. */
   access?: { role: "admin" | "agent"; principal: string; maxAgents?: number };
-  op: "command" | "lease" | "release" | "cancel" | "perception";
+  op:
+    | "command"
+    | "lease"
+    | "release"
+    | "cancel"
+    | "perception"
+    | "observe"
+    | "delegate"
+    | "protect";
+  protection?: ProtectionConfig | null;
+  delegate_owner?: string;
   profile: AgentProfile;
   input: AgentInput;
+}
+
+export interface ObservedBlock {
+  position: Point;
+  block: string;
+  states: Record<string, string | number | boolean>;
+  face: string;
+  distance: number;
+}
+export interface ActionGuard {
+  generation: string;
+  agent_id: string;
+  tick: number;
+  max_age_ticks: number;
+  blocks?: {
+    position: Point;
+    block: string;
+    states?: Record<string, string | number | boolean>;
+  }[];
+  safe_move?: boolean;
+  item?: { slot: number; fingerprint: string };
+  defense?: { registration: string; event_id: string; attacker_id: string };
+}
+export interface ProtectionConfig {
+  registration: string;
+  player?: string;
+  player_entity_id?: string;
+  max_chase_distance: number;
+  aggression_ttl_ms: number;
+  allow_player_retaliation: boolean;
+  expires_at: number;
+}
+export interface CombatEvidence {
+  event_id: string;
+  tick: number;
+  expires_at: number;
+  victim_id: string;
+  attacker_id?: string;
+  cause: string;
+  damage: number;
+}
+export interface ProtectionView {
+  registration: string;
+  player_entity_id: string;
+  player_name: string;
+  reason?: string;
+  events: CombatEvidence[];
+  observed_damage: number;
+  observed_self_damage?: number;
+  incomplete: boolean;
+  tracking?: {
+    state: "tracking" | "searching";
+    last_seen_tick: number;
+    last_seen_position: Point;
+    reacquisitions: number;
+  };
+}
+export interface ObservedItem {
+  slot: number;
+  type: string;
+  count: number;
+  fingerprint?: string;
+  durability?: number;
+  enchantments?: { id: string; level: number }[];
+  potion?: { effect: string; delivery: string; duration?: number };
+  capability?: "melee" | "bow" | "healing" | "food";
+}
+/** Bounded, sampled first-person perception. Missing blocks/entities are unknown. */
+export interface AgentObservation {
+  generation: string;
+  tick: number;
+  captured_at: number;
+  self: AgentSnapshot;
+  camera: {
+    eye: Point;
+    yaw: number;
+    pitch: number;
+    fov: number;
+    maxDistance: number;
+  };
+  crosshair?: ObservedBlock & Point;
+  blocks: ObservedBlock[];
+  visible: {
+    entity_id: string;
+    type: string;
+    name?: string;
+    position: Point;
+    distance: number;
+    bearing: number;
+  }[];
+  inventory: {
+    selected_slot: number;
+    slots: ObservedItem[];
+  };
+  protection?: ProtectionView;
+  hunger?: number;
+  on_ground?: boolean;
+  effects?: { id: string; amplifier: number; duration: number }[];
+  movement: {
+    forward: boolean;
+    backward: boolean;
+    left?: boolean;
+    right?: boolean;
+  };
+  sampling: { rays: number; entity_limit: number; complete: false };
 }
 export interface AgentAction {
   action_id: string;
@@ -110,6 +237,7 @@ export interface AgentSnapshot {
 
 /** Restricted gameplay policy shared verbatim by bridge and pack. */
 export const gameplayActions = [
+  "behavior",
   "create",
   "release",
   "list",

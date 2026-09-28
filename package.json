@@ -5,6 +5,7 @@
   "type": "module",
   "main": "dist/server-pack.js",
   "scripts": {
+    "controller": "bun src/controller/cli.ts",
     "build": "tsc",
     "start": "bun dist/server-pack.js",
     "dev": "bun run src/server-pack.ts",

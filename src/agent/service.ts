@@ -83,6 +83,64 @@ export class AgentService {
       data: r.data,
     };
   }
+  /** Atomic native transfer, scoped to the caller's credentials. No HTTP lease gap. */
+  async delegate(
+    selector: { agent?: string; agent_id?: string },
+    target: AgentContext
+  ): Promise<ToolCallResult> {
+    const ctx = agentContext.getStore();
+    if (
+      !ctx?.initialized ||
+      ctx.closed ||
+      !this.controllers.has(ctx.controllerKey)
+    )
+      return { success: false, message: "SESSION_NOT_INITIALIZED" };
+    if (this.profile(ctx).mode === "off")
+      return { success: false, message: "AGENT_DISABLED" };
+    if (!this.bridge.isConnected || !this.bridge.agentGeneration)
+      return { success: false, message: "WORLD_UNAVAILABLE" };
+    const task = this.jobActor(selector);
+    // Track before submission so an unknown handoff outcome is still released.
+    if (selector.agent_id)
+      this.controllers.get(target.controllerKey)?.agents.add(selector.agent_id);
+    const r = await this.bridge.enqueueTask({
+      ...task,
+      op: "delegate",
+      delegate_owner: target.controllerKey,
+    });
+    const snapshot = r.data as AgentSnapshot | undefined;
+    if (r.statusCode >= 0 && snapshot?.agent_id) {
+      this.controllers.get(ctx.controllerKey)?.agents.delete(snapshot.agent_id);
+      this.controllers.get(target.controllerKey)?.agents.add(snapshot.agent_id);
+    }
+    return {
+      success: r.statusCode >= 0,
+      message: r.statusMessage,
+      data: r.data,
+    };
+  }
+  async protection(
+    agent_id: string,
+    config: import("./protocol.js").ProtectionConfig | null
+  ): Promise<ToolCallResult> {
+    const ctx = agentContext.getStore();
+    if (
+      !ctx?.initialized ||
+      ctx.closed ||
+      !this.controllers.has(ctx.controllerKey)
+    )
+      return { success: false, message: "SESSION_NOT_INITIALIZED" };
+    const r = await this.bridge.enqueueTask({
+      ...this.jobActor({ agent_id }),
+      op: "protect",
+      protection: config,
+    });
+    return {
+      success: r.statusCode >= 0,
+      message: r.statusMessage,
+      data: r.data,
+    };
+  }
   jobActor(input: { agent?: string; agent_id?: string }): AgentTask {
     const ctx = agentContext.getStore()!;
     return {
@@ -289,6 +347,23 @@ export class AgentService {
     return (
       r.data as { entities: import("../utils/render/views.js").SceneEntity[] }
     ).entities;
+  }
+  async observe(selector: {
+    agent?: string;
+    agent_id?: string;
+  }): Promise<ToolCallResult> {
+    const ctx = agentContext.getStore();
+    if (
+      !ctx?.initialized ||
+      ctx.closed ||
+      !this.controllers.has(ctx.controllerKey)
+    )
+      return { success: false, message: "SESSION_NOT_INITIALIZED" };
+    try {
+      return await this.send(ctx, "observe", { action: "status", ...selector });
+    } catch {
+      return { success: false, message: "OBSERVATION_UNAVAILABLE" };
+    }
   }
   async self(
     selector: { agent?: string; agent_id?: string } = {}

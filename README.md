@@ -211,10 +211,10 @@ Stop the bot and remove test agents before no-player regression suites.
 
 One bridge serves two MCP connections to the same world:
 
-| Endpoint     | Credential                           | Tools                                        |
-| ------------ | ------------------------------------ | -------------------------------------------- |
-| `/mcp`       | `MCP_BRIDGE_TOKEN`                   | All 20 administrative tools                  |
-| `/mcp/agent` | A token from `MCP_AGENT_CREDENTIALS` | `agent`, `observe`, and gameplay-only `jobs` |
+| Endpoint     | Credential                           | Tools                                                      |
+| ------------ | ------------------------------------ | ---------------------------------------------------------- |
+| `/mcp`       | `MCP_BRIDGE_TOKEN`                   | All 20 administrative tools                                |
+| `/mcp/agent` | A token from `MCP_AGENT_CREDENTIALS` | `agent`, `agent_goal`, `observe`, and gameplay-only `jobs` |
 
 Enable named players and configure one stable owner identity per team:
 
@@ -254,13 +254,327 @@ Those are `agent` calls. To see through the character, call `observe`:
 Observation uses the character's head position and facing, fixed 80° horizontal
 FOV and 64-block range. Turn the character to change the view. It returns the
 crosshair block, visible entity IDs for targeting, and a schematic raycast image.
-`image:false` returns text/data without an attachment. Entity visibility uses
+`image:false` uses a separate fast native snapshot, with no image rendering:
+45 sampled block rays within 16 blocks (including block states), up to 32 visible
+entities within 32 blocks (positions, distance and relative bearing), own inventory,
+character state, generation/tick, and conservative forward/backward movement checks.
+Samples use an 80° by 50° view; missing blocks or entities are **unknown**, not air
+or proof that an area is safe. Block and entity data are visibility filtered; local
+movement checks disclose only whether a short step is safe, including behind you.
+Image observations retain the detailed rendering path. Entity visibility uses
 native visibility samples on entity bounds plus per-pixel model/block depth tests;
 fully occluded entities are omitted, while exposed body parts remain visible.
 Entity checks are conservative: glass or passable blocks can hide an entity
 even where the block image shows through them. Views currently support only the
 Overworld and do not simulate lighting/darkness. This is bounded geometric
 perception, not a pixel-identical Minecraft client view.
+
+### MCP character goals
+
+Use `agent_goal` on either endpoint to delegate a bounded goal to an existing
+named character. The bridge owns the loop, so no CLI, separate MCP connection,
+or manual `release` is needed. The native handoff checks ownership and refuses
+active/queued actions. Only the selected character changes controllers; its
+identity, appearance, inventory and position stay intact.
+
+```json
+{
+  "action": "start",
+  "agent": "Farmer",
+  "request_id": "harvest-001",
+  "goal": { "type": "farm", "position": { "x": 26, "y": -60, "z": 20 } },
+  "behavior": { "allow_block_breaking": true, "threat_response": "retreat" },
+  "limits": { "duration_ms": 60000, "max_actions": 100, "max_model_calls": 300 }
+}
+```
+
+Start returns a `goal_id`; acceptance does not mean completion. Repeating the
+same request ID and arguments returns the same goal for the ten-minute retention
+window. Changed arguments return `REQUEST_ID_CONFLICT`. Goals are scoped to the
+credential's role and principal, so reconnecting with the same credential can
+inspect and cancel its goals. Names and IDs do not grant access.
+
+- `list` lists that principal's retained goals; `status` takes `goal_id`.
+- `pause` takes `goal_id`, waits for in-flight work and releases the native lease.
+  Direct `agent` calls can then acquire control. While running, direct actions and
+  agent jobs return `CONTROL_IN_USE`. Administrative commands remain administrative.
+- `update` takes `goal_id` and a replacement `behavior`, only while paused.
+  Omitted behavior fields revert to defaults. It cannot reset budgets or replace
+  the primary goal; cancel and start a new goal for that.
+- `resume` takes `goal_id`, reclaims control and reobserves the same world and
+  character. Verified crop progress and cumulative limits survive pauses.
+- `cancel` takes `goal_id` and stops the goal. Terminal states are `completed`,
+  `needs_plan`, `cancelled`, and `limit`; terminal goals cannot resume.
+
+Goals support **follow** (approach a visible entity to `distance`, default 3),
+**farm** (harvest and replant one mature wheat block in reach), and **retreat**
+(back away from visible `entity_types` until `distance`, default 6). Follow ends
+when in range; it is not a continuous escort. These policies do not route around
+obstacles, swim, or build structures.
+
+**protect** continuously escorts a visible player and retaliates only against
+recent, attributable damage to that player or to the guardian itself. Create/join a character first, then:
+
+```json
+{
+  "action": "start",
+  "agent": "Guardian",
+  "request_id": "protect-001",
+  "goal": {
+    "type": "protect",
+    "player": "ExactPlayerName",
+    "follow_distance": 3,
+    "max_chase_distance": 10,
+    "aggression_ttl_ms": 10000,
+    "lost_contact_timeout_ms": 5000,
+    "allow_player_retaliation": false
+  },
+  "decision": "jev",
+  "limits": {
+    "duration_ms": 300000,
+    "max_actions": 1000,
+    "max_model_calls": 600
+  }
+}
+```
+
+Provide exactly one of `player` (actual player name, not a name tag) or
+`player_entity_id`. Acquisition requires visibility. The goal binds the entity
+identity; pause/resume retains that binding and clears old aggression evidence.
+Mob type alone does not authorize an attack. Unknown attackers and environmental
+damage never authorize retaliation; attacking players additionally requires
+`allow_player_retaliation:true`. The pack enforces evidence expiry, ownership,
+reach, line of sight, a chase leash, and friendly-target exclusions immediately
+before attacking or releasing an arrow. A recent observation of the protected
+player remains usable for up to two seconds while aiming, with a fresh native
+line-of-sight and leash check; it does not expose hidden coordinates.
+
+Protect selects compatible action-and-item bundles from actual inventory. It
+supports standard swords/axes, ordinary bows with ordinary arrows, drinkable
+healing/strong-healing potions, and a bounded set of ordinary foods. Native item
+metadata identifies potion contents; custom labels cannot change mechanics.
+The internal `engage`, `recover`, `escort`, and `escape` behaviors combine equipping, tracking,
+movement, and use in one bounded native receipt. Engagement runs for at most
+3.5 seconds, recovery for 3.25 seconds, and escort for one second. Self-recovery
+can finish without sight of the ward, provided its assignment remains active.
+Tracking uses observed positions; lost sight permits only brief aiming at the
+last seen point. Movement waits through airborne knockback within its time bound. Every strike or
+release rechecks authorization, geometry, and inventory locally. A grouped behavior
+counts as one goal action; its receipt counts individual strikes separately. Selected items
+are equipped and fingerprint-checked before use. Consumption,
+health/hunger changes, and bow release are reported separately from attempted
+use. A released arrow's eventual hit is not guaranteed and cannot be recalled.
+Unsupported items, splash/lingering potions, crossbows, and shields have no
+automatic adapter. Direct `agent use` accepts `item_use:"consume"` or
+`item_use:"bow"` (with `entity_id` and `duration_ms` at least 1200) to request
+these verified adapters.
+
+Protection uses Jev exclusively: `decision` defaults to `jev`, and explicit
+`auto` or `rules` is rejected. A configured `TYPESAFE_API_KEY` is required before
+a goal acquires control. Native code still enforces aggression, safety, and
+item eligibility; Jev chooses among the permitted targets and item/action bundles.
+Each batch includes recent action outcomes and the last decision error so Jev
+can reassess failed approaches. A bow choice may include a guarded sidestep to
+clear an obstructed firing lane; native checks still gate every release. All relevant branch questions share one request.
+Only the selected branch executes. Jev's confidence describes how concentrated
+its preference is across options; it does not authorize an attack. A valid Jev
+choice among eligible bounded bundles executes even when sword/bow or target
+preferences are close. Native aggression, item, visibility and movement checks
+still apply throughout. Jev can choose `reassess` when fresh observations are
+needed. Protection remains active with impaired coverage while it reobserves
+and asks Jev again after 150 ms, then 300 ms. Three reassessments, or 2500 ms
+from the first request, produce `needs_plan/REASSESSMENT_EXHAUSTED`. Late choices
+are discarded, and ordinary goal/model budgets and cancellation still apply.
+No unchosen combat or recovery action executes during reassessment.
+
+When no attacker is currently eligible and health is noncritical, recovery is
+optional: Jev can choose escort/watch or another recovery item. Absence of a
+visible attacker is not evidence that combat has ended; Jev receives recent
+health changes and instructions to prioritize timely healing under pressure. Critical health still requires recovery when a
+supported item is available. A chosen engagement can aim at its last observed
+target position for up to one second while reacquiring visibility, without
+walking or attacking. Every movement, strike and bow release still requires
+the native defense checks. Hidden live positions never supply its aim.
+Known visibility/aim failures trigger fresh observations and Jev decisions
+instead of consuming the generic three-failure budget. Further combat attempts are bounded
+to 12 failed attempts or a five-second retry window, then
+`COMBAT_VISIBILITY_EXHAUSTED`. That window does not reject a newly chosen
+healing or escort action;
+unknown action receipts still stop immediately without replay. Status exposes
+`visibility_failures`, `combat_reacquisitions`, and the active `combat_recovery`
+window. Native reasons distinguish a hidden attacker, an occluded protected
+player, and a protected player who has not been seen recently.
+Before execution, a fresh observation must still permit the selected intent,
+target and item. Changed health, inventory or threat eligibility discards the
+stale choice and asks Jev again, counted in `stale_decisions`. Attacker branch
+reordering never changes the chosen entity; aim uses its fresh observed position.
+
+Protection also records witnessed attacks on the guardian itself. These events
+have their own expiry and victim identity; self-damage is reported separately as
+`observed_self_damage`. An unseen attacker or environmental damage does not
+identify a retaliation target. Player retaliation remains opt-in, and the ward,
+the guardian itself and other registered guardians of the same ward are excluded.
+Self-defense keeps the existing reach, line-of-sight, ward-contact, leash and
+critical-health attack checks.
+
+Jev can select `escape` or an escape-then-recover bundle during a confirmed threat
+or at critical health. It chooses backward, left or right from checked ground
+options and, if useful, an actual healing/food item. The native action moves for
+at most 20 ticks within the ward's leash, then optionally consumes the selected
+item for at most 65 ticks. It never attacks. Unsafe ground, lost ward visibility,
+revocation or an exceeded leash stop movement. Airborne knockback alone does not
+count as escape progress. Status reports completed `escapes` separately from
+verified item `recoveries`. Escape is offered at critical health even with no
+healing items, so the controller can ask Jev to create space instead of immediately
+stopping for low health when a safe route is available.
+
+Fast observations include `on_ground`. If critical health leaves no healing or
+escape option while the guardian is airborne, the controller enters
+`waiting_for_landing` and reobserves every 100 ms for at most 1.5 seconds or 12
+waits. It issues no movement or model request during that wait. Landing restores
+normal eligibility checks and Jev selection. Grounded or unknown ground state
+does not receive this retry; persistent airborne failure reports
+`LANDING_RECOVERY_EXHAUSTED`. Status includes cumulative `landing_waits` and the
+active `landing_recovery` deadline. Goal cancellation, lifetime and ownership
+checks continue to apply.
+
+Jev receives the last completed/failed native behavior even after search turns,
+current health/inventory, recent observed damage, and observed health/damage
+changes since its previous decision. Status includes cumulative `reassessments`,
+the current `reassessment` window, and `last_behavior`.
+
+Monitor a started goal with `agent_goal {action:"wait",goal_id,wait_ms:10000}`.
+It returns on completion, pause, or timeout; repeat while the goal is running.
+Cancelling the wait does not cancel the goal. Every protect `needs_plan` receipt
+includes `protection.escalation` with a reason, timestamp, and instruction to
+inspect/replan; when observed, health, inventory, visibility and damage context
+are included. `decision` and `last_behavior` explain the last choice and outcome.
+The receipt remains available through owner-scoped `status`/`list` for ten minutes.
+The controlling agent must monitor and start a revised goal when appropriate;
+this does not automatically call a planner or wake a disconnected client.
+
+There is no deterministic action fallback. Unavailable or malformed decisions trigger
+fresh observations and another Jev request, with 250 ms then 500 ms backoff.
+After three consecutive failures the goal returns `needs_plan` with the reason.
+Every attempted request counts against the model budget. Status reports
+`decision_source:"jev"`, `decision` (selected activity/action, original confidence
+and probability distributions), `decision_error`, and cumulative `decision_failures`;
+waiting for Jev is reported as impaired coverage. Idle watching and bounded
+contact search remain local mechanics and do not choose combat or recovery items.
+While a protection-owned character is idle, native tracking refreshes its gaze
+and visible player motion every game tick. Lost contact triggers a brief bounded
+prediction from observed motion, then horizontal and elevated/depressed scans.
+Hidden current coordinates never become aim targets; tracking does not move,
+attack, or select items. Active actions own the camera until their receipt finishes.
+`protection.tracking` reports the last witnessed position/tick, tracking/search
+state and reacquisition count. The bridge observes the native search instead
+of issuing stale last-position and incremental-turn requests.
+The provider caps batches at eight questions, 32 options per question, 48,000
+serialized characters and four concurrent requests. Status also includes the
+protection phase, bound player, observed aggression/damage, selected item, native
+receipt, and model-question counts.
+
+Protect uses short dry-ground steps and sidesteps around simple obstructions;
+it has no general pathfinder, swimming, or cross-dimension pursuit. Lost contact
+triggers a bounded search at the last observed position. Persistent obstruction,
+low health without a recovery item, unavailable targets, or exhausted budgets
+stop with an explicit reason. Arriving or defeating one attacker does not complete
+protection. It cannot prevent the first hit, detect every blocked attack, guarantee
+survival, or treat unobserved damage as globally known. Polling and native action
+execution determine initial response latency; the bounded native behaviors then
+track and act every tick. Receipts count native strikes, locally observed target
+health loss, released shots, and verified consumption separately; observed damage
+is not proof that this guardian caused it.
+
+See the [protection design](docs/protect-goal-plan.md) and
+[evaluation results](docs/protect-goal-evaluation.md) for the decision tree,
+live acceptance evidence, and remaining limits.
+
+Behavior settings compose with the primary goal: `allow_block_breaking` defaults
+false (farming requires true); `threat_response` is `ignore` or `retreat`;
+`threat_types` defaults to zombie/husk/skeleton/creeper and `threat_distance` to 6.
+Threat retreat temporarily interrupts follow/farm. Protect requires `threat_response:"ignore"` because its own retaliation policy handles combat. It resumes only after
+observing sufficient separation; a disappeared threat is not proof of safety.
+`avoid_water` currently accepts only true: conservative native movement guards
+reject fluids, hazards, unknown ground, and unsupported partial floors.
+
+For follow, farm, and retreat, `decision` defaults to `auto`: rules choose a single eligible physical action;
+Jev is used only for ambiguous choices when configured. The current bounded
+policies generally produce one eligible action. `rules` never calls a model;
+`jev` explicitly requests model selection. To enable Jev in the bridge, supply
+`TYPESAFE_API_KEY` through its secret environment, optionally `TYPESAFE_MODEL`.
+Credentials never enter tool arguments or the behavior pack. Those non-protection goals can work without
+an API key. Protection always requires Jev. Failed model calls count against `max_model_calls`.
+
+Defaults are 60 seconds, 100 actions, and 300 model calls; maxima are five minutes,
+1,000 actions, and 10,000 model calls. Time includes pauses. The server retains up
+to 64 active goals and 1,024 records/start receipts, with ten-minute terminal
+retention. Progress includes phase, action/decision counts, model calls, and input
+tokens. Cancellation and expiry stop execution; cleanup may take a native round
+trip. If transport is lost, bounded actions and the native lease watchdog provide
+the final stop. Unknown mutation outcomes require replanning, not replay.
+
+Goals survive client disconnect/release within their original duration. They do
+**not** survive a bridge restart; unknown goal IDs must be reconciled with character
+status before starting new work. World generation changes require replanning.
+They never automatically restart. The current MCP 2026-07-28 SDK removes the old
+Tasks wire fields, so lifecycle operations are exposed by `agent_goal` itself.
+Run `bun tests/bds/agent-goals.ts` for the MCP lifecycle and physical acceptance
+suite on the local test stack (no paid model calls). Run `bun tests/bds/protect-goal.ts` for protection and inventory acceptance; `bun tests/bds/protect-wave.ts` measures a hostile encounter. Both protection suites now require real Jev credentials in the bridge and spend API credits. The opt-in `tests/bds/protect-jev-eval.ts` compares real Jev batches with sequential questions using `TYPESAFE_API_KEY`; it spends API credits.
+
+### Optional standalone Jev character controller
+
+For embedding or CLI experiments, a separate TypeSafe Jev process can choose
+short actions through `/mcp/agent`. Minecraft executes and verifies them. In this
+standalone mode the key stays in that process; existing tools work without Jev. The controller supports bounded goals to approach a visible entity, harvest
+and replant one mature wheat plant within reach, or retreat from visible threats.
+It returns when the goal is reached or more planning is needed. It does not
+generate builds, plan routes around obstacles, or control movement every tick.
+
+Create the named character using `agent`, then release the planner's controller
+with `agent {"action":"release"}` before handing control to this process. Release
+affects every character owned by that MCP controller, so use a dedicated connection.
+Use the same restricted principal credential to reclaim the character afterward.
+
+Supply `TYPESAFE_API_KEY` and `MCP_AGENT_TOKEN` through your secret environment.
+Optionally set `MCP_CONTROLLER_URL` (default `http://localhost:8060/mcp/agent`).
+Pass an explicit goal:
+
+```sh
+bun run controller Farmer '{"type":"farm","position":{"x":26,"y":-60,"z":20}}'
+bun run controller Scout '{"type":"follow","entity_id":"<visible-id>","distance":3}'
+bun run controller Scout '{"type":"retreat","entity_types":["husk","zombie"],"distance":6}'
+```
+
+The optional TypeScript API is `ReactiveController` in `src/controller/controller.ts`,
+with `McpCharacterTransport` and `JevDecisionProvider`. Each transport owns its own
+MCP connection and one character. Call `connect()`, `run(goal, options)`, then
+`close()` in a finally block. `run` returns a structured outcome (`completed`,
+`needs_plan`, `cancelled`, or `limit`), reason, action/decision counts and token usage.
+It defaults to 64 actions / 60 seconds; options can set an AbortSignal and bounded
+limits. SIGINT/SIGTERM stop the CLI. API errors, low confidence, stale state,
+unknown results and repeated action failures return control to the planner.
+
+Geometry, crop eligibility and planting completion remain deterministic. Missing
+maturity never authorizes harvesting. Jev selects only generated eligible actions;
+confidence alone cannot bypass preconditions. State is reobserved after every
+action. Follow/retreat goal distances use character positions, rather than the
+observation's eye-to-entity distance. Short movement steps reject fluid, hazardous, partial or unknown floors;
+stair/obstacle navigation should be delegated back to the planner.
+
+`agent` gameplay actions accept an optional `guard` from fast observation:
+`{generation,agent_id,tick,max_age_ticks,blocks?,safe_move?}`. Maximum age is 40
+ticks; optional block type/state conditions are checked natively immediately
+before execution and must refer to nearby unobstructed blocks. Guarded actions reject busy queues. `safe_move:true` permits
+only forward/backward input and checks terrain before and during movement.
+Matching request-ID retries still return their original receipt. The controller
+also discards observations older than 1.5 seconds across observation and decision
+latency, and never automatically retries an unknown mutation outcome.
+
+Run `bun tests/bds/reactive-controller.ts` on the disposable local test stack for
+pitch, visibility, guards and full-loop checks. With `TYPESAFE_API_KEY` it makes
+paid live Jev calls; otherwise it uses deterministic choices. The original
+[evaluation report](docs/jev-evaluation.md) describes the motivation and baseline.
 
 `look`, `observe`, and isometric `scan` images share schematic entity models:
 players/humanoids, creepers, spiders, common farm animals, wolves/cats, chickens,
@@ -298,7 +612,8 @@ the pack also enforces persistent ownership and quotas before returning data or
 running native actions.
 
 **Releasing control does not despawn a restricted character.** Call
-`agent {"action":"release"}` for immediate release of this controller's players. Actions stop and control
+`agent {"action":"release"}` for immediate release of this controller's players.
+Server-owned goals have their own controller; cancel them through `agent_goal`. Actions stop and control
 is released, but the character remains physically in the world, subject to normal
 damage and death, preserving its live inventory and location. After an unclean
 connection loss, the application controller may retain its lease until idle cleanup
@@ -349,7 +664,7 @@ codex-work exec --ephemeral --sandbox read-only \
 
 ## Available Tools
 
-The full `/mcp` endpoint registers 20 tools; `/mcp/agent` registers `agent`, `observe`, and gameplay-only `jobs`. There is no legacy alias mode.
+The full `/mcp` endpoint registers 21 tools; `/mcp/agent` registers `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`. There is no legacy alias mode.
 
 ### Core Tools
 

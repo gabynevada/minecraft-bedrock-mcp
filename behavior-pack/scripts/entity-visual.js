@@ -1,4 +1,18 @@
-import { EquipmentSlot } from "@minecraft/server";
+import { EquipmentSlot, } from "@minecraft/server";
+export function pointInSight(dimension, eye, target) {
+    const delta = {
+        x: target.x - eye.x,
+        y: target.y - eye.y,
+        z: target.z - eye.z,
+    };
+    const distance = Math.hypot(delta.x, delta.y, delta.z);
+    return (distance < 0.01 ||
+        !dimension.getBlockFromRay(eye, { x: delta.x / distance, y: delta.y / distance, z: delta.z / distance }, {
+            maxDistance: distance,
+            includeLiquidBlocks: false,
+            includePassableBlocks: true,
+        }));
+}
 /** Only externally visible state. Never includes inventory, lore or enchantments. */
 export function entityVisual(e) {
     const read = (fn) => {
@@ -48,19 +62,5 @@ export function entityInSight(e, eye) {
                     y: bounds.center.y + bounds.extent.y * y,
                     z: bounds.center.z + bounds.extent.z * z,
                 });
-    return points.some((target) => {
-        const delta = {
-            x: target.x - eye.x,
-            y: target.y - eye.y,
-            z: target.z - eye.z,
-        };
-        const distance = Math.hypot(delta.x, delta.y, delta.z);
-        if (distance < 0.01)
-            return true;
-        return !e.dimension.getBlockFromRay(eye, { x: delta.x / distance, y: delta.y / distance, z: delta.z / distance }, {
-            maxDistance: distance,
-            includeLiquidBlocks: false,
-            includePassableBlocks: true,
-        });
-    });
+    return points.some((target) => pointInSight(e.dimension, eye, target));
 }

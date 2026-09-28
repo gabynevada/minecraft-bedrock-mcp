@@ -105,6 +105,11 @@ export class AgentTool extends BaseTool {
         type: "string",
         description: "Retained action to inspect (status only)",
       },
+      guard: {
+        type: "object",
+        description:
+          "Optional action preconditions from observe(image:false): generation, agent_id, tick, max_age_ticks (1..40), optional blocks [{position,block,states}], safe_move (verified dry-ground movement), item {slot,fingerprint}, defense {registration,event_id,attacker_id}. Native checks run immediately before execution; guarded actions reject busy queues.",
+      },
       position: {
         type: "object",
         description: "Target point or block",
@@ -126,6 +131,12 @@ export class AgentTool extends BaseTool {
       timeout_ms: {
         type: "number",
         description: "Navigation/mining deadline (100..30000 ms)",
+      },
+      item_use: {
+        type: "string",
+        enum: ["consume", "bow"],
+        description:
+          "Optional verified item adapter for use: consume supports known healing potions/food; bow requires entity_id, ammunition and duration_ms >= 1200",
       },
       duration_ms: {
         type: "number",
