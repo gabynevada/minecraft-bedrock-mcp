@@ -24,7 +24,7 @@ const schema = z
 export class ObserveTool extends BaseTool {
   readonly name = "observe";
   readonly description =
-    "See through your named character's eyes and current facing. Returns visible blocks, crosshair and visible entity IDs, with an optional image (default true). Turn your character to change the view. Currently supports the Overworld. No remote camera or hidden entities.";
+    "See through your named character's eyes. image:false uses one fast native snapshot: tick/generation, self, sampled visible blocks with states, crosshair, visible entities with positions/bearings, own inventory and conservative short-step affordances. Missing samples are UNKNOWN, not air. image:true (default) renders the detailed first-person image. Overworld only. No remote camera or hidden entities.";
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
@@ -33,7 +33,11 @@ export class ObserveTool extends BaseTool {
         type: "string",
         description: "Your character's immutable ID",
       },
-      image: { type: "boolean", description: "Include image (default true)" },
+      image: {
+        type: "boolean",
+        description:
+          "Default true. false selects fast sampled native perception without rendering.",
+      },
       quality: {
         type: "string",
         description: "Image quality (default low)",
@@ -53,6 +57,7 @@ export class ObserveTool extends BaseTool {
       ...(selector.agent ? { agent: selector.agent } : {}),
       ...(selector.agent_id ? { agent_id: selector.agent_id } : {}),
     };
+    if (!image) return this.agents.observe(target);
     const view = new LookTool(true, () => this.agents.visibleEntities(target));
     view.setSocketBEInstances(this.world);
     view.setSelfResolver((s) => this.agents.selfState(s));
@@ -61,12 +66,6 @@ export class ObserveTool extends BaseTool {
       ...(selector.agent_id ? { agent_id: selector.agent_id } : {}),
       quality: selector.quality,
     });
-    if (!image) {
-      delete result.images;
-      // Image instructions describe the optional attachment, not the observation.
-      if (result.message)
-        result.message = result.message.split("\nImage (attached below):")[0]!;
-    }
     return result;
   }
 }

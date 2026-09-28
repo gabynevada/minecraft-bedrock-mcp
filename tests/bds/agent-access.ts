@@ -108,10 +108,11 @@ try {
   await check("restricted discovery and direct admin calls", async () => {
     assert.deepEqual((await a.listTools()).sort(), [
       "agent",
+      "agent_goal",
       "jobs",
       "observe",
     ]);
-    assert.equal((await admin.listTools()).length, 20);
+    assert.equal((await admin.listTools()).length, 21);
     for (const tool of [
       "execute_command",
       "player",

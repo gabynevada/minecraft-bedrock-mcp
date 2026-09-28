@@ -69,7 +69,7 @@ await client.connect();
 try {
   await check("20 tools, no removed aliases", async () => {
     const names = await client.listTools();
-    assert.equal(names.length, 20);
+    assert.equal(names.length, 21);
     assert(names.includes("build_shape"));
     for (const old of [
       "spawn",

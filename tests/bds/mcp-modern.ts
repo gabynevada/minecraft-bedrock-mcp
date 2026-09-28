@@ -39,7 +39,7 @@ try {
   await first.connect();
   await second.connect();
   await admin.callTool("agent", { action: "remove", agent: name });
-  assert.equal((await admin.listTools()).length, 20);
+  assert.equal((await admin.listTools()).length, 21);
   assert.deepEqual(
     (await first.sdk.listTools()).tools.map((t) => t.name).sort(),
     ["agent", "jobs", "observe"]

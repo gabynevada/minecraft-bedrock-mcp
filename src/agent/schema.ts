@@ -28,6 +28,48 @@ const appearance = z
   .strict();
 const common = {
   ...selector,
+  guard: z
+    .object({
+      generation: z.string().min(1).max(128),
+      agent_id: z.string().min(1).max(80),
+      tick: z.number().int().nonnegative(),
+      max_age_ticks: z.number().int().min(1).max(40),
+      blocks: z
+        .array(
+          z
+            .object({
+              position: point,
+              block: z.string().min(1).max(256),
+              states: z
+                .record(
+                  z.string(),
+                  z.union([z.string(), z.number(), z.boolean()])
+                )
+                .optional(),
+            })
+            .strict()
+        )
+        .max(4)
+        .optional(),
+      safe_move: z.boolean().optional(),
+      item: z
+        .object({
+          slot: z.number().int().min(0).max(35),
+          fingerprint: z.string().min(1).max(4096),
+        })
+        .strict()
+        .optional(),
+      defense: z
+        .object({
+          registration: z.string().min(1).max(128),
+          event_id: z.string().min(1).max(128),
+          attacker_id: z.string().min(1).max(128),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict()
+    .optional(),
   request_id: z.string().min(1).max(128).optional(),
   wait_ms: z.number().int().min(0).max(31000).optional(),
 };
@@ -151,11 +193,33 @@ const singleAgentSchema = z
       .object({
         action: z.literal("use"),
         ...common,
+        item_use: z.enum(["consume", "bow"]).optional(),
+        entity_id: z.string().min(1).optional(),
         duration_ms: z.number().int().min(50).max(5000),
       })
       .strict(),
   ])
   .superRefine((a, ctx) => {
+    if (
+      "guard" in a &&
+      a.guard &&
+      ![
+        "navigate",
+        "move",
+        "turn",
+        "jump",
+        "equip",
+        "mine",
+        "place",
+        "interact",
+        "use",
+        "attack",
+      ].includes(a.action)
+    )
+      ctx.addIssue({
+        code: "custom",
+        message: "Guards apply to individual gameplay actions only",
+      });
     if (
       a.action !== "create" &&
       a.action !== "list" &&
@@ -180,6 +244,16 @@ const singleAgentSchema = z
             "turn requires exactly one of position, entity_id, or yaw (with optional pitch)",
         });
     }
+    if (
+      a.action === "use" &&
+      ((a.item_use === "bow" && (!a.entity_id || a.duration_ms < 1200)) ||
+        (a.item_use !== "bow" && a.entity_id !== undefined))
+    )
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "Bow use requires entity_id and duration_ms >= 1200; other use modes do not target entities",
+      });
     if (a.action === "interact" && a.position && a.entity_id)
       ctx.addIssue({
         code: "custom",

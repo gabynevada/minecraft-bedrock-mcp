@@ -1,4 +1,34 @@
-import { EquipmentSlot, type Entity, type Vector3 } from "@minecraft/server";
+import {
+  EquipmentSlot,
+  type Entity,
+  type Vector3,
+  type Dimension,
+} from "@minecraft/server";
+
+export function pointInSight(
+  dimension: Dimension,
+  eye: Vector3,
+  target: Vector3
+): boolean {
+  const delta = {
+    x: target.x - eye.x,
+    y: target.y - eye.y,
+    z: target.z - eye.z,
+  };
+  const distance = Math.hypot(delta.x, delta.y, delta.z);
+  return (
+    distance < 0.01 ||
+    !dimension.getBlockFromRay(
+      eye,
+      { x: delta.x / distance, y: delta.y / distance, z: delta.z / distance },
+      {
+        maxDistance: distance,
+        includeLiquidBlocks: false,
+        includePassableBlocks: true,
+      }
+    )
+  );
+}
 
 /** Only externally visible state. Never includes inventory, lore or enchantments. */
 export function entityVisual(e: Entity) {
@@ -48,22 +78,5 @@ export function entityInSight(e: Entity, eye: Vector3): boolean {
           y: bounds.center.y + bounds.extent.y * y,
           z: bounds.center.z + bounds.extent.z * z,
         });
-  return points.some((target) => {
-    const delta = {
-      x: target.x - eye.x,
-      y: target.y - eye.y,
-      z: target.z - eye.z,
-    };
-    const distance = Math.hypot(delta.x, delta.y, delta.z);
-    if (distance < 0.01) return true;
-    return !e.dimension.getBlockFromRay(
-      eye,
-      { x: delta.x / distance, y: delta.y / distance, z: delta.z / distance },
-      {
-        maxDistance: distance,
-        includeLiquidBlocks: false,
-        includePassableBlocks: true,
-      }
-    );
-  });
+  return points.some((target) => pointInSight(e.dimension, eye, target));
 }

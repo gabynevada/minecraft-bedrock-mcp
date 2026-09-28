@@ -4,6 +4,7 @@ import { agentSchema } from "../src/agent/schema.js";
 import { agentContext, type AgentContext } from "../src/agent/context.js";
 import { PlayerTool } from "../src/tools/core/player.js";
 import { LookTool } from "../src/tools/core/look.js";
+import { ObserveTool } from "../src/tools/core/observe.js";
 import { AgentService } from "../src/agent/service.js";
 import type {
   AgentTask,
@@ -59,6 +60,29 @@ function setup(mode = "manual") {
     },
   };
 }
+test("text-only observation takes one native request and never renders", async () => {
+  const h = setup();
+  const tool = new ObserveTool(h.service);
+  const r = await agentContext.run(h.ctx, () =>
+    tool.execute({ agent: "Builder", image: false })
+  );
+  expect(r.success).toBe(true);
+  expect(r.images).toBeUndefined();
+  expect(h.calls).toHaveLength(1);
+  expect(h.calls[0]?.op).toBe("observe");
+  expect(
+    (await tool.execute({ agent: "Builder", image: false, x: 100 })).success
+  ).toBe(false);
+  h.ctx.closed = true;
+  expect(
+    (
+      await agentContext.run(h.ctx, () =>
+        tool.execute({ agent: "Builder", image: false })
+      )
+    ).success
+  ).toBe(false);
+  expect(h.calls).toHaveLength(1);
+});
 describe("named agents", () => {
   test("pack and bridge contract stay identical", () => {
     expect(readFileSync("src/agent/protocol.ts", "utf8")).toBe(
@@ -376,4 +400,21 @@ test("status and vision snapshots do not poll private running job steps", async 
   expect(snapshot.player_name).toBe("Original");
   expect(h.calls).toHaveLength(2);
   expect(h.calls.every((c) => c.input.action_id === undefined)).toBe(true);
+});
+
+test("internal protection behaviors cannot be injected through the public agent schema", () => {
+  expect(
+    agentSchema.safeParse({
+      action: "behavior",
+      agent: "Guardian",
+      behavior: { kind: "engage", registration: "invented" },
+    }).success
+  ).toBe(false);
+  expect(
+    agentSchema.safeParse({
+      action: "attack",
+      agent: "Guardian",
+      behavior: { kind: "engage", registration: "invented" },
+    }).success
+  ).toBe(false);
 });

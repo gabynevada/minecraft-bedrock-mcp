@@ -1,5 +1,6 @@
 /** Restricted gameplay policy shared verbatim by bridge and pack. */
 export const gameplayActions = [
+    "behavior",
     "create",
     "release",
     "list",

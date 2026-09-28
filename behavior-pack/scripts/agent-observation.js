@@ -1,0 +1,241 @@
+import { observeItem } from "./agent-items.js";
+import { system } from "@minecraft/server";
+import { pointInSight } from "./entity-visual.js";
+const radians = Math.PI / 180;
+export function direction(yaw, pitch = 0) {
+    return {
+        x: -Math.sin(yaw * radians) * Math.cos(pitch * radians),
+        y: -Math.sin(pitch * radians),
+        z: Math.cos(yaw * radians) * Math.cos(pitch * radians),
+    };
+}
+const wrap = (n) => ((n + 540) % 360) - 180;
+/** Conservative short-step affordance; unknown, fluid and partial floors fail closed. */
+export function safeMove(p, forward, strafe) {
+    const d = direction(p.getRotation().y);
+    const dx = d.x * forward - d.z * strafe, dz = d.z * forward + d.x * strafe;
+    const length = Math.hypot(dx, dz);
+    if (!length)
+        return true;
+    for (const t of [0.4, 0.8, 1.2, 1.6]) {
+        const foot = {
+            x: p.location.x + (dx / length) * t,
+            y: p.location.y + 0.05,
+            z: p.location.z + (dz / length) * t,
+        };
+        try {
+            const ground = p.dimension.getBlock({ ...foot, y: foot.y - 1 });
+            const a = p.dimension.getBlock(foot), b = p.dimension.getBlock({ ...foot, y: foot.y + 1 });
+            if (!ground?.isValid ||
+                !ground.isSolid ||
+                ground.isLiquid ||
+                /lava|magma|fire|cactus|campfire/.test(ground.typeId) ||
+                !a?.isAir ||
+                !b?.isAir)
+                return false;
+        }
+        catch {
+            return false;
+        }
+    }
+    return true;
+}
+export function checkGuard(p, self, guard) {
+    if (guard.item) {
+        const item = p
+            .getComponent("minecraft:inventory")
+            ?.container?.getItem(guard.item.slot);
+        if (!item ||
+            observeItem(item, guard.item.slot).fingerprint !== guard.item.fingerprint)
+            throw new Error("INVENTORY_CHANGED");
+    }
+    const age = system.currentTick - guard.tick;
+    if (guard.generation !== self.generation)
+        throw new Error("WORLD_RESTARTED");
+    if (guard.agent_id !== self.agent_id ||
+        !Number.isInteger(guard.tick) ||
+        !Number.isInteger(guard.max_age_ticks) ||
+        guard.max_age_ticks < 1 ||
+        guard.max_age_ticks > 40 ||
+        age < 0 ||
+        age > guard.max_age_ticks)
+        throw new Error("STALE_OBSERVATION");
+    if ((guard.blocks?.length ?? 0) > 4)
+        throw new Error("INVALID_GUARD");
+    for (const expected of guard.blocks ?? []) {
+        const eye = p.getHeadLocation();
+        const center = {
+            x: expected.position.x + 0.5,
+            y: expected.position.y + 0.5,
+            z: expected.position.z + 0.5,
+        };
+        const delta = {
+            x: center.x - eye.x,
+            y: center.y - eye.y,
+            z: center.z - eye.z,
+        };
+        const distance = Math.hypot(delta.x, delta.y, delta.z);
+        // Preconditions must not become an oracle for remote or hidden blocks.
+        if (!Object.values(expected.position).every(Number.isInteger) ||
+            distance > 6)
+            throw new Error("GUARD_TARGET_OUT_OF_REACH");
+        if (distance > 0.01) {
+            const hit = p.dimension.getBlockFromRay(eye, { x: delta.x / distance, y: delta.y / distance, z: delta.z / distance }, {
+                maxDistance: distance,
+                includePassableBlocks: true,
+                includeLiquidBlocks: true,
+            });
+            if (hit &&
+                (hit.block.location.x !== expected.position.x ||
+                    hit.block.location.y !== expected.position.y ||
+                    hit.block.location.z !== expected.position.z))
+                throw new Error("GUARD_TARGET_NOT_VISIBLE");
+        }
+        const block = p.dimension.getBlock(expected.position);
+        if (!block?.isValid || block.typeId !== expected.block)
+            throw new Error("PRECONDITION_CHANGED");
+        const states = block.permutation.getAllStates();
+        if (expected.states &&
+            Object.entries(expected.states).some(([k, v]) => states[k] !== v))
+            throw new Error("PRECONDITION_CHANGED");
+    }
+}
+export function observeAgent(p, self) {
+    if (p.dimension.id !== "minecraft:overworld")
+        throw new Error("OBSERVE_DIMENSION_UNSUPPORTED");
+    const eye = p.getHeadLocation(), rotation = p.getRotation();
+    const forward = direction(rotation.y, rotation.x), right = direction(rotation.y + 90);
+    const up = {
+        x: right.y * forward.z - right.z * forward.y,
+        y: right.z * forward.x - right.x * forward.z,
+        z: right.x * forward.y - right.y * forward.x,
+    };
+    const blocks = new Map();
+    let crosshair;
+    const hit = (d, middle) => {
+        const length = Math.hypot(d.x, d.y, d.z);
+        const ray = p.dimension.getBlockFromRay(eye, { x: d.x / length, y: d.y / length, z: d.z / length }, {
+            maxDistance: 16,
+            includePassableBlocks: true,
+            includeLiquidBlocks: true,
+        });
+        if (!ray)
+            return;
+        const b = ray.block, pos = b.location;
+        const point = {
+            x: pos.x + ray.faceLocation.x,
+            y: pos.y + ray.faceLocation.y,
+            z: pos.z + ray.faceLocation.z,
+        };
+        const value = {
+            position: { ...pos },
+            block: b.typeId,
+            states: b.permutation.getAllStates(),
+            face: ray.face,
+            distance: Math.hypot(point.x - eye.x, point.y - eye.y, point.z - eye.z),
+        };
+        blocks.set(`${pos.x},${pos.y},${pos.z}`, value);
+        if (middle)
+            crosshair = { ...value, ...pos };
+    };
+    for (let row = -2; row <= 2; row++)
+        for (let col = -4; col <= 4; col++) {
+            const x = (col / 4) * Math.tan(40 * radians), y = (row / 2) * Math.tan(25 * radians);
+            hit({
+                x: forward.x + right.x * x + up.x * y,
+                y: forward.y + right.y * x + up.y * y,
+                z: forward.z + right.z * x + up.z * y,
+            }, row === 0 && col === 0);
+        }
+    const visible = [];
+    for (const e of p.dimension.getEntities({
+        location: eye,
+        maxDistance: 32,
+        closest: 64,
+    })) {
+        if (e.id === p.id || !inView(e))
+            continue;
+        const delta = {
+            x: e.location.x - eye.x,
+            y: e.location.y - eye.y,
+            z: e.location.z - eye.z,
+        };
+        visible.push({
+            entity_id: e.id,
+            type: e.typeId.replace(/^minecraft:/, ""),
+            ...(e.nameTag ? { name: e.nameTag } : {}),
+            position: { ...e.location },
+            distance: Math.hypot(delta.x, delta.y, delta.z),
+            bearing: wrap(Math.atan2(-delta.x, delta.z) / radians - rotation.y),
+        });
+        if (visible.length === 32)
+            break;
+    }
+    function inView(e) {
+        try {
+            const b = e.getAABB();
+            // Same point must be within the view and unoccluded; avoid hidden entity leaks.
+            const points = [e.getHeadLocation(), b.center];
+            for (const x of [-0.8, 0.8])
+                for (const y of [-0.8, 0.8])
+                    for (const z of [-0.8, 0.8])
+                        points.push({
+                            x: b.center.x + x * b.extent.x,
+                            y: b.center.y + y * b.extent.y,
+                            z: b.center.z + z * b.extent.z,
+                        });
+            return points.some((pt) => {
+                const delta = { x: pt.x - eye.x, y: pt.y - eye.y, z: pt.z - eye.z };
+                const depth = delta.x * forward.x + delta.y * forward.y + delta.z * forward.z;
+                const horizontal = delta.x * right.x + delta.y * right.y + delta.z * right.z;
+                const vertical = delta.x * up.x + delta.y * up.y + delta.z * up.z;
+                if (depth <= 0 ||
+                    Math.abs(horizontal) > depth * Math.tan(40 * radians) ||
+                    Math.abs(vertical) > depth * Math.tan(25 * radians))
+                    return false;
+                return pointInSight(e.dimension, eye, pt);
+            });
+        }
+        catch {
+            return false;
+        }
+    }
+    const inventory = p.getComponent("minecraft:inventory")?.container;
+    const slots = [];
+    for (let slot = 0; slot < (inventory?.size ?? 0); slot++) {
+        const item = inventory.getItem(slot);
+        if (item)
+            slots.push(observeItem(item, slot));
+    }
+    return {
+        generation: self.generation,
+        tick: system.currentTick,
+        captured_at: Date.now(),
+        self,
+        camera: {
+            eye,
+            yaw: rotation.y,
+            pitch: rotation.x,
+            fov: 80,
+            maxDistance: 16,
+        },
+        ...(crosshair ? { crosshair } : {}),
+        blocks: [...blocks.values()],
+        visible,
+        inventory: { selected_slot: p.selectedSlotIndex, slots },
+        hunger: p.getComponent("minecraft:player.hunger")?.currentValue,
+        on_ground: p.isOnGround,
+        effects: p.getEffects().map((e) => ({
+            id: e.typeId,
+            amplifier: e.amplifier,
+            duration: e.duration,
+        })),
+        movement: {
+            forward: safeMove(p, 1, 0),
+            backward: safeMove(p, -1, 0),
+            left: safeMove(p, 0, 1),
+            right: safeMove(p, 0, -1),
+        },
+        sampling: { rays: 45, entity_limit: 32, complete: false },
+    };
+}

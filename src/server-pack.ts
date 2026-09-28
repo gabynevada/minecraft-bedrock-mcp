@@ -1,3 +1,5 @@
+import { GoalService } from "./controller/goals.js";
+import { AgentGoalTool } from "./tools/core/agent-goal.js";
 import { JobService } from "./jobs/service.js";
 import { JobsTool } from "./tools/core/jobs.js";
 import { httpLifecycleFromEnv } from "./transport/mcp-http-config.js";
@@ -97,6 +99,7 @@ export class MinecraftPackMCPServer {
   private tools: BaseTool[] = [];
   private gameplayTools: BaseTool[] = [];
   private agents!: AgentService;
+  private goals!: GoalService;
   private mcpHttp: McpHttpServer | null = null;
   private port = 8059;
   private shuttingDown = false;
@@ -118,6 +121,7 @@ export class MinecraftPackMCPServer {
     this.bridge = new PackBridge(port);
 
     this.agents = new AgentService(this.bridge);
+    this.goals = new GoalService(this.agents);
     initializeLocale(locale);
 
     // Build the shared tool set ONCE; all MCP requests delegate to it.
@@ -201,6 +205,7 @@ export class MinecraftPackMCPServer {
     const jobs = new JobService(this.bridge, this.agents);
     this.tools = [
       new AgentTool(this.agents),
+      new AgentGoalTool(this.goals),
       new JobsTool(jobs),
       new ExecuteCommandTool(),
       new WorldTool(),
@@ -224,6 +229,7 @@ export class MinecraftPackMCPServer {
 
     this.gameplayTools = [
       new AgentTool(this.agents, true),
+      new AgentGoalTool(this.goals),
       new ObserveTool(this.agents),
       new JobsTool(jobs, true),
     ];
@@ -297,7 +303,7 @@ export class MinecraftPackMCPServer {
         {
           title: tool.name,
           description: tool.description,
-          inputSchema: ["agent", "observe"].includes(tool.name)
+          inputSchema: ["agent", "observe", "agent_goal"].includes(tool.name)
             ? z.object(zodSchema).strict()
             : z.object(zodSchema),
         },
@@ -448,6 +454,7 @@ export class MinecraftPackMCPServer {
     if (this.mcpHttp) {
       await this.mcpHttp.stop();
     }
+    await this.goals.stop();
     await this.agents.stop();
     this.bridge.stop();
   }

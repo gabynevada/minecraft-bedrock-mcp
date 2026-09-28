@@ -1,0 +1,835 @@
+/** Native protection and inventory acceptance. Uses only disposable local fixtures. */
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { MinecraftClient } from "../../src/client/minecraft-client.js";
+import type {
+  AgentSnapshot,
+  AgentObservation,
+} from "../../src/agent/protocol.js";
+import type { GoalStatus } from "../../src/controller/goals.js";
+const admin = new MinecraftClient({
+  url: "http://localhost:8060/mcp",
+  token: "e2e-token",
+});
+const actor = new MinecraftClient({
+  url: "http://localhost:8060/mcp/agent",
+  token: "access-team-token",
+});
+const prefix = `Protect_${Date.now().toString(36)}`;
+const reports: unknown[] = [],
+  goals: string[] = [];
+let guardian: AgentSnapshot, ward: AgentSnapshot, attacker: AgentSnapshot;
+async function raw(
+  c: MinecraftClient,
+  tool: string,
+  args: Record<string, unknown>
+) {
+  const invoke = () => c.sdk.callTool({ name: tool, arguments: args });
+  let r;
+  try {
+    r = await invoke();
+  } catch (e) {
+    const replaySafe =
+      tool === "observe" ||
+      ["status", "list", "inventory", "pause", "cancel", "resume"].includes(
+        String(args["action"])
+      ) ||
+      typeof args["request_id"] === "string";
+    if (!replaySafe || !String(e).includes("socket connection was closed"))
+      throw e;
+    console.log(
+      `RETRY closed idle socket: ${tool}/${typeof args["action"] === "string" ? args["action"] : "read"}`
+    );
+    r = await invoke();
+  }
+  return r.structuredContent as {
+    success: boolean;
+    message?: string;
+    data: unknown;
+  };
+}
+async function call<T>(
+  c: MinecraftClient,
+  tool: string,
+  args: Record<string, unknown>
+): Promise<T> {
+  const r = await raw(c, tool, args);
+  assert(r.success, JSON.stringify(r));
+  return r.data as T;
+}
+const cmd = async (command: string): Promise<unknown> => {
+  try {
+    return await call(admin, "execute_command", { command });
+  } catch (e) {
+    if (
+      String(e).includes("socket connection was closed") &&
+      /^(tp|effect|gamemode|difficulty|gamerule|tickingarea|kill|replaceitem) /.test(
+        command
+      )
+    ) {
+      await Bun.sleep(100);
+      return call(admin, "execute_command", { command });
+    }
+    throw new Error(`Fixture command ${command}: ${String(e)}`, { cause: e });
+  }
+};
+const step = (
+  c: MinecraftClient,
+  a: AgentSnapshot,
+  input: Record<string, unknown>
+) =>
+  call<AgentSnapshot>(c, "agent", {
+    agent_id: a.agent_id,
+    ...input,
+    ...(["status", "inventory"].includes(String(input["action"]))
+      ? {}
+      : { wait_ms: 5000, request_id: crypto.randomUUID() }),
+  });
+const goal = (input: Record<string, unknown>) =>
+  call<GoalStatus>(actor, "agent_goal", input);
+const status = (id: string) => goal({ action: "status", goal_id: id });
+async function start(extra: Record<string, unknown> = {}) {
+  const r = await goal({
+    action: "start",
+    agent_id: guardian.agent_id,
+    request_id: crypto.randomUUID(),
+    goal: {
+      type: "protect",
+      player_entity_id: ward.entity_id,
+      allow_player_retaliation: true,
+      aggression_ttl_ms: 10000,
+      ...extra,
+    },
+    decision: "jev",
+    limits: {
+      duration_ms: 20000,
+      max_actions: 100,
+      max_model_calls: 300,
+    },
+  });
+  goals.push(r.goal_id);
+  return r;
+}
+async function until(
+  id: string,
+  test: (s: GoalStatus) => boolean,
+  timeout = 10000
+) {
+  const end = Date.now() + timeout;
+  let s = await status(id);
+  while (Date.now() < end && !test(s)) {
+    if (!["running", "pausing", "cancelling"].includes(s.state))
+      throw new Error(JSON.stringify(s));
+    await Bun.sleep(200);
+    s = await status(id);
+  }
+  assert(test(s), JSON.stringify(s));
+  return s;
+}
+async function reset() {
+  for (const id of goals.slice(-1))
+    await goal({ action: "cancel", goal_id: id });
+  await cmd('kill @e[type=husk,name="ProtectTrial"]').catch(() => {});
+  await cmd("difficulty peaceful");
+  for (const [c, a] of [
+    [actor, guardian],
+    [admin, ward],
+    [admin, attacker],
+  ] as const) {
+    const current = await step(c, a, { action: "status" });
+    if (current.lifecycle === "dead")
+      Object.assign(a, await step(c, a, { action: "respawn" }));
+  }
+  await cmd(`tp "${guardian.player_name}" 24.5 -60 20.5`);
+  await cmd(`tp "${ward.player_name}" 24.5 -60 23.5`);
+  await cmd(`tp "${attacker.player_name}" 24.5 -60 22.5`);
+  for (const a of [guardian, ward, attacker]) {
+    await cmd(`effect "${a.player_name}" clear`).catch((e: unknown) => {
+      if (!String(e).includes("zero successful results")) throw e;
+    });
+    await cmd(`effect "${a.player_name}" instant_health 1 10`);
+    await cmd(`effect "${a.player_name}" saturation 1 255 true`);
+    await cmd(`gamemode survival "${a.player_name}"`);
+  }
+  for (const [slot, item, count, data] of [
+    [0, "iron_sword", 1, 0],
+    [1, "bow", 1, 0],
+    [2, "arrow", 16, 0],
+    [3, "potion", 1, 21],
+    [4, "potion", 1, 21],
+  ] as const)
+    await cmd(
+      `replaceitem entity "${guardian.player_name}" slot.hotbar ${slot} ${item} ${count} ${data}`
+    );
+  await step(actor, guardian, { action: "turn", yaw: 0, pitch: 0 });
+}
+async function check(label: string, fn: () => Promise<unknown>) {
+  if (
+    process.env["PROTECT_FILTER"] &&
+    !process.env["PROTECT_FILTER"]!.split(",").some((filter) =>
+      label.includes(filter)
+    )
+  )
+    return;
+  const firstGoal = goals.length;
+  try {
+    const data = await fn();
+    const goalStatuses = await Promise.all(goals.slice(firstGoal).map(status));
+    if (
+      /native melee damage|native ranged retaliation|ten native melee|ordinary food|healing potion|grouped engagement|recovery finishes|witnessed self-defense|critical escape/.test(
+        label
+      )
+    )
+      assert(
+        goalStatuses.length > 0 &&
+          goalStatuses.every(
+            (s) =>
+              s.model_calls > 0 &&
+              s.input_tokens > 0 &&
+              (s.protection?.questions ?? 0) > 0
+          ),
+        "Physical outcome must include a successful real Jev decision"
+      );
+    reports.push({ label, passed: true, data, goal_statuses: goalStatuses });
+    console.log(`PASS ${label}`);
+  } catch (e) {
+    reports.push({ label, passed: false, error: String(e) });
+    console.error(`FAIL ${label}: ${String(e)}`);
+  }
+  writeFileSync(
+    "/tmp/protect-goal-bds-results.json",
+    JSON.stringify(reports, null, 2)
+  );
+}
+await Promise.all([admin.connect(), actor.connect()]);
+try {
+  await cmd("tickingarea add 20 -64 14 31 -50 36 protect_test").catch(() => {});
+  await Bun.sleep(1000);
+  guardian = await call(actor, "agent", { action: "create", name: prefix });
+  ward = await call(admin, "agent", {
+    action: "create",
+    name: prefix + "_W",
+    spawn: { x: 24.5, y: -60, z: 23.5 },
+  });
+  attacker = await call(admin, "agent", {
+    action: "create",
+    name: prefix + "_A",
+    spawn: { x: 25.5, y: -60, z: 23 },
+  });
+  await cmd("gamerule naturalregeneration false");
+  await cmd(`give "${guardian.player_name}" iron_sword 1`);
+  await cmd(`give "${guardian.player_name}" bow 1`);
+  await cmd(`give "${guardian.player_name}" arrow 16`);
+  await cmd(`give "${guardian.player_name}" potion 2 21`);
+  await check("bow native release probe", async () => {
+    await reset();
+    await cmd(`tp "${attacker.player_name}" 27.5 -60 27.5`);
+    await step(actor, guardian, { action: "equip", slot: 1 });
+    await step(actor, guardian, {
+      action: "turn",
+      entity_id: attacker.entity_id,
+    });
+    const before = await call<AgentObservation>(actor, "observe", {
+      agent_id: guardian.agent_id,
+      image: false,
+    });
+    const result = await step(actor, guardian, {
+      action: "use",
+      duration_ms: 1000,
+    });
+    await Bun.sleep(1000);
+    const after = await call<AgentObservation>(actor, "observe", {
+      agent_id: guardian.agent_id,
+      image: false,
+    });
+    const target = await step(admin, attacker, { action: "status" });
+    console.log(
+      "BOW",
+      JSON.stringify({
+        before: before.inventory,
+        after: after.inventory,
+        result: result.action,
+        target: target.health,
+      })
+    );
+    return {
+      before: before.inventory,
+      after: after.inventory,
+      result: result.action,
+      target: target.health,
+    };
+  });
+  await check("typed bow release and cancellation", async () => {
+    await reset();
+    await cmd(`tp "${attacker.player_name}" 27.5 -60 27.5`);
+    await step(actor, guardian, { action: "equip", slot: 1 });
+    await step(actor, guardian, {
+      action: "turn",
+      entity_id: attacker.entity_id,
+    });
+    const observe = () =>
+      call<AgentObservation>(actor, "observe", {
+        agent_id: guardian.agent_id,
+        image: false,
+      });
+    const ammo = (v: AgentObservation) =>
+      v.inventory.slots
+        .filter((i) => i.type === "minecraft:arrow")
+        .reduce((n, i) => n + i.count, 0);
+    const before = ammo(await observe());
+    const released = await step(actor, guardian, {
+      action: "use",
+      item_use: "bow",
+      entity_id: attacker.entity_id,
+      duration_ms: 2000,
+    });
+    await Bun.sleep(500);
+    assert.equal(ammo(await observe()), before - 1);
+    assert((await step(admin, attacker, { action: "status" })).health! < 20);
+    await cmd(`effect "${attacker.player_name}" instant_health 1 10`);
+    await cmd(`tp "${attacker.player_name}" 27.5 -60 27.5`);
+    const next = await call<AgentSnapshot>(actor, "agent", {
+      action: "use",
+      item_use: "bow",
+      agent_id: guardian.agent_id,
+      entity_id: attacker.entity_id,
+      duration_ms: 2000,
+      wait_ms: 0,
+    });
+    await Bun.sleep(200);
+    await step(actor, guardian, { action: "stop" });
+    await Bun.sleep(500);
+    assert.equal(
+      ammo(await observe()),
+      before - 1,
+      "cancellation must not release another arrow"
+    );
+    assert.equal(
+      (await step(admin, attacker, { action: "status" })).health,
+      20
+    );
+    await step(actor, guardian, { action: "equip", slot: 1 });
+    await call<AgentSnapshot>(actor, "agent", {
+      action: "use",
+      item_use: "bow",
+      agent_id: guardian.agent_id,
+      entity_id: attacker.entity_id,
+      duration_ms: 2000,
+      request_id: crypto.randomUUID(),
+      wait_ms: 0,
+    });
+    await Bun.sleep(150);
+    await cmd(`replaceitem entity "${guardian.player_name}" slot.hotbar 2 air`);
+    await Bun.sleep(1200);
+    const depleted = await step(actor, guardian, { action: "status" });
+    assert.equal(depleted.action?.state, "failed");
+    assert.equal(depleted.action?.reason, "NO_AMMUNITION");
+    assert.equal(
+      (await step(admin, attacker, { action: "status" })).health,
+      20
+    );
+    return {
+      released: released.action,
+      cancelled: next.action,
+      depleted: depleted.action,
+      ammo: before - 1,
+    };
+  });
+  await check("witnessed self-defense without any ward damage", async () => {
+    await reset();
+    const s = await start();
+    await until(s.goal_id, (s) => s.phase === "watch");
+    await step(admin, attacker, {
+      action: "attack",
+      entity_id: guardian.entity_id,
+    });
+    const r = await until(
+      s.goal_id,
+      (s) =>
+        (s.protection?.strikes ?? 0) > 0 ||
+        (s.protection?.shots_released ?? 0) > 0
+    );
+    assert.equal(r.protection?.observed_damage, 0);
+    assert((r.protection?.observed_self_damage ?? 0) > 0);
+    assert(
+      r.protection?.aggression?.some(
+        (e) =>
+          e.victim_id === guardian.entity_id &&
+          e.attacker_id === attacker.entity_id
+      )
+    );
+    const health = (await step(admin, attacker, { action: "status" })).health;
+    // Melee is immediately observable; ranged release alone is not asserted as damage.
+    if ((r.protection?.strikes ?? 0) > 0) assert((health ?? 20) < 20);
+    return { goal: r, attacker_health: health };
+  });
+  await check(
+    "critical escape with empty inventory uses Jev and remains within leash",
+    async () => {
+      await reset();
+      await cmd(`clear "${guardian.player_name}"`);
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await Bun.sleep(1100);
+      await cmd(`damage "${guardian.player_name}" 15`);
+      await step(admin, attacker, {
+        action: "attack",
+        entity_id: guardian.entity_id,
+      });
+      const r = await until(s.goal_id, (s) => (s.protection?.escapes ?? 0) > 0);
+      const g = await step(actor, guardian, { action: "status" });
+      const w = await step(admin, ward, { action: "status" });
+      assert(g.position && w.position);
+      assert(
+        Math.hypot(
+          g.position.x - w.position.x,
+          g.position.y - w.position.y,
+          g.position.z - w.position.z
+        ) <= 10
+      );
+      assert.equal(r.protection?.strikes ?? 0, 0);
+      assert.equal(r.protection?.shots_released ?? 0, 0);
+      return { goal: r, guardian: g.position, ward: w.position };
+    }
+  );
+  await check(
+    "critical escape waits for landing before asking Jev",
+    async () => {
+      await reset();
+      await cmd(`clear "${guardian.player_name}"`);
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await Bun.sleep(1100);
+      // A short lift makes the transient lack of floor affordances reproducible,
+      // without depending on sampling one particular combat knockback tick.
+      await cmd(`effect "${guardian.player_name}" levitation 1 1 true`);
+      await cmd(`damage "${guardian.player_name}" 15`);
+      const r = await until(s.goal_id, (s) => (s.protection?.escapes ?? 0) > 0);
+      assert((r.protection?.landing_waits ?? 0) > 0);
+      assert.equal(r.protection?.landing_recovery, undefined);
+      assert.equal(r.protection?.strikes ?? 0, 0);
+      const v = await call<AgentObservation>(actor, "observe", {
+        agent_id: guardian.agent_id,
+        image: false,
+      });
+      assert.equal(v.on_ground, true);
+      return { goal: r, on_ground: v.on_ground };
+    }
+  );
+  await check("native item metadata and observation", async () => {
+    await reset();
+    const v = await call<AgentObservation>(actor, "observe", {
+      agent_id: guardian.agent_id,
+      image: false,
+    });
+    console.log(JSON.stringify(v.inventory));
+    assert(v.inventory.slots.some((i) => i.capability === "melee"));
+    assert(v.inventory.slots.some((i) => i.capability === "bow"));
+    return v.inventory;
+  });
+  await check(
+    "unprovoked player never attacked and watch remains active",
+    async () => {
+      await reset();
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await Bun.sleep(1500);
+      const a = await step(admin, attacker, { action: "status" });
+      assert.equal(a.health, 20);
+      const r = await status(s.goal_id);
+      assert.equal(r.state, "running");
+      assert.equal(r.model_calls, 0);
+      return r;
+    }
+  );
+  await check(
+    "native melee damage authorizes correct retaliation",
+    async () => {
+      await reset();
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await step(admin, attacker, {
+        action: "attack",
+        entity_id: ward.entity_id,
+      });
+      let r = await status(s.goal_id);
+      for (let i = 0; i < 12; i++) {
+        const v = await call<AgentObservation>(actor, "observe", {
+          agent_id: guardian.agent_id,
+          image: false,
+        });
+        r = await status(s.goal_id);
+        console.log(
+          "TRACE",
+          JSON.stringify({
+            self: v.self.position,
+            camera: v.camera,
+            visible: v.visible,
+            phase: r.phase,
+            last: r.protection?.last_action,
+          })
+        );
+        if ((r.protection?.observed_damage ?? 0) > 0 && r.phase === "engage")
+          break;
+        await Bun.sleep(200);
+      }
+      for (let i = 0; i < 20; i++) {
+        const a = await step(admin, attacker, { action: "status" });
+        if ((a.health ?? 20) < 20)
+          return { goal: r, attacker_health: a.health };
+        await Bun.sleep(200);
+      }
+      throw new Error(JSON.stringify(await status(s.goal_id)));
+    }
+  );
+  await check(
+    "grouped engagement repeats confirmed strikes under one native receipt",
+    async () => {
+      await reset();
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await step(admin, attacker, {
+        action: "attack",
+        entity_id: ward.entity_id,
+      });
+      let last: unknown;
+      for (let i = 0; i < 35; i++) {
+        const a = await step(admin, attacker, { action: "status" });
+        const g = await step(actor, guardian, { action: "status" });
+        const r = await status(s.goal_id);
+        last = { attacker_health: a.health, native_action: g.action, goal: r };
+        if (
+          g.action?.action === "behavior" &&
+          Number(g.action.evidence["strikes"]) >= 2 &&
+          Number(g.action.evidence["observed_target_damage"]) > 0 &&
+          (a.health ?? 20) < 14
+        )
+          return last;
+        if (r.state !== "running") break;
+        await Bun.sleep(150);
+      }
+      throw new Error(JSON.stringify(last));
+    }
+  );
+  await check(
+    "native ranged retaliation selects and uses the bow",
+    async () => {
+      await reset();
+      // Establish range before aggression. A grouped engagement can legitimately
+      // commit to melee before a post-attack teleport finishes.
+      await cmd(`tp "${attacker.player_name}" 27.5 -60 27.5`);
+      await cmd(
+        `replaceitem entity "${attacker.player_name}" slot.hotbar 0 bow 1`
+      );
+      await cmd(
+        `replaceitem entity "${attacker.player_name}" slot.hotbar 1 arrow 16`
+      );
+      await step(admin, attacker, { action: "equip", slot: 0 });
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await step(admin, attacker, {
+        action: "turn",
+        entity_id: ward.entity_id,
+      });
+      await step(admin, attacker, {
+        action: "use",
+        item_use: "bow",
+        entity_id: ward.entity_id,
+        duration_ms: 2000,
+      });
+      for (let i = 0; i < 30; i++) {
+        const a = await step(admin, attacker, { action: "status" }),
+          r = await status(s.goal_id);
+        if (
+          (a.health ?? 20) < 20 &&
+          r.protection?.selected_item === "minecraft:bow"
+        )
+          return { goal: r, attacker_health: a.health };
+        if (r.state !== "running") throw new Error(JSON.stringify(r));
+        await Bun.sleep(200);
+      }
+      throw new Error(JSON.stringify(await status(s.goal_id)));
+    }
+  );
+  await check(
+    "projectile attribution identifies the actual shooter",
+    async () => {
+      await reset();
+      await cmd(`tp "${attacker.player_name}" 27.5 -60 27.5`);
+      await cmd(
+        `replaceitem entity "${attacker.player_name}" slot.hotbar 0 bow 1`
+      );
+      await cmd(
+        `replaceitem entity "${attacker.player_name}" slot.hotbar 1 arrow 16`
+      );
+      await step(admin, attacker, { action: "equip", slot: 0 });
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await step(admin, attacker, {
+        action: "turn",
+        entity_id: ward.entity_id,
+      });
+      await step(admin, attacker, {
+        action: "use",
+        item_use: "bow",
+        entity_id: ward.entity_id,
+        duration_ms: 2000,
+      });
+      const r = await until(s.goal_id, (s) =>
+        (s.protection?.aggression ?? []).some(
+          (e) =>
+            e.attacker_id === attacker.entity_id && e.cause === "projectile"
+        )
+      );
+      return r.protection;
+    }
+  );
+  await check("player retaliation disabled even after damage", async () => {
+    await reset();
+    const s = await start({ allow_player_retaliation: false });
+    await until(s.goal_id, (s) => s.phase === "watch");
+    await step(admin, attacker, {
+      action: "attack",
+      entity_id: ward.entity_id,
+    });
+    await Bun.sleep(1800);
+    assert.equal(
+      (await step(admin, attacker, { action: "status" })).health,
+      20
+    );
+    return status(s.goal_id);
+  });
+  await check("environmental damage never authorizes retaliation", async () => {
+    await reset();
+    const s = await start();
+    await until(s.goal_id, (s) => s.phase === "watch");
+    await cmd(`damage "${ward.player_name}" 2 fall`);
+    await Bun.sleep(1400);
+    assert.equal(
+      (await step(admin, attacker, { action: "status" })).health,
+      20
+    );
+    const r = await status(s.goal_id);
+    assert.equal(r.state, "running");
+    return r;
+  });
+  await check(
+    "lost contact stops without silently switching identity",
+    async () => {
+      await reset();
+      const s = await start({ lost_contact_timeout_ms: 1000 });
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await cmd(`tp "${ward.player_name}" 24.5 -60 80.5`);
+      const r = await until(s.goal_id, (s) => s.state === "needs_plan");
+      assert.equal(r.reason, "TARGET_LOST");
+      return r;
+    }
+  );
+  await check(
+    "ten native melee responses with no unprovoked strikes",
+    async () => {
+      const samples = [];
+      for (let trial = 0; trial < 10; trial++) {
+        await reset();
+        const s = await start();
+        await until(s.goal_id, (s) => s.phase === "watch");
+        assert.equal(
+          (await step(admin, attacker, { action: "status" })).health,
+          20
+        );
+        const begin = Date.now();
+        await step(admin, attacker, {
+          action: "attack",
+          entity_id: ward.entity_id,
+        });
+        let hit = false;
+        for (let i = 0; i < 20; i++) {
+          const a = await step(admin, attacker, { action: "status" });
+          if ((a.health ?? 20) < 20) {
+            hit = true;
+            break;
+          }
+          await Bun.sleep(150);
+        }
+        assert(hit, JSON.stringify(await status(s.goal_id)));
+        samples.push({
+          response_ms: Date.now() - begin,
+          ward_health: (await step(admin, ward, { action: "status" })).health,
+        });
+        console.log(`MELEE_TRIAL ${trial + 1}/10`);
+      }
+      return samples;
+    }
+  );
+  await check(
+    "native husk encounter compared with unprotected baseline",
+    async () => {
+      const trials = [];
+      for (let trial = 0; trial < 10; trial++) {
+        for (const protectedRun of [false, true]) {
+          await reset();
+          await cmd("difficulty normal");
+          await cmd(`tp "${attacker.player_name}" 28.5 -60 34.5`);
+          await cmd(`gamemode creative "${attacker.player_name}"`);
+          if (!protectedRun)
+            await cmd(`tp "${guardian.player_name}" 28.5 -60 34.5`);
+          const s = protectedRun
+            ? await start({ allow_player_retaliation: false })
+            : undefined;
+          if (s) await until(s.goal_id, (s) => s.phase === "watch");
+          await cmd('summon husk "ProtectTrial" 24.5 -60 25.5');
+          await Bun.sleep(6000);
+          const w = await step(admin, ward, { action: "status" });
+          trials.push({
+            trial,
+            protected: protectedRun,
+            damage: 20 - (w.health ?? 0),
+            goal: s ? await status(s.goal_id) : null,
+          });
+          await cmd('kill @e[type=husk,name="ProtectTrial"]').catch(() => {});
+          if (w.lifecycle === "dead")
+            await step(admin, ward, { action: "respawn" });
+          console.log(
+            `HUSK_TRIAL ${trial + 1}/10 protected=${protectedRun} damage=${20 - (w.health ?? 0)}`
+          );
+        }
+      }
+      const baseline = trials
+          .filter((t) => !t.protected)
+          .reduce((n, t) => n + t.damage, 0),
+        protectedDamage = trials
+          .filter((t) => t.protected)
+          .reduce((n, t) => n + t.damage, 0);
+      assert(
+        protectedDamage < baseline,
+        JSON.stringify({ baseline, protectedDamage, trials })
+      );
+      return { baseline, protectedDamage, trials };
+    }
+  );
+  await check(
+    "pause releases controls and resume rebinds same player",
+    async () => {
+      await reset();
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      assert.equal(
+        (await goal({ action: "pause", goal_id: s.goal_id })).state,
+        "paused"
+      );
+      await step(actor, guardian, { action: "turn", yaw: 0, pitch: 0 });
+      await goal({ action: "resume", goal_id: s.goal_id });
+      const r = await until(
+        s.goal_id,
+        (s) => s.phase === "watch" && s.state === "running"
+      );
+      assert.equal(r.protection?.player_entity_id, ward.entity_id);
+      return r;
+    }
+  );
+  await check(
+    "ordinary food consumed with verified hunger recovery",
+    async () => {
+      await reset();
+      await cmd(`give "${guardian.player_name}" bread 1`);
+      await cmd("difficulty normal");
+      await cmd(`effect "${guardian.player_name}" hunger 2 255 true`);
+      await Bun.sleep(2500);
+      const before = await call<AgentObservation>(actor, "observe", {
+        agent_id: guardian.agent_id,
+        image: false,
+      });
+      assert((before.hunger ?? 20) < 16);
+      const s = await start();
+      for (let i = 0; i < 30; i++) {
+        const v = await call<AgentObservation>(actor, "observe", {
+          agent_id: guardian.agent_id,
+          image: false,
+        });
+        if ((v.hunger ?? 0) > (before.hunger ?? 0))
+          return {
+            before: before.hunger,
+            after: v.hunger,
+            goal: await status(s.goal_id),
+          };
+        await Bun.sleep(200);
+      }
+      throw new Error(JSON.stringify(await status(s.goal_id)));
+    }
+  );
+  await check(
+    "recovery finishes while protected player leaves view",
+    async () => {
+      await reset();
+      await cmd(`damage "${guardian.player_name}" 8`);
+      const s = await start();
+      let using = false;
+      for (let i = 0; i < 30; i++) {
+        const g = await step(actor, guardian, { action: "status" });
+        if (
+          g.action?.action === "behavior" &&
+          g.action.state === "running" &&
+          g.action.evidence["stage"] === "consume"
+        ) {
+          using = true;
+          break;
+        }
+        await Bun.sleep(50);
+      }
+      assert(
+        using,
+        "Native recovery must be running before the visibility change"
+      );
+      await cmd(`tp "${ward.player_name}" 24.5 -60 16.5`);
+      for (let i = 0; i < 25; i++) {
+        const g = await step(actor, guardian, { action: "status" });
+        const r = await status(s.goal_id);
+        if ((g.health ?? 0) > 12) return { health: g.health, goal: r };
+        await Bun.sleep(100);
+      }
+      throw new Error(JSON.stringify(await status(s.goal_id)));
+    }
+  );
+  await check(
+    "healing potion consumed and native health restored",
+    async () => {
+      await reset();
+      const v = await call<AgentObservation>(actor, "observe", {
+        agent_id: guardian.agent_id,
+        image: false,
+      });
+      const potion = v.inventory.slots.find((i) => i.capability === "healing");
+      assert(potion, "Healing potion metadata unsupported");
+      await cmd(`damage "${guardian.player_name}" 8`);
+      const s = await start();
+      const r = await until(s.goal_id, (s) => s.phase === "recover");
+      for (let i = 0; i < 25; i++) {
+        const a = await call<AgentSnapshot>(actor, "agent", {
+          action: "status",
+          agent_id: guardian.agent_id,
+        });
+        if ((a.health ?? 0) > 12) return { goal: r, health: a.health };
+        await Bun.sleep(200);
+      }
+      throw new Error(JSON.stringify(await status(s.goal_id)));
+    }
+  );
+} finally {
+  for (const id of goals)
+    await goal({ action: "cancel", goal_id: id }).catch(() => {});
+  for (const a of [guardian!, ward!, attacker!])
+    if (a?.agent_id)
+      await call(admin, "agent", {
+        action: "remove",
+        agent_id: a.agent_id,
+      }).catch(() => {});
+  await cmd("gamerule naturalregeneration true").catch(() => {});
+  await cmd('kill @e[type=husk,name="ProtectTrial"]').catch(() => {});
+  await cmd("difficulty peaceful").catch(() => {});
+  await cmd("tickingarea remove protect_test").catch(() => {});
+  await Promise.all([admin.close(), actor.close()]);
+}
+assert(
+  reports.every((r) => (r as { passed: boolean }).passed),
+  "Protection acceptance failed"
+);

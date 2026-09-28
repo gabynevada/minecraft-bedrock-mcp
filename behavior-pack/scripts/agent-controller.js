@@ -1,4 +1,8 @@
+import { startProtectionBehavior } from "./agent-behavior.js";
+import { registerProtection, trackProtection, clearProtection, protectionView, checkDefense, } from "./agent-protection.js";
+import { observeItem } from "./agent-items.js";
 import { entityVisual, entityInSight } from "./entity-visual.js";
+import { observeAgent, checkGuard, direction, safeMove, } from "./agent-observation.js";
 import { world, system, GameMode, Direction, EquipmentSlot, } from "@minecraft/server";
 import { spawnSimulatedPlayer, getPlayerSkin, } from "@minecraft/server-gametest";
 import { applyAppearance, readAppearance, appearanceCapabilities, captureEquipment, restoreEquipment, } from "./agent-appearance.js";
@@ -146,6 +150,8 @@ function finish(m, state, reason = null) {
     r.elapsed_ticks = system.currentTick - m.current.start;
     if (m.player?.isValid)
         r.evidence["final_position"] = { ...m.player.location };
+    if (state !== "completed")
+        m.current.cancelUse?.();
     stopNative(m.player);
     m.last = r;
     m.current = undefined;
@@ -321,6 +327,8 @@ function start(m, input, dequeued = false, jobStep = false) {
     }
     if (!jobStep && !dequeued && m.seen.has(id))
         return error("ACTION_EXPIRED");
+    if (input.guard && (m.current || m.batch))
+        error("CONTROL_BUSY");
     const remember = m.seen.size < 4096;
     if (!jobStep && !remember && !["stop", "leave"].includes(input.action))
         return error("ACTION_HISTORY_FULL");
@@ -370,6 +378,8 @@ function start(m, input, dequeued = false, jobStep = false) {
         progressTick: now,
     };
     try {
+        if (input.guard)
+            checkGuard(player(m), snapshot(m), input.guard);
         if (input.action === "batch") {
             m.current = undefined;
             m.batch = { result, steps: input.steps, index: 0, results: [] };
@@ -492,6 +502,15 @@ function start(m, input, dequeued = false, jobStep = false) {
         }
         const p = player(m, input.action === "respawn");
         const run = m.current;
+        if (input.guard?.item &&
+            ["attack", "use"].includes(input.action) &&
+            input.guard.item.slot !== p.selectedSlotIndex)
+            error("EQUIPPED_ITEM_CHANGED");
+        // Engagement owns bounded aim/reacquisition. Its per-tick full defense
+        // check still precedes every movement, strike and bow release.
+        if (input.guard?.defense &&
+            !(input.action === "behavior" && input.behavior?.kind === "engage"))
+            checkDefense(m.identity, m.owner, input.guard.defense, input.entity_id ?? input.guard.defense.attacker_id);
         run.lastPosition = { ...p.location };
         result.evidence["initial_position"] = { ...p.location };
         const inventory = () => p.getComponent("minecraft:inventory")?.container ??
@@ -505,6 +524,13 @@ function start(m, input, dequeued = false, jobStep = false) {
                 p.lookAtEntity(targetEntity(p, input.entity_id));
         };
         switch (input.action) {
+            case "behavior": {
+                const behavior = startProtectionBehavior(p, m.identity, m.owner, input, result);
+                run.check = behavior.check;
+                run.cancelUse = behavior.cancel;
+                run.end = now + 90;
+                break;
+            }
             case "navigate": {
                 const pos = input.position;
                 if (distance(p.location, pos) > 128)
@@ -572,19 +598,44 @@ function start(m, input, dequeued = false, jobStep = false) {
                 break;
             }
             case "move":
+                if (input.guard?.safe_move &&
+                    !safeMove(p, input.forward, input.strafe ?? 0))
+                    error("UNSAFE_MOVEMENT");
                 p.moveRelative(input.strafe ?? 0, input.forward, input.speed ?? 1);
-                run.check = () => system.currentTick - now >= Math.ceil(input.duration_ms / 50);
+                run.check = () => {
+                    if (input.guard?.safe_move &&
+                        !safeMove(p, input.forward, input.strafe ?? 0))
+                        error("UNSAFE_MOVEMENT");
+                    return system.currentTick - now >= Math.ceil(input.duration_ms / 50);
+                };
                 break;
             case "turn":
                 if (input.position)
                     p.lookAtLocation(input.position);
                 else if (input.entity_id)
                     p.lookAtEntity(targetEntity(p, input.entity_id));
-                else
-                    p.setRotation({ x: input.pitch ?? 0, y: input.yaw });
+                else {
+                    // SimulatedPlayer.setRotation can leave head pitch controlled by a
+                    // previous look-at. Replace the native look target for both axes.
+                    const eye = p.getHeadLocation(), d = direction(input.yaw, input.pitch ?? 0);
+                    p.lookAtLocation({
+                        x: eye.x + d.x * 20,
+                        y: eye.y + d.y * 20,
+                        z: eye.z + d.z * 20,
+                    });
+                }
                 run.check = () => {
-                    result.evidence["rotation"] = p.getRotation();
-                    return system.currentTick - now >= 10;
+                    const rotation = p.getRotation();
+                    result.evidence["rotation"] = rotation;
+                    if (input.yaw !== undefined) {
+                        const yawError = Math.abs(((rotation.y - input.yaw + 540) % 360) - 180);
+                        if (yawError > 2 || Math.abs(rotation.x - (input.pitch ?? 0)) > 2) {
+                            if (system.currentTick - now > 20)
+                                error("AIM_NOT_REACHED");
+                            return false;
+                        }
+                    }
+                    return system.currentTick - now >= 2;
                 };
                 break;
             case "jump": {
@@ -712,9 +763,13 @@ function start(m, input, dequeued = false, jobStep = false) {
                             ?.currentValue
                         : null;
                 run.check = () => {
-                    if (system.currentTick - now < 10)
+                    if (system.currentTick - now < (input.guard?.defense ? 2 : 10))
                         return false;
                     if (!performed) {
+                        if (input.guard?.defense)
+                            checkDefense(m.identity, m.owner, input.guard.defense, input.entity_id);
+                        if (input.guard?.item)
+                            checkGuard(p, snapshot(m), input.guard);
                         if (input.position)
                             visible(p, center(input.position), input.position);
                         if (input.entity_id) {
@@ -774,15 +829,118 @@ function start(m, input, dequeued = false, jobStep = false) {
                 };
                 break;
             }
-            case "use":
-                if (!inventory().getItem(p.selectedSlotIndex))
+            case "use": {
+                const slot = p.selectedSlotIndex, item = inventory().getItem(slot);
+                if (!item)
                     error("NO_ITEM");
-                if (!p.useItemInSlot(p.selectedSlotIndex))
+                const observed = observeItem(item, slot);
+                if (input.item_use === "bow") {
+                    if (observed.capability !== "bow" || !input.entity_id)
+                        error("BOW_TARGET_REQUIRED");
+                    const ammo = () => {
+                        let n = 0;
+                        for (let i = 0; i < inventory().size; i++) {
+                            const a = inventory().getItem(i);
+                            if (a?.typeId === "minecraft:arrow" &&
+                                !a.getComponent("minecraft:potion"))
+                                n += a.amount;
+                        }
+                        return n;
+                    };
+                    const beforeAmmo = ammo();
+                    if (!beforeAmmo)
+                        error("NO_AMMUNITION");
+                    let charging = false, released = false, chargeTick = 0;
+                    const validate = () => {
+                        if (!ammo())
+                            error("NO_AMMUNITION");
+                        if (input.guard?.defense)
+                            checkDefense(m.identity, m.owner, input.guard.defense, input.entity_id);
+                        const target = targetEntity(p, input.entity_id);
+                        visible(p, target.getHeadLocation(), undefined, 16);
+                        if (p.getEntitiesFromViewDirection({ maxDistance: 16 })[0]?.entity
+                            .id !== target.id)
+                            error("TARGET_NOT_AIMED");
+                        if (p.selectedSlotIndex !== slot ||
+                            observeItem(inventory().getItem(slot), slot).fingerprint !==
+                                observed.fingerprint)
+                            error("INVENTORY_CHANGED");
+                    };
+                    run.cancelUse = () => {
+                        if (charging && !released) {
+                            p.selectedSlotIndex = (slot + 1) % 9;
+                            p.stopUsingItem();
+                            result.evidence["cancelled_before_release"] = true;
+                        }
+                    };
+                    aim();
+                    run.check = () => {
+                        if (released) {
+                            result.evidence["ammunition_after"] = ammo();
+                            result.evidence["verification"] =
+                                "bow_released; impact_not_asserted";
+                            return true;
+                        }
+                        if (system.currentTick - now < 2)
+                            return false;
+                        validate();
+                        if (!charging) {
+                            if (!p.useItemInSlot(slot))
+                                error("USE_REJECTED");
+                            charging = true;
+                            chargeTick = system.currentTick;
+                            return false;
+                        }
+                        if (system.currentTick - chargeTick < 20)
+                            return false;
+                        validate();
+                        released = true;
+                        p.stopUsingItem();
+                        result.evidence["ammunition_before"] = beforeAmmo;
+                        return false;
+                    };
+                    break;
+                }
+                if (input.item_use === "consume" &&
+                    !["healing", "food"].includes(observed.capability ?? ""))
+                    error("ITEM_USE_UNSUPPORTED");
+                const before = {
+                    health: p.getComponent("minecraft:health")?.currentValue,
+                    hunger: p.getComponent("minecraft:player.hunger")?.currentValue,
+                    count: item.amount,
+                    type: item.typeId,
+                };
+                if (!p.useItemInSlot(slot))
                     error("USE_REJECTED");
-                result.evidence["verification"] =
-                    "item_use_attempt; item-specific effect not asserted";
-                run.check = () => system.currentTick - now >= Math.ceil(input.duration_ms / 50);
+                result.evidence["verification"] = "item_use_attempt";
+                run.check = () => {
+                    if (input.item_use === "consume") {
+                        const current = inventory().getItem(slot);
+                        const consumed = current?.typeId !== before.type ||
+                            (current?.amount ?? 0) < before.count;
+                        if (consumed) {
+                            result.evidence = {
+                                ...result.evidence,
+                                verification: "consumed",
+                                before,
+                                after: {
+                                    health: p.getComponent("minecraft:health")?.currentValue,
+                                    hunger: p.getComponent("minecraft:player.hunger")
+                                        ?.currentValue,
+                                    count: current?.amount ?? 0,
+                                    type: current?.typeId,
+                                },
+                            };
+                            return true;
+                        }
+                        if (system.currentTick - now >= Math.ceil(input.duration_ms / 50))
+                            error("CONSUMPTION_NOT_VERIFIED");
+                        return false;
+                    }
+                    return system.currentTick - now >= Math.ceil(input.duration_ms / 50);
+                };
                 break;
+            }
             case "respawn":
                 if ((p.getComponent("minecraft:health")?.currentValue ?? 0) > 0)
                     error("NOT_DEAD");
@@ -938,6 +1096,37 @@ export function handleAgent(task, jobStep = false) {
         authorize(managed);
         if (restricted && input.action === "join" && !managed.player?.isValid)
             error("AGENT_RECOVERY_REQUIRED: ask an administrator to recover this absent character");
+        if (task.op === "protect") {
+            if (managed.owner !== task.owner)
+                error("CONTROL_IN_USE");
+            if (!task.protection) {
+                clearProtection(managed.identity, task.owner);
+                return {
+                    id: task.id,
+                    statusCode: 0,
+                    statusMessage: "Protection revoked",
+                };
+            }
+            if (managed.current || managed.batch)
+                error("CONTROL_BUSY");
+            const data = registerProtection(managed.identity, task.owner, player(managed), task.protection, () => managed.owner === task.owner && Date.now() - managed.renewed < 15000);
+            return {
+                id: task.id,
+                statusCode: 0,
+                statusMessage: "Protection registered",
+                data,
+            };
+        }
+        if (task.op === "observe")
+            return {
+                id: task.id,
+                statusCode: 0,
+                statusMessage: "Sampled character observation",
+                data: {
+                    ...observeAgent(player(managed), snapshot(managed)),
+                    protection: protectionView(managed.identity, task.owner),
+                },
+            };
         if (task.op === "perception") {
             const p = player(managed);
             const eye = p.getHeadLocation();
@@ -1025,8 +1214,31 @@ export function handleAgent(task, jobStep = false) {
                 data: snapshot(managed),
             };
         }
+        if (task.op === "delegate") {
+            if (!task.delegate_owner)
+                error("DELEGATE_OWNER_REQUIRED");
+            if (managed.owner &&
+                managed.owner !== task.owner &&
+                managed.owner !== task.delegate_owner)
+                error("CONTROL_IN_USE");
+            if (managed.current || managed.batch || managed.queue.length)
+                error("CONTROL_BUSY");
+            if (!managed.player?.isValid || snapshot(managed).lifecycle !== "alive")
+                error("NOT_JOINED");
+            clearProtection(managed.identity);
+            managed.owner = task.delegate_owner;
+            managed.renewed = Date.now();
+            managed.released = null;
+            return {
+                id: task.id,
+                statusCode: 0,
+                statusMessage: "Control delegated",
+                data: snapshot(managed),
+            };
+        }
         if (task.op === "release") {
             if (managed.owner === task.owner) {
+                clearProtection(managed.identity, task.owner);
                 finish(managed, "cancelled", "SESSION_CLOSED");
                 cancelQueue(managed, "SESSION_CLOSED");
                 stopNative(managed.player);
@@ -1165,6 +1377,13 @@ system.runInterval(() => {
                     r.reason = String(e);
                 }
             }
+        }
+        try {
+            trackProtection(m.identity, m.owner, !m.current && !m.batch && !m.queue.length);
+        }
+        catch {
+            // Entity invalidation during a tick must not stop other characters.
+            // The next observation/authorization check reports lost protection.
         }
         if (!m.current)
             continue;
