@@ -176,7 +176,7 @@ async function check(label: string, fn: () => Promise<unknown>) {
     const data = await fn();
     const goalStatuses = await Promise.all(goals.slice(firstGoal).map(status));
     if (
-      /native melee damage|native ranged retaliation|ten native melee|ordinary food|healing potion|grouped engagement|recovery finishes|witnessed self-defense|critical escape/.test(
+      /native melee damage|native ranged retaliation|ten native melee|ordinary food|healing potion|grouped engagement|recovery finishes|witnessed self-defense|critical escape|critical offense|defensive melee|threat response|regroup re-enters/.test(
         label
       )
     )
@@ -364,7 +364,38 @@ try {
     return { goal: r, attacker_health: health };
   });
   await check(
-    "critical escape with empty inventory uses Jev and remains within leash",
+    "critical offense finishes a weak confirmed attacker using Jev",
+    async () => {
+      await reset();
+      await cmd(`clear "${guardian.player_name}"`);
+      await cmd(`give "${guardian.player_name}" iron_sword 1`);
+      await cmd(`damage "${attacker.player_name}" 19`);
+      await cmd(`damage "${ward.player_name}" 18`);
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await cmd(`damage "${guardian.player_name}" 15`);
+      await step(admin, attacker, {
+        action: "attack",
+        entity_id: guardian.entity_id,
+      });
+      const before = await step(actor, guardian, { action: "status" });
+      assert(before.health && before.health <= 6);
+      const r = await until(s.goal_id, (s) => (s.protection?.strikes ?? 0) > 0);
+      const after = await step(actor, guardian, { action: "status" });
+      const target = await step(admin, attacker, { action: "status" });
+      assert(after.health && after.health <= 6);
+      assert.equal(target.health, 0);
+      assert.equal(r.protection?.recoveries ?? 0, 0);
+      return {
+        goal: r,
+        guardian_before: before,
+        guardian_after: after,
+        target,
+      };
+    }
+  );
+  await check(
+    "critical escape without a witnessed attacker uses Jev and remains within leash",
     async () => {
       await reset();
       await cmd(`clear "${guardian.player_name}"`);
@@ -372,10 +403,8 @@ try {
       await until(s.goal_id, (s) => s.phase === "watch");
       await Bun.sleep(1100);
       await cmd(`damage "${guardian.player_name}" 15`);
-      await step(admin, attacker, {
-        action: "attack",
-        entity_id: guardian.entity_id,
-      });
+      // No attacker identity: verify escape without requiring Jev to reject
+      // an otherwise legal low-health counterattack (including an empty hand).
       const r = await until(s.goal_id, (s) => (s.protection?.escapes ?? 0) > 0);
       const g = await step(actor, guardian, { action: "status" });
       const w = await step(admin, ward, { action: "status" });
@@ -483,6 +512,226 @@ try {
     }
   );
   await check(
+    "native lateral affordances agree with real strafe movement",
+    async () => {
+      await reset();
+      const results: unknown[] = [];
+      const clearWalls = async () => {
+        for (const command of [
+          "fill 22 -60 18 23 -59 22 air",
+          "fill 25 -60 18 26 -59 22 air",
+        ])
+          await cmd(command).catch((e: unknown) => {
+            if (!String(e).includes("zero successful results")) throw e;
+          });
+      };
+      await clearWalls();
+      try {
+        await cmd("fill 22 -60 18 23 -59 22 stone");
+        const v = await call<AgentObservation>(actor, "observe", {
+          agent_id: guardian.agent_id,
+          image: false,
+        });
+        assert.equal(v.movement.left, false);
+        assert.equal(v.movement.right, true);
+        const before = await step(actor, guardian, { action: "status" });
+        const moved = await step(actor, guardian, {
+          action: "move",
+          forward: 0,
+          strafe: 1,
+          duration_ms: 300,
+        });
+        assert(moved.position!.x > before.position!.x + 0.25);
+        results.push({
+          movement: v.movement,
+          before: before.position,
+          after: moved.position,
+        });
+        await cmd("fill 22 -60 18 23 -59 22 air");
+        await cmd(`tp "${guardian.player_name}" 24.5 -60 20.5`);
+        await step(actor, guardian, { action: "turn", yaw: 0, pitch: 0 });
+        await cmd("fill 25 -60 18 26 -59 22 stone");
+        const left = await call<AgentObservation>(actor, "observe", {
+          agent_id: guardian.agent_id,
+          image: false,
+        });
+        assert.equal(left.movement.left, true);
+        assert.equal(left.movement.right, false);
+        const start = await step(actor, guardian, { action: "status" });
+        const end = await step(actor, guardian, {
+          action: "move",
+          forward: 0,
+          strafe: -1,
+          duration_ms: 300,
+        });
+        assert(end.position!.x < start.position!.x - 0.25);
+        results.push({
+          movement: left.movement,
+          before: start.position,
+          after: end.position,
+        });
+        return results;
+      } finally {
+        await clearWalls();
+      }
+    }
+  );
+  await check(
+    "regroup re-enters an exceeded leash through real Jev movement",
+    async () => {
+      await reset();
+      await cmd(`tp "${ward.player_name}" 24.5 -60 34.5`);
+      const s = await start({ defensive_movement: true });
+      const r = await until(
+        s.goal_id,
+        (g) =>
+          (g.protection?.regroups ?? 0) >= 2 &&
+          g.protection?.last_behavior?.evidence["behavior"] === "regroup" &&
+          Number(g.protection.last_behavior.evidence["distance_moved"]) > 0.5
+      );
+      const g = await step(actor, guardian, { action: "status" });
+      assert(g.position && g.position.z > 24.5, JSON.stringify(g));
+      assert.equal(r.protection?.strikes ?? 0, 0);
+      assert.equal(r.protection?.shots_released ?? 0, 0);
+      const observed = await call<AgentObservation>(actor, "observe", {
+        agent_id: guardian.agent_id,
+        image: false,
+      });
+      const player = observed.visible.find(
+        (e) => e.entity_id === ward.entity_id
+      );
+      assert(
+        player && player.health === 20 && player.velocity,
+        JSON.stringify(observed.visible)
+      );
+      return { goal: r, guardian: g, visible_player: player };
+    }
+  );
+  await check(
+    "threat response pre-arms with Jev and reacts to a projectile without retaliation",
+    async () => {
+      await reset();
+      await cmd(`tp "${attacker.player_name}" 27.5 -60 27.5`);
+      await cmd(
+        `replaceitem entity "${attacker.player_name}" slot.hotbar 0 bow 1`
+      );
+      await cmd(
+        `replaceitem entity "${attacker.player_name}" slot.hotbar 1 arrow 16`
+      );
+      await step(admin, attacker, { action: "equip", slot: 0 });
+      await step(admin, attacker, {
+        action: "turn",
+        entity_id: guardian.entity_id,
+      });
+      const s = await start({ defensive_movement: true });
+      await until(s.goal_id, (r) => r.model_calls > 0 && r.phase === "watch");
+      let armed = await step(actor, guardian, { action: "status" });
+      for (
+        let i = 0;
+        i < 15 &&
+        !(
+          armed.action?.state === "running" &&
+          armed.action.evidence["behavior"] === "guard"
+        );
+        i++
+      ) {
+        await Bun.sleep(100);
+        armed = await step(actor, guardian, { action: "status" });
+      }
+      assert(
+        armed.action?.state === "running" &&
+          armed.action.evidence["behavior"] === "guard",
+        JSON.stringify(armed)
+      );
+      const before = await status(s.goal_id);
+      assert.equal(before.protection!.aggression!.length, 0);
+      assert.equal(before.protection!.incoming!.threats.length, 0);
+      // Launch through a clear lane. The native guard is already armed before release.
+      await step(admin, attacker, {
+        action: "use",
+        item_use: "bow",
+        entity_id: guardian.entity_id,
+        duration_ms: 1200,
+      });
+      const r = await until(
+        s.goal_id,
+        (r) => (r.protection?.threat_triggers ?? 0) > 0
+      );
+      const receipt = r.protection!.last_behavior!;
+      const threat = receipt.evidence["last_threat"] as {
+        kind: string;
+        observed_tick: number;
+        prediction: string;
+      };
+      assert.equal(threat.kind, "projectile_path");
+      assert.equal(threat.prediction, "estimated");
+      assert(Number(receipt.evidence["defensive_steps"]) > 0);
+      assert.equal(receipt.evidence["strikes"], 0);
+      assert.equal(receipt.evidence["shots_released"], 0);
+      const v = await call<AgentObservation>(actor, "observe", {
+        agent_id: guardian.agent_id,
+        image: false,
+      });
+      // Status immediately after a receipt may still hold its pre-action
+      // observation. Wait for a newer frame before comparing damage ticks.
+      const fresh = await until(
+        s.goal_id,
+        (g) => (g.protection?.incoming?.tick ?? 0) > threat.observed_tick + 4
+      );
+      const hits = fresh.protection!.aggression!.filter(
+        (e) => e.victim_id === guardian.entity_id
+      );
+      assert(
+        hits.every((e) => e.tick > threat.observed_tick),
+        JSON.stringify({ threat, hits })
+      );
+      return {
+        armed,
+        goal: r,
+        after: v.self,
+        fresh: fresh.protection,
+        threat,
+        hits,
+      };
+    }
+  );
+  await check(
+    "defensive melee retains guarded counterattacks under a Jev-selected receipt",
+    async () => {
+      await reset();
+      // Keep the fixture focused on close-range melee, while Jev retains the
+      // direct and conditional maneuver choices. The model may legitimately
+      // select direct melee; movement is separately verified by the arrow case.
+      // No decision response is stubbed.
+      for (const slot of [1, 2, 3, 4])
+        await cmd(
+          `replaceitem entity "${guardian.player_name}" slot.hotbar ${slot} air`
+        );
+      const s = await start({ defensive_movement: true });
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await step(admin, attacker, {
+        action: "attack",
+        entity_id: guardian.entity_id,
+      });
+      let last: unknown;
+      for (let i = 0; i < 50; i++) {
+        const g = await step(actor, guardian, { action: "status" });
+        const r = await status(s.goal_id);
+        last = { guardian: g, goal: r };
+        const e = g.action?.evidence;
+        if (
+          e?.["behavior"] === "engage" &&
+          Number(e["strikes"]) > 0 &&
+          Number(e["observed_target_damage"]) > 0
+        )
+          return last;
+        if (r.state !== "running") break;
+        await Bun.sleep(150);
+      }
+      throw new Error(JSON.stringify(last));
+    }
+  );
+  await check(
     "grouped engagement repeats confirmed strikes under one native receipt",
     async () => {
       await reset();
@@ -516,8 +765,10 @@ try {
     async () => {
       await reset();
       // Establish range before aggression. A grouped engagement can legitimately
-      // commit to melee before a post-attack teleport finishes.
-      await cmd(`tp "${attacker.player_name}" 27.5 -60 27.5`);
+      // commit to melee before a post-attack teleport finishes. Keep the shooter
+      // near the ward's sight line so knockback does not immediately push the
+      // shooter outside the guardian's 80-degree field of view.
+      await cmd(`tp "${attacker.player_name}" 25 -60 29.5`);
       await cmd(
         `replaceitem entity "${attacker.player_name}" slot.hotbar 0 bow 1`
       );
@@ -525,7 +776,8 @@ try {
         `replaceitem entity "${attacker.player_name}" slot.hotbar 1 arrow 16`
       );
       await step(admin, attacker, { action: "equip", slot: 0 });
-      const s = await start();
+      await cmd(`tp "${guardian.player_name}" 24.5 -60 18.5`);
+      const s = await start({ follow_distance: 6 });
       await until(s.goal_id, (s) => s.phase === "watch");
       await step(admin, attacker, {
         action: "turn",

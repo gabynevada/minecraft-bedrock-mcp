@@ -31,6 +31,14 @@ class FakePlayer {
     this.nameTag = name;
     this.id = `entity-${++instance}`;
   }
+  velocity = { x: 0, y: 0, z: 0 };
+  getVelocity() {
+    return { ...this.velocity };
+  }
+  getViewDirection() {
+    const yaw = (this.rotation.y * Math.PI) / 180;
+    return { x: -Math.sin(yaw), y: 0, z: Math.cos(yaw) };
+  }
   getEffects() {
     return [];
   }
@@ -1072,9 +1080,15 @@ test("native aggression is observed, owner-scoped, expiring and never inferred f
     "DEFENSE_DIMENSION_CHANGED"
   );
   Reflect.deleteProperty(ward, "dimension");
-  guard.health = 5;
+  for (const health of [6, 5, 0.5]) {
+    guard.health = health;
+    expect(() =>
+      checkDefense("testguard", "owner", evidence, enemy.id)
+    ).not.toThrow();
+  }
+  guard.health = 0;
   expect(() => checkDefense("testguard", "owner", evidence, enemy.id)).toThrow(
-    "DEFENSE_LEASH_OR_HEALTH"
+    "DEFENSE_PROTECTOR_DEAD"
   );
   guard.health = 20;
   const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 1001);
@@ -1219,13 +1233,30 @@ test("native engagement equips from inventory and delivers repeated guarded stri
   advance(15);
   expect(f.enemy.health).toBe(hp);
 });
+for (const style of ["melee", "bow"] as const) {
+  test(`native ${style} continues a chosen engagement across the old health cutoff`, async () => {
+    const f = await behaviorFixture(style);
+    let releases = 0;
+    f.guard.stopUsingItem = () => {
+      if (f.guard.selectedSlotIndex === 0) releases++;
+    };
+    call(f.input);
+    advance(3);
+    const hp = f.enemy.health;
+    f.guard.health = 0.5;
+    advance(25);
+    if (style === "melee") expect(f.enemy.health).toBeLessThan(hp);
+    else expect(releases).toBeGreaterThan(0);
+    expect(f.status().action?.state).not.toBe("failed");
+  });
+}
 for (const change of [
   "inventory",
   "occlusion",
   "revocation",
   "pvp",
   "leash",
-  "health",
+  "death",
   "stop",
 ]) {
   test(`native engagement rechecks ${change} before further strikes`, async () => {
@@ -1242,7 +1273,7 @@ for (const change of [
     }
     if (change === "pvp") f.config.allow_player_retaliation = false;
     if (change === "leash") f.ward.location.z = 40;
-    if (change === "health") f.guard.health = 5;
+    if (change === "death") f.guard.health = 0;
     if (change === "stop")
       call({
         action: "stop",
@@ -1722,4 +1753,519 @@ test("airborne knockback alone does not count as a completed escape", async () =
   expect(f.status().action?.reason).toBe("NO_ESCAPE_PROGRESS");
   expect(f.status().action?.evidence["escape_completed"]).toBeUndefined();
   expect(use).not.toHaveBeenCalled();
+});
+
+for (const side of ["left", "right"] as const) {
+  test(`native ${side} defensive melee moves between guarded strikes and retry does not repeat`, async () => {
+    const f = await behaviorFixture();
+    f.input.behavior!.maneuver = `sidestep_${side}`;
+    f.enemy.lookAtLocation(f.guard.getHeadLocation());
+    const moves: number[] = [];
+    Object.assign(f.guard, {
+      isOnGround: true,
+      moveRelative: (strafe: number) => moves.push(strafe),
+    });
+    call(f.input);
+    advance(3);
+    expect(moves.length).toBeGreaterThan(0);
+    expect(moves.every((n) => n === (side === "left" ? -1 : 1))).toBe(true);
+    expect(f.status().action?.evidence["strikes"]).toBe(0);
+    f.guard.health -= 2;
+    advance(40);
+    const a = f.status().action!;
+    expect(a.state).toBe("completed");
+    expect(a.evidence["maneuver"]).toBe(`sidestep_${side}`);
+    expect(a.evidence["defensive_steps"]).toBe(moves.length);
+    expect(a.evidence["strikes"]).toBeGreaterThan(1);
+    expect(a.evidence["observed_health_lost"]).toBe(2);
+    const hp = f.enemy.health;
+    call(f.input);
+    advance(20);
+    expect(f.enemy.health).toBe(hp);
+  });
+  test(`native escape ${side} samples and moves in the same direction`, async () => {
+    const f = await escapeFixture();
+    f.input.behavior!.escape_direction = side;
+    const samples: number[] = [],
+      moves: number[] = [];
+    const getBlock = dimension.getBlock;
+    const ground = spyOn(dimension, "getBlock").mockImplementation((p) => {
+      samples.push(p.x);
+      return getBlock(p);
+    });
+    Object.assign(f.guard, {
+      moveRelative: (strafe: number) => moves.push(strafe),
+    });
+    try {
+      call(f.input);
+      advance(2);
+      expect(moves.length).toBeGreaterThan(0);
+      expect(moves.every((n) => n === (side === "left" ? -1 : 1))).toBe(true);
+      expect(
+        samples.some((x) =>
+          side === "left" ? x < f.guard.location.x : x > f.guard.location.x
+        )
+      ).toBe(true);
+    } finally {
+      ground.mockRestore();
+    }
+  });
+}
+for (const mode of [
+  "ground",
+  "leash",
+  "revocation",
+  "airborne",
+  "inventory",
+  "stop",
+  "occlusion",
+  "death",
+] as const) {
+  test(`defensive melee does not move or strike through ${mode}`, async () => {
+    const f = await behaviorFixture();
+    f.input.behavior!.maneuver = "sidestep_left";
+    f.enemy.lookAtLocation(f.guard.getHeadLocation());
+    const moves = mock(() => {});
+    Object.assign(f.guard, {
+      moveRelative: moves,
+      isOnGround: mode !== "airborne",
+    });
+    call(f.input);
+    let restore = () => {};
+    if (mode === "ground") {
+      const ground = spyOn(dimension, "getBlock").mockReturnValue(
+        undefined as never
+      );
+      restore = () => ground.mockRestore();
+    }
+    if (mode === "leash") f.ward.location.x = 34;
+    if (mode === "revocation") {
+      const { clearProtection } =
+        await import("../behavior-pack/src/agent-protection.js");
+      clearProtection(f.input.agent_id!);
+    }
+    if (mode === "inventory") f.items.delete(0);
+    if (mode === "stop")
+      call({ action: "stop", agent_id: f.input.agent_id!, request_id: "stop" });
+    if (mode === "occlusion") f.enemy.location.z = 19;
+    if (mode === "death") f.guard.health = 0;
+    try {
+      advance(3);
+      expect(moves).not.toHaveBeenCalled();
+      expect(f.enemy.health).toBe(20);
+      if (mode === "stop")
+        expect(
+          data(
+            call({
+              action: "status",
+              agent_id: f.input.agent_id!,
+              action_id: f.input.request_id!,
+            })
+          ).action?.state
+        ).toBe("cancelled");
+      else expect(f.status().action?.evidence["strikes"]).toBe(0);
+      if (mode === "ground")
+        expect(f.status().action?.evidence["defensive_blocked"]).toBe(true);
+      if (mode === "airborne")
+        expect(f.status().action?.evidence["defensive_steps"]).toBe(0);
+    } finally {
+      restore();
+      moves.mockRestore();
+    }
+  });
+}
+
+test("defensive step rejects a prospective leash crossing even while current position is allowed", async () => {
+  const f = await behaviorFixture();
+  f.input.behavior!.maneuver = "sidestep_left";
+  f.enemy.lookAtLocation(f.guard.getHeadLocation());
+  // Ward remains in the current view. The left step takes the protector beyond
+  // a 4.1-block leash, although its current four-block separation is allowed.
+  f.enemy.location = { x: 24, y: -60, z: 22 };
+  f.ward.location = { x: 26, y: -60, z: 23.4 };
+  f.config.max_chase_distance = 4.1;
+  const move = mock(() => {});
+  Object.assign(f.guard, { moveRelative: move });
+  call(f.input);
+  advance(2);
+  expect(move).not.toHaveBeenCalled();
+  expect(f.status().action?.reason).toBe("ESCAPE_LEASH_EXCEEDED");
+  expect(f.enemy.health).toBe(20);
+  move.mockRestore();
+});
+
+for (const yaw of [0, 90, 180, -90]) {
+  for (const strafe of [-1, 1]) {
+    test(`ground safety samples the actual strafe direction at yaw ${yaw}, input ${strafe}`, async () => {
+      const { safeMove } =
+        await import("../behavior-pack/src/agent-observation.js");
+      const p = new FakePlayer("Geometry");
+      p.rotation.y = yaw;
+      const dx = Math.cos((yaw * Math.PI) / 180) * strafe;
+      const dz = Math.sin((yaw * Math.PI) / 180) * strafe;
+      const getBlock = dimension.getBlock;
+      const block = spyOn(dimension, "getBlock").mockImplementation((pos) => {
+        const b = getBlock(pos);
+        if ((pos.x - p.location.x) * dx + (pos.z - p.location.z) * dz > 0.1)
+          return {
+            ...b,
+            isAir: false,
+            isSolid: true,
+            typeId: "minecraft:stone",
+          };
+        return b;
+      });
+      try {
+        const actor = p as unknown as Parameters<typeof safeMove>[0];
+        expect(safeMove(actor, 0, strafe)).toBe(false);
+        expect(safeMove(actor, 0, -strafe)).toBe(true);
+      } finally {
+        block.mockRestore();
+      }
+    });
+  }
+}
+
+async function threatFixture() {
+  const f = await behaviorFixture();
+  f.enemy.lookAtLocation(f.guard.getHeadLocation());
+  const api = await import("../behavior-pack/src/agent-protection.js");
+  return {
+    ...f,
+    threats: () => api.incomingThreats(f.input.agent_id!, "owner"),
+  };
+}
+test("native threat estimates require observed aggression and expire when evidence expires", async () => {
+  const f = await threatFixture();
+  advance(1);
+  expect(
+    f
+      .threats()
+      .threats.some(
+        (t) => t.threatened_actor === "guardian" && t.kind === "melee_approach"
+      )
+  ).toBe(true);
+  f.enemy.lookAtLocation({ x: 24.5, y: -58.4, z: 30 });
+  advance(1);
+  expect(
+    f.threats().threats.some((t) => t.threatened_actor === "guardian")
+  ).toBe(false);
+  f.enemy.lookAtLocation(f.guard.getHeadLocation());
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 11000);
+  try {
+    advance(1);
+    expect(f.threats().threats).toHaveLength(0);
+  } finally {
+    clock.mockRestore();
+  }
+});
+test("pre-armed guardian stays still without a threat, then reacts without any attack", async () => {
+  const f = await threatFixture();
+  f.input.behavior = {
+    kind: "guard",
+    registration: f.config.registration,
+    maneuver: "backstep",
+  };
+  delete f.input.guard!.defense;
+  delete f.input.guard!.item;
+  delete f.input.entity_id;
+  f.enemy.lookAtLocation({ x: 24.5, y: -58.4, z: 30 });
+  const moves = mock(() => {}),
+    attack = mock(() => true);
+  Object.assign(f.guard, { moveRelative: moves, attackEntity: attack });
+  call(f.input);
+  advance(5);
+  expect(moves).not.toHaveBeenCalled();
+  expect(f.status().action?.state).toBe("running");
+  f.enemy.lookAtLocation(f.guard.getHeadLocation());
+  advance(6);
+  expect(moves.mock.calls.length).toBeGreaterThan(0);
+  expect(moves.mock.calls.length).toBeLessThanOrEqual(4);
+  expect(f.status().action?.evidence["threat_triggers"]).toBe(1);
+  expect(f.status().action?.evidence["last_threat"]).toMatchObject({
+    prediction: "estimated",
+    kind: "melee_approach",
+  });
+  expect(f.status().action?.state).toBe("completed");
+  expect(attack).not.toHaveBeenCalled();
+  moves.mockRestore();
+  attack.mockRestore();
+});
+test("neutral facing entity is not a melee warning and hidden sources are not forecast", async () => {
+  const f = await threatFixture();
+  const neutral = new FakePlayer("Neutral");
+  neutral.location = { x: 24, y: -60, z: 22 };
+  neutral.lookAtLocation(f.guard.getHeadLocation());
+  const nearby = spyOn(dimension, "getEntities").mockReturnValue([
+    neutral,
+  ] as never);
+  f.enemy.location.z = 18;
+  advance(1);
+  try {
+    expect(f.threats().threats).toHaveLength(0);
+  } finally {
+    nearby.mockRestore();
+  }
+});
+
+test("visible incoming projectile produces forecast without any aggression event", async () => {
+  const f = await threatFixture();
+  const { registerProtection, protectionView, checkDefense } =
+    await import("../behavior-pack/src/agent-protection.js");
+  registerProtection(
+    f.input.agent_id!,
+    "owner",
+    f.guard as never,
+    f.config,
+    () => true
+  );
+  const arrow = new FakePlayer("Arrow");
+  arrow.typeId = "minecraft:arrow";
+  arrow.location = { x: 24, y: -59, z: 28 };
+  arrow.velocity = { x: 0, y: 0, z: -1 };
+  Object.assign(arrow, {
+    getComponent: (id: string) =>
+      id === "minecraft:projectile" ? {} : undefined,
+  });
+  const nearby = spyOn(dimension, "getEntities").mockReturnValue([
+    arrow,
+  ] as never);
+  try {
+    advance(1);
+    expect(
+      f
+        .threats()
+        .threats.some(
+          (t) =>
+            t.kind === "projectile_path" && t.threatened_actor === "guardian"
+        )
+    ).toBe(true);
+    expect(protectionView(f.input.agent_id!, "owner")!.events).toHaveLength(0);
+    expect(() =>
+      checkDefense(
+        f.input.agent_id!,
+        "owner",
+        f.input.guard!.defense,
+        f.enemy.id
+      )
+    ).toThrow("AGGRESSION_EXPIRED");
+    arrow.velocity.z = 1;
+    advance(1);
+    expect(f.threats().threats).toHaveLength(0);
+    arrow.velocity.z = -1;
+    arrow.location.z = 18;
+    advance(1);
+    expect(f.threats().threats).toHaveLength(0);
+  } finally {
+    nearby.mockRestore();
+  }
+});
+for (const mode of ["blocked", "revoked", "cancelled", "airborne"] as const) {
+  test(`pre-armed response cannot bypass ${mode}`, async () => {
+    const f = await threatFixture();
+    f.input.behavior = {
+      kind: "guard",
+      registration: f.config.registration,
+      maneuver: "backstep",
+    };
+    delete f.input.guard!.defense;
+    delete f.input.guard!.item;
+    delete f.input.entity_id;
+    const move = mock(() => {}),
+      attack = mock(() => true);
+    Object.assign(f.guard, {
+      moveRelative: move,
+      attackEntity: attack,
+      isOnGround: mode !== "airborne",
+    });
+    call(f.input);
+    let restore = () => {};
+    if (mode === "blocked") {
+      const block = spyOn(dimension, "getBlock").mockReturnValue(
+        undefined as never
+      );
+      restore = () => block.mockRestore();
+    }
+    if (mode === "revoked") {
+      const { clearProtection } =
+        await import("../behavior-pack/src/agent-protection.js");
+      clearProtection(f.input.agent_id!);
+    }
+    if (mode === "cancelled")
+      call({ action: "stop", agent_id: f.input.agent_id!, request_id: "stop" });
+    try {
+      advance(6);
+      expect(move).not.toHaveBeenCalled();
+      expect(attack).not.toHaveBeenCalled();
+    } finally {
+      restore();
+      move.mockRestore();
+      attack.mockRestore();
+    }
+  });
+}
+
+test("passive guard interrupts promptly when the ward takes damage without choosing retaliation", async () => {
+  const f = await threatFixture();
+  f.input.behavior = {
+    kind: "guard",
+    registration: f.config.registration,
+    maneuver: "backstep",
+  };
+  delete f.input.guard!.defense;
+  delete f.input.guard!.item;
+  delete f.input.entity_id;
+  f.enemy.lookAtLocation({ x: 24.5, y: -58.4, z: 30 });
+  const move = mock(() => {}),
+    attack = mock(() => true);
+  Object.assign(f.guard, { moveRelative: move, attackEntity: attack });
+  call(f.input);
+  advance(2);
+  expect(f.status().action?.state).toBe("running");
+  hurtCallbacks.forEach((fn) =>
+    fn({
+      hurtEntity: f.ward,
+      damage: 2,
+      damageSource: { cause: "fall" },
+    })
+  );
+  advance(1);
+  expect(f.status().action?.state).toBe("completed");
+  expect(f.status().action?.evidence["outcome"]).toBe(
+    "threat_watch_interrupted"
+  );
+  expect(move).not.toHaveBeenCalled();
+  expect(attack).not.toHaveBeenCalled();
+});
+
+test("native regroup reduces an exceeded leash without authorizing combat or movement away", async () => {
+  const f = await behaviorFixture();
+  f.ward.location.z = 34;
+  const { checkProtectionStep, checkDefense } =
+    await import("../behavior-pack/src/agent-protection.js");
+  expect(() =>
+    checkProtectionStep(
+      f.input.agent_id!,
+      "owner",
+      f.config.registration,
+      { ...f.guard.location, z: 21 },
+      undefined,
+      true
+    )
+  ).not.toThrow();
+  expect(() =>
+    checkProtectionStep(
+      f.input.agent_id!,
+      "owner",
+      f.config.registration,
+      { ...f.guard.location, z: 19 },
+      undefined,
+      true
+    )
+  ).toThrow();
+  expect(() =>
+    checkProtectionStep(f.input.agent_id!, "owner", f.config.registration, {
+      ...f.guard.location,
+      z: 21,
+    })
+  ).toThrow("ESCAPE_LEASH_EXCEEDED");
+  expect(() =>
+    checkDefense(f.input.agent_id!, "owner", f.input.guard!.defense, f.enemy.id)
+  ).toThrow("DEFENSE_LEASH_EXCEEDED");
+  f.input.behavior = {
+    kind: "regroup",
+    registration: f.config.registration,
+    follow_distance: 3,
+  };
+  delete f.input.guard!.defense;
+  delete f.input.guard!.item;
+  delete f.input.entity_id;
+  const moves = mock(() => {}),
+    attack = mock(() => true);
+  Object.assign(f.guard, { moveRelative: moves, attackEntity: attack });
+  call(f.input);
+  advance(5);
+  expect(moves).toHaveBeenCalledWith(0, 1, 1);
+  expect(attack).not.toHaveBeenCalled();
+  f.ward.location.z = 10;
+  advance(1);
+  expect(f.status().action?.reason).toBe("TARGET_NOT_VISIBLE");
+});
+test("regroup still rejects blocked ground and cancellation stops movement", async () => {
+  const f = await behaviorFixture();
+  f.ward.location.z = 34;
+  f.input.behavior = { kind: "regroup", registration: f.config.registration };
+  delete f.input.guard!.defense;
+  delete f.input.guard!.item;
+  delete f.input.entity_id;
+  const moves = mock(() => {});
+  Object.assign(f.guard, { moveRelative: moves });
+  const block = spyOn(dimension, "getBlock").mockReturnValue(
+    undefined as never
+  );
+  try {
+    call(f.input);
+    advance(5);
+    expect(moves).not.toHaveBeenCalled();
+    expect(f.status().action?.reason).toBe("NO_SAFE_STEP");
+  } finally {
+    block.mockRestore();
+  }
+  f.input.request_id = "regroup-retry";
+  call(f.input);
+  advance(4);
+  const count = moves.mock.calls.length;
+  call({
+    action: "stop",
+    agent_id: f.input.agent_id!,
+    request_id: "stop-regroup",
+  });
+  advance(5);
+  expect(moves.mock.calls.length).toBe(count);
+});
+test("bow cancels its charge before release when a fresh visible melee approach appears", async () => {
+  const f = await behaviorFixture("bow");
+  f.enemy.lookAtLocation({ x: 24.5, y: -58.4, z: 30 });
+  const use = mock(() => true),
+    stop = mock(() => {});
+  Object.assign(f.guard, { useItemInSlot: use, stopUsingItem: stop });
+  call(f.input);
+  advance(3);
+  expect(use).toHaveBeenCalled();
+  f.enemy.lookAtLocation(f.guard.getHeadLocation());
+  advance(1);
+  const a = f.status().action!;
+  expect(a.state).toBe("completed");
+  expect(a.evidence["outcome"]).toBe("bow_interrupted_by_melee");
+  expect(a.evidence["cancelled_before_release"]).toBe(true);
+  expect(a.evidence["shots_released"]).toBe(0);
+  expect(stop).toHaveBeenCalled();
+});
+test("visible observation exposes health and motion but never hidden entity details", async () => {
+  const f = await behaviorFixture();
+  const { observeAgent } =
+    await import("../behavior-pack/src/agent-observation.js");
+  f.enemy.health = 3;
+  f.enemy.velocity = { x: 0, y: 0, z: -0.1 };
+  Object.assign(f.enemy, {
+    getAABB: () => ({
+      center: f.enemy.getHeadLocation(),
+      extent: { x: 0.3, y: 0.9, z: 0.3 },
+    }),
+  });
+  const nearby = spyOn(dimension, "getEntities").mockReturnValue([
+    f.enemy,
+  ] as never);
+  try {
+    const first = observeAgent(f.guard as never, f.status());
+    expect(first.visible[0]).toMatchObject({
+      entity_id: f.enemy.id,
+      health: 3,
+      velocity: { x: 0, y: 0, z: -0.1 },
+    });
+    f.enemy.location.z = 10;
+    expect(observeAgent(f.guard as never, f.status()).visible).toHaveLength(0);
+  } finally {
+    nearby.mockRestore();
+  }
 });

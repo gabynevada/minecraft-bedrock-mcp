@@ -13,6 +13,20 @@ import {
   refreshProtectOption,
   type ProtectGoal,
 } from "./protect-policy.js";
+export interface CombatOutcome {
+  action_id: string;
+  maneuver: string;
+  state: AgentAction["state"];
+  reason: string | null;
+  elapsed_ticks: number;
+  strikes: number;
+  defensive_steps: number;
+  blocked: boolean;
+  observed_target_damage: number;
+  /** Observed during the action and following readback, not causal attribution. */
+  protector_damage: number;
+  ward_damage: number;
+}
 export interface ProtectProgress {
   player_entity_id?: string;
   player_name?: string;
@@ -70,6 +84,13 @@ export interface ProtectProgress {
   shots_released?: number;
   recoveries?: number;
   escapes?: number;
+  regroups?: number;
+  bow_interruptions?: number;
+  defensive_steps?: number;
+  threat_triggers?: number;
+  incoming?: ProtectionView["incoming"];
+  defensive_blocks?: number;
+  recent_combat?: CombatOutcome[];
 }
 export interface ProtectOptions {
   signal: AbortSignal;
@@ -117,6 +138,9 @@ export class ProtectController {
       failures = 0,
       lostAt = 0;
     let latest: AgentObservation | undefined;
+    let pendingCombat:
+      | { outcome: CombatOutcome; ward: number; self: number }
+      | undefined;
     let previousDecision:
       | { at: number; health?: number; damage: number }
       | undefined;
@@ -212,6 +236,22 @@ export class ProtectController {
       o.progress.observed_self_damage =
         selfDamageBase + (v.protection.observed_self_damage ?? 0);
       o.progress.aggression = v.protection.events.slice(-8);
+      if (v.protection.incoming) o.progress.incoming = v.protection.incoming;
+      if (pendingCombat) {
+        pendingCombat.outcome.ward_damage = Math.max(
+          0,
+          v.protection.observed_damage - pendingCombat.ward
+        );
+        pendingCombat.outcome.protector_damage = Math.max(
+          0,
+          (v.protection.observed_self_damage ?? 0) - pendingCombat.self
+        );
+        o.progress.recent_combat = [
+          ...(o.progress.recent_combat ?? []),
+          pendingCombat.outcome,
+        ].slice(-8);
+        pendingCombat = undefined;
+      }
       return v;
     };
     const visibilityFailure = (reason: string) => {
@@ -270,6 +310,40 @@ export class ProtectController {
         o.progress.combat_reacquisitions =
           (o.progress.combat_reacquisitions ?? 0) +
           Number(e["visibility_reacquisitions"] ?? 0);
+        o.progress.threat_triggers =
+          (o.progress.threat_triggers ?? 0) + Number(e["threat_triggers"] ?? 0);
+        const defensiveSteps = Number(e["defensive_steps"] ?? 0);
+        o.progress.defensive_steps =
+          (o.progress.defensive_steps ?? 0) + defensiveSteps;
+        if (e["defensive_blocked"] === true)
+          o.progress.defensive_blocks = (o.progress.defensive_blocks ?? 0) + 1;
+        if (input.behavior?.kind === "engage")
+          pendingCombat = {
+            ward: v.protection!.observed_damage,
+            self: v.protection!.observed_self_damage ?? 0,
+            outcome: {
+              action_id: id,
+              maneuver:
+                input.behavior.maneuver ?? input.behavior.style ?? "unknown",
+              state: result.action.state,
+              reason: result.action.reason,
+              elapsed_ticks: result.action.elapsed_ticks,
+              strikes: Number(e["strikes"] ?? 0),
+              defensive_steps: defensiveSteps,
+              blocked: e["defensive_blocked"] === true,
+              observed_target_damage: Number(e["observed_target_damage"] ?? 0),
+              protector_damage: 0,
+              ward_damage: 0,
+            },
+          };
+        if (
+          input.behavior?.kind === "regroup" &&
+          Number(e["distance_moved"] ?? 0) > 0.1
+        )
+          o.progress.regroups = (o.progress.regroups ?? 0) + 1;
+        if (e["outcome"] === "bow_interrupted_by_melee")
+          o.progress.bow_interruptions =
+            (o.progress.bow_interruptions ?? 0) + 1;
         if (e["escape_completed"] === true)
           o.progress.escapes = (o.progress.escapes ?? 0) + 1;
         if (e["outcome"] === "consumed")
@@ -298,13 +372,19 @@ export class ProtectController {
             ? Number(e["strikes"] ?? 0) > 0 ||
               Number(e["shots_released"] ?? 0) > 0 ||
               Number(e["distance_moved"] ?? 0) > 0.1 ||
-              e["outcome"] === "target_dead"
-            : input.behavior?.kind === "escape"
-              ? e["escape_completed"] === true || e["outcome"] === "consumed"
-              : input.behavior?.kind === "recover"
-                ? e["outcome"] === "consumed"
-                : Number(e["distance_moved"] ?? 0) > 0.1 ||
-                  e["outcome"] === "escort_distance_reached";
+              e["outcome"] === "target_dead" ||
+              e["outcome"] === "bow_interrupted_by_melee"
+            : input.behavior?.kind === "guard"
+              ? e["outcome"] === "threat_watch_complete" ||
+                e["outcome"] === "threat_watch_interrupted" ||
+                e["outcome"] === "threat_response_complete"
+              : input.behavior?.kind === "escape"
+                ? e["escape_completed"] === true || e["outcome"] === "consumed"
+                : input.behavior?.kind === "recover"
+                  ? e["outcome"] === "consumed"
+                  : Number(e["distance_moved"] ?? 0) > 0.1 ||
+                    e["outcome"] === "escort_distance_reached" ||
+                    e["outcome"] === "regroup_distance_reached";
         if (progress) {
           failures = 0;
           delete o.progress.combat_recovery;
@@ -353,7 +433,12 @@ export class ProtectController {
             o.progress.landing_recovery.attempts >= 12)
         )
           return finish("needs_plan", "LANDING_RECOVERY_EXHAUSTED");
-        if (plan.reason === "PROTECTOR_HEALTH_LOW" && v.on_ground === false) {
+        if (
+          ["PROTECTOR_HEALTH_LOW", "NO_SAFE_STEP"].includes(
+            plan.reason ?? ""
+          ) &&
+          v.on_ground === false
+        ) {
           const retry = (o.progress.landing_recovery ??= {
             attempts: 0,
             started_at: Date.now(),
@@ -403,6 +488,9 @@ export class ProtectController {
               feedback: {
                 last_action: o.progress.last_action,
                 last_behavior: o.progress.last_behavior,
+                recent_combat: o.progress.recent_combat,
+                combat_outcome_note:
+                  "Recent measured intervals within this goal only. Damage is not causally attributed to a maneuver; commanded steps are not successful dodges. No persistent training.",
                 reassessment: o.progress.reassessment,
                 combat_recovery: o.progress.combat_recovery,
                 landing_waits: o.progress.landing_waits,

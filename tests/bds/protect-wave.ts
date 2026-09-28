@@ -1,4 +1,4 @@
-/** Observational single/pair/wave encounters in the disposable local BDS only. */
+/** Observational single/pair/trio/wave encounters in the disposable local BDS only. */
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { MinecraftClient } from "../../src/client/minecraft-client.js";
@@ -19,11 +19,12 @@ const out = `/tmp/${tag}`;
 const decision = "jev";
 const scenario = process.env["PROTECT_ENCOUNTER"] ?? "waves";
 assert(
-  ["single", "pair", "waves"].includes(scenario),
-  "PROTECT_ENCOUNTER must be single, pair, or waves"
+  ["single", "pair", "trio", "waves"].includes(scenario),
+  "PROTECT_ENCOUNTER must be single, pair, trio, or waves"
 );
 const offsets =
   scenario === "single" ? [0] : scenario === "pair" ? [0, 2] : [-2, 0, 2];
+const defensiveMovement = process.env["PROTECT_DEFENSIVE_MOVEMENT"] !== "false";
 const reinforcements = scenario === "waves";
 mkdirSync(out, { recursive: true });
 const report: Record<string, unknown> = {
@@ -31,6 +32,7 @@ const report: Record<string, unknown> = {
   started_at: Date.now(),
   decision,
   scenario,
+  defensive_movement: defensiveMovement,
   initial_enemies: offsets.length,
   reinforcements,
   observation_window_ms: 45000,
@@ -137,6 +139,7 @@ async function spawnWave(wave: number, offsets: number[]) {
     wave,
     count: offsets.length,
     at: Date.now(),
+    entities: (await mobQuery()).entities,
   });
   console.log(`WAVE ${wave}: ${offsets.length} husks`);
   save();
@@ -218,7 +221,11 @@ try {
     action: "start",
     agent_id: guardian.agent_id,
     request_id: crypto.randomUUID(),
-    goal: { type: "protect", player_entity_id: ward.entity_id },
+    goal: {
+      type: "protect",
+      player_entity_id: ward.entity_id,
+      defensive_movement: defensiveMovement,
+    },
     decision,
     limits: {
       duration_ms: 90000,
@@ -290,7 +297,9 @@ try {
       ward_position: w.position,
       guardian_position: p.position,
       enemies_remaining: enemies.count,
+      enemies: enemies.entities,
       goal: s,
+      native_action: p.action,
     };
     (report["samples"] as unknown[]).push(sample);
     console.log(

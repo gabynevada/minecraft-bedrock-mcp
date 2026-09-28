@@ -507,3 +507,137 @@ Cancellation, expiry and registration checks remain active. Persistent airborne
 failure yields `LANDING_RECOVERY_EXHAUSTED`; grounded or unknown-state blocked
 routes still yield `PROTECTOR_HEALTH_LOW` immediately. Expose the wait count and
 active deadline for live verification.
+
+## Defensive melee milestone (2026-09-28)
+
+Goal: let Jev choose an inventory item and a short sidestep/counterattack
+maneuver in one decision, then execute it at native tick speed. This is evasive
+movement against an already confirmed attacker, not prediction of an attack
+animation, shield blocking, projectile interception, or model training.
+
+1. Add `defensive_movement` (default false, opt-in after live evaluation) to protect goals. False keeps the
+   existing direct engagement choices for controlled comparisons; both modes
+   remain Jev-only. Offer left/right melee variants alongside direct melee and
+   bow, with a bounded question size. Preserve the selected maneuver when
+   revalidating a stale observation.
+2. Equip once, track a witnessed attacker, strafe during the melee cooldown at
+   close range, then aim and counterattack. Every movement checks grounded
+   state, dry solid floor, current ward contact and prospective chase leash.
+   Every strike retains existing ownership, health, evidence, PvP, reach,
+   first-hit and LOS checks. A blocked chosen direction stops the bundle and
+   returns control to Jev; no automatic switch to another combat strategy.
+3. Report maneuver, commanded grounded steps, interrupted/blocked movement,
+   and observed health loss. Steps are not successful dodges. Supply the last
+   eight measured combat outcomes to subsequent Jev decisions within this goal;
+   do not claim causal attribution or persist a learned policy between goals.
+4. Unit-test stale decisions, no aggression, low health, off switch, bounded
+   options, native strike/movement guards, airborne states, blocked routes,
+   cancellation and receipt retries. Rebuild committed pack output.
+5. Run real-Jev acceptance in Docker: lateral movement plus a guarded strike
+   in one receipt. Then alternate one-husk baseline and defensive encounters,
+   recording both characters' damage, survival over the complete 45-second
+   window, enemy elimination, maneuver receipts, model calls and latency.
+   A small sample verifies operation; it cannot establish a reliable advantage.
+
+Later milestones require separate evidence: projectile trajectory observations
+and avoidance; verified native shield support; and persistent, versioned
+outcome-based adaptation with minimum samples, exploration bounds and rollback.
+
+The live evaluation changed the rollout decision: keep sidestepping opt-in.
+Movement plus counterattack works, but the first comparisons did not establish
+lower incoming damage or faster enemy elimination. The safety correction to
+Bedrock's strafe-to-world mapping is independent and applies in both modes.
+Before enabling maneuvers by default, improve ward contact during circling and
+counterattack timing, then rerun controlled comparisons. Do not persist a
+learned preference for an unproven maneuver based on these small samples.
+
+## Conditional incoming-threat responses (implemented, September 2026)
+
+This replaces the experimental unconditional between-swing strafe above.
+Keep `defensive_movement` opt-in while measuring whether it reduces damage.
+
+1. Build a bounded first-person threat frame each game tick while a response
+   is armed, and on protection observations. Consider at most 48 nearby sources
+   plus the latest 16 confirmed attackers, require current visibility, and
+   retain at most eight predictions. Mark coverage incomplete. A visible ward
+   may have its own predictions; never treat moving the guardian as moving the
+   ward.
+2. Project visible projectiles against the actor's moving body over 12 ticks
+   with linear relative motion. For confirmed melee aggressors only, require
+   facing and proximity/closing and estimate entry into three-block reach over
+   16 ticks. Include source, actor, evidence, urgency, contact estimate and a
+   two-tick expiry. Melee estimates are not swing timing; projectile estimates
+   omit gravity, drag and possible interception by other entities. Hidden AI
+   target metadata and damage cancellation are not used.
+3. Let Jev pre-arm a checked left/right/backward response during a passive
+   watch, or choose it together with a melee item and engagement. Passive watch
+   remains stationary until a fresh high-urgency guardian threat appears.
+   A visible projectile needs no prior damage to permit movement, but never
+   grants attack authority. Retaliation still requires witnessed damage and
+   every existing native combat guard.
+4. Evaluate the chosen condition natively each tick. Limit movement to four
+   ticks per burst and one burst per second. Check grounded state, dry solid
+   floor, active registration, ward contact and prospective leash. Combat
+   movement uses the same recent two-second ward contact plus current LOS
+   already used by strikes, so briefly aiming at an attacker does not impose
+   a stricter camera-cone condition on the movement itself. Passive guarding
+   retains current ward visibility. Blocked movement returns control to Jev.
+   New observed damage interrupts passive watching so its full 3.5-second
+   timeout does not delay a combat or recovery decision.
+5. Record the triggering estimate and commanded movement alongside health
+   outcomes. A trigger or movement command is not a measured dodge. Keep
+   feedback bounded to the active goal. Validate forecast math, authorization
+   separation, expiry, cancellation, blocked/airborne movement and real Bedrock
+   execution with real Jev before claiming operational success.
+
+## Offensive choices and position recovery (implemented)
+
+Visible observations now include optional health/max health, velocity and
+facing. Readbacks occur only after visibility checks; unsupported values stay
+unknown. Jev's confirmed-attacker state adds distance to the ward, known
+remaining health, and bounded recent damage events. It receives the ward's
+visible health and the guardian's current separation/eligibility. Facing and
+motion are not hidden AI target intent. Existing recent combat feedback
+supplies observed strikes, target damage and interrupted actions.
+
+Jev can select a permitted attack or regroup in the same question tree.
+Descriptions explicitly allow finishing a weakened attacker before returning;
+no rule forces regroup while an attack remains eligible. Regroup is a bounded
+non-attacking approach. Every native step must reduce separation; it may start
+outside the chase leash to restore proximity, without changing combat's leash,
+critical-health, visibility or aggression requirements. No safe grounded step
+means no movement; airborne inability to regroup uses the existing bounded
+landing wait. The tree remains at most eight questions and 32 choices each.
+
+Both passive defensive choices and melee maneuver variants prefilter the
+observed next step against the leash. Native guards still recheck after aiming.
+A fresh high-urgency visible melee approach to the guardian prevents offering
+a bow charge. If that pressure appears while charging, native code cancels
+without releasing, reports `bow_interrupted_by_melee`, and returns to Jev.
+It does not automatically choose a sword or change tactics. Goal telemetry
+counts regroups and bow interruptions.
+
+Validation includes optional/hidden enemy readbacks, choosing offense instead
+of regroup and vice versa, revalidating stale movement, reducing an exceeded
+leash, blocked/cancelled regrouping, bounded question count and cancellation of
+an already-started bow charge. Real Bedrock acceptance must confirm physical
+regrouping and visible health/motion, then compare matched two-husk encounters
+with defensive movement enabled and disabled. Combat outcomes, not harness
+exit codes, determine whether protection succeeded.
+
+## Critical health as a tactical signal
+
+The earlier 6-HP withdrawal rule is superseded. Jev receives critical health as
+an urgent risk signal and retains confirmed-attacker branches alongside recovery,
+escape, regroup and conditional defense. Low health does not independently
+invalidate a selected attack or interrupt an ongoing engagement. The decision
+compares both actors' health, visible enemy health, recent damage, incoming
+threats and available items; finishing an attacker can be safer than withdrawal.
+Idle watch remains excluded at critical health. A lack of all permitted combat,
+recovery and movement options still reports impaired coverage (with the existing
+bounded landing retry when airborne).
+
+Native execution continues to enforce a living guardian, witnessed and unexpired
+aggression, excluded targets, visibility, inventory, reach, pursuit distance and
+cancellation. Leash violations now report `DEFENSE_LEASH_EXCEEDED`, independently
+of guardian health; death reports `DEFENSE_PROTECTOR_DEAD` in the defense guard.

@@ -13,7 +13,8 @@ const wrap = (n) => ((n + 540) % 360) - 180;
 /** Conservative short-step affordance; unknown, fluid and partial floors fail closed. */
 export function safeMove(p, forward, strafe) {
     const d = direction(p.getRotation().y);
-    const dx = d.x * forward - d.z * strafe, dz = d.z * forward + d.x * strafe;
+    // Bedrock moveRelative uses positive strafe for right (verified in BDS).
+    const dx = d.x * forward + d.z * strafe, dz = d.z * forward - d.x * strafe;
     const length = Math.hypot(dx, dz);
     if (!length)
         return true;
@@ -160,7 +161,32 @@ export function observeAgent(p, self) {
             y: e.location.y - eye.y,
             z: e.location.z - eye.z,
         };
+        const details = {};
+        try {
+            const health = e.getComponent("minecraft:health");
+            if (health && Number.isFinite(health.currentValue))
+                details.health = health.currentValue;
+            if (health && Number.isFinite(health.effectiveMax))
+                details.max_health = health.effectiveMax;
+        }
+        catch {
+            /* Unsupported readback is unknown, not zero health. */
+        }
+        for (const [key, read] of [
+            ["velocity", () => e.getVelocity()],
+            ["facing", () => e.getViewDirection()],
+        ]) {
+            try {
+                const point = read();
+                if ([point.x, point.y, point.z].every(Number.isFinite))
+                    details[key] = { ...point };
+            }
+            catch {
+                /* Do not infer motion or intent when readback is unavailable. */
+            }
+        }
         visible.push({
+            ...details,
             entity_id: e.id,
             type: e.typeId.replace(/^minecraft:/, ""),
             ...(e.nameTag ? { name: e.nameTag } : {}),
@@ -207,6 +233,7 @@ export function observeAgent(p, self) {
         if (item)
             slots.push(observeItem(item, slot));
     }
+    const hunger = p.getComponent("minecraft:player.hunger")?.currentValue;
     return {
         generation: self.generation,
         tick: system.currentTick,
@@ -223,7 +250,7 @@ export function observeAgent(p, self) {
         blocks: [...blocks.values()],
         visible,
         inventory: { selected_slot: p.selectedSlotIndex, slots },
-        hunger: p.getComponent("minecraft:player.hunger")?.currentValue,
+        ...(hunger !== undefined ? { hunger } : {}),
         on_ground: p.isOnGround,
         effects: p.getEffects().map((e) => ({
             id: e.typeId,
@@ -233,8 +260,8 @@ export function observeAgent(p, self) {
         movement: {
             forward: safeMove(p, 1, 0),
             backward: safeMove(p, -1, 0),
-            left: safeMove(p, 0, 1),
-            right: safeMove(p, 0, -1),
+            left: safeMove(p, 0, -1),
+            right: safeMove(p, 0, 1),
         },
         sampling: { rays: 45, entity_limit: 32, complete: false },
     };
