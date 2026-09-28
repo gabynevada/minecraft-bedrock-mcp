@@ -1,3 +1,4 @@
+import { entityModel, hitPart } from "./entity-model.js";
 /**
  * First-person view: turns the pack's per-pixel block rays into an image of
  * what a player standing at the camera would see.
@@ -14,8 +15,8 @@
 
 import { Canvas, RGB, mix, shade } from "./canvas.js";
 import { blockColor, blockSideColor } from "./block-style.js";
-import { MARKER_COLORS, RenderedImage } from "./grid-image.js";
-import { entityKind, SceneEntity } from "./views.js";
+import { RenderedImage } from "./grid-image.js";
+import { SceneEntity } from "./views.js";
 
 export interface Vec3 {
   x: number;
@@ -302,53 +303,161 @@ export function renderFirstPerson(input: FirstPersonInput): FirstPersonOutput {
     }
   }
 
-  // ── Entities: project, depth-test against the ray that pixel cast ──────
+  // Entity geometry is sampled more finely than terrain. Each sample still
+  // uses the corresponding native block ray for conservative occlusion.
   const visible: SeenEntity[] = [];
   const hidden: SeenEntity[] = [];
+  const factor = Math.min(scale, 2),
+    EW = W * factor,
+    EH = H * factor;
+  const pixelScale = scale / factor;
+  const entityDepth = new Float32Array(EW * EH).fill(Infinity);
+  const owners = new Int32Array(EW * EH).fill(-1);
+  const entities = input.entities ?? [];
+  const projected = new Set<number>();
+  const distances = new Map<number, number>();
   const { forward: f, right: r, up: u } = basis;
-  const toDraw: Array<{
-    px: number;
-    py: number;
-    dist: number;
-    e: SceneEntity;
-  }> = [];
-  for (const e of input.entities ?? []) {
-    const cy = e.typeId === "minecraft:player" ? 0.9 : 0.6;
-    const v = { x: e.x - eye.x, y: e.y + cy - eye.y, z: e.z - eye.z };
-    const dist = Math.hypot(v.x, v.y, v.z);
-    const zc = v.x * f.x + v.y * f.y + v.z * f.z;
-    if (zc <= 0.3 || dist > maxDistance) continue;
-    const ndcX = (v.x * r.x + v.y * r.y + v.z * r.z) / (zc * tanX);
-    const ndcY = (v.x * u.x + v.y * u.y + v.z * u.z) / (zc * tanY);
-    if (Math.abs(ndcX) > 1 || Math.abs(ndcY) > 1) continue;
-    const i = Math.min(W - 1, Math.floor(((ndcX + 1) / 2) * W));
-    const j = Math.min(H - 1, Math.floor(((1 - ndcY) / 2) * H));
-    const seen = { entity: e, distance: Math.round(dist * 10) / 10 };
-    if (depth[j * W + i]! < dist - 0.7) {
-      hidden.push(seen);
+  for (let ei = 0; ei < entities.length; ei++) {
+    const e = entities[ei]!,
+      m = entityModel(e);
+    const c = Math.cos(m.yaw),
+      s = Math.sin(m.yaw);
+    const dx = eye.x - e.x,
+      dz = eye.z - e.z;
+    const origin = { x: dx * c + dz * s, y: eye.y - e.y, z: -dx * s + dz * c };
+    distances.set(
+      ei,
+      Math.round(Math.hypot(dx, eye.y - e.y - m.height / 2, dz) * 10) / 10
+    );
+    for (const part of m.parts) {
+      let minX = EW,
+        minY = EH,
+        maxX = -1,
+        maxY = -1;
+      let nearClip = false,
+        anyFront = false;
+      for (const x of [part.x0, part.x1])
+        for (const y of [part.y0, part.y1])
+          for (const z of [part.z0, part.z1]) {
+            const v = {
+              x: e.x + x * c - z * s - eye.x,
+              y: e.y + y - eye.y,
+              z: e.z + x * s + z * c - eye.z,
+            };
+            const zc = v.x * f.x + v.y * f.y + v.z * f.z;
+            if (zc <= 0.02) {
+              nearClip = true;
+              continue;
+            }
+            anyFront = true;
+            const px =
+              (((v.x * r.x + v.y * r.y + v.z * r.z) / (zc * tanX) + 1) * EW) /
+              2;
+            const py =
+              ((1 - (v.x * u.x + v.y * u.y + v.z * u.z) / (zc * tanY)) * EH) /
+              2;
+            minX = Math.min(minX, px);
+            maxX = Math.max(maxX, px);
+            minY = Math.min(minY, py);
+            maxY = Math.max(maxY, py);
+          }
+      if (!anyFront) continue;
+      if (nearClip) {
+        minX = 0;
+        maxX = EW - 1;
+        minY = 0;
+        maxY = EH - 1;
+      }
+      for (
+        let j = Math.max(0, Math.floor(minY));
+        j <= Math.min(EH - 1, Math.ceil(maxY));
+        j++
+      ) {
+        for (
+          let i = Math.max(0, Math.floor(minX));
+          i <= Math.min(EW - 1, Math.ceil(maxX));
+          i++
+        ) {
+          const sx = ((2 * (i + 0.5)) / EW - 1) * tanX,
+            sy = (1 - (2 * (j + 0.5)) / EH) * tanY;
+          const vx = f.x + sx * r.x + sy * u.x,
+            vy = f.y + sx * r.y + sy * u.y,
+            vz = f.z + sx * r.z + sy * u.z;
+          const len = Math.hypot(vx, vy, vz);
+          const hit = hitPart(part, origin, {
+            x: (vx * c + vz * s) / len,
+            y: vy / len,
+            z: (-vx * s + vz * c) / len,
+          });
+          if (!hit || hit.distance > maxDistance) continue;
+          projected.add(ei);
+          const pixel = j * EW + i;
+          const blockPixel =
+            Math.floor(j / factor) * W + Math.floor(i / factor);
+          if (
+            hit.distance >= depth[blockPixel]! - 0.06 ||
+            hit.distance >= entityDepth[pixel]!
+          )
+            continue;
+          entityDepth[pixel] = hit.distance;
+          owners[pixel] = ei;
+          const fog = Math.max(
+            0,
+            (hit.distance - 0.55 * maxDistance) / (0.45 * maxDistance)
+          );
+          cv.fillRect(
+            i * pixelScale,
+            band + j * pixelScale,
+            pixelScale,
+            pixelScale,
+            mix(shade(part.color, hit.light), HORIZON, Math.min(1, fog) * 0.75)
+          );
+        }
+      }
+    }
+  }
+  const visibleBounds = new Map<
+    number,
+    { minX: number; maxX: number; minY: number }
+  >();
+  for (let j = 0; j < EH; j++)
+    for (let i = 0; i < EW; i++) {
+      const owner = owners[j * EW + i]!;
+      if (owner < 0) continue;
+      const b = visibleBounds.get(owner) ?? { minX: i, maxX: i, minY: j };
+      b.minX = Math.min(b.minX, i);
+      b.maxX = Math.max(b.maxX, i);
+      b.minY = Math.min(b.minY, j);
+      visibleBounds.set(owner, b);
+    }
+  for (const ei of projected) {
+    const e = entities[ei]!,
+      distance = distances.get(ei)!;
+    const b = visibleBounds.get(ei);
+    if (!b) {
+      hidden.push({ entity: e, distance });
       continue;
     }
-    visible.push(seen);
-    toDraw.push({
-      px: ((ndcX + 1) / 2) * W * scale,
-      py: band + ((1 - ndcY) / 2) * H * scale,
-      dist,
-      e,
-    });
-  }
-  toDraw.sort((a, b) => b.dist - a.dist); // far first, near on top
-  for (const d of toDraw) {
-    const kind = entityKind(d.e.typeId);
-    const color = MARKER_COLORS[kind === "self" ? "player" : kind];
-    const rad = Math.max(4, Math.min(18, 60 / d.dist));
-    cv.fillCircle(d.px, d.py, rad + 2, [0, 0, 0]);
-    cv.fillCircle(d.px, d.py, rad, color);
-    const label = d.e.name || shortName(d.e.typeId);
-    const ls = d.dist < 14 ? 2 : 1;
+    visible.push({ entity: e, distance });
+    const label = e.name || shortName(e.typeId),
+      ls = distance < 14 ? 2 : 1;
     const lw = Canvas.textWidth(label, ls);
     cv.label(
-      Math.round(Math.max(2, Math.min(cv.width - lw - 2, d.px - lw / 2))),
-      Math.round(Math.max(band + 2, d.py - rad - 6 - Canvas.textHeight(ls))),
+      Math.round(
+        Math.max(
+          2,
+          Math.min(
+            cv.width - lw - 2,
+            ((b.minX + b.maxX) * pixelScale) / 2 - lw / 2
+          )
+        )
+      ),
+      Math.round(
+        Math.max(
+          band + 2,
+          band + b.minY * pixelScale - 6 - Canvas.textHeight(ls)
+        )
+      ),
       label,
       INK,
       ls

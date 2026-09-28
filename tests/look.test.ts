@@ -86,7 +86,14 @@ describe("renderFirstPerson", () => {
       tanX: 1,
       tanY: 0.5,
       maxDistance: 64,
-      frame: frame(),
+      frame: {
+        width: 96,
+        height: 54,
+        palette: ["minecraft:stone"],
+        rays: Array.from({ length: 96 * 54 }, (_, i) =>
+          i % 96 < 48 ? [1, 3, 0, 64, 5, 30] : [0, 0, 0, 0, 0, 0]
+        ).flat(),
+      },
       entities: [
         // Screen-left half has stone at 3m: a cow 10m out there is hidden.
         { typeId: "minecraft:cow", x: 5, y: 64.4, z: 10 },

@@ -1,0 +1,69 @@
+import { EquipmentSlot, type Entity, type Vector3 } from "@minecraft/server";
+
+/** Only externally visible state. Never includes inventory, lore or enchantments. */
+export function entityVisual(e: Entity) {
+  const read = <T>(fn: () => T): T | undefined => {
+    try {
+      return fn();
+    } catch {
+      return undefined;
+    }
+  };
+  const bounds = read(() => e.getAABB());
+  const equippable = read(() => e.getComponent("minecraft:equippable"));
+  const equipment: Record<string, string> = {};
+  for (const slot of [
+    EquipmentSlot.Head,
+    EquipmentSlot.Chest,
+    EquipmentSlot.Legs,
+    EquipmentSlot.Feet,
+    EquipmentSlot.Mainhand,
+    EquipmentSlot.Offhand,
+  ]) {
+    const item = read(() => equippable?.getEquipment(slot));
+    if (item) equipment[slot.toLowerCase()] = item.typeId;
+  }
+  return {
+    yaw: read(() => e.getRotation().y),
+    width: bounds ? bounds.extent.x * 2 : undefined,
+    height: bounds ? bounds.extent.y * 2 : undefined,
+    baby: read(() => !!e.getComponent("minecraft:is_baby")),
+    color: read(() => e.getComponent("minecraft:color")?.value),
+    variant: read(() => e.getComponent("minecraft:variant")?.value),
+    sheared: read(() => !!e.getComponent("minecraft:is_sheared")),
+    equipment,
+  };
+}
+
+/** Multiple points on collision bounds keep partially exposed entities as candidates.
+ * The renderer subsequently clips individual model pixels against block depth. */
+export function entityInSight(e: Entity, eye: Vector3): boolean {
+  const bounds = e.getAABB();
+  const points = [e.getHeadLocation(), bounds.center];
+  for (const x of [-0.8, 0.8])
+    for (const y of [-0.8, 0.8])
+      for (const z of [-0.8, 0.8])
+        points.push({
+          x: bounds.center.x + bounds.extent.x * x,
+          y: bounds.center.y + bounds.extent.y * y,
+          z: bounds.center.z + bounds.extent.z * z,
+        });
+  return points.some((target) => {
+    const delta = {
+      x: target.x - eye.x,
+      y: target.y - eye.y,
+      z: target.z - eye.z,
+    };
+    const distance = Math.hypot(delta.x, delta.y, delta.z);
+    if (distance < 0.01) return true;
+    return !e.dimension.getBlockFromRay(
+      eye,
+      { x: delta.x / distance, y: delta.y / distance, z: delta.z / distance },
+      {
+        maxDistance: distance,
+        includeLiquidBlocks: false,
+        includePassableBlocks: true,
+      }
+    );
+  });
+}

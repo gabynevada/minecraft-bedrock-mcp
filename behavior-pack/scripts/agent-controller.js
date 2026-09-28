@@ -1,3 +1,4 @@
+import { entityVisual, entityInSight } from "./entity-visual.js";
 import { world, system, GameMode, Direction, EquipmentSlot, } from "@minecraft/server";
 import { spawnSimulatedPlayer, getPlayerSkin, } from "@minecraft/server-gametest";
 import { applyAppearance, readAppearance, appearanceCapabilities, captureEquipment, restoreEquipment, } from "./agent-appearance.js";
@@ -942,34 +943,11 @@ export function handleAgent(task) {
             const entities = p.dimension
                 .getEntities({ location: eye, maxDistance: 64, closest: 128 })
                 .filter((e) => e.id !== p.id)
-                .filter((e) => {
-                const target = {
-                    x: e.location.x,
-                    y: e.location.y + (e.typeId === "minecraft:player" ? 0.9 : 0.6),
-                    z: e.location.z,
-                };
-                const delta = {
-                    x: target.x - eye.x,
-                    y: target.y - eye.y,
-                    z: target.z - eye.z,
-                };
-                const distance = Math.hypot(delta.x, delta.y, delta.z);
-                if (distance < 0.01)
-                    return true;
-                const hit = p.dimension.getBlockFromRay(eye, {
-                    x: delta.x / distance,
-                    y: delta.y / distance,
-                    z: delta.z / distance,
-                }, {
-                    maxDistance: distance,
-                    includeLiquidBlocks: false,
-                    includePassableBlocks: true,
-                });
-                return !hit;
-            })
+                .filter((e) => entityInSight(e, eye))
                 .map((e) => ({
                 id: e.id,
                 typeId: e.typeId,
+                visual: entityVisual(e),
                 x: e.location.x,
                 y: e.location.y,
                 z: e.location.z,

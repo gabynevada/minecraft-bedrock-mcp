@@ -41,6 +41,8 @@ export interface IsoBox {
   /** Side color; `top` overrides the top face. */
   color: RGB;
   top?: RGB;
+  /** Rotation about this box centre, in radians (entity parts). */
+  yaw?: number;
   alpha?: number;
   /** Omitted = every camera-facing face is drawn. */
   faces?: IsoFaces;
@@ -102,6 +104,22 @@ function jitter(x: number, y: number, z: number): number {
   return 0.96 + (((h >>> 0) % 1000) / 1000) * 0.08;
 }
 
+function boxCorners(box: IsoBox): Array<[number, number]> {
+  const x = (box.x0 + box.x1) / 2,
+    z = (box.z0 + box.z1) / 2;
+  const c = Math.cos(box.yaw ?? 0),
+    s = Math.sin(box.yaw ?? 0);
+  return [
+    [box.x0, box.z0],
+    [box.x1, box.z0],
+    [box.x1, box.z1],
+    [box.x0, box.z1],
+  ].map(([px, pz]) => [
+    x + (px! - x) * c - (pz! - z) * s,
+    z + (px! - x) * s + (pz! - z) * c,
+  ]);
+}
+
 export function renderIso(input: IsoInput): RenderedImage {
   const cam = input.camera;
   const maxW = input.maxW ?? 960;
@@ -123,8 +141,11 @@ export function renderIso(input: IsoInput): RenderedImage {
   let minSY = Infinity;
   let maxSY = -Infinity;
   for (const box of input.boxes) {
-    const [ua, va] = toView(cam, box.x0, box.z0);
-    const [ub, vb] = toView(cam, box.x1, box.z1);
+    const corners = boxCorners(box).map(([x, z]) => toView(cam, x, z));
+    const ua = Math.min(...corners.map((p) => p[0])),
+      va = Math.min(...corners.map((p) => p[1]));
+    const ub = Math.max(...corners.map((p) => p[0])),
+      vb = Math.max(...corners.map((p) => p[1]));
     const [cu, cv] = toView(cam, box.cx, box.cz);
     const p: Prepared = {
       key: cu + cv + box.cy,
@@ -184,6 +205,37 @@ export function renderIso(input: IsoInput): RenderedImage {
     const { box } = p;
     const alpha = box.alpha ?? 1;
     const j = jitter(box.cx, box.cy, box.cz);
+    if (box.yaw !== undefined) {
+      const corners = boxCorners(box);
+      const view = corners.map(([x, z]) => toView(cam, x, z));
+      const cameraX = cam.endsWith("e") ? 1 : -1,
+        cameraZ = cam.startsWith("s") ? 1 : -1;
+      for (let i = 0; i < 4; i++) {
+        const a = corners[i]!,
+          b = corners[(i + 1) % 4]!;
+        const nx = b[1] - a[1],
+          nz = -(b[0] - a[0]);
+        if (nx * cameraX + nz * cameraZ <= 0) continue;
+        const av = view[i]!,
+          bv = view[(i + 1) % 4]!;
+        face(
+          [
+            proj(...av, box.y1),
+            proj(...bv, box.y1),
+            proj(...bv, box.y0),
+            proj(...av, box.y0),
+          ],
+          shade(box.color, Math.abs(nx) > Math.abs(nz) ? 0.72 : 0.88),
+          alpha
+        );
+      }
+      face(
+        view.map(([u, v]) => proj(u, v, box.y1)),
+        box.top ?? box.color,
+        alpha
+      );
+      continue;
+    }
     const faces = box.faces;
     const showUp = faces ? faces.up : true;
     const showU = faces ? faces[fm.u] : true;

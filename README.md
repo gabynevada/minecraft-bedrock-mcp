@@ -249,11 +249,27 @@ Observation uses the character's head position and facing, fixed 80° horizontal
 FOV and 64-block range. Turn the character to change the view. It returns the
 crosshair block, visible entity IDs for targeting, and a schematic raycast image.
 `image:false` returns text/data without an attachment. Entity visibility uses
-native line-of-sight checks plus the image frustum; occluded entities are omitted.
-Entity checks are conservative: glass or passable blocks can hide an entity marker
+native visibility samples on entity bounds plus per-pixel model/block depth tests;
+fully occluded entities are omitted, while exposed body parts remain visible.
+Entity checks are conservative: glass or passable blocks can hide an entity
 even where the block image shows through them. Views currently support only the
 Overworld and do not simulate lighting/darkness. This is bounded geometric
 perception, not a pixel-identical Minecraft client view.
+
+`look`, `observe`, and isometric `scan` images share schematic entity models:
+players/humanoids, creepers, spiders, common farm animals, wolves/cats, chickens,
+and slime/magma cubes. Facing, native height (including babies), sheep wool color,
+and supported equipped armor/held items affect the image. First-person responses
+include observed appearance metadata alongside visible IDs. Top-down maps retain
+compact category markers; admin maps may mark covered entities with pins.
+Player bodies are neutral mannequins, not verified skins. Unknown entities use a
+generic box; unsupported variants, resource-pack textures, leather dyes, poses,
+and animations are not reproduced. Armor and held-item shapes are approximate.
+No inventories or item lore are collected by the appearance pipeline.
+
+Run `bun tests/bds/entity-images.ts` against the configured local test stack for
+live image/appearance and restricted-observation checks. PNG/JSON evidence goes
+to `/tmp/mcp-entity-images`.
 
 `agent inventory` reads the character's slots and visible equipment, including
 counts, names, lore, damage and enchantments. It does not grant items. Dedicated

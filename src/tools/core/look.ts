@@ -12,9 +12,7 @@ import {
 } from "../../utils/render/first-person.js";
 import {
   facingName,
-  markerLegend,
   toToolImages,
-  entityKind,
   SceneEntity,
 } from "../../utils/render/views.js";
 
@@ -360,10 +358,6 @@ export class LookTool extends BaseTool {
               `${s.entity.name || s.entity.typeId.replace(/^minecraft:/, "")} ${s.distance}m`
           )
           .join(", ");
-      const kinds = new Set(
-        out.visible.map((s) => entityKind(s.entity.typeId))
-      );
-      const legend = markerLegend(kinds);
       const message =
         `First-person view from (${r1(eye.x)}, ${r1(eye.y)}, ${r1(eye.z)})` +
         `${fromPlayer ? ` — ${player!.name}'s eyes` : ""}, facing ${heading} ` +
@@ -381,7 +375,7 @@ export class LookTool extends BaseTool {
           : "") +
         `\nImage (attached below): ${out.image.title} (${out.image.width}×${out.image.height}) — ` +
         "crosshair = screen centre; compass letters mark headings; darker faces point east/west, brightest are tops; outlines = block edges; faded = far; blue-tinted = seen through glass" +
-        (legend ? `\n  Markers: ${legend}` : "");
+        "\nEntities: schematic models with observed size, facing and equipment; player skins and unsupported variants are generic, not verified appearance.";
 
       return {
         success: true,
@@ -411,6 +405,7 @@ export class LookTool extends BaseTool {
             type: s.entity.typeId.replace(/^minecraft:/, ""),
             ...(s.entity.name ? { name: s.entity.name } : {}),
             distance: s.distance,
+            appearance: { fidelity: "schematic", ...s.entity.visual },
           })),
         },
         images: toToolImages([out.image]),
@@ -449,6 +444,7 @@ export class LookTool extends BaseTool {
           typeId: string;
           location: Vec3;
           nameTag?: string;
+          visual?: SceneEntity["visual"];
         }>;
       };
       return (data.entities ?? [])
@@ -468,6 +464,7 @@ export class LookTool extends BaseTool {
           y: e.location.y,
           z: e.location.z,
           ...(e.nameTag ? { name: e.nameTag } : {}),
+          ...(e.visual ? { visual: e.visual } : {}),
         }));
     } catch {
       return [];

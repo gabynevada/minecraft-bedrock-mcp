@@ -1,3 +1,4 @@
+import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 import type { AgentTask, AgentSnapshot } from "./agent-protocol.js";
 /**
@@ -536,6 +537,7 @@ function handleEntityOp(task: TaskEntityOp): TaskResult {
         typeId: e.typeId,
         location: { x: e.location.x, y: e.location.y, z: e.location.z },
         nameTag: e.nameTag,
+        visual: entityVisual(e),
       }));
       return ok(task.id, { entities: list, count: entities.length, truncated });
     }

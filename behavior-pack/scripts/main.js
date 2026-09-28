@@ -1,3 +1,4 @@
+import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
@@ -315,6 +316,7 @@ function handleEntityOp(task) {
                 typeId: e.typeId,
                 location: { x: e.location.x, y: e.location.y, z: e.location.z },
                 nameTag: e.nameTag,
+                visual: entityVisual(e),
             }));
             return ok(task.id, { entities: list, count: entities.length, truncated });
         }
