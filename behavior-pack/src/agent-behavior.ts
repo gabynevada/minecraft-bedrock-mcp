@@ -1,23 +1,60 @@
 import { system, world } from "@minecraft/server";
 import type { SimulatedPlayer } from "@minecraft/server-gametest";
-import type { AgentInput, AgentAction } from "./agent-protocol.js";
+import type { AgentInput, AgentAction, Point } from "./agent-protocol.js";
 import { observeItem } from "./agent-items.js";
 import { safeMove, direction } from "./agent-observation.js";
-import {
-  checkDefense,
-  checkProtectionActive,
-  checkProtectionStep,
-  protectionTarget,
-  isDefenseVisibilityFailure,
-  trackProtection,
-  witnessed,
-  incomingThreats,
-  protectionView,
-} from "./agent-protection.js";
+import { assignmentFor } from "./agent-assignment.js";
+import { witnessed } from "./agent-perception.js";
 import { pointInSight } from "./entity-visual.js";
 
-/** A bounded local feedback loop, never a queued script of unchecked attacks. */
-export function startProtectionBehavior(
+/** A ward witnessed this recently (5 s) still guides escort and regroup. */
+const WARD_MEMORY_TICKS = 100;
+/** Longest guarded bow shot, enough for high-circling flying mobs. */
+const BOW_RANGE = 24;
+/** Beyond this distance an escort routes with native pathfinding. */
+const ROUTE_DISTANCE = 8;
+/** Within this distance a pursued quarry is in melee reach. */
+const MELEE_REACH = 2.6;
+/** A pursuit keeps heading for a lost quarry's last witnessed point this long. */
+const PURSUIT_MEMORY_TICKS = 20;
+/** A step check failure that means "stay inside the leash or arena". */
+const OUT_OF_BOUNDS = ["ESCAPE_LEASH_EXCEEDED", "ARENA_EXCEEDED"];
+/** Native pathfinding plans reliably only this far; longer routes go in legs. */
+const ROUTE_LEG = 10;
+/** Consecutive empty plans before a route is abandoned. A fresh spawn can
+ * return an empty plan before the pathfinder is ready. */
+const ROUTE_ATTEMPTS = 3;
+/** The next leg of a route toward goal: at most ROUTE_LEG blocks away. */
+export function routeLeg(from: Point, goal: Point): Point {
+  const d = Math.hypot(goal.x - from.x, goal.y - from.y, goal.z - from.z);
+  if (d <= ROUTE_LEG) return goal;
+  const f = ROUTE_LEG / d;
+  return {
+    x: from.x + (goal.x - from.x) * f,
+    y: from.y + (goal.y - from.y) * f,
+    z: from.z + (goal.z - from.z) * f,
+  };
+}
+/** Plan a leg toward goal; throws only after repeated empty plans. */
+export function planRoute(
+  p: SimulatedPlayer,
+  goal: Point,
+  failures: number,
+  ev: Record<string, unknown>
+): number {
+  const nav = p.navigateToLocation(routeLeg(p.location, goal), 1);
+  if (nav.isFullPath || nav.getPath().length >= 2) {
+    ev["full_path"] = nav.isFullPath;
+    ev["replans"] = Number(ev["replans"] ?? 0) + 1;
+    return 0;
+  }
+  ev["failed_plans"] = Number(ev["failed_plans"] ?? 0) + 1;
+  if (failures + 1 >= ROUTE_ATTEMPTS) throw new Error("NO_SAFE_PATH");
+  return failures + 1;
+}
+/** A bounded local feedback loop, never a queued script of unchecked attacks.
+ * The character's assignment authorizes every strike and step. */
+export function startAssignedBehavior(
   p: SimulatedPlayer,
   agent: string,
   owner: string,
@@ -28,20 +65,41 @@ export function startProtectionBehavior(
   if (
     !b ||
     !input.guard ||
-    !["engage", "recover", "escort", "escape", "guard", "regroup"].includes(
-      b.kind
-    )
+    ![
+      "engage",
+      "recover",
+      "escort",
+      "escape",
+      "guard",
+      "regroup",
+      "search",
+      "pursue",
+    ].includes(b.kind)
   )
     throw new Error("INVALID_BEHAVIOR");
-  checkProtectionActive(agent, owner, b.registration);
+  const a = assignmentFor(agent, owner);
+  if (!a) throw new Error("DEFENSE_NOT_AUTHORIZED");
+  a.checkActive(b.registration);
   if (
     b.kind === "engage" &&
     (!input.entity_id ||
-      !input.guard.defense ||
-      input.guard.defense.registration !== b.registration ||
+      !a.grantsStrike(input.guard, b.registration) ||
       !["melee", "bow"].includes(b.style ?? ""))
   )
     throw new Error("DEFENSE_NOT_AUTHORIZED");
+  // Only a hunt guard for the pursued quarry authorizes a pursuit.
+  if (
+    b.kind === "pursue" &&
+    (!input.entity_id ||
+      input.guard.hunt?.registration !== b.registration ||
+      input.guard.hunt.quarry_id !== input.entity_id)
+  )
+    throw new Error("HUNT_NOT_AUTHORIZED");
+  // A hunter searches a chosen waypoint inside its arena.
+  if (b.kind === "search" && a.kind === "hunt") {
+    if (!input.position) throw new Error("INVALID_BEHAVIOR");
+    a.checkStep(b.registration, input.position);
+  }
   if (
     b.kind === "escape" &&
     !["backward", "left", "right"].includes(b.escape_direction ?? "")
@@ -57,8 +115,17 @@ export function startProtectionBehavior(
     throw new Error("INVALID_DEFENSIVE_MANEUVER");
   const consumes =
     b.kind === "recover" || (b.kind === "escape" && !!input.guard.item);
-  const watchStart =
-    b.kind === "guard" ? protectionView(agent, owner) : undefined;
+  const watchStart = b.kind === "guard" ? a.observedDamage() : undefined;
+  // Movement windows end on anything new: a hit or sighting, or a threat
+  // that was not already present when the move began.
+  const eventBaseline = a.latestEventTick(),
+    threatAtStart = a.imminentThreat();
+  const interruption = () =>
+    a.latestEventTick() > eventBaseline
+      ? "attack"
+      : !threatAtStart && a.imminentThreat()
+        ? "threat"
+        : undefined;
   const start = system.currentTick,
     ev = result.evidence;
   ev["behavior"] = b.kind;
@@ -131,7 +198,7 @@ export function startProtectionBehavior(
   let using = false,
     released = false,
     chargeTick = 0,
-    nextStrike = start + 2;
+    nextStrike = start;
   let reactionUntil = 0,
     nextReaction = start;
   let previousSelfHealth = health();
@@ -140,13 +207,35 @@ export function startProtectionBehavior(
   // Supplied from the model's observation, never from hidden live coordinates.
   let lastAim = input.position ? { ...input.position } : undefined;
   const initial = { ...p.location };
+  // Only a stationary watch or a melee fight blocks; other behaviors move.
+  const blocks =
+    b.kind === "guard" || (b.kind === "engage" && b.style === "melee");
+  let shieldUp = false,
+    sprinting = false,
+    quarryLostAt: number | undefined;
+  const block = (lower = false) => {
+    const raised = a.shieldReflex(lower);
+    if (raised && !shieldUp)
+      ev["shield_raises"] = Number(ev["shield_raises"] ?? 0) + 1;
+    shieldUp = raised;
+  };
+  if (!blocks) block(true);
   const cancel = () => {
+    if (shieldUp) block(true);
     if (using && b.style === "bow" && !released) {
       p.selectedSlotIndex = (slot + 1) % 9;
       ev["cancelled_before_release"] = true;
     }
     if (using) p.stopUsingItem();
     using = false;
+    if (sprinting) {
+      sprinting = false;
+      try {
+        p.isSprinting = false;
+      } catch {
+        /* An invalid player is not sprinting. */
+      }
+    }
     p.stopMoving();
   };
   const complete = (outcome: string) => {
@@ -194,29 +283,62 @@ export function startProtectionBehavior(
   const protectedStep = (forward: number, strafe: number) => {
     if (p.isOnGround === false) return step(forward, strafe);
     const d = direction(p.getRotation().y);
-    checkProtectionStep(
-      agent,
-      owner,
+    a.checkStep(
       b.registration,
       {
         x: p.location.x + (d.x * forward + d.z * strafe) * 0.8,
         y: p.location.y,
         z: p.location.z + (d.z * forward - d.x * strafe) * 0.8,
       },
-      b.kind === "engage" ? input.guard!.defense : undefined,
+      b.kind === "engage" ? input.guard : undefined,
       b.kind === "regroup"
     );
     return step(forward, strafe);
   };
+  // Native pathfinding for routes a straight checked step cannot take. Goals
+  // are witnessed or remembered points, and routes stop in water.
+  let route: { goal: Point; tick: number } | undefined,
+    routeFailures = 0;
+  const navigate = (goal: Point, tick: number) => {
+    if (p.isInWater === true) throw new Error("UNSAFE_PATH");
+    if (
+      route &&
+      tick - route.tick < 10 &&
+      Math.hypot(route.goal.x - goal.x, route.goal.z - goal.z) < 1.5
+    )
+      return;
+    routeFailures = planRoute(p, goal, routeFailures, ev);
+    route = { goal: { ...goal }, tick };
+    ev["stage"] = "route";
+  };
+  let glanceUntil = 0,
+    nextGlance = start + 20,
+    glanceAt: Point | undefined,
+    leashLostAt: number | undefined;
+  // Step toward the ward on checked ground while keeping the current facing;
+  // route around obstacles only when no direct step is safe.
+  const returnToWard = (ward: Point, tick: number) => {
+    const d = direction(p.getRotation().y);
+    const wx = ward.x - p.location.x,
+      wz = ward.z - p.location.z,
+      length = Math.hypot(wx, wz) || 1;
+    if (
+      route ||
+      !step((wx * d.x + wz * d.z) / length, (wx * d.z - wz * d.x) / length)
+    )
+      navigate(ward, tick);
+  };
   // Jev chooses the maneuver; native code only tests the chosen condition.
   const react = (tick: number): "moving" | "blocked" | "idle" => {
     if (!b.maneuver) return "idle";
-    const threat = incomingThreats(agent, owner).threats.find(
-      (t) =>
-        t.threatened_actor === "guardian" &&
-        t.urgency === "high" &&
-        t.expires_tick >= tick
-    );
+    const threat = a
+      .threats()
+      .threats.find(
+        (t) =>
+          t.threatened_actor === "guardian" &&
+          t.urgency === "high" &&
+          t.expires_tick >= tick
+      );
     if (!threat) {
       reactionUntil = 0;
       return "idle";
@@ -236,7 +358,16 @@ export function startProtectionBehavior(
         : b.maneuver === "sidestep_right"
           ? 1
           : 0;
-    if (!protectedStep(forward, strafe)) {
+    let stepped: boolean;
+    try {
+      stepped = protectedStep(forward, strafe);
+    } catch (e) {
+      // A dodge that would leave the leash is skipped; the fight continues.
+      if (!(e instanceof Error) || !OUT_OF_BOUNDS.includes(e.message)) throw e;
+      ev["defensive_blocked"] = true;
+      return "idle";
+    }
+    if (!stepped) {
       ev["defensive_blocked"] = true;
       return "blocked";
     }
@@ -253,7 +384,7 @@ export function startProtectionBehavior(
         elapsed = tick - start;
       // Ownership and expiry apply to every behavior. Self-recovery needs no
       // target coordinates; combat still uses the full checkDefense below.
-      checkProtectionActive(agent, owner, b.registration);
+      a.checkActive(b.registration);
       const currentHealth = health();
       ev["observed_health_lost"] =
         Number(ev["observed_health_lost"]) +
@@ -262,20 +393,19 @@ export function startProtectionBehavior(
       if (b.kind === "guard") {
         if (elapsed >= 70) return complete("threat_watch_complete");
         // Aim while waiting, then preserve the current movement frame for the burst.
-        if (tick >= reactionUntil) trackProtection(agent, owner, true);
+        if (tick >= reactionUntil) a.track(true);
         ev["stage"] = "watch_threats";
+        block();
         const response = react(tick);
         if (response === "blocked") return complete("defensive_route_blocked");
         if (response === "moving") return false;
         p.stopMoving();
         if (ev["threat_triggers"]) return complete("threat_response_complete");
-        const view = protectionView(agent, owner);
+        const damage = a.observedDamage();
         if (
-          view &&
+          damage &&
           watchStart &&
-          (view.observed_damage > watchStart.observed_damage ||
-            (view.observed_self_damage ?? 0) >
-              (watchStart.observed_self_damage ?? 0))
+          (damage.others > watchStart.others || damage.self > watchStart.self)
         )
           return complete("threat_watch_interrupted");
         return false;
@@ -332,17 +462,38 @@ export function startProtectionBehavior(
         return false;
       }
       if (b.kind === "escort" || b.kind === "regroup") {
-        const target = protectionTarget(agent, owner, b.registration);
+        // Anything new needs a fresh decision, not the rest of this window.
+        const cause = interruption();
+        if (cause) return complete(`${b.kind}_interrupted_by_${cause}`);
+        let ward: { position: Point; head: Point };
+        try {
+          const target = a.target(b.registration);
+          ward = { position: target.location, head: target.getHeadLocation() };
+        } catch (e) {
+          if (!(e instanceof Error) || e.message !== "TARGET_NOT_VISIBLE")
+            throw e;
+          // A routed walk faces along its path, and a guardian facing an
+          // attacker glances back only now and then: keep the last witnessed point.
+          const known = a.lastSeen(b.registration);
+          if (!route && known.age_ticks > WARD_MEMORY_TICKS) throw e;
+          ward = known;
+        }
         const distance = Math.hypot(
-          p.location.x - target.location.x,
-          p.location.z - target.location.z
+          p.location.x - ward.position.x,
+          p.location.z - ward.position.z
         );
         ev["remaining_distance"] = distance;
         if (distance <= Math.min(8, Math.max(2, b.follow_distance ?? 3)))
           return complete(`${b.kind}_distance_reached`);
-        if (elapsed >= 20) return complete(`${b.kind}_window_complete`);
+        if (elapsed >= (route ? 40 : 20))
+          return complete(`${b.kind}_window_complete`);
+        // Regroup steps must each reduce separation; only a blocked regroup routes.
+        if (route || (b.kind === "escort" && distance > ROUTE_DISTANCE)) {
+          if (elapsed > 2 || route) navigate(ward.position, tick);
+          return false;
+        }
         ev["stage"] = "approach";
-        p.lookAtLocation(target.getHeadLocation());
+        p.lookAtLocation(ward.head);
         const approach = (forward: number, strafe: number) => {
           if (b.kind !== "regroup") return step(forward, strafe);
           try {
@@ -358,10 +509,96 @@ export function startProtectionBehavior(
             throw e;
           }
         };
-        if (elapsed > 2 && !approach(1, 0)) {
-          if (!approach(0, 1) && !approach(0, -1))
-            throw new Error("NO_SAFE_STEP");
+        if (
+          elapsed > 2 &&
+          !approach(1, 0) &&
+          !approach(0, 1) &&
+          !approach(0, -1)
+        )
+          navigate(ward.position, tick);
+        return false;
+      }
+      if (b.kind === "search") {
+        const cause = interruption();
+        if (cause) return complete(`search_interrupted_by_${cause}`);
+        if (a.sighted(b.registration) && elapsed > 0)
+          return complete(
+            a.kind === "hunt" ? "quarry_sighted" : "ward_reacquired"
+          );
+        // A guardian walks to where its ward was last seen; a hunter to
+        // its chosen waypoint.
+        const goal = input.position ?? a.lastSeen(b.registration).position;
+        const distance = Math.hypot(
+          p.location.x - goal.x,
+          p.location.z - goal.z
+        );
+        ev["remaining_distance"] = distance;
+        if (distance <= Math.max(2, b.follow_distance ?? 3))
+          return complete("search_point_reached");
+        if (elapsed >= 100) return complete("search_window_complete");
+        navigate(goal, tick);
+        return false;
+      }
+      if (b.kind === "pursue") {
+        // Anything new needs a fresh decision, not the rest of this window.
+        const cause = interruption();
+        if (cause) return complete(`pursue_interrupted_by_${cause}`);
+        const target = world.getEntity(input.entity_id!);
+        if (!target?.isValid) return complete("target_unavailable");
+        let goal: Point, head: Point | undefined;
+        try {
+          a.authorizeStrike(input.guard, input.entity_id);
+          head = target.getHeadLocation();
+          goal = { ...target.location };
+          lastAim = { ...head };
+          quarryLostAt = undefined;
+        } catch (e) {
+          const reason = e instanceof Error ? e.message : String(e);
+          if (!a.isVisibilityFailure(reason)) throw e;
+          // Keep heading for where the quarry was last witnessed, briefly.
+          quarryLostAt ??= tick;
+          if (!lastAim || tick - quarryLostAt >= PURSUIT_MEMORY_TICKS)
+            return complete("quarry_lost");
+          goal = { ...lastAim, y: lastAim.y - 1.6 };
         }
+        try {
+          a.checkStep(b.registration, p.location);
+        } catch (e) {
+          if (e instanceof Error && OUT_OF_BOUNDS.includes(e.message))
+            return complete("arena_edge");
+          throw e;
+        }
+        const distance = Math.hypot(
+          p.location.x - goal.x,
+          p.location.z - goal.z
+        );
+        ev["remaining_distance"] = distance;
+        if (head && distance <= MELEE_REACH) return complete("quarry_in_reach");
+        if (elapsed >= 40) return complete("pursue_window_complete");
+        if (!sprinting) {
+          sprinting = true;
+          try {
+            p.isSprinting = true;
+          } catch {
+            /* Walking pursuit still closes in. */
+          }
+        }
+        if (route || distance > ROUTE_DISTANCE) {
+          navigate(goal, tick);
+          return false;
+        }
+        ev["stage"] = "approach";
+        p.lookAtLocation(head ?? { ...goal, y: goal.y + 1.6 });
+        const forward = () => {
+          try {
+            return protectedStep(1, 0);
+          } catch (e) {
+            if (e instanceof Error && OUT_OF_BOUNDS.includes(e.message))
+              return false;
+            throw e;
+          }
+        };
+        if (!forward()) navigate(goal, tick);
         return false;
       }
       const target = world.getEntity(input.entity_id!);
@@ -380,24 +617,67 @@ export function startProtectionBehavior(
           Number(ev["observed_target_damage"]) + previousHealth - hp;
       if (hp !== undefined) previousHealth = hp;
       if (hp !== undefined && hp <= 0) return complete("target_dead");
+      // A long fight faces away from the ward. Glance back briefly, without
+      // moving or striking, so ward sight stays fresh for authorization.
+      if (!using && tick >= glanceUntil && tick >= nextGlance) {
+        glanceAt = a.glance(input.guard);
+        if (glanceAt) {
+          glanceUntil = tick + 4;
+          nextGlance = tick + 30;
+          ev["ward_glances"] = Number(ev["ward_glances"] ?? 0) + 1;
+        }
+      }
+      if (tick < glanceUntil && glanceAt) {
+        ev["stage"] = "glance_ward";
+        block(true);
+        p.stopMoving();
+        p.lookAtLocation(glanceAt);
+        a.track(false);
+        if (!a.glance(input.guard)) glanceUntil = tick;
+        return false;
+      }
       // No walking or attacks during reacquisition. A chosen engagement may
       // aim at cached evidence, but full authorization must pass again first.
       try {
-        checkDefense(agent, owner, input.guard!.defense, input.entity_id);
+        a.authorizeStrike(input.guard, input.entity_id);
       } catch (e) {
         const reason = e instanceof Error ? e.message : String(e);
-        if (!isDefenseVisibilityFailure(reason)) throw e;
+        if (reason === "DEFENSE_LEASH_EXCEEDED") {
+          // Knockback or a chase carried the guardian past the leash. Back
+          // toward the ward facing the target, never striking until the leash
+          // allows it again, instead of abandoning the fight.
+          ev["stage"] = "return_to_leash";
+          block(true);
+          leashLostAt ??= tick;
+          if (using) cancel();
+          if (tick - leashLostAt >= 40 || elapsed >= 70) throw e;
+          if (lastAim) p.lookAtLocation(lastAim);
+          returnToWard(a.lastSeen(b.registration).position, tick);
+          return false;
+        }
+        if (!a.isVisibilityFailure(reason)) throw e;
         ev["visibility_failure"] = reason;
         ev["stage"] = "reacquire";
+        block(true);
         visibilityLostAt ??= tick;
         cancel();
         // Cancelling a charged bow changes slots to prevent accidental release.
         p.selectedSlotIndex = slot;
         if (tick - visibilityLostAt >= 20 || elapsed >= 70) throw e;
-        if (reason === "DEFENSE_ATTACKER_NOT_VISIBLE" && lastAim)
+        if (
+          (reason === "DEFENSE_ATTACKER_NOT_VISIBLE" ||
+            reason === "HUNT_TARGET_NOT_VISIBLE") &&
+          lastAim
+        )
           p.lookAtLocation(lastAim);
-        else trackProtection(agent, owner, true);
+        else a.track(true);
         return false;
+      }
+      if (leashLostAt !== undefined) {
+        ev["leash_returns"] = Number(ev["leash_returns"] ?? 0) + 1;
+        leashLostAt = undefined;
+        route = undefined;
+        p.stopMoving();
       }
       if (visibilityLostAt !== undefined) {
         ev["visibility_reacquisitions"] =
@@ -415,27 +695,53 @@ export function startProtectionBehavior(
       lastAim = { ...end };
       p.lookAtLocation(lastAim);
       const distance = Math.hypot(end.x - eye.x, end.y - eye.y, end.z - eye.z);
-      const range = b.style === "bow" ? 16 : 3;
+      const range = b.style === "bow" ? BOW_RANGE : 3;
       const aimed =
         p.getEntitiesFromViewDirection({ maxDistance: range })[0]?.entity.id ===
         target.id;
       const response = react(tick);
       if (response === "blocked") return complete("defensive_route_blocked");
       if (response === "moving") return false;
+      // A flying attacker cannot be walked to: hold position facing it, shield
+      // up, and strike the moment it swoops into reach.
+      if (
+        b.style === "melee" &&
+        distance > 2.6 &&
+        target.isOnGround === false &&
+        end.y > eye.y + 0.5
+      ) {
+        ev["stage"] = "await_swoop";
+        p.stopMoving();
+        route = undefined;
+        block();
+        return false;
+      }
       if (b.style === "melee" && distance > 2.6) {
         ev["stage"] = "approach";
+        block(true);
         if (b.maneuver) {
-          if (!protectedStep(1, 0)) {
+          let stepped: boolean;
+          try {
+            stepped = protectedStep(1, 0);
+          } catch (e) {
+            // Closing on an attacker within reach is not pursuit.
+            if (!(e instanceof Error) || e.message !== "ESCAPE_LEASH_EXCEEDED")
+              throw e;
+            stepped = step(1);
+          }
+          if (!stepped) {
             ev["defensive_blocked"] = true;
             return complete("defensive_route_blocked");
           }
-        } else if (!step(1) && !step(0, 1) && !step(0, -1))
-          throw new Error("NO_SAFE_STEP");
+        } else if (route || (!step(1) && !step(0, 1) && !step(0, -1)))
+          navigate(target.location, tick);
         return false;
       }
       p.stopMoving();
+      route = undefined;
       if (!aimed || distance > range || !pointInSight(p.dimension, eye, end)) {
         ev["stage"] = "aim";
+        if (b.style === "melee") block();
         if (using) {
           cancel();
           expected = fingerprint();
@@ -447,7 +753,7 @@ export function startProtectionBehavior(
         return false;
       }
       if (b.style === "bow") {
-        const incoming = incomingThreats(agent, owner).threats;
+        const incoming = a.threats().threats;
         if (
           incoming.some(
             (t) =>
@@ -477,6 +783,8 @@ export function startProtectionBehavior(
         return false;
       }
       ev["stage"] = "strike";
+      // Hold the shield up between strikes; drop it only on the strike tick.
+      block(tick >= nextStrike);
       if (tick >= nextStrike) {
         // attackEntity bypasses geometry in Bedrock; explicit reach, LOS and first-hit checks above are mandatory.
         if (p.attackEntity(target)) {

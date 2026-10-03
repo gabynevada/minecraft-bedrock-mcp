@@ -68,6 +68,8 @@ function harness(provider?: DecisionProvider) {
   let owner = "caller",
     delay = 5,
     generation = "g";
+  // Combat evidence each registration starts with; empty means a calm world.
+  const events: NonNullable<AgentObservation["protection"]>["events"] = [];
   const bridge = {
     isConnected: true,
     get agentGeneration() {
@@ -109,11 +111,34 @@ function harness(provider?: DecisionProvider) {
           registration: task.protection.registration,
           player_entity_id: task.protection.player_entity_id ?? "guide",
           player_name: "Guide",
-          events: [],
+          events: structuredClone(events),
           observed_damage: 0,
           incomplete: false,
         };
         return ok(structuredClone(observation.protection));
+      }
+      if (task.op === "hunt") {
+        if (owner !== task.owner) return fail("CONTROL_IN_USE");
+        if (!task.hunt) {
+          delete observation.hunt;
+          return ok({});
+        }
+        observation.hunt = {
+          registration: task.hunt.registration,
+          quarry: task.hunt.players.map((name) => ({
+            name,
+            ...(name === "Guide" ? { entity_id: "guide" } : {}),
+            state: name === "Guide" ? "hunting" : "offline",
+            kills: 0,
+          })),
+          kills: [],
+          events: [],
+          observed_self_damage: 0,
+          observed_quarry_damage: 0,
+          hunting_from: task.hunt.hunting_from,
+          incomplete: false,
+        };
+        return ok(structuredClone(observation.hunt));
       }
       if (task.op === "observe") {
         await Bun.sleep(delay);
@@ -128,6 +153,10 @@ function harness(provider?: DecisionProvider) {
       await Bun.sleep(delay);
       if (task.input.action === "move")
         observation.self.position!.z += task.input.forward!;
+      if (task.input.action === "join" || task.input.action === "respawn") {
+        observation.self.lifecycle = "alive";
+        observation.self.player_name = "A";
+      }
       return ok({
         ...observation.self,
         action: {
@@ -136,7 +165,10 @@ function harness(provider?: DecisionProvider) {
           state: "completed",
           reason: null,
           elapsed_ticks: 5,
-          evidence: {},
+          // Hunt behaviors make progress: a pursuit moves, a strike lands.
+          evidence: task.input.guard?.hunt
+            ? { strikes: 1, distance_moved: 1 }
+            : {},
         },
       });
     },
@@ -176,8 +208,31 @@ function harness(provider?: DecisionProvider) {
     actions,
     tasks,
     owner: () => owner,
+    /** An unattributed recent hit: the guardian is under pressure, not calm. */
+    hurt: () =>
+      events.push({
+        event_id: "h",
+        tick: 1,
+        expires_at: Date.now() + 600000,
+        victim_id: "a",
+        cause: "entityAttack",
+        damage: 1,
+      }),
     setDelay: (ms: number) => {
       delay = ms;
+    },
+    /** The hunter's own hit kills the quarry. */
+    killQuarry: () => {
+      const q = observation.hunt!.quarry[0]!;
+      q.state = "killed";
+      q.kills = 1;
+      observation.hunt!.kills.push({
+        kill_id: "k",
+        tick: 1,
+        quarry_id: "guide",
+        name: q.name,
+        cause: "entityAttack",
+      });
     },
     restart: () => {
       generation = "g2";
@@ -574,7 +629,7 @@ test("protect defaults to Jev, rejects alternate modes and requires a batch prov
   }
 });
 
-test("protect calls the batch provider even for a single permitted escort choice", async () => {
+test("protect asks the batch provider under pressure, but a calm escort follows by rule", async () => {
   let calls = 0;
   const h = harness({
     choose: async () => {
@@ -595,16 +650,26 @@ test("protect calls the batch provider even for a single permitted escort choice
     },
   });
   try {
-    const r = await h.start({
+    const calm = await h.start({
       goal: { type: "protect", player_entity_id: "guide" },
       limits: { max_actions: 1 },
     });
-    const end = await h.settled((r.data as GoalStatus).goal_id);
+    let end = await h.settled((calm.data as GoalStatus).goal_id);
+    expect(calls).toBe(0);
+    expect(end.model_calls).toBe(0);
+    expect(end.protection?.decision_source).toBe("routine");
+    expect(h.actions[0]?.behavior?.kind).toBe("escort");
+    h.hurt();
+    const pressed = await h.start({
+      goal: { type: "protect", player_entity_id: "guide" },
+      limits: { max_actions: 1 },
+    });
+    end = await h.settled((pressed.data as GoalStatus).goal_id);
     expect(end.decision).toBe("jev");
     expect(calls).toBe(1);
     expect(end.model_calls).toBe(1);
     expect(end.input_tokens).toBe(5);
-    expect(h.actions[0]?.behavior?.kind).toBe("escort");
+    expect(h.actions[1]?.behavior?.kind).toBe("escort");
   } finally {
     await h.service.stop();
     await h.agents.stop();
@@ -629,6 +694,7 @@ test("wait delivers durable protection escalation to the owning principal", asyn
       ),
     }),
   });
+  h.hurt();
   try {
     const started = await h.start({
       goal: { type: "protect", player_entity_id: "guide" },
@@ -710,4 +776,315 @@ test("larger Jev budgets retain explicit limits and reject out-of-range quotas",
       goalToolSchema.safeParse({ ...start, limits: { max_model_calls: value } })
         .success
     ).toBe(false);
+});
+
+function reassessing(): DecisionProvider {
+  return {
+    choose: async () => {
+      throw new Error("batch only");
+    },
+    evaluate: async (_state, questions) => ({
+      inputTokens: 5,
+      answers: Object.fromEntries(
+        Object.entries(questions).map(([id, q]) => [
+          id,
+          {
+            choice: id === "activity" ? Object.keys(q.options)[0]! : "reassess",
+            confidence: 0,
+          },
+        ])
+      ),
+    }),
+  };
+}
+async function until<T>(read: () => Promise<T>, done: (v: T) => boolean) {
+  for (let i = 0; i < 400; i++) {
+    const v = await read();
+    if (done(v)) return v;
+    await Bun.sleep(10);
+  }
+  throw new Error("condition not reached");
+}
+
+test("persistent protection recovers from escalation and re-registers by name with rejoin", async () => {
+  const h = harness(reassessing());
+  h.hurt();
+  try {
+    const id = (
+      (
+        await h.start({
+          goal: { type: "protect", player: "Guide", persistent: true },
+        })
+      ).data as GoalStatus
+    ).goal_id;
+    const s = await until(
+      () => h.status(id),
+      (s) => (s.protection?.guardian?.recoveries ?? 0) >= 2
+    );
+    expect(s.state).toBe("running");
+    expect(s.protection?.guardian?.last_reason).toBe("REASSESSMENT_EXHAUSTED");
+    const registrations = h.tasks.filter(
+      (t) => t.op === "protect" && t.protection
+    );
+    expect(registrations.length).toBeGreaterThanOrEqual(2);
+    for (const t of registrations)
+      expect(t.protection).toMatchObject({ player: "Guide", rejoin: true });
+    await h.call({ action: "cancel", goal_id: id });
+    expect((await h.status(id)).state).toBe("cancelled");
+    expect(h.observation.protection).toBeUndefined();
+  } finally {
+    await h.service.stop();
+    await h.agents.stop();
+  }
+});
+
+test("persistent protection respawns a dead guardian and restocks from its chest", async () => {
+  const h = harness(reassessing());
+  try {
+    const id = (
+      (
+        await h.start({
+          goal: {
+            type: "protect",
+            player: "Guide",
+            persistent: true,
+            resupply: { x: 5, y: 64, z: 5 },
+          },
+        })
+      ).data as GoalStatus
+    ).goal_id;
+    h.observation.self.lifecycle = "dead";
+    await until(
+      async () => h.actions,
+      (a) => a.some((i) => i.action === "respawn")
+    );
+    h.observation.self.lifecycle = "alive";
+    // Unarmed at start, then fresh after the respawn: two restocks.
+    const s = await until(
+      () => h.status(id),
+      (s) =>
+        (s.protection?.guardian?.respawns ?? 0) >= 1 &&
+        (s.protection?.guardian?.resupplies ?? 0) >= 2
+    );
+    expect(s.state).toBe("running");
+    const kinds = h.actions.map((i) => i.behavior?.kind ?? i.action);
+    expect(kinds.slice(0, 3)).toEqual(["resupply", "respawn", "resupply"]);
+    const resupply = h.actions.find((i) => i.behavior?.kind === "resupply");
+    expect(resupply?.position).toEqual({ x: 5, y: 64, z: 5 });
+    await h.call({ action: "cancel", goal_id: id });
+  } finally {
+    await h.service.stop();
+    await h.agents.stop();
+  }
+});
+
+test("long limits and resupply require persistent protection", () => {
+  const start = {
+    action: "start",
+    agent: "Guardian",
+    request_id: "persistent",
+    goal: { type: "protect", player: "Ward" },
+  };
+  const long = { limits: { duration_ms: 3600000, max_actions: 50000 } };
+  expect(goalToolSchema.safeParse({ ...start, ...long }).success).toBe(false);
+  expect(
+    goalToolSchema.safeParse({
+      ...start,
+      ...long,
+      goal: { ...start.goal, persistent: true },
+    }).success
+  ).toBe(true);
+  expect(
+    goalToolSchema.safeParse({
+      ...start,
+      goal: { ...start.goal, resupply: { x: 1, y: 2, z: 3 } },
+    }).success
+  ).toBe(false);
+  expect(
+    goalToolSchema.safeParse({
+      ...start,
+      goal: { ...start.goal, persistent: true, hostile_radius: 20 },
+    }).success
+  ).toBe(false);
+});
+
+test("a persistent goal joins a suspended guardian before starting", async () => {
+  const h = harness(reassessing());
+  h.observation.self.lifecycle = "absent";
+  h.observation.self.player_name = null;
+  try {
+    expect(
+      (
+        await h.start({
+          goal: { type: "protect", player: "Guide" },
+        })
+      ).success
+    ).toBe(false);
+    const started = await h.start({
+      goal: { type: "protect", player: "Guide", persistent: true },
+    });
+    expect(started.success).toBe(true);
+    expect(h.actions[0]?.action).toBe("join");
+    await h.call({
+      action: "cancel",
+      goal_id: (started.data as GoalStatus).goal_id,
+    });
+  } finally {
+    await h.service.stop();
+    await h.agents.stop();
+  }
+});
+
+test("an armed guardian without healing restocks once, then waits out the cooldown", async () => {
+  const h = harness(reassessing());
+  h.observation.inventory.slots = [
+    {
+      slot: 0,
+      type: "minecraft:iron_sword",
+      count: 1,
+      capability: "melee",
+      fingerprint: "sword",
+    },
+  ];
+  try {
+    const id = (
+      (
+        await h.start({
+          goal: {
+            type: "protect",
+            player: "Guide",
+            persistent: true,
+            resupply: { x: 5, y: 64, z: 5 },
+          },
+        })
+      ).data as GoalStatus
+    ).goal_id;
+    const s = await until(
+      () => h.status(id),
+      (s) => (s.protection?.guardian?.recoveries ?? 0) >= 2
+    );
+    expect(s.protection?.guardian?.resupplies).toBe(1);
+    expect(s.protection?.guardian?.next_resupply_at).toBeGreaterThan(
+      Date.now()
+    );
+    expect(
+      h.actions.filter((i) => i.behavior?.kind === "resupply")
+    ).toHaveLength(1);
+    await h.call({ action: "cancel", goal_id: id });
+  } finally {
+    await h.service.stop();
+    await h.agents.stop();
+  }
+});
+
+const firstChoice: DecisionProvider = {
+  choose: async () => {
+    throw new Error("batch only");
+  },
+  evaluate: async (_state, questions) => ({
+    inputTokens: 1,
+    answers: Object.fromEntries(
+      Object.entries(questions).map(([id, q]) => [
+        id,
+        { choice: Object.keys(q.options)[0]!, confidence: 1 },
+      ])
+    ),
+  }),
+};
+const hunt = (extra = {}) => ({
+  goal: { type: "hunt", players: ["Guide"], head_start_ms: 0, ...extra },
+});
+async function eventually(check: () => boolean) {
+  for (let i = 0; i < 400 && !check(); i++) await Bun.sleep(5);
+  expect(check()).toBe(true);
+}
+
+test("hunt requires a batch provider before acquiring control", async () => {
+  for (const provider of [
+    undefined,
+    { choose: async () => ({ choice: "unused", confidence: 1 }) },
+  ]) {
+    const h = harness(provider);
+    try {
+      expect((await h.start(hunt())).message).toBe("JEV_NOT_CONFIGURED");
+      expect(h.tasks).toHaveLength(0);
+    } finally {
+      await h.service.stop();
+      await h.agents.stop();
+    }
+  }
+});
+
+test("hunt pursues by rule, strikes under a hunt guard in contact, and completes once the quarry is killed", async () => {
+  let calls = 0;
+  const h = harness({
+    ...firstChoice,
+    evaluate: async (state, questions, signal) => {
+      calls++;
+      return firstChoice.evaluate!(state, questions, signal);
+    },
+  });
+  try {
+    const started = await h.start(hunt());
+    const id = (started.data as GoalStatus).goal_id;
+    await eventually(() => h.actions.length > 0);
+    expect(h.actions[0]).toMatchObject({
+      entity_id: "guide",
+      behavior: { kind: "pursue" },
+      guard: { hunt: { quarry_id: "guide" } },
+    });
+    expect(calls).toBe(0);
+    h.observation.visible[0]!.position.z = 3;
+    await eventually(() =>
+      h.actions.some((a) => a.behavior?.kind === "engage")
+    );
+    expect(calls).toBeGreaterThan(0);
+    expect(
+      h.actions.find((a) => a.behavior?.kind === "engage")!.guard?.hunt
+    ).toMatchObject({ quarry_id: "guide" });
+    h.killQuarry();
+    const end = await h.settled(id);
+    expect(end).toMatchObject({
+      state: "completed",
+      reason: "ALL_KILLED",
+      hunt: { kills: 1, killed: ["Guide"] },
+    });
+    expect(h.tasks.some((t) => t.op === "hunt" && t.hunt === null)).toBe(true);
+    expect(h.owner()).toBe("");
+  } finally {
+    await h.service.stop();
+    await h.agents.stop();
+  }
+});
+
+test("an unseen quarry is searched for by rule and the hunt waits through its head start", async () => {
+  let calls = 0;
+  const h = harness({
+    ...firstChoice,
+    evaluate: async () => {
+      calls++;
+      throw new Error("must not run");
+    },
+  });
+  h.observation.visible = [];
+  try {
+    const started = await h.start(hunt({ head_start_ms: 150 }));
+    const id = (started.data as GoalStatus).goal_id;
+    await Bun.sleep(60);
+    expect((await h.status(id)).phase).toBe("head_start");
+    expect(h.actions).toHaveLength(0);
+    await eventually(() => h.actions.length > 0);
+    expect(h.actions[0]).toMatchObject({
+      behavior: { kind: "search" },
+      position: expect.any(Object),
+    });
+    expect(calls).toBe(0);
+    expect((await h.call({ action: "cancel", goal_id: id })).success).toBe(
+      true
+    );
+    expect((await h.status(id)).hunt?.searches).toBeGreaterThan(0);
+  } finally {
+    await h.service.stop();
+    await h.agents.stop();
+  }
 });

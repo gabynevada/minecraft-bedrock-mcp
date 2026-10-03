@@ -5,7 +5,7 @@ import type { AgentTask } from "../agent/protocol.js";
  * PackBridge — HTTP-polling bridge between the Bun MCP server and a Minecraft
  * behavior pack running inside BDS.
  *
- * The behavior pack polls GET /api/poll every ~150 ms (3 ticks), executes the
+ * The behavior pack polls GET /api/poll every ~50 ms (1 tick), executes the
  * returned tasks using @minecraft/server scripting API or runCommand, then
  * POSTs all results back via POST /api/results.  Events (playerJoin, etc.)
  * arrive via POST /api/event.  The pack registers on startup via POST /api/hello.

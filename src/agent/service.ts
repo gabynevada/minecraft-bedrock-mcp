@@ -141,6 +141,28 @@ export class AgentService {
       data: r.data,
     };
   }
+  async hunt(
+    agent_id: string,
+    config: import("./protocol.js").HuntConfig | null
+  ): Promise<ToolCallResult> {
+    const ctx = agentContext.getStore();
+    if (
+      !ctx?.initialized ||
+      ctx.closed ||
+      !this.controllers.has(ctx.controllerKey)
+    )
+      return { success: false, message: "SESSION_NOT_INITIALIZED" };
+    const r = await this.bridge.enqueueTask({
+      ...this.jobActor({ agent_id }),
+      op: "hunt",
+      hunt: config,
+    });
+    return {
+      success: r.statusCode >= 0,
+      message: r.statusMessage,
+      data: r.data,
+    };
+  }
   jobActor(input: { agent?: string; agent_id?: string }): AgentTask {
     const ctx = agentContext.getStore()!;
     return {
