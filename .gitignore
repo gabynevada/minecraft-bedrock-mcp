@@ -82,6 +82,7 @@ doc/
 !docs/jev-evaluation.md
 !docs/protect-goal-plan.md
 !docs/protect-goal-evaluation.md
+!docs/hunt-goal-plan.md
 
 # Local Antigravity (agy) MCP config: agy does not expand env vars, so this
 # holds the literal bridge URL and token (copy from mcp_config.example.json)

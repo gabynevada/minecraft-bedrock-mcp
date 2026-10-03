@@ -1,5 +1,8 @@
-import { startProtectionBehavior } from "./agent-behavior.js";
-import { registerProtection, trackProtection, clearProtection, protectionView, checkDefense, } from "./agent-protection.js";
+import { startAssignedBehavior } from "./agent-behavior.js";
+import { startResupply } from "./agent-resupply.js";
+import { registerProtection, clearProtection, protectionView, } from "./agent-protection.js";
+import { registerHunt, clearHunt, huntView } from "./agent-hunt.js";
+import { authorizeStrike, clearAssignment, trackAssignment, } from "./agent-assignment.js";
 import { observeItem } from "./agent-items.js";
 import { entityVisual, entityInSight } from "./entity-visual.js";
 import { observeAgent, checkGuard, direction, safeMove, } from "./agent-observation.js";
@@ -24,6 +27,7 @@ function persist(m) {
         revision: m.revision,
         equipment: m.equipment,
         equipmentState: m.equipmentState,
+        checkpoint: m.checkpoint,
         createId: m.createId,
         createSignature: m.createSignature,
         receipts: [...m.history.entries()]
@@ -61,18 +65,47 @@ function loadRegistry() {
         };
         if (m.equipmentState === "transferring")
             m.equipmentState = "recovery_required";
-        if (m.equipmentState === "live") {
+        if (m.equipmentState === "live" && m.checkpoint) {
+            // Simulated players do not survive a restart, so replaying the last
+            // live snapshot cannot duplicate gear. Later changes are lost.
+            m.equipment = m.checkpoint;
+            m.equipmentState = "saved";
+            m.loadError = "Equipment restored from the last live checkpoint";
+        }
+        else if (m.equipmentState === "live") {
             m.equipmentState = "none";
             m.loadError =
                 "Equipment was not saved before the previous server shutdown";
         }
+        m.checkpoint = undefined;
         agents.set(m.identity, m);
     }
     loaded = true;
 }
+/** Snapshot live gear when it changes; a dead agent's drops void the snapshot. */
+function checkpoint(m) {
+    const p = m.player;
+    if (!p?.isValid || m.equipmentState !== "live")
+        return;
+    let next;
+    if ((p.getComponent("minecraft:health")?.currentValue ?? 0) > 0)
+        try {
+            next = captureEquipment(p, true);
+        }
+        catch {
+            next = undefined; // Unsupported gear cannot be faithfully replayed.
+        }
+    const key = next ? JSON.stringify(next) : undefined;
+    if (key === m.checkpointKey)
+        return;
+    m.checkpoint = next;
+    m.checkpointKey = key;
+    persist(m);
+}
 function suspend(m) {
     if (!m.player?.isValid)
         return;
+    m.checkpoint = m.checkpointKey = undefined;
     const previousEquipment = m.equipment, previousState = m.equipmentState, previousAppearance = m.appearance;
     if ((m.player.getComponent("minecraft:health")?.currentValue ?? 0) <= 0) {
         m.equipment = undefined;
@@ -426,6 +459,7 @@ function start(m, input, dequeued = false, jobStep = false) {
                     }
                     m.equipment = undefined;
                     m.equipmentState = "live";
+                    m.checkpoint = m.checkpointKey = undefined;
                     persist(m);
                 }
                 catch (e) {
@@ -508,9 +542,12 @@ function start(m, input, dequeued = false, jobStep = false) {
             error("EQUIPPED_ITEM_CHANGED");
         // Engagement owns bounded aim/reacquisition. Its per-tick full defense
         // check still precedes every movement, strike and bow release.
-        if (input.guard?.defense &&
-            !(input.action === "behavior" && input.behavior?.kind === "engage"))
-            checkDefense(m.identity, m.owner, input.guard.defense, input.entity_id ?? input.guard.defense.attacker_id);
+        if ((input.guard?.defense || input.guard?.hunt) &&
+            !(input.action === "behavior" &&
+                (input.behavior?.kind === "engage" || input.behavior?.kind === "pursue")))
+            authorizeStrike(m.identity, m.owner, input.guard, input.entity_id ??
+                input.guard.defense?.attacker_id ??
+                input.guard.hunt?.quarry_id);
         run.lastPosition = { ...p.location };
         result.evidence["initial_position"] = { ...p.location };
         const inventory = () => p.getComponent("minecraft:inventory")?.container ??
@@ -525,10 +562,13 @@ function start(m, input, dequeued = false, jobStep = false) {
         };
         switch (input.action) {
             case "behavior": {
-                const behavior = startProtectionBehavior(p, m.identity, m.owner, input, result);
+                const resupply = input.behavior?.kind === "resupply";
+                const behavior = resupply
+                    ? startResupply(p, input, result)
+                    : startAssignedBehavior(p, m.identity, m.owner, input, result);
                 run.check = behavior.check;
                 run.cancelUse = behavior.cancel;
-                run.end = now + 90;
+                run.end = now + (resupply ? 600 : 120);
                 break;
             }
             case "navigate": {
@@ -766,8 +806,8 @@ function start(m, input, dequeued = false, jobStep = false) {
                     if (system.currentTick - now < (input.guard?.defense ? 2 : 10))
                         return false;
                     if (!performed) {
-                        if (input.guard?.defense)
-                            checkDefense(m.identity, m.owner, input.guard.defense, input.entity_id);
+                        if (input.guard?.defense || input.guard?.hunt)
+                            authorizeStrike(m.identity, m.owner, input.guard, input.entity_id);
                         if (input.guard?.item)
                             checkGuard(p, snapshot(m), input.guard);
                         if (input.position)
@@ -854,8 +894,8 @@ function start(m, input, dequeued = false, jobStep = false) {
                     const validate = () => {
                         if (!ammo())
                             error("NO_AMMUNITION");
-                        if (input.guard?.defense)
-                            checkDefense(m.identity, m.owner, input.guard.defense, input.entity_id);
+                        if (input.guard?.defense || input.guard?.hunt)
+                            authorizeStrike(m.identity, m.owner, input.guard, input.entity_id);
                         const target = targetEntity(p, input.entity_id);
                         visible(p, target.getHeadLocation(), undefined, 16);
                         if (p.getEntitiesFromViewDirection({ maxDistance: 16 })[0]?.entity
@@ -955,6 +995,7 @@ function start(m, input, dequeued = false, jobStep = false) {
                     m.appearance = applyAppearance(p, m.appearance);
                     m.equipment = undefined;
                     m.equipmentState = "live";
+                    m.checkpoint = m.checkpointKey = undefined;
                     persist(m);
                     return true;
                 };
@@ -1096,6 +1137,30 @@ export function handleAgent(task, jobStep = false) {
         authorize(managed);
         if (restricted && input.action === "join" && !managed.player?.isValid)
             error("AGENT_RECOVERY_REQUIRED: ask an administrator to recover this absent character");
+        if (task.op === "hunt") {
+            if (managed.owner !== task.owner)
+                error("CONTROL_IN_USE");
+            if (!task.hunt) {
+                clearHunt(managed.identity, task.owner);
+                return { id: task.id, statusCode: 0, statusMessage: "Hunt revoked" };
+            }
+            if (managed.current || managed.batch)
+                error("CONTROL_BUSY");
+            clearProtection(managed.identity, task.owner);
+            const data = registerHunt(managed.identity, task.owner, player(managed), task.hunt, () => managed.owner === task.owner && Date.now() - managed.renewed < 15000, 
+            // A restricted principal hunts only its own characters.
+            restricted
+                ? (name, e) => [...agents.values()].some((m) => m.principal === principal &&
+                    m.name === name &&
+                    (!e || m.player?.id === e.id))
+                : undefined);
+            return {
+                id: task.id,
+                statusCode: 0,
+                statusMessage: "Hunt registered",
+                data,
+            };
+        }
         if (task.op === "protect") {
             if (managed.owner !== task.owner)
                 error("CONTROL_IN_USE");
@@ -1109,6 +1174,7 @@ export function handleAgent(task, jobStep = false) {
             }
             if (managed.current || managed.batch)
                 error("CONTROL_BUSY");
+            clearHunt(managed.identity, task.owner);
             const data = registerProtection(managed.identity, task.owner, player(managed), task.protection, () => managed.owner === task.owner && Date.now() - managed.renewed < 15000);
             return {
                 id: task.id,
@@ -1125,6 +1191,7 @@ export function handleAgent(task, jobStep = false) {
                 data: {
                     ...observeAgent(player(managed), snapshot(managed)),
                     protection: protectionView(managed.identity, task.owner),
+                    hunt: huntView(managed.identity, task.owner),
                 },
             };
         if (task.op === "perception") {
@@ -1225,7 +1292,7 @@ export function handleAgent(task, jobStep = false) {
                 error("CONTROL_BUSY");
             if (!managed.player?.isValid || snapshot(managed).lifecycle !== "alive")
                 error("NOT_JOINED");
-            clearProtection(managed.identity);
+            clearAssignment(managed.identity);
             managed.owner = task.delegate_owner;
             managed.renewed = Date.now();
             managed.released = null;
@@ -1238,7 +1305,7 @@ export function handleAgent(task, jobStep = false) {
         }
         if (task.op === "release") {
             if (managed.owner === task.owner) {
-                clearProtection(managed.identity, task.owner);
+                clearAssignment(managed.identity, task.owner);
                 finish(managed, "cancelled", "SESSION_CLOSED");
                 cancelQueue(managed, "SESSION_CLOSED");
                 stopNative(managed.player);
@@ -1379,7 +1446,18 @@ system.runInterval(() => {
             }
         }
         try {
-            trackProtection(m.identity, m.owner, !m.current && !m.batch && !m.queue.length);
+            if (m.player?.isValid &&
+                (system.currentTick % 200 === 0 ||
+                    (m.checkpoint &&
+                        (m.player.getComponent("minecraft:health")?.currentValue ?? 0) <=
+                            0)))
+                checkpoint(m);
+        }
+        catch {
+            // A failed snapshot keeps the previous one; the next interval retries.
+        }
+        try {
+            trackAssignment(m.identity, m.owner, !m.current && !m.batch && !m.queue.length);
         }
         catch {
             // Entity invalidation during a tick must not stop other characters.

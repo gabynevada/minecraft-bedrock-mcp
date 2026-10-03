@@ -483,6 +483,59 @@ current health/inventory, recent observed damage, and observed health/damage
 changes since its previous decision. Status includes cumulative `reassessments`,
 the current `reassessment` window, and `last_behavior`.
 
+**hunt** searches for, pursues and fights one to eight named players with real
+weapons until it kills them or reaches its limit. Create/join a character,
+equip it, then:
+
+```json
+{
+  "action": "start",
+  "agent": "Hunter",
+  "request_id": "hunt-001",
+  "goal": {
+    "type": "hunt",
+    "players": ["ExactPlayerName"],
+    "head_start_ms": 15000,
+    "until": "all_killed",
+    "arena": { "center": { "x": 0, "y": 64, "z": 0 }, "radius": 48 }
+  },
+  "limits": { "duration_ms": 300000, "max_actions": 1000 }
+}
+```
+
+- The hunter waits out `head_start_ms` (default 10 s) with its eyes on the
+  ground. With `announce` (default true), quarries see a chat message, a title,
+  and a countdown.
+- It sees only what is in view, plus quarries it can hear within 8 blocks and
+  not behind a wall. Hidden positions are never aimed at or walked to.
+- Rules, with no model call, sprint after a quarry in view and search when none
+  is: first where a quarry was last seen, then sweeps of the arena (or of the
+  area where the hunt began).
+- Jev chooses melee, bow, healing or escape bundles from real inventory when a
+  quarry is within 6 blocks, several are in view, a pursuit was blocked, or a
+  non-quarry attacker hits the hunter.
+- Native guards recheck every strike and pursuit step each tick. Only a named,
+  living quarry in view, inside the optional `arena` cylinder, past the head
+  start and past its `respawn_grace_ms` (default 30 s after any respawn) can be
+  struck. A quarry that hits the hunter gives up its grace.
+- Other players are never struck unless `allow_retaliation` is
+  `mobs_and_players`. The default `mobs` only fights mobs that hit the hunter;
+  `none` never retaliates.
+- A kill counts only when the hunter's own hit or arrow kills the quarry. Falls,
+  lava and other mobs do not count.
+- `until: all_killed` (default) or `first_kill` completes the goal; `limit`
+  keeps hunting respawned quarries until the goal limit.
+- Losing a quarry is a normal search phase. `give_up_after_ms` escalates
+  `QUARRY_LOST`; six failed searches in a row escalate `SEARCH_EXHAUSTED`.
+- Status `hunt` reports each quarry's state (`hunting`, `grace`, `respawning`,
+  `killed`, `offline`, `other_dimension`, `out_of_bounds`), kills, searches,
+  pursuits, decisions, and any escalation.
+
+Hunt requires Jev, like protect, and does not yet persist across restarts. An
+`agent`-role principal may hunt only its own characters; real players need an
+admin credential. Movement is dry ground only, so a quarry can escape by
+swimming, building up, or closing a door.
+
 Monitor a started goal with `agent_goal {action:"wait",goal_id,wait_ms:10000}`.
 It returns on completion, pause, or timeout; repeat while the goal is running.
 Cancelling the wait does not cancel the goal. Every protect `needs_plan` receipt

@@ -103,13 +103,19 @@ function decode(saved) {
     }
     return item;
 }
-export function captureEquipment(p) {
+/** skipShield leaves out an offhand shield, whose banner data this codec
+ * cannot read; a checkpoint then keeps the rest of the gear. */
+export function captureEquipment(p, skipShield = false) {
     const component = p.getComponent("minecraft:equippable");
     if (!component)
         throw new Error("EQUIPMENT_UNAVAILABLE");
     const saved = { selected: p.selectedSlotIndex, slots: {} };
     for (const slot of slots) {
         const item = component.getEquipment(slot);
+        if (skipShield &&
+            slot === EquipmentSlot.Offhand &&
+            item?.typeId === "minecraft:shield")
+            continue;
         if (item) {
             const encoded = encode(item);
             decode(encoded);

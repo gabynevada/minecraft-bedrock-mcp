@@ -29,7 +29,8 @@ import { http, HttpRequest, HttpRequestMethod, HttpHeader, } from "@minecraft/se
 // it regardless of host OS — one canonical address, correct by construction.
 const BRIDGE_URL = "http://bridge:8059";
 const PACK_VERSION = "1.0.0";
-const POLL_INTERVAL_TICKS = 3; // ~150 ms
+// Every tick: each bridge round trip (observe, act) waits at most one tick.
+const POLL_INTERVAL_TICKS = 1; // ~50 ms
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 async function post(path, body) {
     const req = new HttpRequest(`${BRIDGE_URL}${path}`);
@@ -951,7 +952,7 @@ world.beforeEvents.chatSend?.subscribe((ev) => {
 });
 // ─── Startup ──────────────────────────────────────────────────────────────────
 // Single driver: registers, polls, and re-registers on bridge loss. Runs
-// every POLL_INTERVAL_TICKS (~150 ms); the `polling` guard prevents overlap.
+// every POLL_INTERVAL_TICKS (~50 ms); the `polling` guard prevents overlap.
 system.runInterval(() => {
     void tick();
 }, POLL_INTERVAL_TICKS);

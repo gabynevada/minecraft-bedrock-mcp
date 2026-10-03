@@ -1,18 +1,22 @@
-import { protectGoalSchema } from "./protect-policy.js";
-import {
-  ProtectController,
-  type ProtectProgress,
-} from "./protect-controller.js";
+import { protectGoalSchema, type ProtectGoal } from "./protect-policy.js";
+import type { ProtectProgress } from "./protect-controller.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { agentContext, type AgentContext } from "../agent/context.js";
 import type { AgentService } from "../agent/service.js";
 import type { AgentObservation, AgentSnapshot } from "../agent/protocol.js";
 import type { ToolCallResult } from "../types.js";
-import { ReactiveController, type ControlResult } from "./controller.js";
+import type { ControlResult } from "./controller.js";
 import { behaviorSchema, type BehaviorProgress } from "./behavior.js";
-import { goalSchema, type PolicyState } from "./policy.js";
+import { goalSchema, type ControlGoal, type PolicyState } from "./policy.js";
 import { JevDecisionProvider, type DecisionProvider } from "./jev.js";
+import type { GoalKind } from "./goal-kind.js";
+import { reactiveGoal } from "./reactive-goal.js";
+import { protectGoal } from "./protect-goal.js";
+import { huntGoalSchema, type HuntGoal } from "./hunt-policy.js";
+import type { HuntProgress } from "./hunt-controller.js";
+import { huntGoal } from "./hunt-goal.js";
+import { revive } from "./persistent.js";
 
 const selector = {
   agent: z
@@ -23,17 +27,26 @@ const selector = {
 };
 const limitsSchema = z
   .object({
-    duration_ms: z.number().int().min(100).max(300000).default(60000),
-    max_actions: z.number().int().min(1).max(1000).default(100),
+    duration_ms: z.number().int().min(100).max(86400000).default(60000),
+    max_actions: z.number().int().min(1).max(100000).default(100),
     max_model_calls: z.number().int().min(0).max(10000).default(300),
   })
   .strict();
+type Goal = ControlGoal | ProtectGoal | HuntGoal;
+const kinds: Record<Goal["type"], GoalKind<Goal>> = {
+  follow: reactiveGoal,
+  farm: reactiveGoal,
+  retreat: reactiveGoal,
+  protect: protectGoal,
+  hunt: huntGoal,
+};
+const kindOf = (goal: Goal) => kinds[goal.type];
 export const startGoalSchema = z
   .object({
     action: z.literal("start"),
     ...selector,
     request_id: z.string().min(1).max(128),
-    goal: z.union([goalSchema, protectGoalSchema]),
+    goal: z.union([goalSchema, protectGoalSchema, huntGoalSchema]),
     behavior: behaviorSchema.prefault({}),
     limits: limitsSchema.prefault({}),
     decision: z.enum(["auto", "rules", "jev"]).optional(),
@@ -46,13 +59,17 @@ export const startGoalSchema = z
   )
   .transform((a) => ({
     ...a,
-    decision:
-      a.decision ??
-      (a.goal.type === "protect" ? ("jev" as const) : ("auto" as const)),
+    decision: a.decision ?? kindOf(a.goal).defaultDecision,
   }))
   .refine(
-    (a) => a.goal.type !== "protect" || a.decision === "jev",
-    "Protect requires decision:jev"
+    (a) => kindOf(a.goal).decisions.includes(a.decision),
+    "Protect and hunt require decision:jev"
+  )
+  .refine(
+    (a) =>
+      kindOf(a.goal).persistent(a.goal) ||
+      (a.limits.duration_ms <= 300000 && a.limits.max_actions <= 1000),
+    "duration_ms above 300000 or max_actions above 1000 require a persistent protect goal"
   );
 export const goalToolSchema = z.union([
   startGoalSchema,
@@ -106,6 +123,7 @@ export interface GoalStatus {
   model_calls: number;
   input_tokens: number;
   protection?: ProtectProgress;
+  hunt?: HuntProgress;
 }
 interface RecordEntry {
   status: GoalStatus;
@@ -129,7 +147,6 @@ const fresh = (): PolicyState => ({
 });
 const scope = (ctx: AgentContext) =>
   JSON.stringify([ctx.access?.role, ctx.access?.principal]);
-
 /** Shared application service; authenticated principals own goals, not HTTP connections. */
 export class GoalService {
   private records = new Map<string, RecordEntry>();
@@ -238,22 +255,11 @@ export class GoalService {
           } else if (a.action === "update") {
             if (r.status.state !== "paused")
               return { success: false, message: "PAUSE_GOAL_BEFORE_UPDATE" };
-            if (
-              r.status.goal.type === "farm" &&
-              !a.behavior.allow_block_breaking
-            )
-              return {
-                success: false,
-                message: "FARM_REQUIRES_BLOCK_BREAKING",
-              };
-            if (
-              r.status.goal.type === "protect" &&
-              a.behavior.threat_response !== "ignore"
-            )
-              return {
-                success: false,
-                message: "PROTECT_REQUIRES_RETALIATION_POLICY",
-              };
+            const invalid = kindOf(r.status.goal).validate(
+              r.status.goal,
+              a.behavior
+            );
+            if (invalid) return { success: false, message: invalid };
             r.status.behavior = a.behavior;
           } else if (a.action === "resume") {
             if (r.status.state === "running") return this.result(r);
@@ -304,19 +310,29 @@ export class GoalService {
     return next;
   }
   private async start(a: Start, caller: AgentContext): Promise<ToolCallResult> {
-    if (a.goal.type === "protect" && a.behavior.threat_response !== "ignore")
-      return { success: false, message: "PROTECT_REQUIRES_RETALIATION_POLICY" };
-    if (a.goal.type === "farm" && !a.behavior.allow_block_breaking)
-      return { success: false, message: "FARM_REQUIRES_BLOCK_BREAKING" };
+    const kind = kindOf(a.goal);
+    const invalid = kind.validate(a.goal, a.behavior);
+    if (invalid) return { success: false, message: invalid };
     if (
       a.decision === "jev" &&
-      (!this.provider || (a.goal.type === "protect" && !this.provider.evaluate))
+      (!this.provider || (kind.batch && !this.provider.evaluate))
     )
       return { success: false, message: "JEV_NOT_CONFIGURED" };
-    const self = await this.agents.selfState({
+    const selector = {
       ...(a.agent ? { agent: a.agent } : {}),
       ...(a.agent_id ? { agent_id: a.agent_id } : {}),
-    });
+    };
+    // A persistent goal may start suspended or dead; bring it back first.
+    if (kind.persistent(a.goal))
+      try {
+        await revive(this.agents, selector);
+      } catch (e) {
+        return {
+          success: false,
+          message: e instanceof Error ? e.message : "AGENT_UNAVAILABLE",
+        };
+      }
+    const self = await this.agents.selfState(selector);
     if (this.stopping) return { success: false, message: "SERVER_STOPPING" };
     if (!self.agent_id || self.lifecycle !== "alive")
       return { success: false, message: "NOT_JOINED" };
@@ -446,23 +462,6 @@ export class GoalService {
         return snapshot!;
       },
     };
-    const provider: DecisionProvider = {
-      choose: async (state, choices, signal) => {
-        const eligible = Object.keys(choices).filter(
-          (k) => k !== "request_plan"
-        );
-        if (r.status.decision !== "jev" && eligible.length === 1)
-          return { choice: eligible[0]!, confidence: 1 };
-        if (r.status.decision === "rules" || !this.provider)
-          return { choice: "request_plan", confidence: 1 };
-        if (r.status.model_calls >= r.status.limits.max_model_calls) {
-          r.status.reason = "MODEL_CALL_LIMIT";
-          return { choice: "request_plan", confidence: 1 };
-        }
-        r.status.model_calls++;
-        return this.provider.choose(state, choices, signal);
-      },
-    };
     r.done = agentContext
       .run(r.ctx, async () => {
         let result: ControlResult;
@@ -478,81 +477,17 @@ export class GoalService {
             inputTokens: 0,
             elapsedMs: 0,
           };
-        else if (r.status.goal.type === "protect") {
-          const goal = r.status.goal;
-          const progress = (r.status.protection ??= {
-            phase: "starting",
-            observed_damage: 0,
-            questions: 0,
+        else
+          result = await kindOf(r.status.goal).run(r.status.goal, {
+            status: r.status,
+            signal: r.abort.signal,
+            transport,
+            base,
+            agents: this.agents,
+            provider: this.provider,
+            progress: r.progress,
+            behaviorProgress: r.behaviorProgress,
           });
-          const registered = await this.agents.protection(r.status.agent_id, {
-            registration: randomUUID(),
-            ...(progress.player_entity_id
-              ? { player_entity_id: progress.player_entity_id }
-              : goal.player_entity_id
-                ? { player_entity_id: goal.player_entity_id }
-                : { player: goal.player! }),
-            max_chase_distance: goal.max_chase_distance,
-            aggression_ttl_ms: goal.aggression_ttl_ms,
-            allow_player_retaliation: goal.allow_player_retaliation,
-            expires_at: r.status.expires_at,
-          });
-          if (!registered.success)
-            throw new Error(registered.message ?? "PROTECTION_UNAVAILABLE");
-          const registration =
-            registered.data as import("../agent/protocol.js").ProtectionView;
-          progress.player_entity_id = registration.player_entity_id;
-          progress.player_name = registration.player_name;
-          try {
-            result = await new ProtectController(transport).run(
-              goal,
-              registration,
-              {
-                signal: r.abort.signal,
-                maxActions: r.status.limits.max_actions - base.actions,
-                expiresAt: r.status.expires_at,
-                generation: r.status.generation,
-                progress,
-                evaluate: async (state, questions, signal) => {
-                  if (r.status.model_calls >= r.status.limits.max_model_calls) {
-                    r.status.reason = "MODEL_CALL_LIMIT";
-                    throw new Error("MODEL_CALL_LIMIT");
-                  }
-                  if (!this.provider?.evaluate)
-                    throw new Error("BATCH_PROVIDER_UNAVAILABLE");
-                  r.status.model_calls++;
-                  return this.provider.evaluate(state, questions, signal);
-                },
-                onProgress: (p) => {
-                  r.status.actions = base.actions + p.actions;
-                  r.status.decisions = base.decisions + p.decisions;
-                  r.status.input_tokens = base.tokens + p.inputTokens;
-                  r.status.phase = p.phase;
-                },
-              }
-            );
-          } finally {
-            await this.agents.protection(r.status.agent_id, null);
-          }
-        } else
-          result = await new ReactiveController(transport, provider).run(
-            r.status.goal,
-            {
-              signal: r.abort.signal,
-              maxActions: r.status.limits.max_actions - base.actions,
-              maxDurationMs: Math.max(100, r.status.expires_at - Date.now()),
-              expectedGeneration: r.status.generation,
-              progress: r.progress,
-              behavior: r.status.behavior,
-              behaviorProgress: r.behaviorProgress,
-              onProgress: (p) => {
-                r.status.actions = base.actions + p.actions;
-                r.status.decisions = base.decisions + p.decisions;
-                r.status.input_tokens = base.tokens + p.inputTokens;
-                r.status.phase = p.phase;
-              },
-            }
-          );
         r.status.actions = base.actions + result.actions;
         r.status.decisions = base.decisions + result.decisions;
         r.status.input_tokens = base.tokens + result.inputTokens;
@@ -584,20 +519,8 @@ export class GoalService {
       });
   }
   private finish(r: RecordEntry) {
-    if (r.status.goal.type === "protect" && r.status.state === "needs_plan") {
-      const progress = (r.status.protection ??= {
-        phase: "escalated",
-        observed_damage: 0,
-        questions: 0,
-      });
-      progress.escalation ??= {
-        reason: r.status.reason,
-        created_at: Date.now(),
-        required_action: "inspect_and_replan",
-      };
-      progress.coverage = "impaired";
-      progress.phase = r.status.phase = "escalated";
-    }
+    if (r.status.state === "needs_plan")
+      kindOf(r.status.goal).escalated?.(r.status);
     if (r.timer) clearTimeout(r.timer);
     r.finished = Date.now();
   }
@@ -613,11 +536,11 @@ export class GoalService {
     r.requested = state;
     r.status.state = state === "paused" ? "pausing" : "cancelling";
     r.abort.abort();
-    if (r.status.goal.type === "protect") {
+    const release = kindOf(r.status.goal).release;
+    if (release)
       await agentContext
-        .run(r.ctx, () => this.agents.protection(r.status.agent_id, null))
+        .run(r.ctx, () => release(r.status, this.agents))
         .catch(() => {});
-    }
     await r.done;
   }
   async stop() {

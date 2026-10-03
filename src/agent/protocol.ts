@@ -16,7 +16,16 @@ export interface AgentAppearance {
   skin_color?: { red: number; green: number; blue: number };
 }
 export interface NativeBehavior {
-  kind: "engage" | "recover" | "escort" | "escape" | "guard" | "regroup";
+  kind:
+    | "engage"
+    | "recover"
+    | "escort"
+    | "escape"
+    | "guard"
+    | "regroup"
+    | "search"
+    | "resupply"
+    | "pursue";
   /** Jev-selected evasive melee movement relative to the tracked attacker. */
   maneuver?: "sidestep_left" | "sidestep_right" | "backstep";
   escape_direction?: "backward" | "left" | "right";
@@ -94,8 +103,10 @@ export interface AgentTask {
     | "perception"
     | "observe"
     | "delegate"
-    | "protect";
+    | "protect"
+    | "hunt";
   protection?: ProtectionConfig | null;
+  hunt?: HuntConfig | null;
   delegate_owner?: string;
   profile: AgentProfile;
   input: AgentInput;
@@ -121,6 +132,8 @@ export interface ActionGuard {
   safe_move?: boolean;
   item?: { slot: number; fingerprint: string };
   defense?: { registration: string; event_id: string; attacker_id: string };
+  /** Hunt strike authority: target must be an active quarry of the registration. */
+  hunt?: { registration: string; quarry_id: string };
 }
 export interface ProtectionConfig {
   registration: string;
@@ -130,6 +143,69 @@ export interface ProtectionConfig {
   aggression_ttl_ms: number;
   allow_player_retaliation: boolean;
   expires_at: number;
+  /** Treat witnessed hostile mobs near the ward as confirmed attackers. */
+  engage_hostiles?: boolean;
+  hostile_radius?: number;
+  /** Persistent guardians teleport beside an unseen online ward, like a tamed wolf. */
+  rejoin?: boolean;
+}
+/** Native hunt assignment: pursue and fight the named players. */
+export interface HuntConfig {
+  registration: string;
+  /** Exact names, resolved on every check: entity IDs change on relog. */
+  players: string[];
+  tracking: "sight" | "compass";
+  /** Compass tracking: how often each quarry's position is revealed. */
+  compass_interval_ms?: number;
+  /** Head start: no pursuit or strike before this time. */
+  hunting_from: number;
+  /** A respawned quarry cannot be attacked for this long. */
+  respawn_grace_ms: number;
+  /** Under limit a killed quarry respawns into the hunt; otherwise it is out. */
+  until: "first_kill" | "all_killed" | "limit";
+  arena?: { center: Point; radius: number };
+  allow_retaliation: "none" | "mobs" | "mobs_and_players";
+  aggression_ttl_ms: number;
+  expires_at: number;
+  announce?: boolean;
+}
+export interface HuntQuarryView {
+  name: string;
+  entity_id?: string;
+  state:
+    | "hunting"
+    | "killed"
+    | "respawning"
+    | "grace"
+    | "offline"
+    | "other_dimension"
+    | "out_of_bounds";
+  kills: number;
+  grace_until?: number;
+  last_seen?: { position: Point; tick: number };
+  /** Compass tracking only: the latest revealed position. */
+  ping?: { position: Point; tick: number };
+}
+/** A quarry death credited to the hunter's own hit or arrow. */
+export interface HuntKill {
+  kill_id: string;
+  tick: number;
+  quarry_id: string;
+  name: string;
+  cause: string;
+}
+export interface HuntView {
+  registration: string;
+  quarry: HuntQuarryView[];
+  kills: HuntKill[];
+  /** Hits on the hunter, for retaliation. */
+  events: CombatEvidence[];
+  observed_self_damage: number;
+  observed_quarry_damage: number;
+  incoming?: ThreatAssessment;
+  hunting_from: number;
+  incomplete: boolean;
+  reason?: string;
 }
 export interface CombatEvidence {
   event_id: string;
@@ -174,6 +250,13 @@ export interface ProtectionView {
     last_seen_position: Point;
     reacquisitions: number;
   };
+  /** Confirmed attackers out of view: where each was last witnessed. */
+  remembered_attackers?: {
+    entity_id: string;
+    type: string;
+    position: Point;
+    age_ticks: number;
+  }[];
 }
 export interface ObservedItem {
   slot: number;
@@ -218,6 +301,7 @@ export interface AgentObservation {
     slots: ObservedItem[];
   };
   protection?: ProtectionView;
+  hunt?: HuntView;
   hunger?: number;
   on_ground?: boolean;
   effects?: { id: string; amplifier: number; duration: number }[];

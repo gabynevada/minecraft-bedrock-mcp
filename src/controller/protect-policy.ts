@@ -6,14 +6,23 @@ import type {
   ObservedItem,
 } from "../agent/protocol.js";
 import type { ChoiceQuestion, DecisionBatch } from "./jev.js";
+import { refreshOption, resolveOption } from "./tactical.js";
 export const protectGoalSchema = z
   .object({
     type: z.literal("protect"),
     player: z.string().min(1).max(128).optional(),
     player_entity_id: z.string().min(1).max(128).optional(),
     follow_distance: z.number().min(2).max(8).default(3),
-    max_chase_distance: z.number().min(2).max(16).default(10),
-    aggression_ttl_ms: z.number().int().min(1000).max(30000).default(10000),
+    max_chase_distance: z.number().min(2).max(32).default(20),
+    aggression_ttl_ms: z
+      .number()
+      .int()
+      .min(1000)
+      .max(300000)
+      .default(30000)
+      .describe(
+        "How long an attacker stays confirmed after its last hit or sighting, so a hit-and-run attacker is still recognized when it returns."
+      ),
     lost_contact_timeout_ms: z
       .number()
       .int()
@@ -26,7 +35,41 @@ export const protectGoalSchema = z
       .describe(
         "Experimental: let Jev pre-arm threat-triggered evasive movement and counterattacks. Forecasts are estimates; retaliation still requires damage evidence."
       ),
-    allow_player_retaliation: z.boolean().default(false),
+    allow_player_retaliation: z
+      .boolean()
+      .default(true)
+      .describe(
+        "Fight back against a player seen or noticed hitting the ward or guardian. The ward and other guardians of the same ward are never targets."
+      ),
+    engage_hostiles: z
+      .boolean()
+      .default(false)
+      .describe(
+        "Treat witnessed hostile monster-family mobs near the ward as confirmed attackers before they strike. Neutral, named and player entities never qualify."
+      ),
+    hostile_radius: z.number().min(3).max(16).default(8),
+    calm_check_ms: z
+      .number()
+      .int()
+      .min(0)
+      .max(300000)
+      .default(15000)
+      .describe(
+        "While nothing is happening, rules choose each action; Jev is consulted at most this often. 0 never consults Jev when calm."
+      ),
+    persistent: z
+      .boolean()
+      .default(false)
+      .describe(
+        "Keep guarding until the goal limit: rejoin, respawn, resupply and return beside the ward instead of escalating."
+      ),
+    resupply: z
+      .object({ x: z.number().int(), y: z.number().int(), z: z.number().int() })
+      .strict()
+      .optional()
+      .describe(
+        "Persistent only: chest to restock from after joining or respawning"
+      ),
   })
   .strict()
   .refine(
@@ -36,6 +79,10 @@ export const protectGoalSchema = z
   .refine(
     (g) => g.max_chase_distance >= g.follow_distance,
     "Chase leash must cover escort distance"
+  )
+  .refine(
+    (g) => !g.resupply || g.persistent,
+    "resupply requires persistent protection"
   );
 export type ProtectGoal = z.infer<typeof protectGoalSchema>;
 export interface ProtectOption {
@@ -50,13 +97,51 @@ export interface ProtectPlan {
   branches: Record<string, Record<string, ProtectOption>>;
   state: unknown;
   reason?: string;
+  /** Set when nothing is happening: the rule-based choice, made without a
+   * model call. null means keep watching. */
+  routine?: ProtectOption | null;
 }
 export const distance = (
   a: { x: number; y: number; z: number },
   b: { x: number; y: number; z: number }
 ) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+/** Native evidence for a witnessed hostile mob near the ward (engage_hostiles). */
+const HOSTILE_APPROACH = "hostile_approach";
+function attackerOption(
+  target: AgentObservation["visible"][number],
+  events: CombatEvidence[]
+): string {
+  const own = events.filter((e) => e.attacker_id === target.entity_id);
+  return own.every((e) => e.cause === HOSTILE_APPROACH)
+    ? `Defend against hostile ${target.type} ${target.entity_id}; it is approaching the protected player and has not attacked yet (engage_hostiles). Creepers are safer at range.`
+    : `Defend against confirmed attacker ${target.entity_id}; it recently damaged the protected player or protector`;
+}
+/** Matches the native guarded bow range. */
+const BOW_RANGE = 24;
+/** An attacker this far above the protector is treated as flying. */
+const FLYING_HEIGHT = 2;
+/** Calm resumes this long after the last hit or sighting (10 s), however
+ * long attackers stay confirmed. */
+const CALM_AFTER_TICKS = 200;
+/** Outside combat, drink a healing potion only at or below this health. */
+const CALM_HEAL_AT = 10;
+/** Matches native strike reach: attackers this close may be fought anywhere. */
+const STRIKE_REACH = 4;
+/** A ward witnessed this recently (5 s, matching the native ward memory)
+ * still counts as seen: a guardian facing an attacker glances back often. */
+const WARD_MEMORY_TICKS = 100;
+function bearing(
+  view: AgentObservation,
+  point: { x: number; y: number; z: number }
+): number {
+  const eye = view.camera.eye;
+  const degrees =
+    (Math.atan2(-(point.x - eye.x), point.z - eye.z) * 180) / Math.PI -
+    view.camera.yaw;
+  return ((((degrees + 180) % 360) + 360) % 360) - 180;
+}
 /** Equivalent stacks are interchangeable; avoid asking the model to pick arbitrary slots. */
-function itemChoices(view: AgentObservation): ObservedItem[] {
+export function itemChoices(view: AgentObservation): ObservedItem[] {
   const seen = new Set<string>();
   return [...view.inventory.slots]
     .sort(
@@ -77,7 +162,8 @@ function itemChoices(view: AgentObservation): ObservedItem[] {
       return true;
     });
 }
-function clearShot(
+/** No other visible entity stands in the firing lane to target. */
+export function clearShot(
   view: AgentObservation,
   target: AgentObservation["visible"][number]
 ): boolean {
@@ -111,7 +197,23 @@ export function protectPlan(
   if (!p || !self)
     return { branches, questions, state: {}, reason: "PROTECTION_UNAVAILABLE" };
   if (p.reason) return { branches, questions, state: {}, reason: p.reason };
-  const victim = view.visible.find((e) => e.entity_id === p.player_entity_id);
+  const seen = view.visible.find((e) => e.entity_id === p.player_entity_id);
+  // Facing an attacker turns the ward out of view between glances. A ward
+  // witnessed moments ago still counts as seen, at its last position.
+  const remembered =
+    !seen &&
+    p.tracking &&
+    view.tick - p.tracking.last_seen_tick <= WARD_MEMORY_TICKS
+      ? {
+          entity_id: p.player_entity_id,
+          type: "player",
+          name: p.player_name,
+          position: { ...p.tracking.last_seen_position },
+          distance: distance(view.camera.eye, p.tracking.last_seen_position),
+          bearing: bearing(view, p.tracking.last_seen_position),
+        }
+      : undefined;
+  const victim = seen ?? remembered;
   if (!victim)
     return { branches, questions, state: {}, reason: "TARGET_NOT_VISIBLE" };
   const separation = distance(self, victim.position);
@@ -125,8 +227,11 @@ export function protectPlan(
       z: self.z + (Math.cos(yaw) * forward + Math.sin(yaw) * strafe) * 0.8,
     };
   };
-  const withinLeash = (side: "forward" | "backward" | "left" | "right") =>
-    distance(nextStep(side), victim.position) <= goal.max_chase_distance;
+  // Voluntary steps stay inside the leash, or at least never move further out.
+  const withinLeash = (side: "forward" | "backward" | "left" | "right") => {
+    const next = distance(nextStep(side), victim.position);
+    return next <= goal.max_chase_distance || next < separation - 0.01;
+  };
   const incomingMelee =
     p.incoming?.threats.some(
       (t) =>
@@ -163,7 +268,7 @@ export function protectPlan(
         e.victim_id === view.self.entity_id) &&
       e.expires_at > Date.now()
   );
-  const enemies = view.visible
+  const attackers = view.visible
     .filter(
       (e) =>
         e.entity_id !== victim.entity_id &&
@@ -175,20 +280,94 @@ export function protectPlan(
       (a, b) =>
         distance(a.position, victim.position) -
         distance(b.position, victim.position)
-    )
+    );
+  // The leash limits pursuit, not self-defense: beyond it, only attackers
+  // already within strike reach can be fought.
+  const inLeash = separation <= goal.max_chase_distance;
+  const enemies = attackers
+    .filter((e) => inLeash || distance(self, e.position) <= STRIKE_REACH)
     .slice(0, 3);
-  if (distance(self, victim.position) <= goal.max_chase_distance) {
-    for (const [i, target] of enemies.entries()) {
-      const event = validEvents
-        .filter((e) => e.attacker_id === target.entity_id)
-        .slice(-1)[0]!;
-      const choices: Record<string, ProtectOption> = {};
-      const d = distance(self, target.position);
+  for (const [i, target] of enemies.entries()) {
+    const event = validEvents
+      .filter((e) => e.attacker_id === target.entity_id)
+      .slice(-1)[0]!;
+    const choices: Record<string, ProtectOption> = {};
+    const d = distance(self, target.position),
+      flying = target.position.y > self.y + FLYING_HEIGHT;
+    for (const item of items
+      .filter((s) => s.capability === "melee" && s.fingerprint)
+      .slice(0, 6))
+      choices[`melee_${item.slot}`] = {
+        description: `Equip ${item.type}, ${flying ? "hold position facing the flying attacker with any shield raised and strike as it swoops into reach" : "safely approach, track and strike the confirmed attacker"} for at most 3.5 seconds; durability=${item.durability}; enchantments=${JSON.stringify(item.enchantments ?? [])}`,
+        phase: "engage",
+        item,
+        evidence: event,
+        input: {
+          action: "behavior",
+          entity_id: target.entity_id,
+          position: { ...target.position, y: target.position.y + 1.4 },
+          behavior: {
+            kind: "engage",
+            style: "melee",
+            registration: p.registration,
+          },
+        },
+      };
+    if (!Object.keys(choices).length)
+      choices["unarmed"] = {
+        description:
+          "Select an empty hand, safely approach and strike the confirmed attacker",
+        phase: "engage",
+        evidence: event,
+        input: {
+          action: "behavior",
+          entity_id: target.entity_id,
+          position: { ...target.position, y: target.position.y + 1.4 },
+          behavior: {
+            kind: "engage",
+            style: "melee",
+            registration: p.registration,
+          },
+        },
+      };
+    // Every option remains one item + one bounded native maneuver. Ground
+    // affordances are camera-relative; the executor rechecks after aiming.
+    if (goal.defensive_movement && d <= 6) {
+      for (const [key, option] of Object.entries(choices)) {
+        for (const side of ["left", "right", "backward"] as const) {
+          if (
+            !withinLeash(side) ||
+            (view.on_ground !== false && !view.movement[side])
+          )
+            continue;
+          choices[
+            `${key}_${side === "backward" ? "backstep" : `sidestep_${side}`}`
+          ] = {
+            ...option,
+            description: `${option.description}. Pre-arm ${side} movement relative to the current view ONLY if a fresh high-urgency threat is predicted toward the guardian. At most four ticks per burst and one burst per second, then resume guarded combat. Airborne knockback waits for landing before movement. Every step rechecks floor and ward leash. Threat estimates are not guaranteed hits; commanded movement is not a confirmed dodge.`,
+            input: {
+              ...option.input!,
+              behavior: {
+                ...option.input!.behavior!,
+                maneuver: side === "backward" ? "backstep" : `sidestep_${side}`,
+              },
+            },
+          };
+        }
+      }
+    }
+    if (
+      !incomingMelee &&
+      d <= BOW_RANGE &&
+      view.inventory.slots.some(
+        (i) => i.type === "minecraft:arrow" && !i.potion && i.count > 0
+      )
+    )
       for (const item of items
-        .filter((s) => s.capability === "melee" && s.fingerprint)
-        .slice(0, 6))
-        choices[`melee_${item.slot}`] = {
-          description: `Equip ${item.type}, safely approach, track and strike the confirmed attacker for at most 3.5 seconds; durability=${item.durability}; enchantments=${JSON.stringify(item.enchantments ?? [])}`,
+        .filter((i) => i.capability === "bow" && i.fingerprint)
+        .slice(0, 4))
+        choices[`bow_${item.slot}`] = {
+          description: `Equip ${item.type}, track, aim, charge and release one guarded shot; impact is not guaranteed; distance=${d.toFixed(1)}; clear firing lane now=${clearShot(view, target)}; if obstructed, first sidestep on safe ground and never release through another entity; durability=${item.durability}`,
           phase: "engage",
           item,
           evidence: event,
@@ -198,99 +377,28 @@ export function protectPlan(
             position: { ...target.position, y: target.position.y + 1.4 },
             behavior: {
               kind: "engage",
-              style: "melee",
+              style: "bow",
               registration: p.registration,
             },
           },
         };
-      if (!Object.keys(choices).length)
-        choices["unarmed"] = {
-          description:
-            "Select an empty hand, safely approach and strike the confirmed attacker",
-          phase: "engage",
-          evidence: event,
-          input: {
-            action: "behavior",
-            entity_id: target.entity_id,
-            position: { ...target.position, y: target.position.y + 1.4 },
-            behavior: {
-              kind: "engage",
-              style: "melee",
-              registration: p.registration,
-            },
-          },
-        };
-      // Every option remains one item + one bounded native maneuver. Ground
-      // affordances are camera-relative; the executor rechecks after aiming.
-      if (goal.defensive_movement && d <= 6) {
-        for (const [key, option] of Object.entries(choices)) {
-          for (const side of ["left", "right", "backward"] as const) {
-            if (
-              !withinLeash(side) ||
-              (view.on_ground !== false && !view.movement[side])
-            )
-              continue;
-            choices[
-              `${key}_${side === "backward" ? "backstep" : `sidestep_${side}`}`
-            ] = {
-              ...option,
-              description: `${option.description}. Pre-arm ${side} movement relative to the current view ONLY if a fresh high-urgency threat is predicted toward the guardian. At most four ticks per burst and one burst per second, then resume guarded combat. Airborne knockback waits for landing before movement. Every step rechecks floor and ward leash. Threat estimates are not guaranteed hits; commanded movement is not a confirmed dodge.`,
-              input: {
-                ...option.input!,
-                behavior: {
-                  ...option.input!.behavior!,
-                  maneuver:
-                    side === "backward" ? "backstep" : `sidestep_${side}`,
-                },
-              },
-            };
-          }
-        }
-      }
-      if (
-        !incomingMelee &&
-        d <= 12 &&
-        view.inventory.slots.some(
-          (i) => i.type === "minecraft:arrow" && !i.potion && i.count > 0
-        )
-      )
-        for (const item of items
-          .filter((i) => i.capability === "bow" && i.fingerprint)
-          .slice(0, 4))
-          choices[`bow_${item.slot}`] = {
-            description: `Equip ${item.type}, track, aim, charge and release one guarded shot; impact is not guaranteed; distance=${d.toFixed(1)}; clear firing lane now=${clearShot(view, target)}; if obstructed, first sidestep on safe ground and never release through another entity; durability=${item.durability}`,
-            phase: "engage",
-            item,
-            evidence: event,
-            input: {
-              action: "behavior",
-              entity_id: target.entity_id,
-              position: { ...target.position, y: target.position.y + 1.4 },
-              behavior: {
-                kind: "engage",
-                style: "bow",
-                registration: p.registration,
-              },
-            },
-          };
-      if (Object.keys(choices).length)
-        branches[`attacker_${i}`] = Object.fromEntries(
-          Object.entries(choices).sort(([a], [b]) => {
-            const rank = (key: string) =>
-              d > 4
-                ? key.startsWith("bow")
-                  ? 0
-                  : 1
-                : key.startsWith("bow")
-                  ? 1
-                  : 0;
-            return rank(a) - rank(b);
-          })
-        );
-    }
+    if (Object.keys(choices).length)
+      branches[`attacker_${i}`] = Object.fromEntries(
+        Object.entries(choices).sort(([a], [b]) => {
+          const rank = (key: string) =>
+            d > 4
+              ? key.startsWith("bow")
+                ? 0
+                : 1
+              : key.startsWith("bow")
+                ? 1
+                : 0;
+          return rank(a) - rank(b);
+        })
+      );
   }
   const escape: Record<string, ProtectOption> = {};
-  if (low || enemies.length > 0) {
+  if (low || attackers.length > 0) {
     for (const direction of ["backward", "left", "right"] as const) {
       if (!view.movement[direction]) continue;
       if (!withinLeash(direction)) continue;
@@ -392,8 +500,25 @@ export function protectPlan(
         branches["defend"] = guarding;
     }
   }
+  // Nothing is happening: no recent damage or sighting of any kind, attributed
+  // or not, and no incoming threat. The choice is routine and needs no model
+  // call: regroup outside the leash, heal only when badly hurt, follow when
+  // the ward walks off, else watch.
+  const calm =
+    !p.events.some(
+      (e) => e.expires_at > Date.now() && view.tick - e.tick <= CALM_AFTER_TICKS
+    ) && !p.incoming?.threats.some((t) => t.expires_tick >= view.tick);
+  const routine = calm
+    ? (branches["regroup"]?.["approach"] ??
+      ((view.self.health ?? 20) <= CALM_HEAL_AT
+        ? Object.values(recovery).find((o) => o.item?.capability === "healing")
+        : undefined) ??
+      (escort as Record<string, ProtectOption>)["follow"] ??
+      null)
+    : undefined;
   if (
     low &&
+    !calm &&
     !Object.keys(recovery).length &&
     !Object.keys(escape).length &&
     !branches["regroup"] &&
@@ -425,12 +550,12 @@ export function protectPlan(
       : ordered;
   questions["activity"] = {
     instructions:
-      "Keep the player safe while keeping the protector alive to continue protecting. Code excludes idle watching when a confirmed attacker requires a response or the protector's health is critical. Jev can select escape or escape-and-heal when space is needed, especially under sustained incoming damage. Prefer a direction away from observed attackers without abandoning the protected player. Otherwise recovery is optional: escort/watch or recover. Low and falling protector health is an urgent risk signal, not an attack prohibition. At critical health, compare the time and exposure of healing or evading with finishing a confirmed attacker; choose the action most likely to keep both actors alive. A close weakened attacker may be safer to finish, especially when withdrawal would expose the ward. Do not assume an attack will kill, that a potion can be consumed before the next hit, or that retreat is safe. Use current health of both actors, visible enemy health, recent damage, incoming threats and actual available items. Use estimated incoming_threats to decide whether to pre-arm evasive movement. A threat toward the guardian can justify movement without retaliation. A threat toward the ward is not a reason to dodge on its behalf. Use recent measured outcomes to avoid repeatedly blocked maneuvers; steps alone do not prove an attack was dodged. No visible attacker is not proof that combat has ended. Select the confirmed attacker most urgently endangering the protected player during combat. Offensive defense is valid: use visible remaining enemy health, distance to both actors, recent damage evidence and previous strike outcomes to decide whether finishing an attacker is faster and safer than regrouping. Regrouping is an alternative, not an automatic priority. Avoid repeated healing or evasive actions that leave an endangered ward exposed. When separation prevents legal combat, restore proximity with regroup; do not request impossible attacks or keep defending in place. Incoming melee pressure makes a lengthy bow charge unsuitable; choose a permitted melee, movement or recovery bundle. Unknown health or intent is not evidence that an enemy is weak or harmless.",
+      "Keep the player safe while keeping the protector alive to continue protecting. Code excludes idle watching when a confirmed attacker requires a response or the protector's health is critical. Jev can select escape or escape-and-heal when space is needed, especially under sustained incoming damage. Prefer a direction away from observed attackers without abandoning the protected player. Otherwise recovery is optional: escort/watch or recover. Low and falling protector health is an urgent risk signal, not an attack prohibition. At critical health, compare the time and exposure of healing or evading with finishing a confirmed attacker; choose the action most likely to keep both actors alive. A close weakened attacker may be safer to finish, especially when withdrawal would expose the ward. Do not assume an attack will kill, that a potion can be consumed before the next hit, or that retreat is safe. Use current health of both actors, visible enemy health, recent damage, incoming threats and actual available items. Use estimated incoming_threats to decide whether to pre-arm evasive movement. A threat toward the guardian can justify movement without retaliation. A threat toward the ward is not a reason to dodge on its behalf. Use recent measured outcomes to avoid repeatedly blocked maneuvers; steps alone do not prove an attack was dodged. No visible attacker is not proof that combat has ended. unseen_confirmed_attackers says where out-of-view attackers were last seen. An approaching hostile mob has not attacked yet; stopping it before it reaches the ward is valid defense. Select the confirmed attacker most urgently endangering the protected player during combat. Offensive defense is valid: use visible remaining enemy health, distance to both actors, recent damage evidence and previous strike outcomes to decide whether finishing an attacker is faster and safer than regrouping. Regrouping is an alternative, not an automatic priority. Avoid repeated healing or evasive actions that leave an endangered ward exposed. The chase limit bounds pursuit, not self-defense: beyond it, attackers within strike reach may still be fought, but others require regrouping first; do not request impossible attacks or keep defending in place. Incoming melee pressure makes a lengthy bow charge unsuitable; choose a permitted melee, movement or recovery bundle. Unknown health or intent is not evidence that an enemy is weak or harmless.",
     options: Object.fromEntries(
       required.map((k) => [
         k,
         k.startsWith("attacker")
-          ? `Defend against confirmed attacker ${enemies[Number(k.split("_")[1])]?.entity_id}; it recently damaged the protected player or protector`
+          ? attackerOption(enemies[Number(k.split("_")[1])]!, validEvents)
           : k === "regroup"
             ? "Restore proximity to the protected player; compare this with finishing a confirmed attacker first when combat is permitted"
             : k === "recover"
@@ -457,6 +582,7 @@ export function protectPlan(
   return {
     questions,
     branches,
+    ...(routine !== undefined ? { routine } : {}),
     state: {
       incoming_threats: p.incoming,
       observed_tick: view.tick,
@@ -467,18 +593,32 @@ export function protectPlan(
         chase_limit: goal.max_chase_distance,
         outside_chase_limit: separation > goal.max_chase_distance,
         regroup_available: !!branches["regroup"],
-        combat_permitted: separation <= goal.max_chase_distance,
+        combat_permitted: inLeash || enemies.length > 0,
+        strike_reach: STRIKE_REACH,
       },
       critical_health: low,
       recovery_needed: Object.keys(recovery).length > 0,
-      confirmed_attack_requires_response: enemies.length > 0,
+      confirmed_attack_requires_response: attackers.length > 0,
+      attackers_beyond_chase_limit: attackers
+        .filter((e) => !enemies.includes(e))
+        .map((e) => ({
+          entity_id: e.entity_id,
+          type: e.type,
+          distance_from_protector: distance(self, e.position),
+        })),
       protector_position: self,
       selected_slot: view.inventory.selected_slot,
       health: view.self.health,
       on_ground: view.on_ground,
       hunger: view.hunger,
       effects: view.effects,
-      protected_player: victim,
+      protected_player: {
+        ...victim,
+        visible: !!seen,
+        ...(remembered
+          ? { last_seen_age_ticks: view.tick - p.tracking!.last_seen_tick }
+          : {}),
+      },
       observed_damage: p.observed_damage,
       observed_self_damage: p.observed_self_damage ?? 0,
       confirmed_attackers: enemies.map((target, i) => ({
@@ -489,13 +629,16 @@ export function protectPlan(
             validEvents
               .filter((e) => e.attacker_id === target.entity_id)
               .map((e) =>
-                e.victim_id === view.self.entity_id
-                  ? "protector"
-                  : "protected_player"
+                e.cause === HOSTILE_APPROACH
+                  ? "approaching_protected_player"
+                  : e.victim_id === view.self.entity_id
+                    ? "protector"
+                    : "protected_player"
               )
           ),
         ],
         distance_from_protector: distance(self, target.position),
+        flying: target.position.y > self.y + FLYING_HEIGHT,
         distance_from_protected_player: distance(
           victim.position,
           target.position
@@ -507,14 +650,20 @@ export function protectPlan(
           .slice(-8)
           .map((e) => ({
             victim:
-              e.victim_id === view.self.entity_id
-                ? "protector"
-                : "protected_player",
+              e.cause === HOSTILE_APPROACH
+                ? "none_yet"
+                : e.victim_id === view.self.entity_id
+                  ? "protector"
+                  : "protected_player",
             damage: e.damage,
             cause: e.cause,
             age_ticks: Math.max(0, view.tick - e.tick),
           })),
         clear_firing_lane: clearShot(view, target),
+      })),
+      unseen_confirmed_attackers: (p.remembered_attackers ?? []).map((a) => ({
+        ...a,
+        distance_from_protector: distance(self, a.position),
       })),
       inventory: view.inventory.slots,
       possible_steps: view.movement,
@@ -528,58 +677,11 @@ export function refreshProtectOption(
   plan: ProtectPlan,
   selected: ProtectOption
 ): ProtectOption | undefined {
-  if (plan.reason) return undefined;
-  for (const branch of Object.keys(plan.questions["activity"]?.options ?? {}))
-    for (const option of Object.values(plan.branches[branch] ?? {}))
-      if (
-        option.phase === selected.phase &&
-        option.input?.action === selected.input?.action &&
-        option.input?.entity_id === selected.input?.entity_id &&
-        option.input?.behavior?.kind === selected.input?.behavior?.kind &&
-        option.input?.behavior?.style === selected.input?.behavior?.style &&
-        option.input?.behavior?.maneuver ===
-          selected.input?.behavior?.maneuver &&
-        option.input?.behavior?.escape_direction ===
-          selected.input?.behavior?.escape_direction &&
-        option.item?.slot === selected.item?.slot &&
-        option.item?.fingerprint === selected.item?.fingerprint
-      )
-        return option;
-  return undefined;
+  return refreshOption(plan, selected);
 }
 export function resolveProtect(
   plan: ProtectPlan,
   batch: DecisionBatch
 ): ProtectOption {
-  const activity = batch.answers["activity"];
-  if (!activity) throw new Error("INVALID_DECISION");
-  if (
-    !Object.prototype.hasOwnProperty.call(
-      plan.questions["activity"]?.options ?? {},
-      activity.choice
-    )
-  )
-    throw new Error("INVALID_DECISION");
-  const action = batch.answers[activity.choice];
-  if (
-    !action ||
-    !Object.prototype.hasOwnProperty.call(
-      plan.questions[activity.choice]?.options ?? {},
-      action.choice
-    ) ||
-    [activity, action].some(
-      (a) =>
-        !Number.isFinite(a.confidence) || a.confidence < 0 || a.confidence > 1
-    )
-  )
-    throw new Error("INVALID_DECISION");
-  if (action.choice === "reassess") throw new Error("REASSESS_REQUESTED");
-  const options = plan.branches[activity.choice];
-  if (!options || !Object.prototype.hasOwnProperty.call(options, action.choice))
-    throw new Error("INVALID_DECISION");
-  const option = options[action.choice]!;
-  // Confidence measures preference concentration, not permission or safety.
-  // Every offered bundle is bounded and rechecked by native guards. Execute
-  // Jev's chosen bundle even when several permitted responses are competitive.
-  return option;
+  return resolveOption(plan, batch);
 }

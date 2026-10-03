@@ -15,10 +15,12 @@ import type {
   AgentInput,
   AgentSnapshot,
 } from "../src/agent/protocol.js";
+// Fixed 10-block leash: the geometry below predates the default of 20.
 const goal = protectGoalSchema.parse({
   type: "protect",
   player_entity_id: "ward",
   defensive_movement: true,
+  max_chase_distance: 10,
 });
 function view(): AgentObservation {
   return {
@@ -114,6 +116,17 @@ function damage(v: AgentObservation) {
   });
   v.protection!.observed_damage = 2;
 }
+/** An unattributed hit on the protector, such as knockback from an unseen mob. */
+function hurt(v: AgentObservation) {
+  v.protection!.events.push({
+    event_id: "h",
+    tick: 1,
+    expires_at: Date.now() + 10000,
+    victim_id: "a",
+    cause: "entityAttack",
+    damage: 2,
+  });
+}
 function modelResponse(p: ReturnType<typeof protectPlan>): DecisionBatch {
   return {
     inputTokens: 0,
@@ -142,7 +155,16 @@ test("protect contract binds exactly one player and validates chase limits", () 
       max_chase_distance: 3,
     }).success
   ).toBe(false);
-  expect(goal.allow_player_retaliation).toBe(false);
+  expect(goal.allow_player_retaliation).toBe(true);
+  const defaults = protectGoalSchema.parse({ type: "protect", player: "W" });
+  expect(defaults.max_chase_distance).toBe(20);
+  expect(
+    protectGoalSchema.safeParse({
+      type: "protect",
+      player: "W",
+      max_chase_distance: 33,
+    }).success
+  ).toBe(false);
 });
 test("mob type and proximity never authorize retaliation; actual neutral aggression does", () => {
   const v = view();
@@ -166,11 +188,17 @@ test("expired, unattributed and unrelated damage never authorizes an attacker", 
     expect(Object.keys(protectPlan(goal, v).branches)).toEqual(["escort"]);
   }
 });
-test("player retaliation is opt-in; own player is excluded", () => {
+test("player retaliation is on by default and can be disabled; own player is excluded", () => {
   const v = view();
   damage(v);
   v.visible[1]!.type = "player";
-  expect(Object.keys(protectPlan(goal, v).branches)).toEqual(["escort"]);
+  expect(goal.allow_player_retaliation).toBe(true);
+  expect(Object.keys(protectPlan(goal, v).branches)).toContain("attacker_0");
+  expect(
+    Object.keys(
+      protectPlan({ ...goal, allow_player_retaliation: false }, v).branches
+    )
+  ).toEqual(["escort"]);
   expect(
     Object.keys(
       protectPlan({ ...goal, allow_player_retaliation: true }, v).branches
@@ -232,8 +260,15 @@ test("critical health lets Jev choose offense, recovery or escape using real inv
     "attacker_0",
   ]);
   expect(resolveProtect(trapped, modelResponse(trapped)).phase).toBe("engage");
+  // A recent unattributed hit with no way to heal, move or fight escalates.
   v.protection!.events = [];
+  hurt(v);
   expect(protectPlan(goal, v).reason).toBe("PROTECTOR_HEALTH_LOW");
+  // With nothing happening at all, the guardian rests instead.
+  v.protection!.events = [];
+  const resting = protectPlan(goal, v);
+  expect(resting.reason).toBeUndefined();
+  expect(resting.routine).toBeNull();
 });
 test("low health does not relax aggression, visibility, item or pursuit checks", () => {
   const v = view();
@@ -243,9 +278,12 @@ test("low health does not relax aggression, visibility, item or pursuit checks",
   expect(refreshProtectOption(protectPlan(goal, v), selected)?.phase).toBe(
     "engage"
   );
+  // Beyond the leash, an attacker out of strike reach cannot be pursued.
   v.visible[0]!.position.z = goal.max_chase_distance + 1;
+  v.visible[1]!.position.z = -5;
   expect(refreshProtectOption(protectPlan(goal, v), selected)).toBeUndefined();
   v.visible[0]!.position.z = 3;
+  v.visible[1]!.position.z = 2;
   v.protection!.events[0]!.expires_at = Date.now() - 1;
   expect(refreshProtectOption(protectPlan(goal, v), selected)).toBeUndefined();
   v.protection!.events[0]!.expires_at = Date.now() + 10000;
@@ -820,7 +858,8 @@ test("reassessment reobserves outcomes and executes only Jev's eventual bundle",
     onProgress: () => {},
   });
   expect(attempts).toBe(2);
-  expect(observations).toBe(3);
+  // The eventual quick decision acts on its own observation, no reobserve.
+  expect(observations).toBe(2);
   expect(sent).toHaveLength(1);
   expect(sent[0]?.behavior?.style).toBe("bow");
   expect(progress.last_behavior?.evidence).toMatchObject({ shots_released: 1 });
@@ -907,7 +946,8 @@ test("bridge search lets native tracking reacquire without issuing stale turns",
         o.visible = o.visible.filter((e) => e.entity_id !== "ward");
       o.protection!.tracking = {
         state: observations === 1 ? "searching" : "tracking",
-        last_seen_tick: observations,
+        // Long enough unseen to search, then reacquired.
+        last_seen_tick: observations === 1 ? -200 : o.tick,
         last_seen_position: { x: 0, y: 0, z: 3 },
         reacquisitions: observations === 1 ? 0 : 1,
       };
@@ -1048,10 +1088,14 @@ test("a selected attacker missing from the fresh observation is never sent an at
   }).run(goal, v.protection!, {
     signal: abort.signal,
     maxActions: 10,
-    expiresAt: Date.now() + 1000,
+    expiresAt: Date.now() + 1500,
     generation: "g",
     progress,
-    evaluate: async () => modelResponse(protectPlan(goal, v)),
+    // A slow decision reobserves before acting.
+    evaluate: async () => {
+      await Bun.sleep(400);
+      return modelResponse(protectPlan(goal, v));
+    },
     onProgress: (p) => {
       if (p.phase === "watch") abort.abort();
     },
@@ -1140,6 +1184,7 @@ test("fresh engagement matches entity identity when attacker branches reorder an
 
 test("health becoming critical during a Jev request discards watch and requests a new recovery choice", async () => {
   const v = view();
+  hurt(v);
   v.self.health = 10;
   let observations = 0,
     decisions = 0;
@@ -1173,8 +1218,11 @@ test("health becoming critical during a Jev request discards watch and requests 
     progress,
     evaluate: async () => {
       const b = modelResponse(protectPlan(goal, v));
-      if (++decisions === 1)
+      // The first, slow decision is revalidated against a fresh observation.
+      if (++decisions === 1) {
+        await Bun.sleep(400);
         b.answers["activity"] = { choice: "escort", confidence: 1 };
+      }
       return b;
     },
     onProgress: () => {},
@@ -1245,7 +1293,84 @@ test("witnessed damage to the protector offers retaliation without ward damage",
   expect(protectPlan(goal, v).branches["attacker_0"]).toBeUndefined();
   v.protection!.events[0]!.victim_id = "a";
   v.visible[1]!.type = "player";
-  expect(protectPlan(goal, v).branches["attacker_0"]).toBeUndefined();
+  expect(protectPlan(goal, v).branches["attacker_0"]).toBeDefined();
+  expect(
+    protectPlan({ ...goal, allow_player_retaliation: false }, v).branches[
+      "attacker_0"
+    ]
+  ).toBeUndefined();
+});
+
+function facingAway(v: AgentObservation, ageTicks: number) {
+  v.visible = v.visible.filter((e) => e.entity_id !== "ward");
+  v.tick = 50;
+  v.protection!.tracking = {
+    state: "searching",
+    last_seen_tick: 50 - ageTicks,
+    last_seen_position: { x: 0, y: 0, z: 3 },
+    reacquisitions: 0,
+  };
+}
+
+test("a ward seen within 5 s still counts as seen, for its attackers too; after that it must be found", () => {
+  const v = view();
+  damage(v);
+  v.self.health = 12;
+  // Facing an attacker between glances: the ward still counts as seen.
+  facingAway(v, 80);
+  const p = protectPlan(goal, v);
+  expect(p.branches["escort"]).toBeDefined();
+  expect(p.branches["attacker_0"]?.["melee_0"]?.evidence?.victim_id).toBe(
+    "ward"
+  );
+  expect(p.state).toMatchObject({
+    protected_player: {
+      entity_id: "ward",
+      visible: false,
+      last_seen_age_ticks: 80,
+    },
+  });
+  facingAway(v, 101);
+  expect(protectPlan(goal, v).reason).toBe("TARGET_NOT_VISIBLE");
+});
+
+test("controller executes self-defense while the ward is briefly out of view", async () => {
+  const v = view();
+  damage(v);
+  v.protection!.events[0]!.victim_id = v.self.entity_id!;
+  facingAway(v, 20);
+  const sent: AgentInput[] = [];
+  const progress: import("../src/controller/protect-controller.js").ProtectProgress =
+    { phase: "starting", observed_damage: 0, questions: 0 };
+  const r = await new ProtectController({
+    observe: async () => structuredClone(v),
+    act: async (input: AgentInput): Promise<AgentSnapshot> => {
+      sent.push(input);
+      return {
+        ...v.self,
+        action: {
+          action_id: input.request_id!,
+          action: input.action,
+          state: "completed",
+          reason: null,
+          elapsed_ticks: 20,
+          evidence: { strikes: 1 },
+        },
+      };
+    },
+  }).run(goal, v.protection!, {
+    signal: new AbortController().signal,
+    maxActions: 1,
+    expiresAt: Date.now() + 1000,
+    generation: "g",
+    progress,
+    evaluate: async () => modelResponse(protectPlan(goal, v)),
+    onProgress: () => {},
+  });
+  expect(r.actions).toBe(1);
+  expect(sent[0]?.behavior?.kind).toBe("engage");
+  expect(sent[0]?.guard?.defense?.attacker_id).toBe("enemy");
+  expect(progress.decision_latency_ms).toBeGreaterThanOrEqual(0);
 });
 
 test("Jev can choose escape and a specific recovery item with no attack guard", () => {
@@ -1280,6 +1405,7 @@ test("escape planning excludes a first step beyond the protection leash", () => 
 
 function airborneCriticalView() {
   const v = view();
+  hurt(v);
   v.self.health = 4;
   v.on_ground = false;
   v.inventory.slots = [];
@@ -1652,14 +1778,24 @@ test("Jev sees visible enemy health and can choose offense instead of regrouping
     ]
   ).toBeNull();
 });
-test("outside-leash recovery offers only decreasing steps and never retaliation", () => {
+test("outside the leash only in-reach attackers are fought, and steps never move further out", () => {
   const v = view();
   damage(v);
   v.visible[0]!.position.z = 14;
   let p = protectPlan(goal, v);
+  // The attacker is 2.2 blocks away: within strike reach, so self-defense stays.
+  expect(p.branches["attacker_0"]?.["melee_0"]).toBeDefined();
+  expect(p.state).toMatchObject({
+    positioning: { outside_chase_limit: true, combat_permitted: true },
+  });
+  v.visible[1]!.position = { x: 1, y: 0, z: -5 };
+  p = protectPlan(goal, v);
   expect(p.branches["regroup"]?.["approach"]).toBeDefined();
   expect(p.branches["attacker_0"]).toBeUndefined();
   expect(p.branches["escape"]).toBeUndefined();
+  expect(p.state).toMatchObject({
+    attackers_beyond_chase_limit: [{ entity_id: "enemy" }],
+  });
   const chosen = p.branches["regroup"]!["approach"]!;
   v.movement.forward = false;
   p = protectPlan(goal, v);
@@ -1733,4 +1869,309 @@ test("regroup plus offense keeps the Jev question tree within limits", () => {
   expect(
     Object.values(p.questions).every((q) => Object.keys(q.options).length <= 32)
   ).toBe(true);
+});
+
+test("an approaching hostile is offered as preemptive defense and labeled as not yet attacking", () => {
+  const v = view();
+  damage(v);
+  Object.assign(v.protection!.events[0]!, {
+    cause: "hostile_approach",
+    damage: 0,
+  });
+  v.visible[1]!.type = "zombie";
+  v.protection!.remembered_attackers = [
+    {
+      entity_id: "skeleton",
+      type: "skeleton",
+      position: { x: -6, y: 0, z: 0 },
+      age_ticks: 30,
+    },
+  ];
+  const p = protectPlan(goal, v);
+  expect(p.branches["attacker_0"]?.["melee_0"]?.evidence?.cause).toBe(
+    "hostile_approach"
+  );
+  expect(p.questions["activity"]?.options["attacker_0"]).toContain(
+    "has not attacked yet"
+  );
+  expect(p.state).toMatchObject({
+    confirmed_attackers: [
+      {
+        attacked: ["approaching_protected_player"],
+        recent_damage: [{ victim: "none_yet", damage: 0 }],
+      },
+    ],
+    unseen_confirmed_attackers: [
+      { entity_id: "skeleton", age_ticks: 30, distance_from_protector: 6 },
+    ],
+  });
+});
+
+test("after a second without the ward the controller searches its last witnessed position", async () => {
+  const v = view();
+  v.visible = v.visible.filter((e) => e.entity_id !== "ward");
+  v.tick = 200;
+  v.protection!.tracking = {
+    state: "searching",
+    last_seen_tick: 1,
+    last_seen_position: { x: 0, y: 0, z: 12 },
+    reacquisitions: 0,
+  };
+  const abort = new AbortController();
+  const sent: AgentInput[] = [];
+  const r = await new ProtectController({
+    observe: async () => structuredClone(v),
+    act: async (input: AgentInput): Promise<AgentSnapshot> => {
+      sent.push(input);
+      abort.abort();
+      return {
+        ...v.self,
+        action: {
+          action_id: input.request_id!,
+          action: input.action,
+          state: "completed",
+          reason: null,
+          elapsed_ticks: 20,
+          evidence: { outcome: "ward_reacquired", distance_moved: 3 },
+        },
+      };
+    },
+  }).run(goal, v.protection!, {
+    signal: abort.signal,
+    maxActions: 5,
+    expiresAt: Date.now() + 4000,
+    generation: "g",
+    progress: { phase: "starting", observed_damage: 0, questions: 0 },
+    evaluate: async () => {
+      throw new Error("search makes no model calls");
+    },
+    onProgress: () => {},
+  });
+  expect(r.state).toBe("cancelled");
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.behavior).toMatchObject({
+    kind: "search",
+    follow_distance: 3,
+  });
+});
+
+test("a calm watch ends the session when the guardian wants to restock, but combat never does", async () => {
+  const v = view();
+  v.visible = v.visible.filter((e) => e.entity_id !== "enemy");
+  const run = (observation: AgentObservation) =>
+    new ProtectController({
+      observe: async () => structuredClone(observation),
+      act: async () => {
+        throw new Error("no action expected");
+      },
+    }).run(goal, observation.protection!, {
+      signal: new AbortController().signal,
+      maxActions: 5,
+      expiresAt: Date.now() + 1000,
+      generation: "g",
+      progress: { phase: "starting", observed_damage: 0, questions: 0 },
+      resupplyWanted: () => true,
+      evaluate: async () => {
+        throw new Error("stop");
+      },
+      onProgress: () => {},
+    });
+  const calm = await run(v);
+  expect(calm).toMatchObject({
+    state: "needs_plan",
+    reason: "RESUPPLY_NEEDED",
+  });
+  const fighting = view();
+  damage(fighting);
+  expect((await run(fighting)).reason).not.toBe("RESUPPLY_NEEDED");
+});
+
+test("a calm moment is routine: watch, follow, regroup or heal by rule, never asking the model", async () => {
+  const v = view();
+  v.visible = v.visible.filter((e) => e.entity_id !== "enemy");
+  // Evasion arms a dodge choice, but with nothing around the guardian just watches.
+  expect(protectPlan(goal, v).routine).toBeNull();
+  v.visible[0]!.position.z = 6;
+  expect(protectPlan(goal, v).routine?.input?.behavior?.kind).toBe("escort");
+  v.visible[0]!.position.z = 14;
+  expect(protectPlan(goal, v).routine?.input?.behavior?.kind).toBe("regroup");
+  v.visible[0]!.position.z = 3;
+  v.self.health = 12;
+  expect(protectPlan(goal, v).routine).toBeNull();
+  v.self.health = 9;
+  expect(protectPlan(goal, v).routine?.item?.capability).toBe("healing");
+  // Any recent hit or sighting, or an incoming threat, needs a real decision.
+  hurt(v);
+  expect(protectPlan(goal, v).routine).toBeUndefined();
+
+  const calm = view();
+  calm.visible = calm.visible.filter((e) => e.entity_id !== "enemy");
+  calm.visible[0]!.position.z = 6;
+  const sent: AgentInput[] = [];
+  const abort = new AbortController();
+  const progress: import("../src/controller/protect-controller.js").ProtectProgress =
+    { phase: "starting", observed_damage: 0, questions: 0 };
+  await new ProtectController({
+    observe: async () => structuredClone(calm),
+    act: async (input: AgentInput): Promise<AgentSnapshot> => {
+      sent.push(input);
+      abort.abort();
+      return {
+        ...calm.self,
+        action: {
+          action_id: input.request_id!,
+          action: input.action,
+          state: "completed",
+          reason: null,
+          elapsed_ticks: 20,
+          evidence: { outcome: "escort_distance_reached" },
+        },
+      };
+    },
+  }).run(goal, calm.protection!, {
+    signal: abort.signal,
+    maxActions: 5,
+    expiresAt: Date.now() + 2000,
+    generation: "g",
+    progress,
+    evaluate: async () => {
+      throw new Error("a calm escort must not call the model");
+    },
+    onProgress: () => {},
+  });
+  expect(sent[0]?.behavior?.kind).toBe("escort");
+  expect(progress).toMatchObject({
+    decision_source: "routine",
+    routine_decisions: 1,
+  });
+});
+
+test("while calm, Jev is checked in with at most once per calm_check_ms, and never when disabled", async () => {
+  const v = view();
+  v.visible = v.visible.filter((e) => e.entity_id !== "enemy");
+  // Slightly hurt: rules would just watch, but Jev may prefer to heal now.
+  v.self.health = 14;
+  const run = async (calm_check_ms: number) => {
+    const g = protectGoalSchema.parse({
+      type: "protect",
+      player_entity_id: "ward",
+      calm_check_ms,
+    });
+    let calls = 0;
+    const sent: AgentInput[] = [];
+    const abort = new AbortController();
+    const started = Date.now();
+    let askedAfter = 0;
+    await new ProtectController({
+      observe: async () => structuredClone(v),
+      act: async (input: AgentInput): Promise<AgentSnapshot> => {
+        sent.push(input);
+        abort.abort();
+        return {
+          ...v.self,
+          action: {
+            action_id: input.request_id!,
+            action: input.action,
+            state: "completed",
+            reason: null,
+            elapsed_ticks: 30,
+            evidence: { outcome: "consumed" },
+          },
+        };
+      },
+    }).run(g, v.protection!, {
+      signal: abort.signal,
+      maxActions: 5,
+      expiresAt: Date.now() + 1500,
+      generation: "g",
+      progress: { phase: "starting", observed_damage: 0, questions: 0 },
+      evaluate: async () => {
+        calls++;
+        askedAfter = Date.now() - started;
+        return modelResponse(protectPlan(g, v));
+      },
+      onProgress: () => {},
+    });
+    return { calls, sent, askedAfter };
+  };
+  const checked = await run(400);
+  expect(checked.calls).toBe(1);
+  expect(checked.askedAfter).toBeGreaterThanOrEqual(400);
+  expect(checked.sent[0]?.behavior?.kind).toBe("recover");
+  const never = await run(0);
+  expect(never.calls).toBe(0);
+  expect(never.sent).toHaveLength(0);
+});
+
+test("a flying attacker is flagged, offered swoop melee, and bow shots out to 24 blocks", () => {
+  const v = view();
+  damage(v);
+  v.visible[1]!.position = { x: 3, y: 18, z: 10 };
+  const p = protectPlan(goal, v);
+  expect(p.state).toMatchObject({ confirmed_attackers: [{ flying: true }] });
+  expect(p.branches["attacker_0"]?.["melee_0"]?.description).toContain(
+    "swoops into reach"
+  );
+  expect(p.branches["attacker_0"]?.["bow_1"]).toBeDefined();
+  v.visible[1]!.position = { x: 3, y: 26, z: 10 };
+  expect(
+    protectPlan(goal, v).branches["attacker_0"]?.["bow_1"]
+  ).toBeUndefined();
+});
+
+test("a quick Jev decision acts on its own observation without reobserving", async () => {
+  const v = view();
+  damage(v);
+  let observations = 0;
+  const sent: AgentInput[] = [];
+  await new ProtectController({
+    observe: async () => {
+      observations++;
+      return structuredClone(v);
+    },
+    act: async (input: AgentInput): Promise<AgentSnapshot> => {
+      sent.push(input);
+      return {
+        ...v.self,
+        action: {
+          action_id: input.request_id!,
+          action: input.action,
+          state: "completed",
+          reason: null,
+          elapsed_ticks: 20,
+          evidence: { strikes: 1 },
+        },
+      };
+    },
+  }).run(goal, v.protection!, {
+    signal: new AbortController().signal,
+    maxActions: 1,
+    expiresAt: Date.now() + 1000,
+    generation: "g",
+    progress: { phase: "starting", observed_damage: 0, questions: 0 },
+    evaluate: async () => modelResponse(protectPlan(goal, v)),
+    onProgress: () => {},
+  });
+  expect(sent[0]?.behavior?.kind).toBe("engage");
+  expect(observations).toBe(1);
+});
+
+test("attackers stay confirmed for 30 s by default, up to 5 minutes, while calm returns 10 s after the last hit", () => {
+  expect(goal.aggression_ttl_ms).toBe(30000);
+  const parse = (aggression_ttl_ms: number) =>
+    protectGoalSchema.safeParse({
+      type: "protect",
+      player: "Ward",
+      aggression_ttl_ms,
+    }).success;
+  expect(parse(300000)).toBe(true);
+  expect(parse(300001)).toBe(false);
+  const v = view();
+  v.visible = v.visible.filter((e) => e.entity_id !== "enemy");
+  hurt(v);
+  v.protection!.events[0]!.expires_at = Date.now() + 20000;
+  v.tick = 150;
+  expect(protectPlan(goal, v).routine).toBeUndefined();
+  v.tick = 202;
+  expect(protectPlan(goal, v).routine).toBeNull();
 });
