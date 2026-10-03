@@ -27,6 +27,9 @@ services:
       DIFFICULTY: normal
       ALLOW_CHEATS: "true"
       SERVER_NAME: "Escorial"
+      # BDS 1.26.52+ only accepts client connections over NetherNet; without
+      # this players cannot join (server logs "TRANSPORT TYPE ERROR").
+      TRANSPORT: nethernet
       LEVEL_NAME: "Escorial"
       MEMORY_LIMIT: 4G
     deploy:

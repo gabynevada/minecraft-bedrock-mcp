@@ -54,13 +54,13 @@ Fresh `<tag>` per pass so you can roll back to any stage. Coordinates are the bo
 
 Correct _facing_ is not enough — a staircase the player has to jump up is broken. Any stair run (straight, L, or spiral) must satisfy:
 
-- **Rise exactly +1 Y per step.** Consecutive steps differ by 1 in Y, never 2 — a 2-block rise forces a jump and usually a head-bonk.
+- **No walking-surface rise above 0.5.** Judge the surface the feet touch, not block Ys: a stair at Y is Y+0.5 on its low half and Y+1 on its high half; a full block (landing, floor) at Y is Y+1; a bottom slab at Y is Y+0.5. Every move along the path — including stair → landing and stair → floor — may rise at most 0.5. Stair-to-stair at +1 Y satisfies this; **a full block at +1 Y next to a stair does not** (it is a 1-block rise that needs a jump). So a full-block landing or floor sits at the **same Y** as the stair it follows, and the next flight starts at +1 Y from the landing.
 - **Be horizontally contiguous.** Each step is orthogonally adjacent (a shared face, not diagonal) to the next, so the player walks straight onto it.
 - **≥2 blocks of clear air above every step** (the step block + head room). For a spiral, the step that sits directly above another is `≥` the player's height apart anyway; still confirm nothing (wall, the next flight, a roof) intrudes into that headroom.
 - **Facing follows travel.** Each stair's low side points the way you came from so you step _up_ onto it; on a spiral the facing rotates with the wind (see the reference's `weirdo_direction` table).
-- **Spiral specifics:** keep the centre column open as a newel, walk the perimeter cells one at a time, and make the top step land flush with the exit (trapdoor/landing at +1 Y, adjacent) — not a final 2-block scramble.
+- **Spiral specifics:** keep the centre column open as a newel, walk the perimeter cells one at a time, and make the top step land flush with the exit: a full-block exit/landing at the **same Y** as the top stair (or a bottom trapdoor/slab at +1 Y) — never a full block at +1 Y, and not a final 2-block scramble.
 
-Verify it as geometry, not just state: read back the step coordinates and check each `(Δhoriz=1 adjacent, ΔY=+1)` and that the cell two above each step is air. A run that passes `testforblock` for facing but fails this is still a fail.
+Verify it as geometry, not just state: read back every block on the walking path (floor → treads → landings → floor), convert each to its surface height with the rule above, and confirm no consecutive rise exceeds 0.5, each step is orthogonally adjacent to the next, and the two cells above every standing surface are air. Stair blocks at `ΔY=+1` can still hide a stair → full-block jump at a landing; only the surface-height trace catches it. A run that passes `testforblock` for facing but fails this is still a fail.
 
 ## Worked pattern: gabled roof
 
@@ -75,7 +75,8 @@ Verify it as geometry, not just state: read back the step coordinates and check 
 - Don't use `minecraft_wiki` for state tables — truncated; use the reference.
 - Don't issue a raw `setblock` for an isolated upper door half; preserve both halves when copying through typed `schematic`.
 - Don't verify detailing with the destructive `fill … air replace` probe unscoped — it wiped a build. Use `testforblock`.
-- Don't ship a staircase you only state-verified — confirm it's walkable (+1 Y, adjacent, headroom). Correct facing on un-climbable steps is still broken.
+- Don't ship a staircase you only state-verified — confirm it's walkable (surface rise ≤0.5 everywhere including landings, adjacent, headroom). Correct facing on un-climbable steps is still broken.
+- Don't put a full-block landing or floor one Y above the last stair — stair high side (Y+1) to block top (Y+2) is a jump. Landing goes at the stair's own Y.
 - Don't judge orientation from `scan` images — check it with `testforblock` or `block_query get`.
 - Don't drop `paletteStates` or `air_mode` from a scan export: doing so loses orientations or preserves destination blocks where the source had air.
 - Don't commandeer the shared player just to load chunks — use a `tickingarea` / the `blocks` tool path.

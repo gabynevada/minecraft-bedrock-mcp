@@ -263,6 +263,31 @@ describe("player tools", () => {
     expect(out.text).toContain('"y": 64');
   });
 
+  test("player get_location converts yaw to compass bearing", async () => {
+    const kai = h.world.findPlayer("Kai")!;
+    const original = kai.rotation.y;
+    const cases: [number, number][] = [
+      [0, 180], // south
+      [-90, 90], // east
+      [90, 270], // west
+      [180, 0], // north
+      [-31.72, 148.28], // south-southeast
+    ];
+    try {
+      for (const [yaw, bearing] of cases) {
+        kai.rotation.y = yaw;
+        const out = await h.client.callTool("player", {
+          action: "get_location",
+          player_name: "Kai",
+        });
+        expect(out.isError).toBe(false);
+        expect(out.text).toContain(`"compass_bearing": ${bearing}`);
+      }
+    } finally {
+      kai.rotation.y = original;
+    }
+  });
+
   test("player get_tags round-trips a tag set via command", async () => {
     h.pack.clearLog();
     await h.client.callTool("execute_command", {

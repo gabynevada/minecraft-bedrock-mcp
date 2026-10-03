@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "minecraft-bedrock": {
+      "serverUrl": "http://localhost:8060/mcp",
+      "headers": {
+        "Authorization": "Bearer <MCP_BRIDGE_TOKEN>"
+      }
+    }
+  }
+}
