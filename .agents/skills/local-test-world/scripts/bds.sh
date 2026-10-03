@@ -9,6 +9,9 @@
 #   bds.sh status           container state + whether the pack answers
 #   bds.sh logs [service]   follow logs (minecraft-bedrock, bridge)
 #   bds.sh down             stop everything and delete the world volume
+#
+# TERRAIN=1 with up/pack/reset stages normal terrain from the template's fixed
+# seed instead of the flat layers (for biome tests; do not use --scene).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -40,6 +43,10 @@ assemble() {
   mkdir -p "$STAGE/stage/data/scripts"
   unzip -q -o "$TEMPLATE" -d "$STAGE/stage"
   rm -f "$STAGE/stage/world_behavior_packs.json"
+  if [[ "${TERRAIN:-0}" == 1 ]]; then
+    bun "$HERE/terrain.ts" "$STAGE/stage/level.dat"
+    rm -f "$STAGE/stage/level.dat_old"
+  fi
   cp behavior-pack/manifest.json behavior-pack/permissions.json "$STAGE/stage/data/"
   cp -a behavior-pack/scripts/. "$STAGE/stage/data/scripts/"
   (cd "$STAGE/stage" && zip -r -q -X ../mcp-pack.zip .)

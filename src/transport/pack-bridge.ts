@@ -154,6 +154,21 @@ export interface TaskScoreboardOp {
   player?: string;
 }
 
+export interface TaskBiomeOp {
+  type: "biomeOp";
+  id: string;
+  op: "list" | "get" | "locate";
+  /** get/locate: origin is this player's location and dimension. */
+  playerName?: string;
+  /** get/locate: explicit origin when no player is given. */
+  location?: Vec3;
+  dimension?: string;
+  /** locate: full biome id, e.g. minecraft:cherry_grove. */
+  biome?: string;
+  /** locate: horizontal edge of the search box, centred on the origin. */
+  size?: number;
+}
+
 export type Task =
   | JobTask
   | AgentTask
@@ -167,7 +182,8 @@ export type Task =
   | TaskSoundOp
   | TaskPersistOp
   | TaskBlockWriteOp
-  | TaskScoreboardOp;
+  | TaskScoreboardOp
+  | TaskBiomeOp;
 
 // ─── Rich operation result shapes (data field of TaskResult) ─────────────────
 
@@ -214,7 +230,7 @@ export interface PackPlayer {
 
 export interface HelloBody {
   agentGeneration?: string;
-  capabilities?: { simulatedPlayer: boolean };
+  capabilities?: { simulatedPlayer?: boolean; biomes?: boolean };
   packVersion: string;
   worldName: string;
   localPlayer: PackPlayer | null;
@@ -253,6 +269,7 @@ export class PackBridge {
   private _players: PackPlayer[] = [];
   private _connected = false;
   private _lastPollAt = 0;
+  private _supportsBiomes = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
   readonly world: PackWorldAdapter;
@@ -451,6 +468,18 @@ export class PackBridge {
     });
   }
 
+  biomeOp(args: Omit<TaskBiomeOp, "type" | "id">): Promise<TaskResult> {
+    // Older packs drop unknown task types, which would surface as a timeout.
+    if (this._connected && !this._supportsBiomes)
+      return Promise.resolve({
+        id: "",
+        statusCode: -1,
+        statusMessage:
+          "The connected behavior pack does not support biome queries; rebuild and redeploy it.",
+      });
+    return this.enqueueTask({ type: "biomeOp", id: randomUUID(), ...args });
+  }
+
   // ── HTTP request routing ──────────────────────────────────────────────────
 
   private async handleRequest(
@@ -480,6 +509,7 @@ export class PackBridge {
         this.agentGeneration = body.capabilities?.simulatedPlayer
           ? (body.agentGeneration ?? null)
           : null;
+        this._supportsBiomes = body.capabilities?.biomes === true;
         this._worldName = body.worldName ?? "Unknown";
         this._localPlayer = body.localPlayer ?? null;
         this._players = body.players ?? [];
@@ -806,6 +836,10 @@ export class PackWorldAdapter {
 
   persistOp(args: Omit<TaskPersistOp, "type" | "id">): Promise<TaskResult> {
     return this.bridge.persistOp(args);
+  }
+
+  biomeOp(args: Omit<TaskBiomeOp, "type" | "id">): Promise<TaskResult> {
+    return this.bridge.biomeOp(args);
   }
 }
 

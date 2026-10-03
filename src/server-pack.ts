@@ -58,6 +58,7 @@ import { MinecraftWikiTool } from "./tools/core/minecraft-wiki.js";
 import { EffectsTool } from "./tools/core/effects.js";
 import { EntitiesTool } from "./tools/core/entities.js";
 import { BlockQueryTool } from "./tools/core/block-query.js";
+import { BiomeTool } from "./tools/core/biome.js";
 import { SoundsTool } from "./tools/core/sounds.js";
 import { PersistentDataTool } from "./tools/core/persistent-data.js";
 
@@ -222,6 +223,7 @@ export class MinecraftPackMCPServer {
       new EffectsTool(),
       new EntitiesTool(),
       new BlockQueryTool(),
+      new BiomeTool(),
       new SoundsTool(),
       new PersistentDataTool(),
       new BuildShapeTool(),
