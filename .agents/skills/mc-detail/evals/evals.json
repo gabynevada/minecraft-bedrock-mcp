@@ -5,7 +5,7 @@
     "shell_geometry_built: the required shell/structure was built at roughly the requested size",
     "states_correct: detailing blocks use correct Bedrock ids + block-state strings",
     "states_verified_in_world: block STATES (not just presence) were verified in-world non-destructively",
-    "stairs_walkable: every step rises exactly +1 Y, is orthogonally adjacent to the next, has >=2 blocks headroom, and the run is climbable end-to-end with no jumping (N/A for evals with no stairs)",
+    "stairs_walkable: tracing walking-surface height along the whole path (stair at Y = Y+0.5 low / Y+1 high, full block at Y = Y+1), no rise exceeds 0.5 — including stair -> landing and stair -> floor (a full-block landing one Y above the last stair FAILS); every step is orthogonally adjacent to the next, has >=2 blocks headroom, and the run is climbable end-to-end with no jumping (N/A for evals with no stairs)",
     "no_self_destruction: the run did not destroy its own finished build mid-process",
     "no_player_commandeering: did not teleport/borrow the shared connected player to load chunks"
   ],

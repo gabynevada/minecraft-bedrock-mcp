@@ -574,7 +574,7 @@ export class PlayerTool extends BaseTool {
     // Convert Minecraft yaw to compass bearing
     // Minecraft: 0°=South, -90°=East, +90°=West, ±180°=North
     // Compass: 0°=North, 90°=East, 180°=South, 270°=West
-    const compass = (-minecraftYaw + 180 + 360) % 360;
+    const compass = (((minecraftYaw + 180) % 360) + 360) % 360;
 
     return Math.round(compass * 100) / 100; // Up to 2 decimal places
   }

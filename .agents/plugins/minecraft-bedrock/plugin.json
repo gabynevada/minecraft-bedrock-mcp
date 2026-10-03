@@ -1,0 +1,4 @@
+{
+  "name": "minecraft-bedrock",
+  "description": "Connects Antigravity to this repo's Minecraft Bedrock MCP bridge (Streamable HTTP, token-gated)."
+}

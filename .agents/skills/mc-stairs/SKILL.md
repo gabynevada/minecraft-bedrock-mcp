@@ -24,6 +24,7 @@ Builds walkable, railed staircases on the `minecraft-bedrock` MCP server. All me
 - **Open treads still need an outer stringer.** The fence handrail sits on a sloped solid edge (the "stringer"/balustrade). Drop the stringer and every fence post floats in mid-air. Open the _inner treads_, never the _outer rail column_.
 - **Fence posts use the 2-tall overlap trick** or they look like disconnected sticks (see Rail system).
 - **Skip the upper cap post at the very last step** — no neighbor to link to → floating orphan.
+- **Full-block landings and floors sit at the SAME Y as the stair they follow.** A stair at Y tops out at Y+1 (high half); a full block at Y+1 tops out at Y+2 — a 1-block rise that needs a jump. This is why the top tread sits _at_ `slabY` (level with the upper floor), and it applies equally to mid-flight landings (see Switchback). The next flight then starts at landing Y+1.
 - **Use `batch`** for all commands in a flight. **Add a `tickingarea`** first if building away from any player (see `mc-build`).
 
 ## Facing / weirdo_direction reference
@@ -132,13 +133,47 @@ People walking the upper floor will fall down the open shaft. Rail the opening w
 
 ### 7. Verify
 
-Probe a column mid-run and near the top: confirm tread at `y_step`, **air for `y_step+1`, `y_step+2`** (headroom) all the way up, and that the stringer block sits directly under the lowest fence (no float). Then teleport a player to the bottom and walk up — no jump, no head-clip, no fall hazard up top. If a step needs a jump, weirdo_direction is flipped — swap it (0↔1, 2↔3) and rerun treads + stringer.
+Probe the whole path (lower floor → every tread → every landing → upper floor) and trace the **walking-surface height** of each cell: stair at Y = Y+0.5 (low half) then Y+1 (high half); full block at Y = Y+1; bottom slab at Y = Y+0.5. **No consecutive rise may exceed 0.5.** Checking only "treads at ΔY=+1" is not enough — it passes a stair → full-block landing one Y too high, which is a jump. Also confirm **air for the two cells above every standing surface** (headroom) and that the stringer block sits directly under the lowest fence (no float).
+
+Then teleport a player to the bottom and walk up — no jump, no head-clip, no fall hazard up top. If a step needs a jump: a stair → stair jump means weirdo_direction is flipped — swap it (0↔1, 2↔3) and rerun treads + stringer; a jump onto a landing/floor means it sits one Y too high — move it to the preceding stair's Y.
 
 ## Multi-level (chained flights)
 
 - Each flight from floor N to N+1 is its own `open` flight with its own stairwell hole in the N+1 slab and its own guard rail.
 - **Put consecutive flights on opposite walls** (flight 1 west, flight 2 east, …). Stacking both in the same footprint re-crowds the room and forces awkward hole-crossing; opposite walls keep every floor's center clear.
 - The player exits flight 1 onto the landing, crosses the open floor, and boards flight 2 from its own inset apron — so flight 2 also obeys §2 (bottom step off the wall).
+- When the room is too short for a straight run, or one compact stair core should serve every floor, use a **switchback** (below) and stack it identically on each floor.
+
+## Switchback (dog-leg) with a mid-landing
+
+Two parallel flights joined by a turn landing. Footprint: lane A (2 wide) + spine (1) + lane B (2 wide), run length ≈ half the floor-to-floor rise, plus a 2-deep landing and a 2-deep apron.
+
+**Height rule (the part that goes wrong):** with lower floor block at `y0` and upper floor block at `y0+R`:
+
+- Flight A treads `y0+1 … y0+k` (k steps).
+- **Landing = full blocks at `y0+k`** — the same Y as the last A tread, NOT `y0+k+1`.
+- Flight B treads `y0+k+1 … y0+R`; its top tread sits at the upper floor's Y (`slabY`), and the floor beyond it is the exit.
+- Steps: k + (R−k) = R. For R=8 use k=4: 4 treads, landing, 4 treads.
+
+**Worked example (verified in-world):** floor blocks y204 → y212 (R=8). Lane A x−234..−233, spine x−232, lane B x−231..−230. Ascend north in A, turn, ascend south in B.
+
+```
+# hole in the upper slab (y211–212 here, 2-thick) over landing + both lanes FIRST
+fill -234 211 268 -230 212 272 air
+# flight A (north, weirdo 3): y205 z273, y206 z272, y207 z271, y208 z270
+# landing at y208 (same Y as last A tread), full width, 2 deep:
+fill -234 208 268 -230 208 269 spruce_planks
+# flight B (south, weirdo 2): y209 z270, y210 z271, y211 z272, y212 z273 → exits onto floor z274
+# spine wall between lanes along the run (stops falls from B down onto A):
+fill -232 205 270 -232 212 273 stone_bricks
+# landing rails on open edges at landingY+1:
+fill -234 209 267 -229 209 267 spruce_fence
+fill -229 209 268 -229 209 270 spruce_fence
+```
+
+Surface trace (must never rise >0.5): 205 → 205.5/206 → … → 208.5/209 → **landing 209** → 209.5/210 → … → 212.5/213 → **floor 213** ✓. The failed version put the landing at y209 (top 210): 209 → 210 was a 1-block jump even though every tread was at ΔY=+1.
+
+Stack the same core on the next floor shifted +R. Rail the upper slab opening (§6) with only the lane-B mouth left open, and rail each landing's open edges — a mid-landing overlooks the room below.
 
 ## Materials reference
 

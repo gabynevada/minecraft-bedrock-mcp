@@ -48,6 +48,7 @@ try {
 
 if (list) {
   console.log((await client.listTools()).sort().join("\n"));
+  await client.close();
   process.exit(0);
 }
 
@@ -68,4 +69,5 @@ if (!quiet) {
     console.log(`[image ${i + 1}: ${path} (${size})]`);
   });
 }
+await client.close();
 process.exit(out.isError ? 1 : 0);
