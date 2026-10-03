@@ -3,6 +3,7 @@ import type { JobTask } from "./job-protocol.js";
 import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 import type { AgentTask, AgentSnapshot } from "./agent-protocol.js";
+import { handleBiomeOp, type BiomeTask } from "./biome-ops.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
  *
@@ -195,7 +196,8 @@ type Task =
   | TaskSoundOp
   | TaskPersistOp
   | TaskBlockWriteOp
-  | TaskScoreboardOp;
+  | TaskScoreboardOp
+  | BiomeTask;
 
 interface TaskResult {
   id: string;
@@ -1105,6 +1107,8 @@ async function executeTask(task: Task): Promise<TaskResult> {
       return Promise.resolve(handleBlockWriteOp(task));
     case "scoreboardOp":
       return Promise.resolve(handleScoreboardOp(task));
+    case "biomeOp":
+      return Promise.resolve(handleBiomeOp(task));
   }
 }
 
@@ -1181,7 +1185,7 @@ async function sendHello(): Promise<void> {
   await post("/api/hello", {
     packVersion: PACK_VERSION,
     agentGeneration,
-    capabilities: { simulatedPlayer: true },
+    capabilities: { simulatedPlayer: true, biomes: true },
     worldName: "BDS World",
     localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
     players: players.map(buildPackPlayer),

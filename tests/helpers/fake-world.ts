@@ -151,6 +151,21 @@ export function makePlayer(
  * The in-memory world. `executeTask` is the single entry point and is a
  * drop-in behavioural equivalent of `executeTask` in behavior-pack/src/main.ts.
  */
+const MIN_LOCATE_SIZE = 128;
+const MAX_LOCATE_SIZE = 8000;
+
+function shortDimension(id: string): string {
+  return id.replace(/^minecraft:/, "");
+}
+
+export interface FakeBiomeLocate {
+  found: Vec3 | null;
+  origin: Vec3;
+  dimension: string;
+  size: number;
+  elapsedMs: number;
+}
+
 export class FakeWorld {
   readonly jobs = new JobEngine("fake-generation", {
     acquire: () => undefined,
@@ -195,6 +210,26 @@ export class FakeWorld {
   worldProps = new Map<string, string | number | boolean>();
   time = { absoluteTime: 0, timeOfDay: 1000, day: 0 };
   weather = "clear";
+  /** Biome registry served by biomeOp list. */
+  biomeTypes: Array<{ id: string; tags: string[] }> = [
+    { id: "minecraft:plains", tags: ["overworld", "plains"] },
+    { id: "minecraft:cherry_grove", tags: ["overworld", "mountain"] },
+    {
+      id: "minecraft:mushroom_island",
+      tags: ["overworld", "mooshroom_island"],
+    },
+    { id: "minecraft:hell", tags: ["nether", "nether_wastes"] },
+    { id: "minecraft:the_end", tags: ["the_end"] },
+  ];
+  /** Where biomeOp locate "finds" each biome; get reports defaultBiome. */
+  /** maxBox models the engine's coarse sampling: bigger boxes miss the site. */
+  biomeSites: Array<{
+    biome: string;
+    dimension: string;
+    location: Vec3;
+    maxBox?: number;
+  }> = [];
+  defaultBiome = "minecraft:plains";
   /** objectiveId → { displayName, scores: player→score }. */
   scoreboard = new Map<
     string,
@@ -271,6 +306,8 @@ export class FakeWorld {
         return this.handleBlockWriteOp(task);
       case "scoreboardOp":
         return this.handleScoreboardOp(task);
+      case "biomeOp":
+        return this.handleBiomeOp(task);
       default: {
         const t = task as { id?: string; type?: string };
         return fail(t.id ?? "?", `Unknown task type: ${String(t.type)}`);
@@ -1058,6 +1095,82 @@ export class FakeWorld {
       default:
         return fail(task.id, "Unknown scoreboardOp");
     }
+  }
+
+  // ── biomeOp (mirrors behavior-pack/src/biome-ops.ts) ────────────────────
+
+  private handleBiomeOp(task: Extract<Task, { type: "biomeOp" }>): TaskResult {
+    if (task.op === "list")
+      return ok(task.id, {
+        biomes: [...this.biomeTypes].sort((a, b) => a.id.localeCompare(b.id)),
+      });
+    let origin: Vec3;
+    const dimension = shortDimension(task.dimension ?? "overworld");
+    if (task.playerName) {
+      const p = this.players.find((pl) => pl.name === task.playerName);
+      if (!p) return fail(task.id, `Player ${task.playerName} not found`);
+      if (dimension !== "overworld")
+        return fail(
+          task.id,
+          `Player ${task.playerName} is in overworld, not ${dimension}; pass coordinates and dimension instead`
+        );
+      origin = p.location;
+    } else if (task.location) {
+      origin = task.location;
+    } else {
+      return fail(task.id, "playerName or location required");
+    }
+    origin = {
+      x: Math.floor(origin.x),
+      y: Math.floor(origin.y),
+      z: Math.floor(origin.z),
+    };
+    if (task.op === "get")
+      return ok(task.id, {
+        biome: this.defaultBiome,
+        tags:
+          this.biomeTypes.find((b) => b.id === this.defaultBiome)?.tags ?? [],
+        location: origin,
+        dimension,
+        loaded: true,
+      });
+    if (task.op === "locate") {
+      if (!task.biome) return fail(task.id, "biome required");
+      if (!this.biomeTypes.some((b) => b.id === task.biome))
+        return fail(task.id, `Unknown biome ${task.biome}`);
+      const size = Math.floor(task.size ?? 0);
+      if (size < MIN_LOCATE_SIZE || size > MAX_LOCATE_SIZE)
+        return fail(
+          task.id,
+          `size must be ${MIN_LOCATE_SIZE}..${MAX_LOCATE_SIZE}`
+        );
+      const half = size / 2;
+      const found =
+        this.biomeSites
+          .filter(
+            (s) =>
+              s.biome === task.biome &&
+              s.dimension === dimension &&
+              size <= (s.maxBox ?? Infinity) &&
+              Math.abs(s.location.x - origin.x) <= half &&
+              Math.abs(s.location.z - origin.z) <= half
+          )
+          .map((s) => s.location)
+          .sort(
+            (a, b) =>
+              Math.hypot(a.x - origin.x, a.z - origin.z) -
+              Math.hypot(b.x - origin.x, b.z - origin.z)
+          )[0] ?? null;
+      const data: FakeBiomeLocate = {
+        found,
+        origin,
+        dimension,
+        size,
+        elapsedMs: 0,
+      };
+      return ok(task.id, data);
+    }
+    return fail(task.id, "Unknown biomeOp");
   }
 }
 

@@ -704,7 +704,7 @@ codex-work exec --ephemeral --sandbox read-only \
 
 ## Available Tools
 
-The full `/mcp` endpoint registers 21 tools; `/mcp/agent` registers `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`. There is no legacy alias mode.
+The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`. There is no legacy alias mode.
 
 ### Core Tools
 
@@ -722,6 +722,7 @@ The full `/mcp` endpoint registers 21 tools; `/mcp/agent` registers `agent`, `ag
 - `effects` - Apply/query/remove status effects on a player
 - `entities` - Query/filter/remove/tag entities; `op:"spawn"` arranges mobs in a ring, grid or scatter pattern
 - `block_query` - Read the real block type + permutation state at a coordinate, or find a block type in a box
+- `biome` - Locate the nearest biome by name (from the world seed, so unexplored chunks work), read the biome at a point, or list biome ids. Read-only; it never moves players
 - `sounds` - Play a sound to a player or at a world location
 - `persistent_data` - Read/write key-value data that persists in the world save
 

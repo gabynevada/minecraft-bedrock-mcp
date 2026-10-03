@@ -72,6 +72,11 @@ what you touched:
 | Env in `docker-compose.bds-e2e.yml` | `docker compose -f docker-compose.bds-e2e.yml up -d --force-recreate minecraft-bedrock`, then `bds.sh scene` | Recreates the BDS container with the new env.                                                                                                   |
 | Nothing, want a clean world         | `bds.sh reset --scene`                                                                                       | Restarts BDS, which re-imports the template.                                                                                                    |
 
+**Real terrain:** the flat world is all plains. For biome work, prefix any
+`up`/`pack`/`reset` with `TERRAIN=1`: `terrain.ts` switches the staged
+template to normal terrain with the same fixed seed, so biome positions are
+repeatable. Skip `--scene` there; the scene assumes the flat layers.
+
 Why these steps are needed:
 
 - **Every BDS restart wipes the world.** `FORCE_WORLD_COPY` re-imports the

@@ -1,6 +1,7 @@
 import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
+import { handleBiomeOp } from "./biome-ops.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
  *
@@ -847,6 +848,8 @@ async function executeTask(task) {
             return Promise.resolve(handleBlockWriteOp(task));
         case "scoreboardOp":
             return Promise.resolve(handleScoreboardOp(task));
+        case "biomeOp":
+            return Promise.resolve(handleBiomeOp(task));
     }
 }
 // ─── Poll loop ────────────────────────────────────────────────────────────────
@@ -919,7 +922,7 @@ async function sendHello() {
     await post("/api/hello", {
         packVersion: PACK_VERSION,
         agentGeneration,
-        capabilities: { simulatedPlayer: true },
+        capabilities: { simulatedPlayer: true, biomes: true },
         worldName: "BDS World",
         localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
         players: players.map(buildPackPlayer),

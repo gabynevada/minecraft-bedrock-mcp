@@ -40,6 +40,7 @@ To act on a player without killing/trapping them by accident:
 - **Before building near/around them:** `set_gamemode <name> spectator`, then `tp`. Spectator = no collision, no fall damage, no suffocation, keeps chunks loaded.
 - **Returning to play:** `set_gamemode <name> survival`, then `tp` to the final spot.
 - **Never** set survival while the player is mid-air over a deep drop — tp them to safe ground first (a player at y=90 set to survival falls to their death).
+- **Travelling to a biome:** `biome locate` only reports x/z (it never moves anyone). The destination chunk is usually unloaded, so its surface height is unknown: spectator, `tp` high above the x/z, let the chunk load, read the ground with `blocks get_top_solid_block` or `scan`, then `tp` onto it before switching back to survival.
 
 ## Trapping a player
 

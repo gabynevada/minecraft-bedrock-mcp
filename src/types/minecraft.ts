@@ -437,6 +437,15 @@ export interface SoundOpArgs {
   location?: Vector3;
 }
 
+export interface BiomeOpArgs {
+  op: "list" | "get" | "locate";
+  playerName?: string;
+  location?: Vector3;
+  dimension?: string;
+  biome?: string;
+  size?: number;
+}
+
 export interface PersistOpArgs {
   op: "get" | "set" | "delete" | "list_keys";
   scope: "world" | "player";
@@ -515,4 +524,5 @@ export interface World {
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;
   soundOp(args: SoundOpArgs): Promise<PackOpResult>;
   persistOp(args: PersistOpArgs): Promise<PackOpResult>;
+  biomeOp(args: BiomeOpArgs): Promise<PackOpResult>;
 }
