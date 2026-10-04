@@ -11,6 +11,9 @@
     "node_modules",
     "bun.lock",
     "behavior-pack/scripts",
-    ".agents/skill-evals"
+    ".agents/skill-evals",
+    "THIRD_PARTY_NOTICES.md",
+    "release",
+    ".local"
   ]
 }

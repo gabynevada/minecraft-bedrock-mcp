@@ -11,3 +11,8 @@ temp
 .DS_Store
 docs
 plans
+
+.local
+release
+.agents/skill-evals
+.env.*

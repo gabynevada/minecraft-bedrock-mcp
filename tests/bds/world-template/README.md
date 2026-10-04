@@ -24,3 +24,17 @@ Good sources for the world directory:
   Experiments → Beta APIs** turned on (a fresh flat world is ~1–2 MB).
 
 See `docs/INTEGRATION-TESTING.md` for the full Tier 2 runbook.
+
+## Provenance and distribution
+
+This repository's fixture is a minimal BDS world used for automated tests and
+first-run setup, not a personal played world. The committed archive contains
+level metadata, a tiny world database, the world name, and pack activation;
+it contains no BDS executable, textures, or resource packs. The generator is
+`scripts/make-bds-test-world.sh` and experiment configuration is implemented in
+`scripts/inject-experiments.ts`.
+
+If replacing the fixture, generate a new disposable world, never a personal or
+third-party map. Inspect the archive for player data and imported content before
+committing it. Minecraft and its binaries remain subject to Mojang's terms;
+the repository MIT license covers this project's code.

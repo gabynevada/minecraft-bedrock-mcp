@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -14,7 +17,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.4.2"
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -43,3 +46,16 @@ jobs:
 
       - name: Check generated behavior pack sources and output are up to date
         run: git diff --exit-code -- behavior-pack/src behavior-pack/scripts
+
+      - name: Build and verify release bundle from a clean directory
+        run: |
+          bun run release:package
+          bundle_dir="$RUNNER_TEMP/bedrock-mcp-bundle"
+          mkdir -p "$bundle_dir"
+          tar -xzf release/bedrock-mcp-bridge-*.tar.gz -C "$bundle_dir"
+          test ! -e "$bundle_dir/.env"
+          test -f "$bundle_dir/LICENSE"
+          test -f "$bundle_dir/THIRD_PARTY_NOTICES.md"
+          cd "$bundle_dir"
+          bun install --frozen-lockfile
+          bun run pack:build

@@ -77,3 +77,7 @@ doc/
 # Local Antigravity (agy) MCP config: agy does not expand env vars, so this
 # holds the literal bridge URL and token (copy from mcp_config.example.json)
 .agents/plugins/minecraft-bedrock/mcp_config.json
+
+# Persistent quick-start data and release artifacts
+.local/
+release/

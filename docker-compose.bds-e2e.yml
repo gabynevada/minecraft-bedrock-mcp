@@ -111,7 +111,7 @@ services:
       MCP_ALLOWED_HOSTS: "bridge,localhost,127.0.0.1"
     # 8060 published so you can also poke it from the host while debugging.
     ports:
-      - "8060:8060"
+      - "127.0.0.1:8060:8060"
     command:
       ["bun", "run", "src/server-pack.ts", "--port=8059", "--mcp-port=8060"]
     depends_on:

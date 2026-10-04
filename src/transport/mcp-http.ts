@@ -1,3 +1,4 @@
+import { PROJECT_VERSION } from "../version.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   createServer,
@@ -155,7 +156,7 @@ export class McpHttpServer {
         request.res.once("close", release);
         const server = new McpServer({
           name: "minecraft-bedrock-pack-mcp",
-          version: "2.0.0",
+          version: PROJECT_VERSION,
         });
         this.opts.registerTools(server, current.context);
         return server;
