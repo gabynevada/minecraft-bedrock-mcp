@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tier 2 driver: assemble the itzg MC_PACK, bring up the real-BDS stack, run
-# tests/bds/e2e.ts, and make the e2e container's exit code THIS script's exit
+# tests/bds/e2e.ts, the standard scene, then tests/bds/scan-v2.ts (registered in
+# docker/bds-e2e/Dockerfile), and make the e2e container's exit code THIS script's exit
 # code. Always tears the stack down (and removes the staging dir) so repeated
 # runs start clean.
 #

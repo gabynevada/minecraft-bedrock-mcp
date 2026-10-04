@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import type { World } from "../src/types/minecraft.js";
-import { ScanTool } from "../src/tools/core/scan.js";
 import { SchematicTool } from "../src/tools/core/schematic.js";
 
 type States = Record<string, string | number | boolean>;
@@ -62,14 +61,12 @@ function fixture() {
       return count;
     },
   } satisfies Partial<World> as unknown as World;
-  const scan = new ScanTool();
-  scan.setSocketBEInstances(world);
   const schematic = new SchematicTool();
   schematic.setSocketBEInstances(world);
-  return { blocks, writes, unknown, scan, schematic };
+  return { blocks, writes, unknown, schematic };
 }
 
-describe("stateful scan to schematic", () => {
+describe("stateful schematic capture and placement", () => {
   for (const form of ["voxels", "regions"] as const) {
     test(`${form} preserves stairs, logs, slabs, both door halves and known air`, async () => {
       const f = fixture();
@@ -136,14 +133,9 @@ describe("stateful scan to schematic", () => {
         states: {},
       });
       f.blocks.set("105,71,200", { block: "minecraft:stone", states: {} });
-      const scanned = await f.scan.execute({
-        action: "probe",
-        x: 10,
-        y: 64,
-        z: 20,
-        x2: 15,
-        y2: 65,
-        z2: 20,
+      const scanned = await f.schematic.execute({
+        action: "capture",
+        bounds: { min: { x: 10, y: 64, z: 20 }, max: { x: 15, y: 65, z: 20 } },
       });
       const data = (
         scanned.data as { result: Parameters<SchematicTool["execute"]>[0] }
@@ -212,5 +204,47 @@ describe("stateful scan to schematic", () => {
     });
     expect(res.data).toMatchObject({ fillOps: 1, requestedTotal: 2 });
     expect(f.writes.every((w) => w.states.weirdo_direction === 2)).toBe(true);
+  });
+
+  test("capture is read-only, reports coverage and rejects placement arguments", async () => {
+    const f = fixture();
+    const bounds = { min: { x: 0, y: 64, z: 0 }, max: { x: 0, y: 64, z: 0 } };
+    const captured = await f.schematic.execute({ action: "capture", bounds });
+    expect(captured.success).toBe(true);
+    expect(captured.data).toMatchObject({
+      action: "capture",
+      bounds,
+      coverage: { complete: true },
+      result: {
+        origin: bounds.min,
+        air_mode: "place",
+        palette: ["", "minecraft:air"],
+      },
+    });
+    expect(f.writes).toHaveLength(0);
+    expect((await f.schematic.execute({ action: "capture" })).success).toBe(
+      false
+    );
+    expect(
+      (await f.schematic.execute({ action: "capture", bounds, origin: {} }))
+        .success
+    ).toBe(false);
+    expect((await f.schematic.execute({ bounds })).success).toBe(false);
+    expect(
+      (
+        await f.schematic.execute({
+          action: "capture",
+          bounds: { ...bounds, min: { ...bounds.min, y: 320 } },
+        })
+      ).success
+    ).toBe(false);
+    expect(f.writes).toHaveLength(0);
+    expect(
+      f.schematic.nativeInputSchema.safeParse({
+        action: "capture",
+        bounds,
+        dimension: "minecraft:nether",
+      }).success
+    ).toBe(false);
   });
 });

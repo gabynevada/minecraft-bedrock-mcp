@@ -469,6 +469,8 @@ const colorCache = new Map<string, RGB>();
 
 /** Average-texture color for a block id (namespace optional). */
 export function blockColor(id: string): RGB {
+  // Rendering-only coverage marker; never a Minecraft block or export value.
+  if (id === "mcp:unknown") return [225, 55, 210];
   const cached = colorCache.get(id);
   if (cached) return cached;
   const b = strip(id);

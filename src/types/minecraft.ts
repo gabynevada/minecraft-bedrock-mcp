@@ -183,14 +183,17 @@ export interface TopSolidBlockResult {
 
 /**
  * Result of {@link Player.query}. Subset of socket-be's `QueryTargetResult`
- * actually read by `src/tools/core/player.ts` (rotation only). The pack
- * adapter (`PackPlayerAdapter.query`) returns exactly `{ yRot, xRot }`.
+ * used for rotation and explicit scan targets. Current packs return location
+ * and dimension from the same query; older adapters may omit those fields.
  */
 export interface PlayerQueryResult {
   /** Horizontal (yaw) rotation in degrees. */
   yRot: number;
   /** Vertical (pitch) rotation in degrees. */
   xRot: number;
+  /** Same-tick location and dimension when supplied by the current pack. */
+  dimension?: string;
+  location?: Vector3;
 }
 
 /**

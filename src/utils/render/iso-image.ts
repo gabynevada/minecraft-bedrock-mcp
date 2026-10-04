@@ -172,7 +172,7 @@ export function renderIso(input: IsoInput): RenderedImage {
   const spanX = Math.max(1e-6, maxSX - minSX);
   const spanY = Math.max(1e-6, maxSY - minSY);
   const T = prepared.length
-    ? Math.max(2, Math.min(36, Math.min(maxW / spanX, (maxH - top) / spanY)))
+    ? Math.min(36, maxW / spanX, (maxH - top) / spanY)
     : 8;
   const width = Math.max(
     220,

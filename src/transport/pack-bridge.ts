@@ -911,7 +911,12 @@ export class PackPlayerAdapter {
     );
   }
 
-  async query(): Promise<{ yRot: number; xRot: number }> {
+  async query(): Promise<{
+    yRot: number;
+    xRot: number;
+    dimension?: string;
+    location?: { x: number; y: number; z: number };
+  }> {
     const r = await this.bridge.enqueueTask({
       type: "playerOp",
       id: randomUUID(),
@@ -919,7 +924,14 @@ export class PackPlayerAdapter {
       playerName: this.data.name,
     });
     return (
-      (r.data as { yRot: number; xRot: number } | undefined) ?? {
+      (r.data as
+        | {
+            yRot: number;
+            xRot: number;
+            dimension?: string;
+            location?: { x: number; y: number; z: number };
+          }
+        | undefined) ?? {
         yRot: 0,
         xRot: 0,
       }

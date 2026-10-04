@@ -1,13 +1,16 @@
 /**
  * Scan tool limit constants.
  *
- * Bedrock has no bulk block-read; every voxel-level readback costs one
- * command per cell per candidate block. These caps bound the worst-case
- * probe count and steer callers to the cheap `heightmap` mode first.
+ * Reads use the pack's batched scripting API, never candidate-block probes.
+ * Caps bound acquisition work and the rich optional export representations.
  */
 export const SCAN_LIMITS = {
   /** Max columns for a single `heightmap` sweep (64 x 64). */
   MAX_HEIGHTMAP_COLUMNS: 4096,
+  MAX_VOLUME_CELLS: 32768,
+  VOLUME_BATCH: 512,
+  SURFACE_BATCH: 256,
+  MAX_ECHOED_CELLS: 4096,
   /** Max cells (volume) for a single `probe`/`column` sweep. */
   MAX_PROBE_CELLS: 8000,
   /** Max candidate blocks per probe request. */

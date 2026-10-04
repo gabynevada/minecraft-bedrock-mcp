@@ -71,16 +71,11 @@ const cases: Case[] = [
     check: (t) => /1 .*emerald_block/.test(t),
   },
   {
-    tool: "scan",
-    label: "probe box",
+    tool: "block_query",
+    label: "read box",
     args: {
-      action: "probe",
-      x: 10,
-      y: 64,
-      z: 10,
-      x2: 12,
-      y2: 65,
-      z2: 12,
+      op: "read",
+      bounds: { min: { x: 10, y: 64, z: 10 }, max: { x: 12, y: 65, z: 12 } },
     },
     setup: async (c) => {
       await c.callTool("execute_command", {
@@ -91,8 +86,11 @@ const cases: Case[] = [
   },
   {
     tool: "scan",
-    label: "heightmap",
-    args: { action: "heightmap", x: 20, z: 20, x2: 20, z2: 20 },
+    label: "survey",
+    args: {
+      action: "survey",
+      bounds: { min: { x: 20, z: 20 }, max: { x: 20, z: 20 } },
+    },
   },
   {
     tool: "player",

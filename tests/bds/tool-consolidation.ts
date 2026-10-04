@@ -208,14 +208,12 @@ try {
             { tool: "block_query", type: "get", x: 0, y: -61, z: 0 },
             {
               tool: "scan",
-              type: "structure",
-              x: 4,
-              y: -57,
-              z: 3,
-              radius: 6,
-              down: 5,
-              up: 6,
-              views: ["iso", "south"],
+              type: "inspect",
+              bounds: {
+                min: { x: -2, y: -62, z: -3 },
+                max: { x: 10, y: -51, z: 9 },
+              },
+              render: { views: ["iso", "south"] },
             },
           ],
         });
@@ -256,14 +254,11 @@ try {
               steps: [
                 {
                   tool: "scan",
-                  type: "probe",
-                  x: 0,
-                  y: -61,
-                  z: 0,
-                  x2: 0,
-                  y2: -61,
-                  z2: 0,
-                  image: true,
+                  type: "inspect",
+                  bounds: {
+                    min: { x: 0, y: -61, z: 0 },
+                    max: { x: 0, y: -61, z: 0 },
+                  },
                 },
                 {
                   tool: "execute_command",

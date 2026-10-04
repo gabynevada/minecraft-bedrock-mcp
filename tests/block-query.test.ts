@@ -90,7 +90,7 @@ describe("BlockQueryTool", () => {
     ).toBe(2);
   });
 
-  test("scan is no longer an op (area readback lives in the scan tool)", async () => {
+  test("scan is not a public op (exact area readback uses read)", async () => {
     const { tool, calls } = makeTool(() => ({
       statusCode: 0,
       statusMessage: "",
@@ -130,5 +130,73 @@ describe("BlockQueryTool", () => {
     });
     expect(res.success).toBe(true);
     expect(res.message).toContain("1");
+  });
+
+  test("read returns grouped states, known air and optional filter without changing coverage", async () => {
+    const { tool, calls } = makeTool((args) => ({
+      statusCode: 0,
+      statusMessage: "",
+      data: {
+        blocks: args.locations!.map((p) => ({
+          ...p,
+          loaded: true,
+          block:
+            p.x === 0
+              ? "minecraft:oak_stairs"
+              : p.x === 1
+                ? "minecraft:air"
+                : "minecraft:dirt",
+          states: p.x === 0 ? { weirdo_direction: 1 } : {},
+        })),
+      },
+    }));
+    const args = {
+      op: "read",
+      bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 2, y: 64, z: 0 } },
+    };
+    const result = await tool.execute(args);
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({
+      coverage: { complete: true, observed: 3 },
+      result: {
+        air_mode: "place",
+        palette: [
+          "",
+          "minecraft:oak_stairs",
+          "minecraft:air",
+          "minecraft:dirt",
+        ],
+        stats: { cells: 3, matched: 2, air: 1, unknown: 0 },
+      },
+    });
+    const filtered = await tool.execute({ ...args, palette: ["oak_stairs"] });
+    expect(filtered.data).toMatchObject({
+      coverage: { complete: true, observed: 3 },
+      result: {
+        palette: ["", "minecraft:oak_stairs"],
+        stats: { matched: 1, air: 1, filtered: 1 },
+      },
+    });
+    expect(calls.every((call) => call.op === "scan")).toBe(true);
+  });
+
+  test("read rejects partial, fractional, unsupported or mixed inputs before acquisition", async () => {
+    const { tool, calls } = makeTool(() => ({
+      statusCode: 0,
+      statusMessage: "",
+    }));
+    const bounds = { min: { x: 0, y: 64, z: 0 }, max: { x: 0, y: 64, z: 0 } };
+    for (const args of [
+      { op: "read" },
+      { op: "read", bounds: { ...bounds, max: { ...bounds.max, x: 0.5 } } },
+      { op: "read", bounds, x: 0 },
+      { op: "read", bounds, palette: ["bad id"] },
+      { op: "read", bounds, dimension: "minecraft:nether" },
+    ])
+      expect((await tool.execute(args)).success).toBe(false);
+    expect(calls).toHaveLength(0);
+    expect(
+      tool.nativeInputSchema.safeParse({ op: "read", bounds }).success
+    ).toBe(true);
   });
 });

@@ -62,7 +62,7 @@ import { BiomeTool } from "./tools/core/biome.js";
 import { SoundsTool } from "./tools/core/sounds.js";
 import { PersistentDataTool } from "./tools/core/persistent-data.js";
 
-import type { BaseTool } from "./tools/base/tool.js";
+import { nativeObjectSchema, type BaseTool } from "./tools/base/tool.js";
 import {
   initializeLocale,
   SupportedLocale,
@@ -305,9 +305,11 @@ export class MinecraftPackMCPServer {
         {
           title: tool.name,
           description: tool.description,
-          inputSchema: ["agent", "observe", "agent_goal"].includes(tool.name)
-            ? z.object(zodSchema).strict()
-            : z.object(zodSchema),
+          inputSchema: tool.nativeInputSchema
+            ? nativeObjectSchema(tool.nativeInputSchema)
+            : ["agent", "observe", "agent_goal"].includes(tool.name)
+              ? z.object(zodSchema).strict()
+              : z.object(zodSchema),
         },
         async (args: Record<string, unknown>, requestContext) => {
           try {

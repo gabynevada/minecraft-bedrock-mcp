@@ -19,6 +19,87 @@ import {
   type VoxelCell,
 } from "../src/utils/render/volume-ascii.js";
 
+test("long thin full-resolution volumes keep isometric images bounded", () => {
+  const images = renderVoxelViews({
+    origin: { x: 0, y: 64, z: 0 },
+    size: [32768, 1, 1],
+    cells: [
+      { x: 0, y: 64, z: 0, block: "minecraft:stone" },
+      { x: 32767, y: 64, z: 0, block: "minecraft:stone" },
+    ],
+    views: ["iso"],
+  });
+  expect(images[0]!.width).toBeLessThanOrEqual(1200);
+  expect(images[0]!.height).toBeLessThanOrEqual(1200);
+});
+
+test("unread voxels remain visible and cannot establish architectural openings", () => {
+  const origin = { x: 0, y: 64, z: 0 };
+  const size: [number, number, number] = [3, 3, 3];
+  const cells = [{ ...origin, block: "minecraft:bricks" }];
+  const unknown = [{ x: 1, y: 65, z: 1 }];
+  const views = ["iso", "top", "north"] as const;
+  const known = renderVoxelViews({ origin, size, cells, views });
+  const unread = renderVoxelViews({ origin, size, cells, views, unknown });
+  for (let i = 0; i < known.length; i++) {
+    expect(unread[i]!.title).toContain("UNKNOWN=MAGENTA");
+    expect(Buffer.from(unread[i]!.png).equals(Buffer.from(known[i]!.png))).toBe(
+      false
+    );
+    const px = decodePng(unread[i]!.png);
+    expect(
+      countPx(px, (c) => c[0] > 100 && c[2] > 90 && c[1] < 80)
+    ).toBeGreaterThan(5);
+  }
+  const text = renderVolume({
+    origin,
+    size,
+    cells,
+    unknown,
+    includePlans: true,
+  });
+  expect(text.summary).toContain("unread");
+  expect(text.openings).toEqual([]);
+  expect(text.plans).toContain("!=unread");
+});
+
+test("terrain candidate labels change the image without changing source cells", () => {
+  const columns = [{ x: 0, z: 0, y: 64, blockName: "minecraft:grass_block" }];
+  const input = {
+    bounds: { x: 0, z: 0, x2: 0, z2: 0 },
+    columns,
+    views: ["top"] as const,
+  };
+  const plain = renderTerrainViews(input)[0]!;
+  const labelled = renderTerrainViews({
+    ...input,
+    regions: [{ label: "A1", x0: 0, z0: 0, x1: 0, z1: 0 }],
+  })[0]!;
+  expect(Buffer.from(plain.png).equals(Buffer.from(labelled.png))).toBe(false);
+  expect(columns[0]!.blockName).toBe("minecraft:grass_block");
+});
+
+test("factual plans retain unread cells outside the known structure extent", () => {
+  const text = renderVolume({
+    origin: { x: 0, y: 64, z: 0 },
+    size: [9, 1, 1],
+    cells: [{ x: 0, y: 64, z: 0, block: "minecraft:bricks" }],
+    unknown: [{ x: 8, y: 64, z: 0 }],
+    includeAnalysis: false,
+    includePlans: true,
+  });
+  expect(
+    text.plans
+      .split("\n")
+      .some(
+        (line) =>
+          line.includes("#") &&
+          line.includes("!") &&
+          !line.startsWith("legend:")
+      )
+  ).toBe(true);
+});
+
 /** Decode the PNGs our encoder writes (8-bit RGB, filter 0/1 rows). */
 function decodePng(png: Uint8Array): {
   width: number;

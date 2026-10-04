@@ -226,6 +226,14 @@ export interface TerrainViewInput {
   views: readonly TerrainView[];
   player?: ScenePlayer;
   entities?: SceneEntity[];
+  regions?: Array<{
+    label: string;
+    x0: number;
+    z0: number;
+    x1: number;
+    z1: number;
+    color?: RGB;
+  }>;
 }
 
 export function renderTerrainViews(input: TerrainViewInput): RenderedImage[] {
@@ -294,6 +302,14 @@ export function renderTerrainViews(input: TerrainViewInput): RenderedImage[] {
           yAxis: { name: "Z", origin: minZ, step: 1 },
           northUp: true,
           markers,
+          regions: (input.regions ?? []).map((r) => ({
+            col: r.x0 - minX,
+            row: r.z0 - minZ,
+            col2: r.x1 - minX,
+            row2: r.z1 - minZ,
+            label: r.label,
+            ...(r.color ? { color: r.color } : {}),
+          })),
           color: (c, r) => {
             const x = minX + c;
             const z = minZ + r;
@@ -450,6 +466,8 @@ export interface VoxelViewInput {
   /** Blocks per sample (coarse probe). */
   scale?: number;
   cells: VoxelCellInput[];
+  /** Unread cells: opaque magenta markers, never inferred air. */
+  unknown?: Array<{ x: number; y: number; z: number }>;
   views: readonly VoxelView[];
   /** World-coord crop box (inclusive); defaults to the whole grid. */
   crop?: {
@@ -523,6 +541,15 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
     grid.ids[idx(xi, yi, zi)] = c.block;
     grid.shapes[idx(xi, yi, zi)] = s;
   }
+  for (const c of input.unknown ?? []) {
+    const xi = Math.round((c.x - origin.x) / SC);
+    const yi = Math.round((c.y - origin.y) / SC);
+    const zi = Math.round((c.z - origin.z) / SC);
+    if (xi < 0 || yi < 0 || zi < 0 || xi >= sx || yi >= sy || zi >= sz)
+      continue;
+    grid.ids[idx(xi, yi, zi)] = "mcp:unknown";
+    grid.shapes[idx(xi, yi, zi)] = "cube";
+  }
 
   // Crop + cut in sample indices.
   const toI = (w: number, o: number, n: number, round: "floor" | "ceil") =>
@@ -552,11 +579,12 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
     return !!id && shapeAt(xi, yi, zi) === "cube" && !isTranslucent(id);
   };
 
+  const unknownNote = input.unknown?.length ? "  UNKNOWN=MAGENTA" : "";
   const cutNote =
-    input.cutY !== undefined &&
+    (input.cutY !== undefined &&
     y1 < (cr ? toI(cr.y1, origin.y, sy, "ceil") : sy - 1)
       ? `  CUT Y<=${wy(y1)}`
-      : "";
+      : "") + unknownNote;
   const sample = (w: number, o: number) => (w - o) / SC;
   const out: RenderedImage[] = [];
 
@@ -737,7 +765,8 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
     return renderGridImage({
       cols,
       rows,
-      title: cutNote ? `PLAN${cutNote}` : "TOP-DOWN",
+      title:
+        input.cutY !== undefined ? `PLAN${cutNote}` : `TOP-DOWN${unknownNote}`,
       xAxis: { name: "X", origin: wx(x0), step: SC },
       yAxis: { name: "Z", origin: wz(z0), step: SC },
       northUp: true,

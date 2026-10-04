@@ -6,6 +6,30 @@ import {
   ToolCallData,
 } from "../../types.js";
 import type { World } from "../../types/minecraft.js";
+import type { z } from "zod";
+import type { StandardSchemaWithJSON } from "@modelcontextprotocol/server";
+
+/** Keep strict native branches intact in MCP discovery and validation. */
+export function nativeObjectSchema(
+  schema: z.ZodType<Record<string, unknown>>
+): StandardSchemaWithJSON<unknown, Record<string, unknown>> {
+  const standard = schema["~standard"];
+  return {
+    "~standard": {
+      ...standard,
+      jsonSchema: {
+        input: (options) => ({
+          type: "object",
+          ...standard.jsonSchema.input(options),
+        }),
+        output: (options) => ({
+          type: "object",
+          ...standard.jsonSchema.output(options),
+        }),
+      },
+    },
+  };
+}
 
 /**
  * Interface representing a single step within a sequence
@@ -52,6 +76,7 @@ export abstract class BaseTool implements Tool {
   abstract readonly name: string;
   abstract readonly description: string;
   abstract readonly inputSchema: InputSchema;
+  readonly nativeInputSchema?: z.ZodType<Record<string, unknown>>;
 
   protected world: World | null = null;
   protected batchExecutor?: (

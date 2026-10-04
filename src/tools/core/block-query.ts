@@ -1,6 +1,12 @@
 import { BaseTool } from "../base/tool.js";
-import { ToolCallResult, InputSchema } from "../../types.js";
+import { ToolCallResult, InputSchema, type Property } from "../../types.js";
+import { z } from "zod";
+import { SchemaToZodConverter } from "../../utils/schema-converter.js";
 import type { Vector3 } from "../../types/minecraft.js";
+import type { Bounds3 } from "../../scan/types.js";
+import { readVolume } from "../../scan/reader.js";
+import { exportSchematic, validatePalette } from "../../scan/export.js";
+import { bounds3Schema } from "../../scan/schema.js";
 
 const MAX_FIND_VOLUME = 4096;
 
@@ -12,7 +18,7 @@ const MAX_FIND_VOLUME = 4096;
 export class BlockQueryTool extends BaseTool {
   readonly name = "block_query";
   readonly description =
-    "Read the real block type and state at coordinates (scripting API). Ops: get(one block: type id + all permutation states at x,y,z — use it to confirm orientation/state, which images can't show), find(search a from→to box, volume ≤4096, for a blockType; returns matching coordinates and whether the search is complete). To read or see a whole area use `scan`. Unloaded chunks are unknown, never air; load the region before retrying.";
+    "Read exact block types and permutation states. Ops: get(one block at x,y,z), find(search from→to, volume ≤4096, for blockType), read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. For spatial summaries and building-site checks use scan.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -20,7 +26,18 @@ export class BlockQueryTool extends BaseTool {
       op: {
         type: "string",
         description: "Operation to perform",
-        enum: ["get", "find"],
+        enum: ["get", "find", "read"],
+      },
+      bounds: {
+        ...z.toJSONSchema(bounds3Schema),
+        description:
+          "Exact inclusive integer min/max corners (read). Y -64..319.",
+      } as unknown as Property,
+      palette: {
+        type: "array",
+        description:
+          "Optional block-ID output filter for read (at most 24 IDs). Omit to retain every known block including air.",
+        items: { type: "string", description: "Block ID" },
       },
       x: { type: "number", description: "X coordinate (get)" },
       y: { type: "number", description: "Y coordinate (get)" },
@@ -53,6 +70,23 @@ export class BlockQueryTool extends BaseTool {
     required: ["op"],
   };
 
+  override readonly nativeInputSchema = z.union([
+    z
+      .object({
+        op: z.literal("read"),
+        bounds: bounds3Schema,
+        palette: z
+          .array(z.string().regex(/^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/))
+          .max(24)
+          .optional(),
+      })
+      .strict(),
+    z
+      .object(new SchemaToZodConverter().convert(this.inputSchema))
+      .omit({ bounds: true, palette: true })
+      .extend({ op: z.enum(["get", "find"]) }),
+  ]);
+
   async execute(args: {
     op: string;
     x?: number;
@@ -61,6 +95,8 @@ export class BlockQueryTool extends BaseTool {
     from?: Vector3;
     to?: Vector3;
     blockType?: string;
+    bounds?: Bounds3;
+    palette?: string[];
   }): Promise<ToolCallResult> {
     if (!this.world) {
       return {
@@ -70,7 +106,38 @@ export class BlockQueryTool extends BaseTool {
     }
 
     try {
-      const op = args.op as "get" | "find";
+      const op = args.op;
+
+      if (op === "read") {
+        const parsed = this.nativeInputSchema.safeParse(args);
+        if (!parsed.success)
+          return this.createErrorResponse(parsed.error.message);
+        if (!args.bounds)
+          return this.createErrorResponse(
+            "read requires bounds {min:{x,y,z},max:{x,y,z}}"
+          );
+        if (
+          [args.x, args.y, args.z, args.from, args.to, args.blockType].some(
+            (value) => value !== undefined
+          )
+        )
+          return this.createErrorResponse(
+            "read accepts bounds and optional palette; do not mix get/find coordinates."
+          );
+        validatePalette(args.palette);
+        const observation = await readVolume(this.world, args.bounds);
+        return {
+          success: observation.coverage.complete,
+          message: `Read ${observation.coverage.observed}/${observation.coverage.requested} cells${observation.coverage.complete ? "." : `; ${observation.coverage.unknown} unknown cells remain skip.`}`,
+          data: {
+            op,
+            result: exportSchematic(observation, args.palette),
+            coverage: observation.coverage,
+            capture: observation.capture,
+            bounds: observation.bounds,
+          },
+        };
+      }
 
       if (op === "get") {
         if (
