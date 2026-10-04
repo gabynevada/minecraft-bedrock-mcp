@@ -36,7 +36,7 @@
     "@types/bun": "^1.4.2",
     "@types/node": "^26.6.2",
     "bedrock-protocol": "^3.60.1",
-    "oxfmt": "^0.70.0",
+    "oxfmt": "^0.71.0",
     "oxlint": "^1.85.0",
     "oxlint-tsgolint": "^7.0.2003",
     "prismarine-nbt": "^2.8.0",
