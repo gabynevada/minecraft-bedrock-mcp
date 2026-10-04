@@ -1,14 +1,12 @@
 #!/usr/bin/env bun
 /**
- * `--auto-test` sweep — the fast iterate-loop check.
+ * Fake-world smoke sweep — the fast iterate-loop check.
  *
  * Boots the full stack in-process (real server + FakePack + MCP client) and
- * calls every tool with representative arguments, asserting each round-trips
+ * calls representative tools and workflows, asserting each round-trips
  * correctly. Prints a machine-readable PASS/FAIL table and exits non-zero on
- * any UNEXPECTED failure, so it drops straight into a watch loop or CI.
+ * any failure, so it drops straight into a watch loop or CI.
  *
- * Tools with a known pre-existing production defect are marked KNOWN so the
- * sweep stays green for regression-watching while still printing the defect.
  * Run via:  bun run test:auto
  */
 
@@ -26,8 +24,6 @@ interface Case {
   check?: (text: string, world: FakeWorld) => boolean;
   /** Pre-seed the world (e.g. place a block to read back). */
   setup?: (client: McpTestClient, pack: FakePack) => Promise<void>;
-  /** Known pre-existing defect: failure is reported but does not fail run. */
-  known?: string;
 }
 
 const cases: Case[] = [
@@ -96,7 +92,21 @@ const cases: Case[] = [
     tool: "player",
     label: "get_location",
     args: { action: "get_location", player_name: "Kai" },
-    check: (t) => t.includes('"x": 10'),
+    check: (t) => {
+      const response = JSON.parse(t) as {
+        data: {
+          targetPlayer: string;
+          result: { x: number; y: number; z: number };
+        };
+      };
+      const { targetPlayer, result } = response.data;
+      return (
+        targetPlayer === "Kai" &&
+        result.x === 10 &&
+        result.y === 64 &&
+        result.z === -5
+      );
+    },
   },
   {
     tool: "player",
@@ -203,7 +213,6 @@ interface Result {
   tool: string;
   label: string;
   ok: boolean;
-  known?: string;
   detail: string;
 }
 
@@ -238,7 +247,6 @@ async function run(): Promise<number> {
           tool: c.tool,
           label: c.label,
           ok,
-          ...(c.known ? { known: c.known } : {}),
           detail,
         });
       } catch (e) {
@@ -246,7 +254,6 @@ async function run(): Promise<number> {
           tool: c.tool,
           label: c.label,
           ok: false,
-          ...(c.known ? { known: c.known } : {}),
           detail: e instanceof Error ? e.message : String(e),
         });
       }
@@ -255,26 +262,21 @@ async function run(): Promise<number> {
     await h.stop();
   }
 
-  let unexpected = 0;
-  let knownFail = 0;
+  let failed = 0;
   process.stdout.write("\n── auto-test sweep ──────────────────────────\n");
   for (const r of results) {
-    const tag = r.ok ? "PASS" : r.known ? "KNOWN" : "FAIL";
-    if (!r.ok && r.known) knownFail++;
-    if (!r.ok && !r.known) unexpected++;
+    const tag = r.ok ? "PASS" : "FAIL";
+    if (!r.ok) failed++;
     process.stdout.write(
       `  ${tag.padEnd(5)} ${`${r.tool}/${r.label}`.padEnd(34)} ${r.ok ? "" : r.detail}\n`
     );
-    if (!r.ok && r.known) {
-      process.stdout.write(`        ↳ known: ${r.known}\n`);
-    }
   }
   const pass = results.filter((r) => r.ok).length;
   process.stdout.write(
-    `\n${results.length} cases — ${pass} pass, ${unexpected} unexpected fail, ` +
-      `${knownFail} known-fail  (${Date.now() - started}ms)\n`
+    `\n${results.length} cases — ${pass} pass, ${failed} fail ` +
+      `(${Date.now() - started}ms)\n`
   );
-  return unexpected > 0 ? 1 : 0;
+  return failed > 0 ? 1 : 0;
 }
 
 run()

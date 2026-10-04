@@ -36,8 +36,8 @@ bun run test:auto
 bun run test:auto:watch
 ```
 
-The automatic sweep reports known defects separately; inspect its results rather
-than treating a successful process exit as proof of every tool's behavior.
+The smoke sweep covers representative workflows and fails on any unsuccessful
+case. Use the full test suite for broader tool coverage.
 
 ## Real Bedrock validation
 
