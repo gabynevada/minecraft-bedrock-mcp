@@ -12,7 +12,7 @@ Reliable building on the `minecraft-bedrock` MCP server. Built from hard-won ses
 - **Blocks only place in loaded/active chunks.** Building away from any player fails partially or fully with "0 blocks filled" / "block couldn't be placed". This is the #1 cause of broken builds, and it fails _silently_ — the command often still returns.
 - **Load remote chunks with a `tickingarea`, never by moving the connected player.** `execute_command tickingarea add <x1> <y1> <z1> <x2> <y2> <z2> <name>` keeps the build box active without moving anyone; `schematic`/`batch`/`blocks` auto-load against it. Moving or re-gamemoding a player to load chunks is fragile and, in a shared/multi-agent world, _corrupts every concurrent build_ — one player can't be in several places. Default to tickingarea-only and touch no player at all. Stage a real player solely when a human genuinely needs eyes on the build, and never in a shared world.
 - **Ticking areas are capped (~10 in this world).** Each worker must use a uniquely-named area and remove it when done, or later builds silently fail to load.
-- **Raw `execute_command` rejects a stateful `setblock`/`fill`** with "Cannot place block outside of the world" when the chunk isn't active. The `blocks` tool with the state embedded in `block_id` (e.g. `minecraft:oak_stairs["weirdo_direction"=2]`) places where the raw command fails — use it.
+- **Use typed states for loaded block edits.** `blocks` accepts `block_id:"minecraft:oak_stairs", states:{weirdo_direction:2}` and automatically loads the region. Do not embed bracket syntax in `block_id`; inline states belong only in raw commands. Read `minecraft://blocks/minecraft:oak_stairs` for runtime-supported states.
 - **Verify with cheap, targeted reads** — see Verifying. For block ids/states (oriented stairs/logs/doors, id traps like `wooden_door`), see `mc-detail` / its `references/bedrock-states.md`; do not look states up with `minecraft_wiki` (it truncates the tables).
 
 ## Procedure
@@ -67,5 +67,5 @@ How to partition safely (each rule maps to a failure mode):
 
 ## Batching
 
-- ~50 parallel `execute_command` calls per message is the proven sweet spot.
+- Use `batch` for bounded ordered command groups and `jobs` for large streams with progress and retry receipts. Avoid flooding the bridge with individual command calls when one ordered batch expresses the operation.
 - For generated geometry, write a local script that emits the command list and **run-length-encodes contiguous fills** (one carve collapsed from 450 columns to 241 commands). Read the file, issue in batches of ~48. (Pattern from prior sessions; exercise it on real generated geometry before trusting the encoder.)

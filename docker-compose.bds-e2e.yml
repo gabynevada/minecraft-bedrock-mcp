@@ -144,6 +144,8 @@ services:
       # Bot is best-effort; if it can't log in (version drift) don't burn
       # 4 min before SKIPping — a short window is enough when it does work.
       BOT_WAIT_MS: "${BOT_WAIT_MS:-90000}"
+      BDS_REQUIRE_BOT: "${BDS_REQUIRE_BOT:-0}"
+      BDS_TEST_PROFILES: "core"
     depends_on:
       - bridge
       - bot

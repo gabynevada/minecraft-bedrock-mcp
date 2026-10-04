@@ -135,6 +135,7 @@ export class FakePack {
         capabilities: {
           biomes: true,
           bulkBlockWrites: true,
+          blockWriteModes: true,
           regionReadiness: true,
         },
         worldName: this.world.worldName,

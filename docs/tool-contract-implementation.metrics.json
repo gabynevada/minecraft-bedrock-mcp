@@ -1,0 +1,226 @@
+{
+  "date": "2026-10-04",
+  "measurement": "UTF-8 bytes of minified tools array, not token counts. In-process real MCP server, fake pack. Includes both input and output schemas. No user-task model evaluation.",
+  "profiles": {
+    "admin": {
+      "tools": 22,
+      "definitionBytes": 249102,
+      "rows": [
+        {
+          "name": "player",
+          "definitionBytes": 43668,
+          "descriptionChars": 336,
+          "inputSchemaBytes": 42340,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "agent",
+          "definitionBytes": 31694,
+          "descriptionChars": 998,
+          "inputSchemaBytes": 29706,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "system",
+          "definitionBytes": 26414,
+          "descriptionChars": 587,
+          "inputSchemaBytes": 24835,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "camera",
+          "definitionBytes": 23855,
+          "descriptionChars": 525,
+          "inputSchemaBytes": 22338,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "entities",
+          "definitionBytes": 20587,
+          "descriptionChars": 503,
+          "inputSchemaBytes": 19086,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "agent_goal",
+          "definitionBytes": 19815,
+          "descriptionChars": 934,
+          "inputSchemaBytes": 17882,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "jobs",
+          "definitionBytes": 13982,
+          "descriptionChars": 701,
+          "inputSchemaBytes": 12293,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "look",
+          "definitionBytes": 11039,
+          "descriptionChars": 612,
+          "inputSchemaBytes": 9440,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "minecraft_wiki",
+          "definitionBytes": 8330,
+          "descriptionChars": 392,
+          "inputSchemaBytes": 6932,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "world",
+          "definitionBytes": 7265,
+          "descriptionChars": 263,
+          "inputSchemaBytes": 6012,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "blocks",
+          "definitionBytes": 5668,
+          "descriptionChars": 515,
+          "inputSchemaBytes": 4161,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "scan",
+          "definitionBytes": 5654,
+          "descriptionChars": 477,
+          "inputSchemaBytes": 4186,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "biome",
+          "definitionBytes": 4940,
+          "descriptionChars": 524,
+          "inputSchemaBytes": 3421,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "schematic",
+          "definitionBytes": 4811,
+          "descriptionChars": 505,
+          "inputSchemaBytes": 3306,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "persistent_data",
+          "definitionBytes": 4126,
+          "descriptionChars": 304,
+          "inputSchemaBytes": 2812,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "block_query",
+          "definitionBytes": 3609,
+          "descriptionChars": 457,
+          "inputSchemaBytes": 2145,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "sequence",
+          "definitionBytes": 3082,
+          "descriptionChars": 581,
+          "inputSchemaBytes": 1500,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "effects",
+          "definitionBytes": 2780,
+          "descriptionChars": 283,
+          "inputSchemaBytes": 1503,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "sounds",
+          "definitionBytes": 2558,
+          "descriptionChars": 331,
+          "inputSchemaBytes": 1235,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "build_shape",
+          "definitionBytes": 2100,
+          "descriptionChars": 482,
+          "inputSchemaBytes": 610,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "batch",
+          "definitionBytes": 1815,
+          "descriptionChars": 376,
+          "inputSchemaBytes": 449,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "execute_command",
+          "definitionBytes": 1287,
+          "descriptionChars": 92,
+          "inputSchemaBytes": 185,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        }
+      ]
+    },
+    "gameplay": {
+      "tools": 4,
+      "definitionBytes": 64229,
+      "rows": [
+        {
+          "name": "agent",
+          "definitionBytes": 30043,
+          "descriptionChars": 749,
+          "inputSchemaBytes": 28304,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "agent_goal",
+          "definitionBytes": 19815,
+          "descriptionChars": 934,
+          "inputSchemaBytes": 17882,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "jobs",
+          "definitionBytes": 12273,
+          "descriptionChars": 599,
+          "inputSchemaBytes": 10686,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        },
+        {
+          "name": "observe",
+          "definitionBytes": 2093,
+          "descriptionChars": 403,
+          "inputSchemaBytes": 697,
+          "outputSchemaBytes": 805,
+          "annotations": true
+        }
+      ]
+    }
+  }
+}

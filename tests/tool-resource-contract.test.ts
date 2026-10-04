@@ -1,0 +1,63 @@
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { BlockQueryTool } from "../src/tools/core/block-query.js";
+import { startHarness, type Harness } from "./helpers/harness.js";
+let h: Harness;
+beforeAll(async () => {
+  h = await startHarness();
+});
+afterAll(async () => {
+  await h?.stop();
+});
+
+test("all exposed tools have result schemas and truthful annotations", async () => {
+  const definitions = await h.client.listToolDefinitions();
+  expect(definitions).toHaveLength(22);
+  for (const definition of definitions) {
+    expect(definition).toHaveProperty("outputSchema");
+    expect(definition).toHaveProperty("annotations");
+  }
+});
+
+test("goal policies and runtime metadata remain available without extra tools", async () => {
+  const help = await h.client.readResource("minecraft://help/agent-goal");
+  expect(help.error).toBeUndefined();
+  expect(JSON.stringify(help.result)).toContain("Protect");
+  const block = await h.client.readResource(
+    "minecraft://blocks/minecraft:stone"
+  );
+  expect(block.error).toBeUndefined();
+  expect(JSON.stringify(block.result)).toContain("minecraft:stone");
+  const missing = await h.client.readResource(
+    "minecraft://blocks/not_a_fixture"
+  );
+  expect(missing.error).toBeDefined();
+});
+
+test("oversized MCP result is retrievable as bounded resources and measured", async () => {
+  const value = "exact".repeat(12000);
+  const stub = spyOn(BlockQueryTool.prototype, "execute").mockResolvedValueOnce(
+    { success: true, data: { value } }
+  );
+  try {
+    const response = await h.client.callTool("block_query", {
+      op: "get",
+      x: 0,
+      y: 64,
+      z: 0,
+    });
+    const body = response.raw.result!["structuredContent"] as {
+      delivery: { uri: string };
+    };
+    expect(JSON.stringify(response.raw)).not.toContain(value);
+    const resource = await h.client.readResource(body.delivery.uri);
+    expect(resource.error).toBeUndefined();
+    expect(JSON.stringify(resource.result)).toContain("json-text-pages");
+    const metrics = await h.client.readResource(
+      "minecraft://diagnostics/tools"
+    );
+    expect(JSON.stringify(metrics.result)).toContain("block_query.get");
+    expect(JSON.stringify(metrics.result)).not.toContain(value);
+  } finally {
+    stub.mockRestore();
+  }
+});

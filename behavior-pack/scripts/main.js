@@ -1,3 +1,4 @@
+import { describeBlock, searchBlocks } from "./block-catalog.js";
 import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
@@ -183,7 +184,7 @@ async function handlePlayerOp(task) {
 function handleDimQuery(task) {
     if (task.query === "getTopSolidBlock") {
         try {
-            const yMax = task.yMax ?? 320;
+            const yMax = task.yMax ?? 319;
             // getTopmostBlock returns the highest non-air block at (x, z) below yMax.
             const block = getOverworld().getTopmostBlock({ x: task.x, z: task.z }, yMax);
             if (block) {
@@ -586,6 +587,10 @@ async function castView(task) {
 async function handleBlockQueryOp(task) {
     try {
         switch (task.op) {
+            case "describe":
+                return ok(task.id, describeBlock(task.blockType ?? ""));
+            case "catalog":
+                return ok(task.id, searchBlocks(task.prefix, task.offset));
             case "loaded": {
                 if (!task.from || !task.to)
                     return fail(task.id, "loaded requires from/to");
@@ -777,26 +782,112 @@ function handlePersistOp(task) {
 }
 async function handleBlockWriteOp(task) {
     try {
-        const permutation = task.blockStates && Object.keys(task.blockStates).length > 0
-            ? BlockPermutation.resolve(task.blockId, task.blockStates)
-            : BlockPermutation.resolve(task.blockId);
+        const mode = task.mode ?? "replace";
+        if (!["replace", "keep", "destroy", "hollow", "outline"].includes(mode) ||
+            (task.op === "set" && (mode === "hollow" || mode === "outline")))
+            return fail(task.id, "Unsupported block placement mode");
+        const first = task.op === "set" ? task.location : task.from;
+        const last = task.op === "set" ? task.location : task.to;
+        if (!first || !last)
+            return fail(task.id, "Block write coordinates required");
+        if (![first.x, first.y, first.z, last.x, last.y, last.z].every(Number.isSafeInteger) ||
+            Math.min(first.y, last.y) < -64 ||
+            Math.max(first.y, last.y) > 319)
+            return fail(task.id, "Block coordinates must be integers with Y -64..319");
+        const lo = {
+            x: Math.min(first.x, last.x),
+            y: Math.min(first.y, last.y),
+            z: Math.min(first.z, last.z),
+        };
+        const hi = {
+            x: Math.max(first.x, last.x),
+            y: Math.max(first.y, last.y),
+            z: Math.max(first.z, last.z),
+        };
+        if ((hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1) > 32768)
+            return fail(task.id, "Block fill exceeds 32768 cells");
+        const permutation = BlockPermutation.resolve(task.blockId, task.blockStates);
+        // resolve() can silently ignore a state not belonging to this block.
+        // Verify every requested name/value against the resolved permutation
+        // before touching the world, including batches and destroy commands.
+        const resolvedStates = permutation.getAllStates();
+        for (const [name, value] of Object.entries(task.blockStates ?? {})) {
+            if (!Object.prototype.hasOwnProperty.call(resolvedStates, name) ||
+                resolvedStates[name] !== value)
+                return fail(task.id, `Invalid state ${name}=${JSON.stringify(value)} for ${permutation.type.id}`);
+        }
+        const dimension = getOverworld();
+        // Destruction must go through the engine command to preserve drops,
+        // containers, block-breaking events and game-rule behavior. Serialize the
+        // resolved permutation, so no user-provided command fragments are used.
+        if (mode === "destroy") {
+            const states = Object.entries(permutation.getAllStates())
+                .map(([name, value]) => `${JSON.stringify(name)}=${JSON.stringify(value)}`)
+                .join(",");
+            const prefix = task.op === "set"
+                ? `setblock ${lo.x} ${lo.y} ${lo.z}`
+                : `fill ${lo.x} ${lo.y} ${lo.z} ${hi.x} ${hi.y} ${hi.z}`;
+            // Bedrock can report successCount=0 after successfully destroying a
+            // whole fill (notably when replacing with air). It is command-status
+            // metadata, not an authoritative changed-block receipt. Retain the
+            // candidate cells and verify their actual permutations instead.
+            const candidates = [];
+            let inspected = 0;
+            for (let x = lo.x; x <= hi.x; x++)
+                for (let y = lo.y; y <= hi.y; y++)
+                    for (let z = lo.z; z <= hi.z; z++) {
+                        if (inspected++ % 256 === 0) {
+                            const pause = workBudget.checkpoint();
+                            if (pause)
+                                await pause;
+                        }
+                        const location = { x, y, z };
+                        const current = dimension.getBlock(location);
+                        if (!current)
+                            return fail(task.id, "Destroy region is not loaded");
+                        // Air-to-air is a no-op. Replacing a solid block with its own
+                        // type still destroys/recreates it and must count its drops.
+                        if (permutation.type.id !== "minecraft:air" || !current.isAir)
+                            candidates.push(location);
+                    }
+            if (candidates.length === 0)
+                return ok(task.id, { placed: 0 });
+            dimension.runCommand(`${prefix} ${permutation.type.id} [${states}] destroy`);
+            const expectedStates = permutation.getAllStates();
+            let placed = 0;
+            for (const [index, location] of candidates.entries()) {
+                if (index % 256 === 0) {
+                    const pause = workBudget.checkpoint();
+                    if (pause)
+                        await pause;
+                }
+                if (dimension
+                    .getBlock(location)
+                    ?.permutation.matches(permutation.type.id, expectedStates))
+                    placed++;
+            }
+            return ok(task.id, { placed });
+        }
         if (task.op === "set") {
-            if (!task.location)
-                return fail(task.id, "location required for set");
-            getOverworld().setBlockPermutation(task.location, permutation);
+            const existing = dimension.getBlock(lo);
+            if (!existing)
+                return fail(task.id, "Block is not loaded");
+            if (mode === "keep" && !existing.isAir)
+                return ok(task.id, { placed: 0 });
+            dimension.setBlockPermutation(lo, permutation);
             return ok(task.id, { placed: 1 });
         }
-        if (task.op === "fill") {
-            if (!task.from || !task.to)
-                return fail(task.id, "from/to required for fill");
-            // ignoreChunkBoundErrors: fill the loaded portion instead of throwing
-            // UnloadedChunksError and aborting the whole rectangle. The returned
-            // ListBlockVolume contains only the blocks actually placed; count those
-            // by iterating it. getCapacity() is the bounding-box volume (W*D*H), not
-            // the placed count, so it over-reports on partial fills and produces
-            // false "fully placed" results for sky builds.
-            const result = getOverworld().fillBlocks(new BlockVolume(task.from, task.to), permutation, { ignoreChunkBoundErrors: true });
-            let placed = 0;
+        if (task.op !== "fill")
+            return fail(task.id, `Unknown blockWriteOp: ${String(task.op)}`);
+        let placed = 0;
+        const fill = async (from, to, value = permutation) => {
+            const result = dimension.fillBlocks(new BlockVolume(from, to), value, {
+                ignoreChunkBoundErrors: true,
+                ...(mode === "keep"
+                    ? { blockFilter: { includeTypes: ["minecraft:air"] } }
+                    : {}),
+            });
+            // Capacity counts the whole bounding box; iterate actual placements.
             for (const _ of result.getBlockLocationIterator()) {
                 if (placed % 256 === 0) {
                     const pause = workBudget.checkpoint();
@@ -805,9 +896,24 @@ async function handleBlockWriteOp(task) {
                 }
                 placed++;
             }
-            return ok(task.id, { placed });
+        };
+        const hasInterior = hi.x - lo.x >= 2 && hi.y - lo.y >= 2 && hi.z - lo.z >= 2;
+        if ((mode === "outline" || mode === "hollow") && hasInterior) {
+            // Six disjoint faces avoid duplicate counts. Interior stays untouched
+            // for outline and is explicitly cleared for hollow.
+            await fill(lo, { ...hi, y: lo.y });
+            await fill({ ...lo, y: hi.y }, hi);
+            await fill({ ...lo, y: lo.y + 1 }, { ...hi, x: lo.x, y: hi.y - 1 });
+            await fill({ ...lo, x: hi.x, y: lo.y + 1 }, { ...hi, y: hi.y - 1 });
+            await fill({ x: lo.x + 1, y: lo.y + 1, z: lo.z }, { x: hi.x - 1, y: hi.y - 1, z: lo.z });
+            await fill({ x: lo.x + 1, y: lo.y + 1, z: hi.z }, { x: hi.x - 1, y: hi.y - 1, z: hi.z });
+            if (mode === "hollow")
+                await fill({ x: lo.x + 1, y: lo.y + 1, z: lo.z + 1 }, { x: hi.x - 1, y: hi.y - 1, z: hi.z - 1 }, BlockPermutation.resolve("minecraft:air"));
         }
-        return fail(task.id, `Unknown blockWriteOp: ${String(task.op)}`);
+        else {
+            await fill(lo, hi);
+        }
+        return ok(task.id, { placed });
     }
     catch (e) {
         return fail(task.id, String(e));
@@ -1014,6 +1120,7 @@ async function sendHello() {
             simulatedPlayer: true,
             biomes: true,
             bulkBlockWrites: true,
+            blockWriteModes: true,
             regionReadiness: true,
         },
         worldName: "BDS World",

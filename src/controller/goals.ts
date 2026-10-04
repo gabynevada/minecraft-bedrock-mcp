@@ -2,6 +2,7 @@ import { protectGoalSchema, type ProtectGoal } from "./protect-policy.js";
 import type { ProtectProgress } from "./protect-controller.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { agentSelectorFields, withAgentSelector } from "../agent/schema.js";
 import { agentContext, type AgentContext } from "../agent/context.js";
 import type { AgentService } from "../agent/service.js";
 import type { AgentObservation, AgentSnapshot } from "../agent/protocol.js";
@@ -18,13 +19,6 @@ import type { HuntProgress } from "./hunt-controller.js";
 import { huntGoal } from "./hunt-goal.js";
 import { revive } from "./persistent.js";
 
-const selector = {
-  agent: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]{1,32}$/)
-    .optional(),
-  agent_id: z.string().min(1).max(80).optional(),
-};
 const limitsSchema = z
   .object({
     duration_ms: z.number().int().min(100).max(86400000).default(60000),
@@ -41,36 +35,85 @@ const kinds: Record<Goal["type"], GoalKind<Goal>> = {
   hunt: huntGoal,
 };
 const kindOf = (goal: Goal) => kinds[goal.type];
-export const startGoalSchema = z
-  .object({
-    action: z.literal("start"),
-    ...selector,
-    request_id: z.string().min(1).max(128),
-    goal: z.union([goalSchema, protectGoalSchema, huntGoalSchema]),
-    behavior: behaviorSchema.prefault({}),
-    limits: limitsSchema.prefault({}),
-    decision: z.enum(["auto", "rules", "jev"]).optional(),
+// Strict variants expose dependent fields and keep execution and discovery aligned.
+const ordinaryProtection = z
+  .union([
+    protectGoalSchema.safeExtend({
+      player: z.string().min(1).max(128),
+      player_entity_id: z.never().optional(),
+      persistent: z.literal(false).default(false),
+      resupply: z.never().optional(),
+      navigation: z.strictObject({ recovery: z.literal("never") }).optional(),
+    }),
+    protectGoalSchema.safeExtend({
+      player_entity_id: z.string().min(1).max(128),
+      player: z.never().optional(),
+      persistent: z.literal(false).default(false),
+      resupply: z.never().optional(),
+      navigation: z.strictObject({ recovery: z.literal("never") }).optional(),
+    }),
+  ])
+  .meta({ id: "goalOrdinaryProtection" });
+const persistentProtection = protectGoalSchema
+  .safeExtend({
+    player: z.string().min(1).max(128),
+    player_entity_id: z.never().optional(),
+    persistent: z.literal(true),
   })
-  .strict()
-  .refine(
-    (a) =>
-      Number(a.agent !== undefined) + Number(a.agent_id !== undefined) === 1,
-    "Exactly one character selector is required"
-  )
-  .transform((a) => ({
-    ...a,
-    decision: a.decision ?? kindOf(a.goal).defaultDecision,
-  }))
-  .refine(
-    (a) => kindOf(a.goal).decisions.includes(a.decision),
-    "Protect and hunt require decision:jev"
-  )
-  .refine(
-    (a) =>
-      kindOf(a.goal).persistent(a.goal) ||
-      (a.limits.duration_ms <= 300000 && a.limits.max_actions <= 1000),
-    "duration_ms above 300000 or max_actions above 1000 require a persistent protect goal"
-  );
+  .meta({ id: "goalPersistentProtection" });
+const ordinaryLimits = limitsSchema
+  .extend({
+    duration_ms: z.number().int().min(100).max(300000).default(60000),
+    max_actions: z.number().int().min(1).max(1000).default(100),
+  })
+  .meta({ id: "goalOrdinaryLimits" });
+const sharedBehavior = behaviorSchema.meta({ id: "goalBehavior" });
+const combatBehavior = behaviorSchema
+  .extend({ threat_response: z.literal("ignore").default("ignore") })
+  .meta({ id: "goalCombatBehavior" });
+const startFields = {
+  action: z.literal("start"),
+  ...agentSelectorFields,
+  request_id: z.string().min(1).max(128),
+  behavior: sharedBehavior.prefault({}),
+  limits: ordinaryLimits.prefault({}),
+};
+export const startGoalSchema = z.union(
+  [
+    z.strictObject({
+      ...startFields,
+      goal: z.union([goalSchema.options[0], goalSchema.options[2]]),
+      decision: z.enum(["auto", "rules", "jev"]).default("auto"),
+    }),
+    z.strictObject({
+      ...startFields,
+      goal: goalSchema.options[1],
+      behavior: behaviorSchema.extend({
+        allow_block_breaking: z.literal(true),
+      }),
+      decision: z.enum(["auto", "rules", "jev"]).default("auto"),
+    }),
+    z.strictObject({
+      ...startFields,
+      goal: huntGoalSchema.meta({ id: "goalHunt" }),
+      behavior: combatBehavior.prefault({}),
+      decision: z.literal("jev").default("jev"),
+    }),
+    z.strictObject({
+      ...startFields,
+      goal: ordinaryProtection,
+      behavior: combatBehavior.prefault({}),
+      decision: z.literal("jev").default("jev"),
+    }),
+    z.strictObject({
+      ...startFields,
+      goal: persistentProtection,
+      behavior: combatBehavior.prefault({}),
+      limits: limitsSchema.meta({ id: "goalPersistentLimits" }).prefault({}),
+      decision: z.literal("jev").default("jev"),
+    }),
+  ].map(withAgentSelector)
+);
 export const goalToolSchema = z.union([
   startGoalSchema,
   z.object({ action: z.literal("list") }).strict(),
@@ -91,7 +134,7 @@ export const goalToolSchema = z.union([
     .object({
       action: z.literal("update"),
       goal_id: z.string().uuid(),
-      behavior: behaviorSchema,
+      behavior: sharedBehavior,
     })
     .strict(),
 ]);

@@ -64,6 +64,7 @@ export class McpTestClient {
     h["Mcp-Method"] = method;
     h["X-MCP-Controller-Id"] = this.controllerId;
     if (typeof params["name"] === "string") h["Mcp-Name"] = params["name"];
+    else if (typeof params["uri"] === "string") h["Mcp-Name"] = params["uri"];
     if (this.agentId) h["X-MCP-Agent-Id"] = this.agentId;
     return h;
   }
@@ -90,6 +91,14 @@ export class McpTestClient {
     const rpc = await this.rpc("tools/list", {});
     const tools = (rpc.result?.["tools"] as Array<{ name: string }>) ?? [];
     return tools.map((t) => t.name);
+  }
+
+  async readResource(uri: string): Promise<JsonRpcResponse> {
+    return this.rpc("resources/read", { uri });
+  }
+
+  async listResourceTemplates(): Promise<JsonRpcResponse> {
+    return this.rpc("resources/templates/list", {});
   }
 
   /** Call a tool and return its (text) outcome. */

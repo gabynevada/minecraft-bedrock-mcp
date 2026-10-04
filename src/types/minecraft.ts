@@ -411,7 +411,17 @@ export interface EntityOpArgs {
 }
 
 export interface BlockQueryOpArgs {
-  op: "get" | "scan" | "find" | "heightmap" | "view" | "loaded";
+  op:
+    | "get"
+    | "scan"
+    | "find"
+    | "heightmap"
+    | "view"
+    | "loaded"
+    | "describe"
+    | "catalog";
+  prefix?: string;
+  offset?: number;
   x?: number;
   y?: number;
   z?: number;

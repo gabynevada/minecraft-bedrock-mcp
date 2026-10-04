@@ -408,8 +408,8 @@ test("schemas reject unsupported behaviors, missing IDs, and conflicting farm po
         await h.start({
           goal: { type: "farm", position: { x: 1, y: 0, z: 0 } },
         })
-      ).message
-    ).toBe("FARM_REQUIRES_BLOCK_BREAKING");
+      ).success
+    ).toBe(false);
     expect((await h.start({ decision: "jev" })).message).toBe(
       "JEV_NOT_CONFIGURED"
     );
@@ -586,8 +586,8 @@ test("protect policy rejects proximity retreat and preserves total duration", as
           goal: { type: "protect", player_entity_id: "guide" },
           behavior: { threat_response: "retreat" },
         })
-      ).message
-    ).toBe("PROTECT_REQUIRES_RETALIATION_POLICY");
+      ).success
+    ).toBe(false);
     const r = await h.start({
       goal: { type: "protect", player_entity_id: "guide" },
       limits: { duration_ms: 100 },

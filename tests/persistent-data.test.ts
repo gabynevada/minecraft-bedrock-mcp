@@ -121,3 +121,32 @@ describe("PersistentDataTool", () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+test("invalid non-JSON values and irrelevant fields never reach the world", async () => {
+  const { tool, calls } = makeTool(() => ({
+    statusCode: 0,
+    statusMessage: "ok",
+  }));
+  const cycle: Record<string, unknown> = {};
+  cycle["self"] = cycle;
+  for (const value of [
+    NaN,
+    Infinity,
+    1n,
+    { nested: undefined },
+    { nested: () => 1 },
+    cycle,
+  ]) {
+    expect(
+      (await tool.execute({ op: "set", scope: "world", key: "bad", value }))
+        .success
+    ).toBe(false);
+  }
+  for (const args of [
+    { op: "set", scope: "world", key: "key", value: 1, player: "ignored" },
+    { op: "list_keys", scope: "world", key: "ignored" },
+    { op: "get", scope: "player", key: "key" },
+  ])
+    expect((await tool.execute(args)).success).toBe(false);
+  expect(calls).toHaveLength(0);
+});

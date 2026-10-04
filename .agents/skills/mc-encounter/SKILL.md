@@ -13,7 +13,7 @@ Players move between waves. Every wave: `player get_location <name>` (resolve na
 
 ## Spawn a wave
 
-Spawn in a ring around the player with `execute_command summon <entity> <x> <y> <z>`, batched ~50 parallel calls/message. Vary X/Z offsets so they surround. Useful entities: `zombie skeleton spider creeper husk vindicator evocation_illager witch piglin_brute ravager warden elder_guardian wither ender_dragon vex`.
+Use `entities` with `op:"spawn", entityType, count, x, y, z, pattern:"ring", radius` at the fresh player position. It loads the region and batches placement. Use bounded `batch` groups for summon features the typed operation does not expose. Useful entities: `zombie skeleton spider creeper husk vindicator evocation_illager witch piglin_brute ravager warden elder_guardian wither ender_dragon vex`.
 
 Top-5 "strongest": ender_dragon, wither, warden, elder_guardian, ravager.
 
@@ -44,9 +44,11 @@ give <name> enchanted_golden_apple 12
 
 ## Timed waves
 
-For "wave in ~1 minute": warn the player, then `Bash` `sleep 60` with `run_in_background: true` (standalone sleep is blocked; background is allowed). On completion notification, re-locate and spawn.
+For a delayed wave, use the current harness's supported timer/wait facility; do not assume a Bash background flag exists. Re-locate the player after waiting, then spawn. A server-side `sequence` supports bounded waits and cancellation, but coordinates are fixed when the plan is submitted.
 
 ## Cleanup
+
+Track encounter scope. Prefer `entities remove` with a unique encounter tag when one was assigned, or a bounded type/radius filter that excludes unrelated mobs. The broad commands below are for a user-requested world-wide hostile cleanup:
 
 ```
 kill @e[family=monster]

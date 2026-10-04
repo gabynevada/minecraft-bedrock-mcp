@@ -1,0 +1,523 @@
+{
+  "date": "2026-10-04",
+  "commit": "78c6346f354e763701041415ea48b8f7278cebdf",
+  "measurement": "UTF-8 bytes of minified tools array (not tokenizer counts); real in-process MCP HTTP server with FakePack/FakeWorld; no BDS server",
+  "profiles": {
+    "admin": {
+      "tools": 22,
+      "definitionBytes": 60773,
+      "rows": [
+        {
+          "name": "agent_goal",
+          "definitionBytes": 13115,
+          "descriptionChars": 6406,
+          "schemaBytes": 6635,
+          "topLevelFields": 10,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "start",
+            "list",
+            "status",
+            "wait",
+            "pause",
+            "resume",
+            "update",
+            "cancel"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "scan",
+          "definitionBytes": 8006,
+          "descriptionChars": 477,
+          "schemaBytes": 7463,
+          "topLevelFields": 0,
+          "topLevelRequired": [],
+          "branches": 5,
+          "operations": ["survey", "inspect", "validate_site"],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "agent",
+          "definitionBytes": 4817,
+          "descriptionChars": 998,
+          "schemaBytes": 3755,
+          "topLevelFields": 25,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "create",
+            "list",
+            "release",
+            "inventory",
+            "appearance",
+            "remove",
+            "batch",
+            "join",
+            "rename",
+            "status",
+            "leave",
+            "navigate",
+            "move",
+            "turn",
+            "jump",
+            "equip",
+            "mine",
+            "place",
+            "interact",
+            "use",
+            "attack",
+            "stop",
+            "respawn"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "player",
+          "definitionBytes": 3925,
+          "descriptionChars": 336,
+          "schemaBytes": 3523,
+          "topLevelFields": 22,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "get_info",
+            "get_location",
+            "teleport",
+            "face",
+            "get_inventory",
+            "send_message",
+            "give_item",
+            "set_gamemode",
+            "add_levels",
+            "get_abilities",
+            "set_ability",
+            "get_tags",
+            "check_tag",
+            "get_ping",
+            "list_all_players",
+            "sequence"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "schematic",
+          "definitionBytes": 3598,
+          "descriptionChars": 505,
+          "schemaBytes": 3019,
+          "topLevelFields": 0,
+          "topLevelRequired": [],
+          "branches": 2,
+          "operations": ["capture", "place"],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "camera",
+          "definitionBytes": 2911,
+          "descriptionChars": 397,
+          "schemaBytes": 2444,
+          "topLevelFields": 19,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "move_to",
+            "smooth_move",
+            "track_entity",
+            "fade",
+            "reset",
+            "set_mode",
+            "sequence"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "minecraft_wiki",
+          "definitionBytes": 2479,
+          "descriptionChars": 392,
+          "schemaBytes": 2005,
+          "topLevelFields": 7,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "search",
+            "get_page",
+            "get_page_summary",
+            "get_section",
+            "sequence"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "block_query",
+          "definitionBytes": 2387,
+          "descriptionChars": 457,
+          "schemaBytes": 1848,
+          "topLevelFields": 0,
+          "topLevelRequired": [],
+          "branches": 2,
+          "operations": ["read", "get", "find"],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "look",
+          "definitionBytes": 2096,
+          "descriptionChars": 612,
+          "schemaBytes": 1422,
+          "topLevelFields": 14,
+          "topLevelRequired": [],
+          "branches": 0,
+          "operations": [],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "system",
+          "definitionBytes": 2090,
+          "descriptionChars": 587,
+          "schemaBytes": 1437,
+          "topLevelFields": 15,
+          "topLevelRequired": ["category", "action"],
+          "branches": 0,
+          "operations": [],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "jobs",
+          "definitionBytes": 2020,
+          "descriptionChars": 701,
+          "schemaBytes": 1257,
+          "topLevelFields": 10,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "capabilities",
+            "create",
+            "append",
+            "seal",
+            "status",
+            "results",
+            "cancel"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "entities",
+          "definitionBytes": 1887,
+          "descriptionChars": 503,
+          "schemaBytes": 1312,
+          "topLevelFields": 13,
+          "topLevelRequired": ["op"],
+          "branches": 0,
+          "operations": [
+            "query",
+            "count",
+            "remove",
+            "tag_add",
+            "tag_remove",
+            "spawn"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "biome",
+          "definitionBytes": 1597,
+          "descriptionChars": 524,
+          "schemaBytes": 1003,
+          "topLevelFields": 9,
+          "topLevelRequired": ["op"],
+          "branches": 0,
+          "operations": ["locate", "get", "list"],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "blocks",
+          "definitionBytes": 1468,
+          "descriptionChars": 381,
+          "schemaBytes": 1019,
+          "topLevelFields": 10,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "set_block",
+            "fill_area",
+            "get_top_solid_block",
+            "sequence"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "sequence",
+          "definitionBytes": 1378,
+          "descriptionChars": 487,
+          "schemaBytes": 809,
+          "topLevelFields": 2,
+          "topLevelRequired": ["steps"],
+          "branches": 0,
+          "operations": [],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "world",
+          "definitionBytes": 1333,
+          "descriptionChars": 263,
+          "schemaBytes": 1006,
+          "topLevelFields": 7,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "set_time",
+            "get_time",
+            "get_day",
+            "set_weather",
+            "get_weather",
+            "get_players",
+            "get_world_info",
+            "send_message",
+            "get_connection_info",
+            "sequence"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "sounds",
+          "definitionBytes": 1182,
+          "descriptionChars": 331,
+          "schemaBytes": 785,
+          "topLevelFields": 8,
+          "topLevelRequired": ["op", "sound"],
+          "branches": 0,
+          "operations": ["play_player", "play_world"],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "build_shape",
+          "definitionBytes": 1174,
+          "descriptionChars": 482,
+          "schemaBytes": 610,
+          "topLevelFields": 3,
+          "topLevelRequired": ["shape"],
+          "branches": 0,
+          "operations": ["build", "describe"],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "effects",
+          "definitionBytes": 1065,
+          "descriptionChars": 283,
+          "schemaBytes": 714,
+          "topLevelFields": 6,
+          "topLevelRequired": ["op", "player"],
+          "branches": 0,
+          "operations": ["add", "list", "remove", "clear"],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "persistent_data",
+          "definitionBytes": 972,
+          "descriptionChars": 304,
+          "schemaBytes": 584,
+          "topLevelFields": 5,
+          "topLevelRequired": ["op", "scope"],
+          "branches": 0,
+          "operations": ["get", "set", "delete", "list_keys"],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "batch",
+          "definitionBytes": 889,
+          "descriptionChars": 376,
+          "schemaBytes": 449,
+          "topLevelFields": 2,
+          "topLevelRequired": ["commands"],
+          "branches": 0,
+          "operations": [],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "execute_command",
+          "definitionBytes": 361,
+          "descriptionChars": 92,
+          "schemaBytes": 185,
+          "topLevelFields": 1,
+          "topLevelRequired": ["command"],
+          "branches": 0,
+          "operations": [],
+          "annotations": false,
+          "outputSchema": false
+        }
+      ]
+    },
+    "gameplay": {
+      "tools": 4,
+      "definitionBytes": 20133,
+      "rows": [
+        {
+          "name": "agent_goal",
+          "definitionBytes": 13115,
+          "descriptionChars": 6406,
+          "schemaBytes": 6635,
+          "topLevelFields": 10,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "start",
+            "list",
+            "status",
+            "wait",
+            "pause",
+            "resume",
+            "update",
+            "cancel"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "agent",
+          "definitionBytes": 4239,
+          "descriptionChars": 749,
+          "schemaBytes": 3426,
+          "topLevelFields": 24,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "behavior",
+            "create",
+            "release",
+            "list",
+            "join",
+            "rename",
+            "appearance",
+            "status",
+            "inventory",
+            "navigate",
+            "move",
+            "turn",
+            "jump",
+            "equip",
+            "mine",
+            "place",
+            "interact",
+            "use",
+            "attack",
+            "stop",
+            "respawn",
+            "batch"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "jobs",
+          "definitionBytes": 1822,
+          "descriptionChars": 599,
+          "schemaBytes": 1161,
+          "topLevelFields": 10,
+          "topLevelRequired": ["action"],
+          "branches": 0,
+          "operations": [
+            "capabilities",
+            "create",
+            "append",
+            "seal",
+            "status",
+            "results",
+            "cancel"
+          ],
+          "annotations": false,
+          "outputSchema": false
+        },
+        {
+          "name": "observe",
+          "definitionBytes": 952,
+          "descriptionChars": 403,
+          "schemaBytes": 481,
+          "topLevelFields": 4,
+          "topLevelRequired": [],
+          "branches": 0,
+          "operations": [],
+          "annotations": false,
+          "outputSchema": false
+        }
+      ]
+    }
+  },
+  "probes": {
+    "blocksKeep": {
+      "setIsError": false,
+      "keepIsError": false,
+      "keepText": "Block dirt set at (1, 80, 1) with mode: keep\n\nData: {\n  \"action\": \"set_block\",\n  \"timestamp\": 1791129033266\n}",
+      "actual": {
+        "success": true,
+        "message": "Block at 1,80,1: minecraft:dirt",
+        "data": {
+          "op": "get",
+          "block": "minecraft:dirt",
+          "states": {},
+          "location": {
+            "x": 1,
+            "y": 80,
+            "z": 1
+          },
+          "loaded": true,
+          "timestamp": 1791129033285
+        }
+      }
+    },
+    "blocksHollow": {
+      "isError": false,
+      "text": "Filled 27 blocks with stone from (10,80,10) to (12,82,12) with mode: hollow\n\nData: {\n  \"action\": \"fill_area\",\n  \"result\": 27,\n  \"volume\": 27,\n  \"timestamp\": 1791129033351\n}",
+      "center": {
+        "success": true,
+        "message": "Block at 11,81,11: minecraft:stone",
+        "data": {
+          "op": "get",
+          "block": "minecraft:stone",
+          "states": {},
+          "location": {
+            "x": 11,
+            "y": 81,
+            "z": 11
+          },
+          "loaded": true,
+          "timestamp": 1791129033368
+        }
+      }
+    },
+    "persistentDataNumeric": {
+      "isError": true,
+      "text": "Input validation error: Invalid arguments for tool persistent_data: value: Invalid input: expected string, received number"
+    }
+  },
+  "validation": {
+    "command": "bun test",
+    "passed": 756,
+    "failed": 0,
+    "files": 50,
+    "assertions": 6422,
+    "elapsedSeconds": 30.06,
+    "runtime": "Bun 1.4.2",
+    "realBedrockExecuted": false
+  }
+}

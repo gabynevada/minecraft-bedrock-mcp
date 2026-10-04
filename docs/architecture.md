@@ -1,0 +1,158 @@
+# Tool and resource architecture
+
+The bridge exposes 22 administrator tools on `/mcp` and four gameplay tools on
+`/mcp/agent`: `agent`, `agent_goal`, `observe` and restricted `jobs`. Both endpoints
+control the same world through the behavior pack's HTTP polling interface. See
+[MCP transport architecture](mcp-modern-architecture.md) for request metadata,
+controller leases and protocol migration.
+
+## Contracts and execution
+
+`BaseTool.nativeInputSchema` is the canonical schema for hardened tools. The
+schema cache passes it to MCP registration through `nativeObjectSchema`, which
+preserves an object root, strict alternatives and reusable `$defs`. The same
+schema validates direct calls and sequence preflight. Concrete alternatives
+encode action-specific fields, exact selectors, typed batch/job bodies and
+role restrictions. For the nine recognized legacy administrator tools (`world`,
+`player`, `system`, `effects`, `entities`, `sounds`, `biome`, `minecraft_wiki` and
+`look`), `src/tools/input-contracts.ts` supplies canonical per-action contracts
+before the generic converter is considered. Native tool schemas take precedence;
+the converter remains a fallback for unrecognized or synthetic definitions.
+Consult `tools/list` for each tool's advertised contract.
+
+Selector variants are concrete strict objects. Zod intersections involving
+unions can produce discovery schemas whose accepted inputs differ from runtime
+validation, so the contract tests independently validate emitted JSON Schema
+with AJV as well as testing the Zod parser. Numeric relationships, world state,
+permissions, inventory and runtime block capabilities still require execution
+checks; schema acceptance is not proof that a world operation will succeed.
+
+`agent` and `observe` require exactly one character selector where applicable.
+`jobs` separates create, append, progress and cancellation inputs; appended
+physical actions cannot select another character or inject lifecycle/request-ID
+fields. `agent_goal` separates ordinary and persistent protection limits,
+requires farming's block-breaking permission and exposes the Jev-only contract
+for protection/hunting. Its short discovery description links to retrievable
+policy help. These changes preserve the catalogs instead of adding separate
+tools for every action.
+
+`persistent_data` separates world/player scopes and read/write operations.
+Values are JSON-safe, including numeric and boolean primitives; object/array
+values serialize before storage. The 32 KiB encoded-value check participates in
+sequence preflight. Invalid input cannot silently discard a player selector or
+an irrelevant operation field.
+
+Typed `blocks` edits carry `block_id`, a `states` map and an explicit placement
+mode into the pack. Set operations support replace/keep/destroy; fills also
+support hollow/outline. State maps retain string, numeric and boolean types.
+The pack resolves permutations and applies the requested mode; a native failure
+remains a failure. Embedded block sequences validate their entire input first.
+
+Camera operations reserve explicitly selected players. Calls use one exact
+name, a list of exact names, or an intentional snapshot of all online players.
+A newer operation invalidates older timers for the targets it supersedes;
+cancellation clears only cameras still owned by the cancelled operation.
+Clearing a view does not restore input permissions, which have explicit
+`set_mode` operations. Camera control changes in-game views; `look`/`observe`
+produce agent-facing images.
+
+## Ordered work, cancellation and uncertainty
+
+The cross-tool `sequence` accepts conventional `{tool,arguments}` calls and the
+legacy `{tool,type,...parameters}` form. Execution controls belong outside
+`arguments`. It validates all 1–100 calls against the registered tool schemas
+before executing a child, then retains ordered outcomes and images. Nested
+sequences are rejected; the typed native `agent.batch` remains available.
+
+The shared runner honors cancellation during calls, waits and retries. Continue
+policies retain failures rather than converting a partial run into success.
+Retries never repeat an explicitly unknown, cancelled or non-retryable outcome.
+A pack task cancelled before delivery can be classified as not started; losing
+an acknowledgement after delivery cannot prove whether a mutation occurred.
+Once an outcome is unknown, inspect status or the world before deciding how to
+recover. No response limit, timeout or client disconnect authorizes replay.
+
+Long jobs retain their own identity, generation, sequence numbers and native
+receipts. Accepted jobs and goals are not synchronous sequence transactions;
+acceptance is distinct from completion, and cancelling a caller cannot roll
+back accepted world mutations. See [streaming jobs](../README.md#streaming-large-jobs-from-code)
+for their separate limits and retry protocol.
+
+## Result delivery
+
+Every executed tool has the common `toolResultSchema` output contract. The
+formatter emits the same JSON envelope in `structuredContent` and the first
+text content block; images follow as separate blocks. `success` is required;
+`message`, `data`, `error`, `code`, `outcome`, `retryable` and `delivery` are
+optional. `isError` is the inverse of `success`. Input validation errors raised
+by the SDK occur before this formatter.
+
+The inline envelope threshold is 32 KiB of UTF-8 JSON. Because it appears twice,
+this is not a total wire-response budget. Inline images are limited to four and
+2 MiB of base64 text in aggregate. If JSON or images exceed the inline budget,
+`delivery` records what was returned and links an exact retained result when
+possible. Large inline `data` is replaced by the link, not an undocumented
+summary. If the full result cannot fit the retention budget, delivery explicitly
+reports that its details are unavailable.
+
+`ToolResults` keeps at most 16 entries and 32 MiB in one bridge-wide FIFO, with a
+five-minute maximum TTL. Retention counts encoded JSON and base64 image text.
+Other callers can cause earlier eviction, and bridge restart discards the cache;
+retention is best effort rather than a durable receipt store. Access is scoped
+to the authenticated role and principal, independently of controller IDs.
+
+Read `minecraft://results/{id}/index` from the returned link. The index points
+to JSON text pages and indexed image resources. Each page includes a `chunk`
+and `next`; concatenate chunks in order before parsing the original envelope.
+Pages contain up to 4,096 JavaScript string code units, without splitting a
+surrogate pair. Image resources contain the original base64 image. Expired,
+evicted and wrong-owner reads return resource-not-found. Never rerun a mutation
+to recover a missing result.
+
+## Read-only resources and measurement
+
+Both roles can read `minecraft://help/agent-goal` and their own retained result
+resources. Administrator-only resource templates are:
+
+- `minecraft://blocks/{block}`: installed runtime block defaults, state names and valid values.
+- `minecraft://block-catalog/{prefix}/{offset}`: runtime block IDs filtered by substring, with 64 entries per page; `_` selects all IDs and `nextOffset` advances the page.
+
+`minecraft://diagnostics/tools` is an administrator-only fixed resource. It
+tracks tool/action counts, failures, accumulated response bytes and p50/p95
+latency over the latest 128 samples per operation, up to 256 operation labels.
+Measurements are process-local and cover handlers that ran, excluding SDK input
+rejections. Response bytes count the formatted MCP tool result, including both
+JSON representations and inline image text. Arguments, identities and payloads
+are not retained. These measurements support future tool-surface decisions;
+tool count alone does not measure usefulness or catalog cost.
+
+Resource authorization follows endpoint authentication. Gameplay credentials
+cannot read runtime administrator catalogs or diagnostics. The pack API remains
+a trusted internal interface: regular Compose leaves it unpublished, VMware
+binds it to loopback, and standalone deployments must choose a private bind
+address or firewall boundary. Tool annotations describe behavior to clients;
+they do not enforce permissions.
+
+## Validation profiles
+
+`bun test` covers bridge logic, emitted-schema parity, role boundaries and MCP
+transport with test fixtures; it does not substitute for native engine checks.
+For actual Bedrock behavior, use the [local-test-world skill](../.agents/skills/local-test-world/SKILL.md)
+and the explicit [BDS suite manifest](../tests/bds/suite-manifest.ts).
+
+The runner selects comma-separated `BDS_TEST_PROFILES`, defaulting to `core`.
+Core includes basic checks, scene setup, scan, catalog, blocks and resources.
+`agents` adds named players, restricted access and camera targeting, requiring
+manual agent mode and test credentials on the bridge. `recovery` adds transport
+and jobs restart scenarios and requires host Docker access. `goals` has its own
+agent/model prerequisites. A profile's selection does not claim any other
+profile was run.
+
+`bun run test:bds:full` runs the core profile in a disposable Compose stack.
+The basic suite reports optional network-bot skips; `BDS_REQUIRE_BOT=1` makes
+failure to join fatal. Simulated characters require `MCP_AGENT_MODE=manual`
+separately from the optional network bot. Suite receipts go to
+`BDS_SUITE_REPORT`, default `/tmp/mcp-bds-suite-results.json` in the runner's
+environment. Inspect both suite receipts and optional-check skips when reporting
+coverage. Current implementation validation is recorded separately in the
+[implementation plan](tool-contract-implementation.md).

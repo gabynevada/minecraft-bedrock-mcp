@@ -656,7 +656,7 @@ export class FakeWorld {
   ): TaskResult {
     if (task.query !== "getTopSolidBlock")
       return fail(task.id, "Unknown dimQuery");
-    const top = this.topmost(task.x, task.z, task.yMax ?? 320);
+    const top = this.topmost(task.x, task.z, task.yMax ?? 319);
     if (top) {
       return ok(task.id, {
         blockName: top.block,
@@ -819,6 +819,25 @@ export class FakeWorld {
     task: Extract<Task, { type: "blockQueryOp" }>
   ): TaskResult {
     switch (task.op) {
+      case "describe": {
+        const block = task.blockType?.includes(":")
+          ? task.blockType
+          : `minecraft:${task.blockType}`;
+        if (block !== "minecraft:stone")
+          return fail(
+            task.id,
+            "Fake registry models stone only; use BDS for runtime metadata"
+          );
+        return ok(task.id, { block, source: "fake_fixture", states: {} });
+      }
+      case "catalog":
+        return ok(task.id, {
+          source: "fake_fixture",
+          blocks: ["minecraft:stone"],
+          total: 1,
+          offset: 0,
+          nextOffset: null,
+        });
       case "loaded": {
         if (!task.from || !task.to)
           return fail(task.id, "loaded requires from/to");
@@ -1111,8 +1130,27 @@ export class FakeWorld {
   ): TaskResult {
     const block = normalizeBlockId(task.blockId);
     const states = task.blockStates ?? {};
+    const mode = task.mode ?? "replace";
+    if (
+      !["replace", "keep", "destroy", "hollow", "outline"].includes(mode) ||
+      (task.op === "set" && (mode === "hollow" || mode === "outline"))
+    )
+      return fail(task.id, "Unsupported block placement mode");
     if (task.op === "set") {
       if (!task.location) return fail(task.id, "location required for set");
+      if (
+        mode === "keep" &&
+        this.getBlockDirect(task.location.x, task.location.y, task.location.z)
+          .block !== "minecraft:air"
+      )
+        return ok(task.id, { placed: 0 });
+      if (
+        mode === "destroy" &&
+        block === "minecraft:air" &&
+        this.getBlockDirect(task.location.x, task.location.y, task.location.z)
+          .block === "minecraft:air"
+      )
+        return ok(task.id, { placed: 0 });
       this.blocks.set(key(task.location.x, task.location.y, task.location.z), {
         block,
         states,
@@ -1136,7 +1174,31 @@ export class FakeWorld {
       for (let x = lo.x; x <= hi.x; x++)
         for (let y = lo.y; y <= hi.y; y++)
           for (let z = lo.z; z <= hi.z; z++) {
-            this.blocks.set(key(x, y, z), { block, states });
+            if (
+              mode === "keep" &&
+              this.getBlockDirect(x, y, z).block !== "minecraft:air"
+            )
+              continue;
+            if (
+              mode === "destroy" &&
+              block === "minecraft:air" &&
+              this.getBlockDirect(x, y, z).block === "minecraft:air"
+            )
+              continue;
+            const interior =
+              x > lo.x &&
+              x < hi.x &&
+              y > lo.y &&
+              y < hi.y &&
+              z > lo.z &&
+              z < hi.z;
+            if (mode === "outline" && interior) continue;
+            this.blocks.set(
+              key(x, y, z),
+              mode === "hollow" && interior
+                ? { block: "minecraft:air", states: {} }
+                : { block, states }
+            );
             placed++;
           }
       return ok(task.id, { placed });

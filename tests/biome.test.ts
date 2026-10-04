@@ -208,9 +208,9 @@ describe("biome tool", () => {
   test("get reports the biome at the origin", async () => {
     const r = await call({ op: "get" });
     expect(r.isError).toBe(false);
-    expect(r.text).toStartWith(
-      "Biome at (0, 70, 0) in overworld: minecraft:plains"
-    );
+    expect(
+      (r.raw.result!["structuredContent"] as { message: string }).message
+    ).toStartWith("Biome at (0, 70, 0) in overworld: minecraft:plains");
   });
 
   test("list filters by id fragment or tag", async () => {

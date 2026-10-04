@@ -27,9 +27,10 @@ Pick the cheapest tier that can catch the bug:
 | One-shot e2e   | `bun run test:bds:full`         | same compose, auto teardown          | Scripted pass/fail, including the optional network-player tier when protocol versions match. |
 
 The fake world (`tests/helpers/fake-world.ts`) re-implements the pack's task
-handlers; it never runs `behavior-pack/src`. So `bun test` checks the server
-side of a pack change, and only this stack checks the pack itself. If you
-change a handler's inputs or outputs, update `fake-world.ts` to match.
+handlers and cannot prove native engine semantics. Some `bun test` suites
+also exercise pack modules with test adapters. Use this stack for actual
+Bedrock blocks, entities, commands, and rendering. Update fake counterparts
+and native fixtures when changing a handler's inputs or outputs.
 
 ## Quick start
 

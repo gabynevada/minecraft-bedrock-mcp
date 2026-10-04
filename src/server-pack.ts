@@ -32,10 +32,10 @@ import { agentContext, type AgentContext } from "./agent/context.js";
  * It will connect automatically on world load — no /connect needed.
  */
 
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import type { CallToolResult } from "@modelcontextprotocol/server";
 
-import { PackBridge } from "./transport/pack-bridge.js";
+import { PackBridge, PackTaskError } from "./transport/pack-bridge.js";
 import { McpHttpServer, type AgentCredentials } from "./transport/mcp-http.js";
 import type { ToolCallResult } from "./types.js";
 
@@ -66,10 +66,10 @@ import {
   initializeLocale,
   SupportedLocale,
 } from "./utils/i18n/locale-manager.js";
-import {
-  optimizeBuildResult,
-  checkResponseSize,
-} from "./utils/token-optimizer.js";
+import { ToolResults, toolResultSchema } from "./resources/tool-results.js";
+import { toolAnnotations } from "./tools/metadata.js";
+import { ToolPerformance } from "./transport/tool-performance.js";
+import { agentGoalHelp } from "./controller/goal-help.js";
 import { ToolSchemaCache } from "./utils/tool-schema-cache.js";
 import { enrichErrorWithHints } from "./utils/error-hints.js";
 
@@ -99,6 +99,8 @@ export class MinecraftPackMCPServer {
   private tools: BaseTool[] = [];
   private gameplayTools: BaseTool[] = [];
   private readonly toolSchemas = new ToolSchemaCache();
+  private readonly resultArtifacts = new ToolResults();
+  private readonly toolPerformance = new ToolPerformance();
   private agents!: AgentService;
   private goals!: GoalService;
   private mcpHttp: McpHttpServer | null = null;
@@ -259,24 +261,148 @@ export class MinecraftPackMCPServer {
     }
   }
 
-  private mcpResult(text: string, result: ToolCallResult): CallToolResult {
-    return {
-      isError: !result.success,
-      structuredContent: {
-        success: result.success,
-        ...(result.message !== undefined ? { message: result.message } : {}),
-        ...(result.data !== undefined ? { data: result.data } : {}),
-        ...(result.error !== undefined ? { error: result.error } : {}),
+  private resultOwner(context: AgentContext): string {
+    return JSON.stringify([
+      context.access?.role ?? "admin",
+      context.access?.principal ?? "admin",
+    ]);
+  }
+
+  private registerResources(mcp: McpServer, context: AgentContext): void {
+    mcp.registerResource(
+      "agent-goal-help",
+      "minecraft://help/agent-goal",
+      {
+        title: "Physical goal policies and constraints",
+        mimeType: "text/plain",
       },
-      content: [
-        { type: "text", text },
-        ...(result.images ?? []).map((img) => ({
-          type: "image" as const,
-          data: img.data,
-          mimeType: img.mimeType,
-        })),
-      ],
-    };
+      (uri) => ({
+        contents: [
+          { uri: uri.href, mimeType: "text/plain", text: agentGoalHelp },
+        ],
+      })
+    );
+    mcp.registerResource(
+      "tool-result",
+      new ResourceTemplate("minecraft://results/{id}/{part}", {
+        list: undefined,
+      }),
+      {
+        title: "Retained exact tool results",
+        mimeType: "application/json",
+        description:
+          "Authenticated, expiring exact JSON pages and images. Read the URI returned in result.delivery.uri; follow its index and page next links. Retention lasts up to five minutes and may evict older results.",
+      },
+      (_uri, variables) => {
+        const id = variables["id"],
+          part = variables["part"];
+        if (typeof id !== "string" || typeof part !== "string")
+          throw new Error("Invalid result resource");
+        return {
+          contents: [
+            this.resultArtifacts.read(this.resultOwner(context), id, part),
+          ],
+        };
+      }
+    );
+    if (context.access?.role !== "agent") {
+      mcp.registerResource(
+        "block-metadata",
+        new ResourceTemplate("minecraft://blocks/{block}", { list: undefined }),
+        {
+          title: "Runtime block states",
+          mimeType: "application/json",
+          description:
+            "A runtime block ID's default states and valid values. Use namespace:block IDs; lists come from minecraft://block-catalog/_/0.",
+        },
+        async (uri, variables, requestContext) => {
+          const block = variables["block"];
+          if (
+            typeof block !== "string" ||
+            !/^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/.test(block) ||
+            block.length > 128
+          )
+            throw new Error("Invalid block ID");
+          const result = await agentContext.run(
+            { ...context, signal: requestContext.mcpReq.signal },
+            () => this.bridge.blockQueryOp({ op: "describe", blockType: block })
+          );
+          if (result.statusCode < 0) throw new Error(result.statusMessage);
+          return {
+            contents: [
+              {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify(result.data),
+              },
+            ],
+          };
+        }
+      );
+      mcp.registerResource(
+        "block-catalog",
+        new ResourceTemplate("minecraft://block-catalog/{prefix}/{offset}", {
+          list: undefined,
+        }),
+        {
+          title: "Runtime block ID search",
+          mimeType: "application/json",
+          description:
+            "Search IDs by substring, 64 per page. Use _ for all IDs and offset 0 initially; follow nextOffset.",
+        },
+        async (uri, variables, requestContext) => {
+          const prefix = variables["prefix"],
+            rawOffset = variables["offset"];
+          if (
+            typeof prefix !== "string" ||
+            !/^[a-z0-9_:.-]{1,128}$/.test(prefix) ||
+            typeof rawOffset !== "string" ||
+            !/^(0|[1-9]\d*)$/.test(rawOffset) ||
+            !Number.isSafeInteger(Number(rawOffset))
+          )
+            throw new Error("Invalid catalog prefix or offset");
+          const result = await agentContext.run(
+            { ...context, signal: requestContext.mcpReq.signal },
+            () =>
+              this.bridge.blockQueryOp({
+                op: "catalog",
+                prefix: prefix === "_" ? "" : prefix,
+                offset: Number(rawOffset),
+              })
+          );
+          if (result.statusCode < 0) throw new Error(result.statusMessage);
+          return {
+            contents: [
+              {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify(result.data),
+              },
+            ],
+          };
+        }
+      );
+    }
+    if (context.access?.role !== "agent")
+      mcp.registerResource(
+        "tool-performance",
+        "minecraft://diagnostics/tools",
+        {
+          title: "Tool execution measurements",
+          mimeType: "application/json",
+          description:
+            "Bounded per-action handler counts, errors, response bytes and recent latency. Excludes SDK input rejections and contains no arguments or player identities.",
+        },
+        (uri) => ({
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: "application/json",
+              text: JSON.stringify(this.toolPerformance.snapshot()),
+            },
+          ],
+        })
+      );
   }
 
   private disconnectedMessage(): string {
@@ -290,6 +416,7 @@ export class MinecraftPackMCPServer {
    */
   private registerAllTools(mcp: McpServer, context: AgentContext): void {
     this.registerModularTools(mcp, context);
+    this.registerResources(mcp, context);
   }
 
   private registerModularTools(mcp: McpServer, context: AgentContext): void {
@@ -302,89 +429,51 @@ export class MinecraftPackMCPServer {
           title: tool.name,
           description: tool.description,
           inputSchema: this.toolSchemas.get(tool),
+          outputSchema: toolResultSchema,
+          annotations: toolAnnotations(tool.name),
         },
         async (args: Record<string, unknown>, requestContext) => {
+          const started = performance.now();
+          let result: ToolCallResult;
           try {
-            const result = await agentContext.run(
+            result = await agentContext.run(
               { ...context, signal: requestContext.mcpReq.signal },
               () => tool.execute(args)
             );
-            let text: string;
-
-            if (result.success) {
-              if (
-                tool.name === "build_shape" &&
-                args["action"] !== "describe"
-              ) {
-                const buildData = asDataRecord(result.data);
-                const blocks = asDataRecord(buildData?.["blocks"] ?? null);
-                const blocksLength = readNumber(blocks, "length");
-                const stats = asDataRecord(
-                  buildData?.["optimizationStats"] ?? null
-                );
-                const statsBefore = readNumber(stats, "before");
-                const statsAfter = readNumber(stats, "after");
-                const blocksPlaced = readNumber(buildData, "blocksPlaced");
-                const buildTime = readNumber(buildData, "buildTime");
-                const optimized = optimizeBuildResult({
-                  success: result.success,
-                  ...(result.message !== undefined
-                    ? { message: result.message }
-                    : {}),
-                  data: {
-                    ...(blocksPlaced !== undefined ? { blocksPlaced } : {}),
-                    ...(blocksLength !== undefined
-                      ? { blocks: { length: blocksLength } }
-                      : {}),
-                    ...(buildTime !== undefined ? { buildTime } : {}),
-                    ...(statsBefore !== undefined || statsAfter !== undefined
-                      ? {
-                          optimizationStats: {
-                            ...(statsBefore !== undefined
-                              ? { before: statsBefore }
-                              : {}),
-                            ...(statsAfter !== undefined
-                              ? { after: statsAfter }
-                              : {}),
-                          },
-                        }
-                      : {}),
-                  },
-                });
-                text = `✅ ${optimized.message}`;
-                if (optimized.summary) {
-                  text += `\n\n📊 Summary:\n${JSON.stringify(optimized.summary, null, 2)}`;
-                }
-              } else {
-                text =
-                  result.message ?? `Tool ${tool.name} executed successfully`;
-                if (result.data) {
-                  const dataStr = JSON.stringify(result.data, null, 2);
-                  const sizeWarn = checkResponseSize(dataStr);
-                  if (sizeWarn) {
-                    text += `\n\n${sizeWarn}`;
-                    text += `\nData type: ${Array.isArray(result.data) ? `Array[${(result.data as unknown[]).length}]` : typeof result.data}`;
-                  } else {
-                    text += `\n\nData: ${dataStr}`;
-                  }
-                }
-              }
-            } else {
-              text = `❌ ${enrichErrorWithHints(result.message ?? "Tool execution failed")}`;
-              if (result.data) {
-                text += `\n\nDetails:\n${JSON.stringify(result.data, null, 2)}`;
-              }
-            }
-
-            return this.mcpResult(text, result);
+            if (!result.success)
+              result = {
+                ...result,
+                message: enrichErrorWithHints(
+                  result.message ?? "Tool execution failed"
+                ),
+              };
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
-            const stack = error instanceof Error ? error.stack : undefined;
-            return this.mcpResult(
-              `❌ Tool execution exception: ${msg}${stack ? `\n\nStack:\n${stack}` : ""}`,
-              { success: false, message: `Tool execution exception: ${msg}` }
-            );
+            result = {
+              success: false,
+              message: `Tool execution exception: ${msg}`,
+              code: "TOOL_EXCEPTION",
+              ...(error instanceof PackTaskError
+                ? {
+                    outcome: error.outcome,
+                    retryable: error.retryable,
+                    code: error.code,
+                  }
+                : {}),
+            };
           }
+          const response: CallToolResult = this.resultArtifacts.format(
+            this.resultOwner(context),
+            result
+          );
+          this.toolPerformance.record(
+            tool.name,
+            args["action"] ?? args["op"],
+            performance.now() - started,
+            Buffer.byteLength(JSON.stringify(response)),
+            !result.success
+          );
+          return response;
         }
       );
     });
@@ -413,6 +502,15 @@ export class MinecraftPackMCPServer {
         },
       };
     } catch (err) {
+      if (err instanceof PackTaskError)
+        return {
+          success: false,
+          message: err.message,
+          code: err.code,
+          outcome: err.outcome,
+          retryable: err.retryable,
+          data: { command },
+        };
       const msg = err instanceof Error ? err.message : String(err);
       if (
         msg.toLowerCase().includes("timeout") ||
@@ -450,6 +548,9 @@ export class MinecraftPackMCPServer {
     if (this.mcpHttp) {
       await this.mcpHttp.stop();
     }
+    for (const tool of this.tools)
+      if (tool instanceof CameraTool) tool.dispose();
+    this.resultArtifacts.clear();
     await this.goals.stop();
     await this.agents.stop();
     this.bridge.stop();

@@ -86,6 +86,12 @@ export interface ToolCallResult {
   message?: string;
   data?: ToolCallData;
   error?: string;
+  /** Stable machine-readable failure classification, when known. */
+  code?: string;
+  /** Completion certainty, independent from transport delivery. */
+  outcome?: "completed" | "not_started" | "partial" | "unknown" | "cancelled";
+  /** Whether replaying this exact operation is safe. Omission makes no guarantee. */
+  retryable?: boolean;
   /** Images appended after the text content (e.g. scan renders). */
   images?: ToolImage[];
 }

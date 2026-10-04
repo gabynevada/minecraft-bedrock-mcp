@@ -1,8 +1,44 @@
+import { z } from "zod";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 
 /** Minecraft caps a single dynamic property string at 32 KiB. */
 const MAX_VALUE_BYTES = 32 * 1024;
+
+const key = z.string().min(1);
+function scopeVariants<T extends z.ZodRawShape>(fields: T) {
+  return [
+    z.strictObject({ ...fields, scope: z.literal("world") }),
+    z.strictObject({
+      ...fields,
+      scope: z.literal("player"),
+      player: z.string().min(1),
+    }),
+  ];
+}
+/** One schema governs discovery, sequence preflight, and direct execution. */
+export const persistentDataSchema = z.union([
+  ...scopeVariants({ op: z.literal("get"), key }),
+  ...scopeVariants({ op: z.literal("delete"), key }),
+  ...scopeVariants({ op: z.literal("list_keys") }),
+  ...scopeVariants({
+    op: z.literal("set"),
+    key,
+    value: z
+      .json()
+      .refine((value) => {
+        const serialized =
+          typeof value === "object" ? JSON.stringify(value) : value;
+        return (
+          typeof serialized !== "string" ||
+          Buffer.byteLength(serialized, "utf8") <= MAX_VALUE_BYTES
+        );
+      }, "Value exceeds the 32 KiB dynamic-property limit")
+      .describe(
+        "String, finite number, boolean, or JSON value; max 32 KiB when serialized"
+      ),
+  }),
+]);
 
 /**
  * Read/write key-value data that persists in the world save via the
@@ -14,43 +50,20 @@ export class PersistentDataTool extends BaseTool {
   readonly description =
     "Persist key-value data in the world save (survives restarts/disconnects). Scopes: world(shared) or player(per named player). Ops: get(value or null), set(string/number/boolean/JSON object), delete(remove key), list_keys(all keys in scope). Objects are JSON-serialized; a single value is capped at 32 KiB.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      op: {
-        type: "string",
-        description: "Operation to perform",
-        enum: ["get", "set", "delete", "list_keys"],
-      },
-      scope: {
-        type: "string",
-        description: "Storage scope",
-        enum: ["world", "player"],
-      },
-      key: {
-        type: "string",
-        description: "Property key (required for get/set/delete)",
-      },
-      value: {
-        type: "string",
-        description:
-          "Value for set. JSON-encode objects/arrays; numbers/booleans accepted as-is.",
-      },
-      player: {
-        type: "string",
-        description: "Player name (required when scope=player)",
-      },
-    },
-    required: ["op", "scope"],
-  };
+  readonly inputSchema: InputSchema = { type: "object", properties: {} };
+  override readonly nativeInputSchema = persistentDataSchema;
 
-  async execute(args: {
-    op: string;
-    scope: string;
-    key?: string;
-    value?: string | number | boolean | object;
-    player?: string;
-  }): Promise<ToolCallResult> {
+  async execute(raw: unknown): Promise<ToolCallResult> {
+    // Non-wire callers can pass cycles or BigInt; return an error rather than throw.
+    let args: z.infer<typeof persistentDataSchema>;
+    try {
+      const parsed = this.nativeInputSchema.safeParse(raw);
+      if (!parsed.success)
+        return this.createErrorResponse(parsed.error.message);
+      args = parsed.data;
+    } catch {
+      return this.createErrorResponse("Value must be serializable JSON");
+    }
     if (!this.world) {
       return {
         success: false,
@@ -58,25 +71,18 @@ export class PersistentDataTool extends BaseTool {
       };
     }
 
-    const op = args.op as "get" | "set" | "delete" | "list_keys";
-    const scope = args.scope as "world" | "player";
-
-    if (scope === "player" && !args.player) {
-      return this.createErrorResponse("player is required when scope=player");
-    }
-    if ((op === "get" || op === "set" || op === "delete") && !args.key) {
-      return this.createErrorResponse(`key is required for op '${op}'`);
-    }
+    const { op, scope } = args;
 
     let wireValue: string | number | boolean | undefined;
     if (op === "set") {
-      if (args.value === undefined) {
-        return this.createErrorResponse("value is required for set");
+      try {
+        wireValue =
+          typeof args.value === "object"
+            ? JSON.stringify(args.value)
+            : args.value;
+      } catch {
+        return this.createErrorResponse("Value must be serializable JSON");
       }
-      wireValue =
-        typeof args.value === "object"
-          ? JSON.stringify(args.value)
-          : args.value;
       if (
         typeof wireValue === "string" &&
         Buffer.byteLength(wireValue, "utf8") > MAX_VALUE_BYTES
@@ -91,9 +97,9 @@ export class PersistentDataTool extends BaseTool {
       const r = await this.world.persistOp({
         op,
         scope,
-        ...(args.key ? { key: args.key } : {}),
+        ...("key" in args ? { key: args.key } : {}),
         ...(wireValue !== undefined ? { value: wireValue } : {}),
-        ...(args.player ? { playerName: args.player } : {}),
+        ...("player" in args ? { playerName: args.player } : {}),
       });
 
       if (r.statusCode < 0) {

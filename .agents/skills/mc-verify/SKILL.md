@@ -7,7 +7,7 @@ description: Cheaply verify block state and command results with the minecraft-b
 
 ## Confirm a block AND its state — non-destructively (preferred)
 
-`testforblock` with the **complete** state set:
+Use `block_query {"op":"get","x":X,"y":Y,"z":Z}` for exact loaded block IDs and states. For assertions in a command batch, use `testforblock` with the **complete** state set:
 
 ```
 testforblock <x> <y> <z> <block_id> ["state"=v,"state2"=v2,...]
@@ -27,11 +27,11 @@ If you genuinely cannot form the full state string:
 fill <x> <y> <z> <x> <y> <z> air replace <block_id>
 ```
 
-"1 blocks filled" → it was there (now **deleted** — restore it). "0 blocks filled" → not there.
+Read back the block before and after. Raw command `successCount` counts successful command results, not changed blocks; it cannot establish a filled volume.
 
 - **This deletes the block. A wide scope deletes a whole build** — iteration-1 lost a finished house this way. Checkpoint first (`structure save`, see `mc-detail`) or probe one block at a time and immediately restore.
 - `fill … replace <same block>` is a no-op and returns "0 blocks filled" even when the block IS there — so it's an unreliable presence test when the target may already match. Use `testforblock` instead.
-- The bare `execute if block … run say MATCH` form is weak: `say` produces no status, so the wrapper just reports "Command executed successfully" and you can't read the branch result. `testforblock` _does_ return a real pass/fail through `execute_command` — prefer it.
+- `execute_command` preserves native `successCount`; zero is a tool error and may mean a failed condition or no-op. Exact `block_query` reads and `testforblock` make assertions clearer than conditional chat.
 
 ## See the build (visual check)
 
@@ -51,7 +51,7 @@ Facing-correct ≠ climbable. Check the geometry, not just the state:
 - Read back every step position with `block_query op:"read"` and exact 3D bounds; `data.result.cells` groups non-air blocks by full states and positions. Check both positions and stair orientation.
 - Assert each consecutive pair: `ΔY == +1` and horizontally **orthogonally adjacent** (Manhattan distance 1, not diagonal). Any `ΔY == 2` is a jump → fail.
 - Confirm the cell **two blocks above each step is loaded air** so the player isn't blocked climbing. Exported `cells` omit air: an absent position is air only inside the requested bounds, with no `palette` filter and complete coverage. Otherwise use `block_query op:"get"` at that position. Unloaded cells (`loaded:false`, `block:null`) are unknown, not empty.
-- Top step must land flush with the exit (landing/trapdoor at +1 Y, adjacent) — no final 2-block scramble.
+- A full-block landing sits at the same block Y as the preceding stair: both walking surfaces reach Y+1. Trace stair half-heights and landing/slab surfaces; no consecutive rise may exceed 0.5 blocks. Do not put a full-block landing at stair Y+1.
 
 A staircase that passes `testforblock` for facing but fails any of these is still a fail.
 
@@ -61,7 +61,7 @@ The scan API currently supports the Overworld (-64..319). Check the target dimen
 
 ## Confirm a fill/carve worked
 
-`/fill` reports "N blocks filled". Compare N to the expected volume. Partial/zero counts mean the chunk wasn't loaded — load it with a `tickingarea` (preferred) or stage a player (see `mc-build`) and retry.
+Typed `blocks fill_area` reports the native affected count; `keep` and `outline` intentionally affect fewer cells than a full box. Raw `/fill` returns `successCount`, not changed-block volume. Zero can mean an already-correct area or failed condition: inspect the message and verify exact blocks before loading chunks or retrying. Reconcile `outcome:"unknown"` mutations before replay.
 
 ## Terrain / surface height
 
@@ -70,9 +70,9 @@ Use `survey` for an area and `validate_site` for an exact proposed envelope. `bl
 ## Reliable signals summary
 
 - `testforblock` w/ full state → real, non-destructive block+state match. **Primary check.**
-- `blocks set_block` → real success/error. Good for ceiling probing.
-- `/fill` → trustworthy "N blocks filled" count.
+- `blocks set_block` → typed edit receipt; verify consequential edits with exact reads.
+- Raw `/fill` → native command success/failure; `successCount` is not volume.
 - `fill … air replace` → destructive; deletes what it finds; checkpoint first.
 - `scan` images → shape, layout, openings and "does it look right" at a glance; they don't show orientation.
 - `block_query get` → exact block id + every state for a loaded block, non-destructive (use it to find the right state string for `testforblock`). `loaded:false` means unknown; load the chunk before judging its contents.
-- `execute_command` running `fill`/`setblock`/`summon`/`execute if … run say` → generic "success" is meaningless; ignore it. But `testforblock` (and `list`) return a real pass/fail through `execute_command` — those you can trust.
+- `execute_command` → inspect `isError`, native `successCount`, and explicit outcome/retryability. A timeout after dispatch does not prove that nothing changed.
