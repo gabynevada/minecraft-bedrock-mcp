@@ -1,6 +1,11 @@
-import type { AgentObservation, ProtectionView } from "../agent/protocol.js";
+import type {
+  AgentObservation,
+  ObservationProfile,
+  ProtectionView,
+} from "../agent/protocol.js";
 import type { ControlResult, ControlTransport } from "./controller.js";
-import type { ChoiceQuestion, DecisionBatch } from "./jev.js";
+import type { ChoiceQuestion, DecisionBatch, DecisionContext } from "./jev.js";
+import { quietEscortObservation } from "./observation-policy.js";
 import type { PersistentRecovery } from "./persistent.js";
 import {
   Tactics,
@@ -53,7 +58,8 @@ export interface ProtectOptions {
   evaluate: (
     state: unknown,
     questions: Record<string, ChoiceQuestion>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    context?: DecisionContext
   ) => Promise<DecisionBatch>;
   onProgress: (p: {
     actions: number;
@@ -82,6 +88,15 @@ export class ProtectController {
       selfDamageBase = o.progress.observed_self_damage ?? 0;
     // The first calm check-in comes one interval into the session.
     let lastJevAt = Date.now();
+    let quiet = false;
+    let lastCombatObservation = 0;
+    const waitForChange = () =>
+      this.transport.waitForChange
+        ? this.transport.waitForChange(
+            Math.min(1000, Math.max(0, o.expiresAt - Date.now())),
+            o.signal
+          )
+        : wait(CALM_WATCH_MS, o.signal);
     const report = (phase: string) => {
       o.progress.phase = phase;
       o.progress.coverage =
@@ -124,8 +139,10 @@ export class ProtectController {
       }),
       evaluate: o.evaluate,
     });
-    const observe = async () => {
-      const v = await t.observe(o.generation);
+    const observe = async (profile: ObservationProfile = "combat") => {
+      const v = await t.observe(o.generation, profile);
+      if (profile === "combat" || v.sampling.profile === "combat")
+        lastCombatObservation = Date.now();
       if (v.protection?.registration !== registration.registration)
         throw new Error("PROTECTION_UNAVAILABLE");
       if (v.protection?.tracking) o.progress.tracking = v.protection.tracking;
@@ -145,7 +162,40 @@ export class ProtectController {
         Date.now() < o.expiresAt &&
         t.actions < o.maxActions
       ) {
-        let v = await observe();
+        let v = await observe(quiet ? "escort" : "combat");
+        if (quiet && v.sampling.profile === "escort") {
+          const refreshMs = Math.min(5000, goal.calm_check_ms || 5000);
+          if (
+            Date.now() - lastCombatObservation < refreshMs &&
+            quietEscortObservation(v, registration.registration)
+          ) {
+            lostAt = 0;
+            delete o.progress.reassessment;
+            delete o.progress.combat_recovery;
+            if (v.self.navigation!.expires_tick! - v.tick <= 40) {
+              o.progress.routine_decisions =
+                (o.progress.routine_decisions ?? 0) + 1;
+              await t.act(
+                {
+                  action: "behavior",
+                  behavior: {
+                    kind: "escort",
+                    registration: registration.registration,
+                    follow_distance: goal.follow_distance,
+                    continuous: true,
+                  },
+                },
+                v
+              );
+            }
+            o.progress.decision_source = "routine";
+            report(v.self.navigation!.state === "holding" ? "watch" : "escort");
+            await waitForChange();
+            continue;
+          }
+          v = await observe();
+        }
+        quiet = false;
         const observedAt = Date.now();
         if (
           o.progress.reassessment &&
@@ -186,13 +236,15 @@ export class ProtectController {
           report(
             navigation?.state === "blocked"
               ? "impaired"
-              : navigation?.state === "holding"
+              : navigation?.state === "holding" ||
+                  (!navigation && plan.routine === null)
                 ? "watch"
                 : navigation?.state === "searching"
                   ? "search"
                   : "escort"
           );
-          await wait(100, o.signal);
+          quiet = !recentThreat;
+          await waitForChange();
         };
         const recentThreat =
           v.protection!.events.some((e) => v.tick - e.tick <= 200) ||
@@ -329,8 +381,14 @@ export class ProtectController {
           delete o.progress.combat_recovery;
           t.failures = 0;
           report("watch");
+          // Event-capable transports keep local following armed even at rest;
+          // a later ward movement needs no bridge observation to begin following.
+          if (this.transport.waitForChange) {
+            await keepEscort();
+            continue;
+          }
           // Calm checks call no model, so look again soon.
-          await wait(CALM_WATCH_MS, o.signal);
+          await waitForChange();
           continue;
         }
         const previous = previousDecision;
@@ -371,7 +429,12 @@ export class ProtectController {
             },
           },
           plan.questions,
-          (batch) => resolveProtect(plan, batch)
+          (batch) => resolveProtect(plan, batch),
+          {
+            agentId: v.self.agent_id!,
+            priority: checkIn ? "routine" : "combat",
+            deadline: Math.min(o.expiresAt, observedAt + 1500),
+          }
         );
         if ("aborted" in decided) break;
         if ("done" in decided) return decided.done;

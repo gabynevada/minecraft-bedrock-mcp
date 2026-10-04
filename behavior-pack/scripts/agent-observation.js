@@ -101,7 +101,7 @@ export function checkGuard(p, self, guard) {
             throw new Error("PRECONDITION_CHANGED");
     }
 }
-export function observeAgent(p, self) {
+export function observeAgent(p, self, profile = "full") {
     if (p.dimension.id !== "minecraft:overworld")
         throw new Error("OBSERVE_DIMENSION_UNSUPPORTED");
     const eye = p.getHeadLocation(), rotation = p.getRotation();
@@ -139,64 +139,66 @@ export function observeAgent(p, self) {
         if (middle)
             crosshair = { ...value, ...pos };
     };
-    for (let row = -2; row <= 2; row++)
-        for (let col = -4; col <= 4; col++) {
-            const x = (col / 4) * Math.tan(40 * radians), y = (row / 2) * Math.tan(25 * radians);
-            hit({
-                x: forward.x + right.x * x + up.x * y,
-                y: forward.y + right.y * x + up.y * y,
-                z: forward.z + right.z * x + up.z * y,
-            }, row === 0 && col === 0);
-        }
+    if (profile === "full")
+        for (let row = -2; row <= 2; row++)
+            for (let col = -4; col <= 4; col++) {
+                const x = (col / 4) * Math.tan(40 * radians), y = (row / 2) * Math.tan(25 * radians);
+                hit({
+                    x: forward.x + right.x * x + up.x * y,
+                    y: forward.y + right.y * x + up.y * y,
+                    z: forward.z + right.z * x + up.z * y,
+                }, row === 0 && col === 0);
+            }
     const visible = [];
-    for (const e of p.dimension.getEntities({
-        location: eye,
-        maxDistance: 32,
-        closest: 64,
-    })) {
-        if (e.id === p.id || !inView(e))
-            continue;
-        const delta = {
-            x: e.location.x - eye.x,
-            y: e.location.y - eye.y,
-            z: e.location.z - eye.z,
-        };
-        const details = {};
-        try {
-            const health = e.getComponent("minecraft:health");
-            if (health && Number.isFinite(health.currentValue))
-                details.health = health.currentValue;
-            if (health && Number.isFinite(health.effectiveMax))
-                details.max_health = health.effectiveMax;
-        }
-        catch {
-            /* Unsupported readback is unknown, not zero health. */
-        }
-        for (const [key, read] of [
-            ["velocity", () => e.getVelocity()],
-            ["facing", () => e.getViewDirection()],
-        ]) {
+    if (profile !== "escort")
+        for (const e of p.dimension.getEntities({
+            location: eye,
+            maxDistance: 32,
+            closest: 64,
+        })) {
+            if (e.id === p.id || !inView(e))
+                continue;
+            const delta = {
+                x: e.location.x - eye.x,
+                y: e.location.y - eye.y,
+                z: e.location.z - eye.z,
+            };
+            const details = {};
             try {
-                const point = read();
-                if ([point.x, point.y, point.z].every(Number.isFinite))
-                    details[key] = { ...point };
+                const health = e.getComponent("minecraft:health");
+                if (health && Number.isFinite(health.currentValue))
+                    details.health = health.currentValue;
+                if (health && Number.isFinite(health.effectiveMax))
+                    details.max_health = health.effectiveMax;
             }
             catch {
-                /* Do not infer motion or intent when readback is unavailable. */
+                /* Unsupported readback is unknown, not zero health. */
             }
+            for (const [key, read] of [
+                ["velocity", () => e.getVelocity()],
+                ["facing", () => e.getViewDirection()],
+            ]) {
+                try {
+                    const point = read();
+                    if ([point.x, point.y, point.z].every(Number.isFinite))
+                        details[key] = { ...point };
+                }
+                catch {
+                    /* Do not infer motion or intent when readback is unavailable. */
+                }
+            }
+            visible.push({
+                ...details,
+                entity_id: e.id,
+                type: e.typeId.replace(/^minecraft:/, ""),
+                ...(e.nameTag ? { name: e.nameTag } : {}),
+                position: { ...e.location },
+                distance: Math.hypot(delta.x, delta.y, delta.z),
+                bearing: wrap(Math.atan2(-delta.x, delta.z) / radians - rotation.y),
+            });
+            if (visible.length === 32)
+                break;
         }
-        visible.push({
-            ...details,
-            entity_id: e.id,
-            type: e.typeId.replace(/^minecraft:/, ""),
-            ...(e.nameTag ? { name: e.nameTag } : {}),
-            position: { ...e.location },
-            distance: Math.hypot(delta.x, delta.y, delta.z),
-            bearing: wrap(Math.atan2(-delta.x, delta.z) / radians - rotation.y),
-        });
-        if (visible.length === 32)
-            break;
-    }
     function inView(e) {
         try {
             const b = e.getAABB();
@@ -226,7 +228,9 @@ export function observeAgent(p, self) {
             return false;
         }
     }
-    const inventory = p.getComponent("minecraft:inventory")?.container;
+    const inventory = profile === "escort"
+        ? undefined
+        : p.getComponent("minecraft:inventory")?.container;
     const slots = [];
     for (let slot = 0; slot < (inventory?.size ?? 0); slot++) {
         const item = inventory.getItem(slot);
@@ -258,11 +262,23 @@ export function observeAgent(p, self) {
             duration: e.duration,
         })),
         movement: {
-            forward: safeMove(p, 1, 0),
-            backward: safeMove(p, -1, 0),
-            left: safeMove(p, 0, -1),
-            right: safeMove(p, 0, 1),
+            // Unsampled affordances fail closed; sampling.omitted distinguishes
+            // unknown from an observed obstruction.
+            forward: profile !== "escort" && safeMove(p, 1, 0),
+            backward: profile !== "escort" && safeMove(p, -1, 0),
+            left: profile !== "escort" && safeMove(p, 0, -1),
+            right: profile !== "escort" && safeMove(p, 0, 1),
         },
-        sampling: { rays: 45, entity_limit: 32, complete: false },
+        sampling: {
+            rays: profile === "full" ? 45 : 0,
+            entity_limit: profile === "escort" ? 0 : 32,
+            complete: false,
+            profile,
+            omitted: profile === "full"
+                ? []
+                : profile === "combat"
+                    ? ["blocks"]
+                    : ["blocks", "visible", "inventory", "movement"],
+        },
     };
 }

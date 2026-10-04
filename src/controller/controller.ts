@@ -8,8 +8,9 @@ import type {
   AgentInput,
   AgentObservation,
   AgentSnapshot,
+  ObservationProfile,
 } from "../agent/protocol.js";
-import type { DecisionProvider } from "./jev.js";
+import type { Decision, DecisionProvider } from "./jev.js";
 import {
   candidates,
   decisionState,
@@ -19,8 +20,13 @@ import {
   type PolicyState,
 } from "./policy.js";
 export interface ControlTransport {
-  observe(signal?: AbortSignal): Promise<AgentObservation>;
+  observe(
+    signal?: AbortSignal,
+    profile?: ObservationProfile
+  ): Promise<AgentObservation>;
   act(input: AgentInput, signal?: AbortSignal): Promise<AgentSnapshot>;
+  /** Wait from the cursor captured before the last observation, or heartbeat. */
+  waitForChange?(timeoutMs: number, signal?: AbortSignal): Promise<void>;
 }
 export interface ControlResult {
   state: "completed" | "needs_plan" | "cancelled" | "limit";
@@ -95,6 +101,7 @@ export class ReactiveController {
     let generation: string | undefined = options.expectedGeneration;
     let identity: string | undefined;
     let pendingMutation = false;
+    let decisionWaits = 0;
     const finish = (
       state: ControlResult["state"],
       reason: string
@@ -109,7 +116,10 @@ export class ReactiveController {
     try {
       while (actions < maxActions && !abort.signal.aborted) {
         const observedStart = performance.now();
-        const observation = await this.transport.observe(abort.signal);
+        const observation = await this.transport.observe(
+          abort.signal,
+          goal.type === "farm" ? "full" : "combat"
+        );
         if (
           generation &&
           (generation !== observation.generation ||
@@ -149,16 +159,34 @@ export class ReactiveController {
         if (plan.complete) return finish("completed", "GOAL_REACHED");
         if (plan.reason) return finish("needs_plan", plan.reason);
         if (abort.signal.aborted) break;
-        const decision = await this.provider.choose(
-          decisionState(selected.goal, observation, selected.progress),
-          Object.fromEntries(
-            Object.entries(plan.candidates).map(([id, c]) => [
-              id,
-              c.description,
-            ])
-          ),
-          abort.signal
-        );
+        let decision: Decision;
+        try {
+          decision = await this.provider.choose(
+            decisionState(selected.goal, observation, selected.progress),
+            Object.fromEntries(
+              Object.entries(plan.candidates).map(([id, c]) => [
+                id,
+                c.description,
+              ])
+            ),
+            abort.signal,
+            {
+              agentId: identity,
+              priority: "routine",
+              deadline:
+                Date.now() +
+                Math.max(0, 1500 - (performance.now() - observedStart)),
+            }
+          );
+          decisionWaits = 0;
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "";
+          if (!["JEV_STALE", "JEV_SUPERSEDED", "JEV_CAPACITY"].includes(reason))
+            throw error;
+          if (++decisionWaits >= 3) return finish("needs_plan", reason);
+          // A waiting decision cannot authorize an action. Reobserve on retry.
+          continue;
+        }
         decisions++;
         inputTokens += decision.inputTokens ?? 0;
         if (abort.signal.aborted) break;

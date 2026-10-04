@@ -15,7 +15,7 @@ import {
   type HuntOption,
   type SearchMemory,
 } from "./hunt-policy.js";
-import type { ChoiceQuestion, DecisionBatch } from "./jev.js";
+import type { ChoiceQuestion, DecisionBatch, DecisionContext } from "./jev.js";
 import {
   Tactics,
   refreshOption,
@@ -64,7 +64,8 @@ export interface HuntOptions {
   evaluate: (
     state: unknown,
     questions: Record<string, ChoiceQuestion>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    context?: DecisionContext
   ) => Promise<DecisionBatch>;
   onProgress: (p: {
     actions: number;
@@ -314,7 +315,12 @@ export class HuntController {
             },
           },
           plan.questions,
-          (batch) => resolveOption(plan, batch)
+          (batch) => resolveOption(plan, batch),
+          {
+            agentId: v.self.agent_id!,
+            priority: "combat",
+            deadline: Math.min(o.expiresAt, observedAt + 1500),
+          }
         );
         if ("aborted" in decided) break;
         if ("done" in decided) return decided.done;

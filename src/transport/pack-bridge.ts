@@ -10,6 +10,7 @@ export { PackTaskError } from "./pack-errors.js";
 import type { JobTask } from "../jobs/protocol.js";
 import { agentContext } from "../agent/context.js";
 import type { AgentTask } from "../agent/protocol.js";
+import { AgentEvents, type AgentChange } from "../agent/events.js";
 import type {
   BlockWriteOperation,
   BlockWriteReceipt,
@@ -269,6 +270,7 @@ export interface HelloBody {
     bulkBlockWrites?: boolean;
     blockWriteModes?: boolean;
     regionReadiness?: boolean;
+    agentEvents?: boolean;
   };
   packVersion: string;
   worldName: string;
@@ -302,6 +304,34 @@ interface Pending {
 export class PackBridge {
   private taskQueue: Task[] = [];
   agentGeneration: string | null = null;
+  supportsAgentEvents = false;
+  private eventToken = randomUUID();
+  private readonly agentEvents = new AgentEvents();
+  agentEventVersion(agent: string, owner: string, actionId?: string): number {
+    return this.agentEvents.version(agent, owner, actionId);
+  }
+  agentCombatEventVersion(agent: string, owner: string): number {
+    return this.agentEvents.combatVersion(agent, owner);
+  }
+  async waitForAgentEvent(
+    agent: string,
+    owner: string,
+    generation: string,
+    after: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    actionId?: string
+  ): Promise<void> {
+    if (!this._connected || generation !== this.agentGeneration) return;
+    await this.agentEvents.wait(
+      agent,
+      owner,
+      after,
+      timeoutMs,
+      signal,
+      actionId
+    );
+  }
   private pending = new Map<string, Pending>();
   private pendingBytes = 0;
   private readonly performance = new TaskPerformance();
@@ -627,6 +657,7 @@ export class PackBridge {
           body.capabilities?.blockWriteModes === true;
         this.supportsRegionReadiness =
           body.capabilities?.regionReadiness === true;
+        this.supportsAgentEvents = body.capabilities?.agentEvents === true;
         this._worldName = body.worldName ?? "Unknown";
         this._localPlayer = body.localPlayer ?? null;
         this._players = body.players ?? [];
@@ -636,7 +667,7 @@ export class PackBridge {
           this._connected = true;
           this.onConnectCb?.();
         }
-        json({ ok: true });
+        json({ ok: true, agentEventToken: this.eventToken });
         return;
       }
 
@@ -688,6 +719,49 @@ export class PackBridge {
         if (Array.isArray(body.tickIntervalsMs))
           this.performance.ticks(body.tickIntervalsMs);
         this._lastPollAt = Date.now();
+        json({ ok: true });
+        return;
+      }
+
+      if (method === "POST" && url === "/api/agent-events") {
+        if (
+          !this._connected ||
+          !this.supportsAgentEvents ||
+          req.headers["authorization"] !== `Bearer ${this.eventToken}`
+        ) {
+          json({ error: "unauthorized" }, 401);
+          return;
+        }
+        const body = await readJson<{
+          generation: string;
+          changes: AgentChange[];
+        }>(req, 131072);
+        if (body.generation !== this.agentGeneration) {
+          json({ error: "stale generation" }, 409);
+          return;
+        }
+        if (
+          !Array.isArray(body.changes) ||
+          body.changes.length > 256 ||
+          body.changes.some(
+            (change) =>
+              !change ||
+              typeof change.agent !== "string" ||
+              change.agent.length > 128 ||
+              typeof change.owner !== "string" ||
+              change.owner.length > 128 ||
+              !["damage", "threat", "navigation", "action"].includes(
+                change.kind
+              ) ||
+              (change.actionId !== undefined &&
+                (typeof change.actionId !== "string" ||
+                  change.actionId.length > 256))
+          )
+        ) {
+          json({ error: "invalid agent events" }, 400);
+          return;
+        }
+        for (const change of body.changes) this.agentEvents.publish(change);
         json({ ok: true });
         return;
       }
@@ -768,6 +842,8 @@ export class PackBridge {
   }
 
   private markDisconnected(reason: string): void {
+    this.eventToken = randomUUID();
+    this.agentEvents.reset();
     if (!this._connected) return;
     if (process.stdin.isTTY !== false) {
       console.error(`Pack disconnected: ${reason}`);
@@ -793,10 +869,18 @@ export class PackBridge {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function readJson<T>(req: IncomingMessage): Promise<T> {
+function readJson<T>(req: IncomingMessage, maxBytes = Infinity): Promise<T> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    let bytes = 0;
+    req.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > maxBytes) {
+        reject(new Error("Request body too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on("end", () => {
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString()) as T);

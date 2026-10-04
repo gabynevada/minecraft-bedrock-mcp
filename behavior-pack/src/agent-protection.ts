@@ -1,3 +1,4 @@
+import { notifyAgentChange } from "./agent-events.js";
 import { world, system, type Entity } from "@minecraft/server";
 import type { SimulatedPlayer } from "@minecraft/server-gametest";
 import type {
@@ -41,6 +42,7 @@ interface Registration {
   incomplete: boolean;
   lastSeen: number;
   incoming?: ThreatAssessment;
+  threatSignature?: string;
   /** The latest striker of the guardian: where the hit came from, then only witnessed motion. */
   focus?: { attacker: string; head: Point; tick: number; seen: boolean };
   /** Where each confirmed attacker was last witnessed. */
@@ -91,6 +93,11 @@ function record(r: Registration, evidence: Omit<CombatEvidence, "event_id">) {
     event_id: `combat-${evidence.tick}-${++sequence}`,
     ...evidence,
   });
+  notifyAgentChange(
+    r.agent,
+    r.owner,
+    evidence.damage > 0 ? "damage" : "threat"
+  );
 }
 function subscribe() {
   if (subscribed) return;
@@ -102,14 +109,10 @@ function subscribe() {
         continue;
       }
       const self = event.hurtEntity.id === r.player.id;
+      if (!self && event.hurtEntity.id !== r.victim) continue;
       const wardSeen = !self && witnessed(r.player, event.hurtEntity);
       // A hit on the ward counts when seen, or when close enough to notice.
-      if (
-        !self &&
-        (event.hurtEntity.id !== r.victim ||
-          (!wardSeen && !noticed(r.player, event.hurtEntity)))
-      )
-        continue;
+      if (!self && !wardSeen && !noticed(r.player, event.hurtEntity)) continue;
       if (wardSeen) r.lastSeen = Date.now();
       const source = event.damageSource.damagingEntity,
         cause = event.damageSource.cause;
@@ -530,7 +533,7 @@ export function checkDefense(
     throw new Error("DEFENSE_TARGET_UNAVAILABLE");
   if (victim.dimension.id !== r.player.dimension.id)
     throw new Error("DEFENSE_DIMENSION_CHANGED");
-  if (!witnessed(r.player, target))
+  if (!witnessed(r.player, target, true))
     throw new Error("DEFENSE_ATTACKER_NOT_VISIBLE");
   // Facing an attacker usually turns the ward out of view between glances.
   // Defense keeps the leash but tolerates a brief gap in sight of the ward.
@@ -832,6 +835,16 @@ export function incomingThreats(
     new Set([r.player.id, r.victim]),
     tick
   );
+  const signature = frame.threats
+    .map(
+      (threat) =>
+        `${threat.source_id}:${threat.threatened_entity_id}:${threat.urgency}`
+    )
+    .sort()
+    .join("|");
+  if (signature && signature !== r.threatSignature)
+    notifyAgentChange(r.agent, r.owner, "threat");
+  r.threatSignature = signature;
   return frame;
 }
 /** The guardian assignment, bound to agent and owner, while one is registered. */

@@ -31,6 +31,9 @@ const report: Record<string, unknown> = {
   id,
   started_at: Date.now(),
   decision,
+  // Metadata identifies the separately deployed policy; a client cannot
+  // override server behavior by changing this label.
+  prompt_policy: process.env["PROTECT_POLICY_LABEL"] ?? "established",
   scenario,
   defensive_movement: defensiveMovement,
   initial_enemies: offsets.length,
@@ -156,16 +159,23 @@ try {
   await cmd(`tickingarea add 40 -64 10 60 -50 30 ${tag}`);
   ticking = true;
   await Bun.sleep(1000);
-  const empty = await call<{ count: number; unknown: number }>(
-    admin,
-    "block_query",
-    {
-      op: "find",
-      from: { x: 40, y: -60, z: 10 },
-      to: { x: 60, y: -54, z: 30 },
-      blockType: "air",
-    }
-  );
+  // Bounded chunks stay below the inline result limit even when every cell
+  // matches air; do not mistake deferred resource delivery for missing data.
+  const empty = { count: 0, unknown: 0 };
+  for (let z = 10; z <= 30; z += 4) {
+    const part = await call<{ count: number; unknown: number }>(
+      admin,
+      "block_query",
+      {
+        op: "find",
+        from: { x: 40, y: -60, z },
+        to: { x: 60, y: -54, z: Math.min(30, z + 3) },
+        blockType: "air",
+      }
+    );
+    empty.count += part.count;
+    empty.unknown += part.unknown;
+  }
   assert(
     empty.unknown === 0 && empty.count === 3087,
     "Arena volume is not entirely known air"
@@ -265,12 +275,16 @@ try {
   let ready = g;
   for (let i = 0; i < 30; i++) {
     ready = await status();
-    if (ready.input_tokens > 0 && ready.phase === "watch") break;
+    if (
+      (!defensiveMovement || ready.input_tokens > 0) &&
+      ready.phase === "watch"
+    )
+      break;
     assert(ready.state === "running", JSON.stringify(ready));
     await Bun.sleep(200);
   }
   assert(
-    ready.input_tokens > 0 && ready.phase === "watch",
+    (!defensiveMovement || ready.input_tokens > 0) && ready.phase === "watch",
     "Escort preflight failed"
   );
   report["preflight"] = ready;

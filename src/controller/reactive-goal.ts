@@ -16,7 +16,7 @@ export const reactiveGoal: GoalKind<ControlGoal> = {
   run(goal, run) {
     const { status, base } = run;
     const provider: DecisionProvider = {
-      choose: async (state, choices, signal) => {
+      choose: async (state, choices, signal, context) => {
         const eligible = Object.keys(choices).filter(
           (k) => k !== "request_plan"
         );
@@ -29,7 +29,10 @@ export const reactiveGoal: GoalKind<ControlGoal> = {
           return { choice: "request_plan", confidence: 1 };
         }
         status.model_calls++;
-        return run.provider.choose(state, choices, signal);
+        return run.provider.choose(state, choices, signal, {
+          ...context,
+          agentId: status.agent_id,
+        });
       },
     };
     return new ReactiveController(run.transport, provider).run(goal, {

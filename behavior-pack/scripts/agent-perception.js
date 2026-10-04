@@ -12,8 +12,35 @@ const NEUTRAL_MONSTERS = new Set([
     "minecraft:piglin",
     "minecraft:spider",
 ]);
+let frame;
+export function withPerceptionFrame(read) {
+    if (frame)
+        return read();
+    frame = { sightings: new Map() };
+    try {
+        return read();
+    }
+    finally {
+        frame = undefined;
+    }
+}
+/** Name resolution is shared by every hunt in this synchronous pass. Entity
+ * validity and health are still checked live by the caller. */
+export function playersNamed(name) {
+    if (!frame)
+        return world.getAllPlayers().filter((p) => p.name === name);
+    if (!frame.players) {
+        frame.players = new Map();
+        for (const p of world.getAllPlayers()) {
+            const named = frame.players.get(p.name) ?? [];
+            named.push(p);
+            frame.players.set(p.name, named);
+        }
+    }
+    return (frame.players.get(name) ?? []).filter((p) => p.isValid);
+}
 /** In the character's field of view, within 32 blocks and not behind a wall. */
-export function witnessed(p, e) {
+export function witnessed(p, e, fresh = false) {
     try {
         if (!e.isValid || p.dimension.id !== e.dimension.id)
             return false;
@@ -21,6 +48,11 @@ export function witnessed(p, e) {
         if (Math.hypot(d.x, d.y, d.z) > 32)
             return false;
         const rot = p.getRotation(), yaw = (rot.y * Math.PI) / 180, pitch = (rot.x * Math.PI) / 180;
+        const key = `${p.id}:${e.id}`;
+        const pose = `${p.dimension.id}:${e.dimension.id}:${eye.x},${eye.y},${eye.z}:${target.x},${target.y},${target.z}:${rot.x},${rot.y}`;
+        const cached = fresh ? undefined : frame?.sightings.get(key);
+        if (cached?.pose === pose)
+            return cached.seen;
         const forward = {
             x: -Math.sin(yaw) * Math.cos(pitch),
             y: -Math.sin(pitch),
@@ -32,10 +64,12 @@ export function witnessed(p, e) {
         const vertical = d.x * (-Math.sin(yaw) * Math.sin(pitch)) +
             d.y * Math.cos(pitch) +
             d.z * Math.cos(yaw) * Math.sin(pitch);
-        return (depth > 0 &&
+        const seen = depth > 0 &&
             Math.abs(horizontal) <= depth * Math.tan((40 * Math.PI) / 180) &&
             Math.abs(vertical) <= depth * Math.tan((25 * Math.PI) / 180) &&
-            pointInSight(p.dimension, eye, target));
+            pointInSight(p.dimension, eye, target);
+        frame?.sightings.set(key, { pose, seen });
+        return seen;
     }
     catch {
         return false;
@@ -204,11 +238,13 @@ export function estimateThreats(observer, targets, attackers, exclude, tick) {
     }))
         candidates.set(e.id, e);
     for (const e of candidates.values()) {
-        if (exclude.has(e.id) || !witnessed(observer, e))
+        if (exclude.has(e.id))
             continue;
         try {
             const projectile = !!e.getComponent("minecraft:projectile");
             if (!projectile && !attackers.includes(e.id))
+                continue;
+            if (!witnessed(observer, e))
                 continue;
             const velocity = e.getVelocity();
             for (const { entity, role } of targets) {

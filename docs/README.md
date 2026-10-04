@@ -32,6 +32,8 @@ measurements and proposed work are not necessarily the current behavior.
 - [Tool performance](tool-performance.md)
 - [Terrain inspection evaluation](terrain-inspection-evaluation.md)
 - [Jev evaluation](jev-evaluation.md)
+- [Agent response and world-work performance](agent-performance.md)
+- [Jev scheduling and prompt performance](jev-performance-evaluation.md)
 - [Protection evaluation](protect-goal-evaluation.md)
 - [Guardian navigation evaluation](guardian-navigation-evaluation.md)
 - [Publication review](publication-review.md)

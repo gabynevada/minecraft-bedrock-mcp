@@ -193,7 +193,24 @@ async function check(label: string, fn: () => Promise<unknown>) {
     reports.push({ label, passed: true, data, goal_statuses: goalStatuses });
     console.log(`PASS ${label}`);
   } catch (e) {
-    reports.push({ label, passed: false, error: String(e) });
+    // Preserve the exact failing assertion and native/controller evidence before
+    // the next case resets actors and cancels this goal.
+    const goalStatuses = await Promise.all(
+      goals.slice(firstGoal).map(async (goal_id) => {
+        try {
+          return await status(goal_id);
+        } catch (error) {
+          return { goal_id, error: String(error) };
+        }
+      })
+    );
+    reports.push({
+      label,
+      passed: false,
+      error: String(e),
+      ...(e instanceof Error ? { stack: e.stack } : {}),
+      goal_statuses: goalStatuses,
+    });
     console.error(`FAIL ${label}: ${String(e)}`);
   }
   writeFileSync(
@@ -431,18 +448,82 @@ try {
       await Bun.sleep(1100);
       // A short lift makes the transient lack of floor affordances reproducible,
       // without depending on sampling one particular combat knockback tick.
-      await cmd(`effect "${guardian.player_name}" levitation 1 1 true`);
-      await cmd(`damage "${guardian.player_name}" 15`);
+      await cmd(`effect "${guardian.player_name}" levitation 2 1 true`);
+      // Early in a lift, short-step floor probes can still see solid ground.
+      // Test the controller's landing fallback only once all four affordances
+      // are unavailable, then remove levitation as soon as it starts waiting.
+      const airborneDeadline = Date.now() + 1500;
+      const needsLanding = (v: AgentObservation) =>
+        v.on_ground === false &&
+        [
+          v.movement.forward,
+          v.movement.backward,
+          v.movement.left,
+          v.movement.right,
+        ].every((safe) => safe === false);
+      let airborne = await call<AgentObservation>(actor, "observe", {
+        agent_id: guardian.agent_id,
+        image: false,
+      });
+      while (!needsLanding(airborne) && Date.now() < airborneDeadline) {
+        await Bun.sleep(50);
+        airborne = await call<AgentObservation>(actor, "observe", {
+          agent_id: guardian.agent_id,
+          image: false,
+        });
+      }
+      assert(
+        needsLanding(airborne),
+        `Fixture must observe airborne guardian with no safe floor probes: ${JSON.stringify({ position: airborne.self.position, on_ground: airborne.on_ground, movement: airborne.movement })}`
+      );
+      const beforeDamage = await status(s.goal_id);
+      let waiting: GoalStatus;
+      try {
+        await cmd(`damage "${guardian.player_name}" 15`);
+        waiting = await until(
+          s.goal_id,
+          (g) => g.phase === "waiting_for_landing",
+          1000
+        );
+        assert.equal(
+          waiting.model_calls,
+          beforeDamage.model_calls,
+          "Landing fallback must defer Jev inference until ground is available"
+        );
+      } finally {
+        await cmd(`effect "${guardian.player_name}" levitation 0`);
+      }
       const r = await until(s.goal_id, (s) => (s.protection?.escapes ?? 0) > 0);
-      assert((r.protection?.landing_waits ?? 0) > 0);
-      assert.equal(r.protection?.landing_recovery, undefined);
-      assert.equal(r.protection?.strikes ?? 0, 0);
+      assert(
+        (r.protection?.landing_waits ?? 0) > 0,
+        "Critical airborne guardian must record a bounded landing wait before escape"
+      );
+      assert.equal(
+        r.protection?.landing_recovery,
+        undefined,
+        "Completed escape must clear its landing recovery deadline"
+      );
+      assert.equal(
+        r.protection?.strikes ?? 0,
+        0,
+        "Landing recovery must not strike an entity"
+      );
       const v = await call<AgentObservation>(actor, "observe", {
         agent_id: guardian.agent_id,
         image: false,
       });
-      assert.equal(v.on_ground, true);
-      return { goal: r, on_ground: v.on_ground };
+      assert.equal(v.on_ground, true, "Escape must finish on the ground");
+      return {
+        goal: r,
+        on_ground: v.on_ground,
+        airborne_before_damage: {
+          tick: airborne.tick,
+          position: airborne.self.position,
+          on_ground: airborne.on_ground,
+          movement: airborne.movement,
+        },
+        landing_wait: waiting!,
+      };
     }
   );
   await check("native item metadata and observation", async () => {
@@ -581,13 +662,36 @@ try {
     async () => {
       await reset();
       await cmd(`tp "${ward.player_name}" 24.5 -60 34.5`);
-      const s = await start({ defensive_movement: true });
+      const s = await start({
+        defensive_movement: true,
+        max_chase_distance: 8,
+      });
+      await until(
+        s.goal_id,
+        (g) => g.protection?.tracking?.state === "tracking"
+      );
+      // Calm escorting deliberately uses rules. Once registration is active,
+      // place the guardian fourteen blocks from its ward (beyond the explicit
+      // eight-block leash) and give it a sensed hit with no attacker identity.
+      // This requires a tactical decision without authorizing any retaliation.
+      await cmd(`tp "${guardian.player_name}" 24.5 -60 20.5`);
+      const before = await step(actor, guardian, { action: "status" });
+      assert(
+        before.position && before.position.z < 23,
+        "Fixture must begin outside the eight-block leash"
+      );
+      await cmd(`damage "${guardian.player_name}" 1`);
       const r = await until(
         s.goal_id,
         (g) =>
           (g.protection?.regroups ?? 0) >= 2 &&
           g.protection?.last_behavior?.evidence["behavior"] === "regroup" &&
-          Number(g.protection.last_behavior.evidence["distance_moved"]) > 0.5
+          Number(g.protection.last_behavior.evidence["distance_moved"]) > 0.5 &&
+          Number(g.protection.last_behavior.evidence["remaining_distance"]) <= 8
+      );
+      assert(
+        (r.protection?.observed_self_damage ?? 0) > 0,
+        "Registration must record the tactical trigger"
       );
       const g = await step(actor, guardian, { action: "status" });
       assert(g.position && g.position.z > 24.5, JSON.stringify(g));
@@ -623,7 +727,7 @@ try {
         action: "turn",
         entity_id: guardian.entity_id,
       });
-      const s = await start({ defensive_movement: true });
+      const s = await start({ defensive_movement: true, calm_check_ms: 1000 });
       await until(s.goal_id, (r) => r.model_calls > 0 && r.phase === "watch");
       let armed = await step(actor, guardian, { action: "status" });
       for (
@@ -992,7 +1096,8 @@ try {
         image: false,
       });
       assert((before.hunger ?? 20) < 16);
-      const s = await start();
+      // Exercise optional model-directed recovery within this case's budget.
+      const s = await start({ calm_check_ms: 1000 });
       for (let i = 0; i < 30; i++) {
         const v = await call<AgentObservation>(actor, "observe", {
           agent_id: guardian.agent_id,
@@ -1014,7 +1119,8 @@ try {
     async () => {
       await reset();
       await cmd(`damage "${guardian.player_name}" 8`);
-      const s = await start();
+      // Exercise optional model-directed recovery within this case's budget.
+      const s = await start({ calm_check_ms: 1000 });
       let using = false;
       for (let i = 0; i < 30; i++) {
         const g = await step(actor, guardian, { action: "status" });
@@ -1053,7 +1159,8 @@ try {
       const potion = v.inventory.slots.find((i) => i.capability === "healing");
       assert(potion, "Healing potion metadata unsupported");
       await cmd(`damage "${guardian.player_name}" 8`);
-      const s = await start();
+      // Exercise optional model-directed recovery within this case's budget.
+      const s = await start({ calm_check_ms: 1000 });
       const r = await until(s.goal_id, (s) => s.phase === "recover");
       for (let i = 0; i < 25; i++) {
         const a = await call<AgentSnapshot>(actor, "agent", {

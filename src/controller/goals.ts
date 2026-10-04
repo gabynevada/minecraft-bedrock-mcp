@@ -5,7 +5,11 @@ import { z } from "zod";
 import { agentSelectorFields, withAgentSelector } from "../agent/schema.js";
 import { agentContext, type AgentContext } from "../agent/context.js";
 import type { AgentService } from "../agent/service.js";
-import type { AgentObservation, AgentSnapshot } from "../agent/protocol.js";
+import type {
+  AgentObservation,
+  AgentSnapshot,
+  ObservationProfile,
+} from "../agent/protocol.js";
 import type { ToolCallResult } from "../types.js";
 import type { ControlResult } from "./controller.js";
 import { behaviorSchema, type BehaviorProgress } from "./behavior.js";
@@ -484,14 +488,38 @@ export class GoalService {
       decisions: r.status.decisions,
       tokens: r.status.input_tokens,
     };
+    let observedVersion = 0;
     const transport = {
-      observe: async (): Promise<AgentObservation> => {
+      observe: async (
+        _signal?: AbortSignal,
+        profile?: ObservationProfile
+      ): Promise<AgentObservation> => {
+        agentContext.run(r.ctx, () => {
+          // Inspect the previous observation cursor before replacing it. A
+          // known hit/threat needs combat detail immediately, avoiding an
+          // escort read followed by another bridge round trip to upgrade it.
+          if (
+            profile === "escort" &&
+            this.agents.combatChangeVersion(r.status.agent_id) > observedVersion
+          )
+            profile = "combat";
+          observedVersion = this.agents.changeVersion(r.status.agent_id);
+        });
         const result = await agentContext.run(r.ctx, () =>
-          this.agents.observe({ agent_id: r.status.agent_id })
+          this.agents.observe({ agent_id: r.status.agent_id }, profile)
         );
         if (!result.success) throw new Error("OBSERVATION_UNAVAILABLE");
         return result.data as AgentObservation;
       },
+      waitForChange: (timeoutMs: number, signal?: AbortSignal): Promise<void> =>
+        agentContext.run(r.ctx, () =>
+          this.agents.waitForChange(
+            r.status.agent_id,
+            observedVersion,
+            timeoutMs,
+            signal
+          )
+        ),
       // Finish and record an in-flight native receipt before releasing control on pause.
       act: async (
         input: Parameters<AgentService["execute"]>[0]

@@ -1,3 +1,7 @@
+import {
+  combatActivityInstructions,
+  combatBranchInstructions,
+} from "./tactical-prompts.js";
 import { z } from "zod";
 import type {
   AgentInput,
@@ -411,8 +415,7 @@ export function huntPlan(
   if (!names.length)
     return { branches, questions, state: {}, reason: "NO_SAFE_STEP" };
   questions["activity"] = {
-    instructions:
-      "Hunt down the named quarry players while keeping the hunter alive to keep hunting. The operator chose these quarries; attacking them is the goal of this game. Other entities may be fought only in self-defense after they hit the hunter. Low and falling hunter health is an urgent risk signal, not an attack ban: compare finishing a weakened quarry with healing or creating space. A quarry that gets away can be found again; a dead hunter cannot hunt. Use the current health of both sides, visible remaining enemy health, distance, recent damage, incoming threats and the actual items. Incoming melee pressure makes a lengthy bow charge unsuitable. When several quarries are visible, prefer the one that can be finished fastest and most safely. Unknown health is not evidence that an enemy is weak.",
+    instructions: combatActivityInstructions("hunt"),
     options: Object.fromEntries(
       names.map((k) => [
         k,
@@ -425,7 +428,7 @@ export function huntPlan(
   };
   for (const [key, options] of Object.entries(branches))
     questions[key] = {
-      instructions: `Assuming activity ${key} is selected, choose its next action and actual inventory item. Each option is a complete compatible action-item bundle. Choose reassess only when another fresh observation is needed before a useful action can be chosen. Consider feedback.last_behavior and recent outcomes: avoid repeating an ineffective approach unchanged. Consider range, weapon durability and enchantments, ammunition and recovery needs.${key === "escape" ? " Every listed direction passed current floor and arena checks. At critical health, promptly choose a direction; reassessment does not create space." : ""}${key === "recover" ? " At critical health, use a known healing item promptly; reassessment provides no healing." : ""}`,
+      instructions: combatBranchInstructions(key, "hunt"),
       options: {
         ...Object.fromEntries(
           Object.entries(options).map(([k, v]) => [k, v.description])
@@ -439,6 +442,7 @@ export function huntPlan(
     branches,
     state: {
       observed_tick: view.tick,
+      camera_yaw: view.camera.yaw,
       until: goal.until,
       hunter: {
         position: self,
@@ -464,6 +468,8 @@ export function huntPlan(
             ? {
                 ...(i < 3 ? { branch_id: `quarry_${i}` } : {}),
                 entity_id: seen.entity_id,
+                position: seen.position,
+                bearing: seen.bearing,
                 distance: distance(self, seen.position),
                 remaining_health: seen.health ?? null,
                 health_known: seen.health !== undefined,

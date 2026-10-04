@@ -82,6 +82,19 @@ test("text-only observation takes one native request and never renders", async (
   ).toBe(false);
   expect(h.calls).toHaveLength(1);
 });
+
+test("removing an owned agent stops background lease renewals", async () => {
+  const h = setup();
+  await h.invoke({ action: "turn", agent: "Builder", yaw: 0, wait_ms: 0 });
+  await h.service.sync();
+  expect(h.calls.filter((c) => c.op === "lease")).toHaveLength(1);
+  await h.invoke({ action: "remove", agent: "Builder", wait_ms: 0 });
+  const count = h.calls.length;
+  await h.service.sync();
+  await h.service.closed(h.ctx);
+  expect(h.calls).toHaveLength(count);
+  await h.service.stop();
+});
 describe("named agents", () => {
   test("explicit selectors replace implicit allocation", () => {
     for (const action of ["status", "join", "leave", "remove", "stop"]) {

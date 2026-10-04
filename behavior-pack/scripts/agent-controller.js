@@ -1,5 +1,7 @@
 import { registryPrefix, serializeAgent, loadAgentRecords, } from "./agent-registry.js";
 import { startEscort } from "./agent-escort.js";
+import { notifyAgentChange } from "./agent-events.js";
+import { withPerceptionFrame } from "./agent-perception.js";
 import { startAssignedBehavior } from "./agent-behavior.js";
 import { startResupply } from "./agent-resupply.js";
 import { registerProtection, clearProtection, protectionView, } from "./agent-protection.js";
@@ -15,6 +17,17 @@ import { gameplayPolicyError } from "./agent-protocol.js";
 export const agentGeneration = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const agents = new Map();
 const removedAgents = new Map();
+const checkpointSlots = new WeakMap();
+function checkpointSlot(m) {
+    let slot = checkpointSlots.get(m);
+    if (slot === undefined) {
+        slot = 0;
+        for (let i = 0; i < m.identity.length; i++)
+            slot = (slot * 31 + m.identity.charCodeAt(i)) % 200;
+        checkpointSlots.set(m, slot);
+    }
+    return slot;
+}
 let loaded = false;
 function persist(m) {
     world.setDynamicProperty(registryPrefix + m.identity, serializeAgent(m));
@@ -80,12 +93,14 @@ function cancelQueue(m, reason) {
         if (r) {
             r.state = "cancelled";
             r.reason = reason;
+            notifyAgentChange(m.identity, m.owner, "action", r.action_id);
         }
     }
     m.queue = [];
     if (m.batch) {
         m.batch.result.state = "cancelled";
         m.batch.result.reason = reason;
+        notifyAgentChange(m.identity, m.owner, "action", m.batch.result.action_id);
         m.batch = undefined;
     }
 }
@@ -105,6 +120,7 @@ function stopEscort(m, reason) {
     m.escort.cancel(reason);
     m.lastNavigation = { ...m.escort.view };
     m.escort = undefined;
+    notifyAgentChange(m.identity, m.owner, "navigation");
 }
 function stopNative(p) {
     if (!p?.isValid)
@@ -148,6 +164,7 @@ function finish(m, state, reason = null) {
             r.reason = `PERSISTENCE_FAILED: ${String(e)}`;
         }
     }
+    notifyAgentChange(m.identity, m.owner, "action", r.action_id);
 }
 function snapshot(m, action, fresh = false) {
     const p = m.player;
@@ -1173,16 +1190,16 @@ export function handleAgent(task, jobStep = false) {
             };
         }
         if (task.op === "observe")
-            return {
+            return withPerceptionFrame(() => ({
                 id: task.id,
                 statusCode: 0,
                 statusMessage: "Sampled character observation",
                 data: {
-                    ...observeAgent(player(managed), snapshot(managed)),
+                    ...observeAgent(player(managed), snapshot(managed), task.observation_profile),
                     protection: protectionView(managed.identity, task.owner),
                     hunt: huntView(managed.identity, task.owner),
                 },
-            };
+            }));
         if (task.op === "perception") {
             const p = player(managed);
             const eye = p.getHeadLocation();
@@ -1368,9 +1385,9 @@ export function handleAgent(task, jobStep = false) {
         };
     }
 }
-system.runInterval(() => {
+system.runInterval(() => withPerceptionFrame(() => {
+    const now = Date.now();
     for (const m of agents.values()) {
-        const now = Date.now();
         if (m.released === null && now - m.renewed > 15000) {
             stopEscort(m, "LEASE_EXPIRED");
             finish(m, "cancelled", "LEASE_EXPIRED");
@@ -1402,12 +1419,14 @@ system.runInterval(() => {
                 batch.result.evidence["steps"] = batch.results;
                 m.last = batch.result;
                 m.batch = undefined;
+                notifyAgentChange(m.identity, m.owner, "action", batch.result.action_id);
             }
             else if (batch.index >= batch.steps.length) {
                 batch.result.state = "completed";
                 batch.result.evidence["steps"] = batch.results;
                 m.last = batch.result;
                 m.batch = undefined;
+                notifyAgentChange(m.identity, m.owner, "action", batch.result.action_id);
             }
             else {
                 const step = {
@@ -1424,6 +1443,7 @@ system.runInterval(() => {
                     batch.result.state = "failed";
                     batch.result.reason = String(e);
                     m.batch = undefined;
+                    notifyAgentChange(m.identity, m.owner, "action", batch.result.action_id);
                 }
             }
         }
@@ -1437,15 +1457,16 @@ system.runInterval(() => {
                 if (r) {
                     r.state = "failed";
                     r.reason = String(e);
+                    notifyAgentChange(m.identity, m.owner, "action", r.action_id);
                 }
             }
         }
         try {
             if (m.player?.isValid &&
-                (system.currentTick % 200 === 0 ||
+                (system.currentTick % 200 === checkpointSlot(m) ||
                     (m.checkpoint &&
-                        (m.player.getComponent("minecraft:health")?.currentValue ?? 0) <=
-                            0)))
+                        (m.player.getComponent("minecraft:health")?.currentValue ??
+                            0) <= 0)))
                 checkpoint(m);
         }
         catch {
@@ -1463,12 +1484,16 @@ system.runInterval(() => {
             // The next observation/authorization check reports lost protection.
         }
         if (m.escort) {
+            const previous = m.escort.view.state;
             try {
                 player(m);
                 if (m.escort.check()) {
                     m.lastNavigation = { ...m.escort.view };
                     m.escort = undefined;
+                    notifyAgentChange(m.identity, m.owner, "navigation");
                 }
+                else if (m.escort.view.state !== previous)
+                    notifyAgentChange(m.identity, m.owner, "navigation");
             }
             catch (e) {
                 stopEscort(m, e instanceof Error ? e.message : String(e));
@@ -1491,7 +1516,7 @@ system.runInterval(() => {
             finish(m, "failed", e instanceof Error ? e.message : String(e));
         }
     }
-}, 1);
+}), 1);
 /** Transfer an idle owned character to a pack-resident job lease. */
 export function acquireAgentJob(task, owner) {
     const result = handleAgent({

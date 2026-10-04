@@ -1,3 +1,4 @@
+import { AgentEvents, type AgentChange } from "../src/agent/events.js";
 import { expect, test } from "bun:test";
 import {
   GoalService,
@@ -54,7 +55,8 @@ function view(): AgentObservation {
     sampling: { rays: 45, entity_limit: 32, complete: false },
   };
 }
-function harness(provider?: DecisionProvider) {
+function harness(provider?: DecisionProvider, nativeEvents = false) {
+  const changes = new AgentEvents();
   const ctx: AgentContext = {
     controllerKey: "caller",
     agentId: "test",
@@ -71,6 +73,27 @@ function harness(provider?: DecisionProvider) {
   // Combat evidence each registration starts with; empty means a calm world.
   const events: NonNullable<AgentObservation["protection"]>["events"] = [];
   const bridge = {
+    ...(nativeEvents
+      ? {
+          supportsAgentEvents: true,
+          agentEventVersion: (
+            agent: string,
+            owner: string,
+            actionId?: string
+          ) => changes.version(agent, owner, actionId),
+          agentCombatEventVersion: (agent: string, owner: string) =>
+            changes.combatVersion(agent, owner),
+          waitForAgentEvent: (
+            agent: string,
+            owner: string,
+            _generation: string,
+            after: number,
+            timeout: number,
+            signal?: AbortSignal,
+            actionId?: string
+          ) => changes.wait(agent, owner, after, timeout, signal, actionId),
+        }
+      : {}),
     isConnected: true,
     get agentGeneration() {
       return generation;
@@ -208,6 +231,8 @@ function harness(provider?: DecisionProvider) {
     actions,
     tasks,
     owner: () => owner,
+    notify: (kind: AgentChange["kind"]) =>
+      changes.publish({ agent: "a", owner, kind }),
     /** An unattributed recent hit: the guardian is under pressure, not calm. */
     hurt: () =>
       events.push({
@@ -554,7 +579,11 @@ test("protect owns a native registration, persists while idle and clears it on p
     const id = (created.data as GoalStatus).goal_id;
     await Bun.sleep(35);
     expect((await h.status(id)).phase).toBe("watch");
-    expect(h.actions).toHaveLength(0);
+    expect(h.actions).toHaveLength(1);
+    expect(h.actions[0]).toMatchObject({
+      action: "behavior",
+      behavior: { kind: "escort", continuous: true },
+    });
     await h.call({ action: "pause", goal_id: id });
     expect((await h.status(id)).state).toBe("paused");
     expect(h.observation.protection).toBeUndefined();
@@ -946,6 +975,8 @@ test("an armed guardian without healing restocks once, then waits out the cooldo
       fingerprint: "sword",
     },
   ];
+  // Force reassessment recovery instead of waiting for the fake escort to stall.
+  h.hurt();
   try {
     const id = (
       (
@@ -963,6 +994,7 @@ test("an armed guardian without healing restocks once, then waits out the cooldo
       () => h.status(id),
       (s) => (s.protection?.guardian?.recoveries ?? 0) >= 2
     );
+    expect(s.protection?.guardian?.last_reason).toBe("REASSESSMENT_EXHAUSTED");
     expect(s.protection?.guardian?.resupplies).toBe(1);
     expect(s.protection?.guardian?.next_resupply_at).toBeGreaterThan(
       Date.now()
@@ -1088,3 +1120,33 @@ test("an unseen quarry is searched for by rule and the hunt waits through its he
     await h.agents.stop();
   }
 });
+
+for (const kind of ["damage", "threat", "action", "navigation"] as const) {
+  test(`a ${kind} wake selects the next observation profile before making a bridge request`, async () => {
+    const h = harness(firstChoice, true);
+    try {
+      const started = await h.start({
+        goal: { type: "protect", player_entity_id: "guide", calm_check_ms: 0 },
+      });
+      expect(started.success).toBe(true);
+      await eventually(() =>
+        h.actions.some((action) => action.behavior?.kind === "escort")
+      );
+      const before = h.tasks.filter((task) => task.op === "observe").length;
+      h.notify(kind);
+      // A later routine wake must not hide an unobserved hit or threat.
+      if (kind === "damage" || kind === "threat") h.notify("navigation");
+      await eventually(
+        () => h.tasks.filter((task) => task.op === "observe").length > before
+      );
+      const reads = h.tasks.filter((task) => task.op === "observe");
+      expect(reads[before]?.observation_profile).toBe(
+        kind === "damage" || kind === "threat" ? "combat" : "escort"
+      );
+      expect(reads.length).toBe(before + 1);
+    } finally {
+      await h.service.stop();
+      await h.agents.stop();
+    }
+  });
+}

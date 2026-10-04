@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  DecisionScheduler,
+  type DecisionContext,
+} from "./decision-scheduler.js";
+export type { DecisionContext } from "./decision-scheduler.js";
 export interface Decision {
   choice: string;
   confidence: number;
@@ -19,31 +24,42 @@ export interface DecisionProvider {
   choose(
     state: unknown,
     options: Record<string, string>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    context?: DecisionContext
   ): Promise<Decision>;
   evaluate?(
     state: unknown,
     questions: Record<string, ChoiceQuestion>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    context?: DecisionContext
   ): Promise<DecisionBatch>;
 }
 /** Optional external service. All questions evaluate the same state independently. */
 export class JevDecisionProvider implements DecisionProvider {
-  private inFlight = 0;
+  private readonly scheduler: DecisionScheduler;
   constructor(
     private readonly options: {
       apiKey: string;
       model?: string;
       timeoutMs?: number;
       fetch?: typeof fetch;
+      concurrency?: number;
+      maxPending?: number;
+      queueTimeoutMs?: number;
     }
   ) {
     if (!options.apiKey) throw new Error("TYPESAFE_API_KEY_REQUIRED");
+    this.scheduler = new DecisionScheduler(
+      options.concurrency,
+      options.maxPending,
+      options.queueTimeoutMs
+    );
   }
   async choose(
     state: unknown,
     options: Record<string, string>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    context?: DecisionContext
   ): Promise<Decision> {
     const r = await this.evaluate(
       state,
@@ -54,7 +70,8 @@ export class JevDecisionProvider implements DecisionProvider {
           options,
         },
       },
-      signal
+      signal,
+      context
     );
     return {
       ...r.answers["action"]!,
@@ -65,7 +82,8 @@ export class JevDecisionProvider implements DecisionProvider {
   async evaluate(
     state: unknown,
     questions: Record<string, ChoiceQuestion>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    context?: DecisionContext
   ): Promise<DecisionBatch> {
     const entries = Object.entries(questions);
     if (
@@ -94,17 +112,22 @@ export class JevDecisionProvider implements DecisionProvider {
       ),
     });
     if (payload.length > 48000) throw new Error("DECISION_INPUT_TOO_LARGE");
-    if (this.inFlight >= 4) throw new Error("JEV_CAPACITY");
-    this.inFlight++;
+    const release = await this.scheduler.acquire(signal, context);
     const abort = new AbortController(),
       onAbort = () => abort.abort();
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) abort.abort();
     const timer = setTimeout(
       onAbort,
-      Math.min(2000, Math.max(100, this.options.timeoutMs ?? 1200))
+      Math.min(
+        Math.max(0, (context?.deadline ?? Infinity) - Date.now()),
+        Math.min(2000, Math.max(100, this.options.timeoutMs ?? 1200))
+      )
     );
     try {
+      if (signal.aborted) throw new Error("CANCELLED");
+      if (context?.deadline !== undefined && Date.now() >= context.deadline)
+        throw new Error("JEV_STALE");
       const response = await (this.options.fetch ?? fetch)(
         "https://api.typesafe.ai/v1/systemone",
         {
@@ -154,6 +177,9 @@ export class JevDecisionProvider implements DecisionProvider {
         )
           throw new Error("JEV_INVALID_DECISION");
       }
+      if (abort.signal.aborted) throw new Error("JEV_UNAVAILABLE");
+      if (context?.deadline !== undefined && Date.now() >= context.deadline)
+        throw new Error("JEV_STALE");
       return {
         model: body.model,
         inputTokens: body.usage.input_tokens,
@@ -169,9 +195,15 @@ export class JevDecisionProvider implements DecisionProvider {
         ),
       };
     } catch {
-      throw new Error(signal.aborted ? "CANCELLED" : "JEV_UNAVAILABLE");
+      throw new Error(
+        signal.aborted
+          ? "CANCELLED"
+          : context?.deadline !== undefined && Date.now() >= context.deadline
+            ? "JEV_STALE"
+            : "JEV_UNAVAILABLE"
+      );
     } finally {
-      this.inFlight--;
+      release();
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
     }
