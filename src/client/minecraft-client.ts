@@ -1,3 +1,4 @@
+import { PROJECT_VERSION } from "../version.js";
 import { JobsClient } from "./jobs.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -8,7 +9,7 @@ import {
 /** Stateless MCP client. Controller IDs are application selectors scoped to credentials. */
 export class MinecraftClient {
   readonly sdk = new Client(
-    { name: "minecraft-bedrock-client", version: "2.0.0" },
+    { name: "minecraft-bedrock-client", version: PROJECT_VERSION },
     {
       versionNegotiation: { mode: { pin: "2026-07-28" } },
     }

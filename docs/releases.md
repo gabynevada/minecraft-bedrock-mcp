@@ -2,8 +2,9 @@
 
 Bedrock MCP Bridge is experimental. Release notes must state the bridge version,
 behavior-pack version, tested BDS version, required MCP protocol, and known
-limitations. Package version 2.0.0 predates the public launch; do not assume it
-means compatibility with all Bedrock versions.
+limitations. Public versioning starts at **0.1.0**. Versions below 1.0 are
+experimental and may introduce breaking changes. The behavior pack has its own
+manifest version; it is not downgraded when resetting the project release version.
 
 ## Local artifacts
 
@@ -31,17 +32,43 @@ updates. The Docker build generates the same notices from its production
 installation. Dependencies retain their own licenses. Container base-image
 components retain the licenses/notices provided by their upstream images.
 
-## Publish
+## Automated releases
 
-1. Run all CI checks and real-BDS core tests. Verify a clean setup and persistence
-   across a server restart. Inspect the archive contents for unintended files.
-2. Update version metadata and write release notes, including migration steps.
-3. Push a `vVERSION` tag that matches `package.json`. The release workflow builds
-   artifacts and a GHCR bridge image, then creates a **draft** GitHub release.
-4. Inspect the draft, attach test results and known limitations, and publish it.
-   For an experimental release, mark it as a prerelease.
-5. Ensure the GHCR package is public when announcing a public release. Its
-   visibility is separate from the repository's visibility.
+Merge a pull request that changes `package.json`'s `version` on `main`.
+That is the release trigger: no manual tag or upload is needed. The MCP server
+and included client read the same package version automatically.
+
+The release workflow:
+
+1. Detects a version change; ordinary commits with the same version are skipped.
+2. Builds the pack, bridge, archives, checksums, and dependency notices.
+3. Runs typechecks, lint, formatting, unit tests, generated-output checks, and
+   the real-BDS core suites. Failure stops publication.
+4. Creates `vVERSION` at the tested commit, builds and pushes the versioned GHCR
+   image, and attaches the release artifacts.
+5. Keeps the release **draft while the repository is private**. Once the
+   repository is public, future version changes publish automatically. Versions
+   below 1.0 and versions with prerelease suffixes are marked as prereleases.
+
+An existing published version is never overwritten. For failed/unpublished
+releases, use **Actions → Release → Run workflow** on `main` or the matching
+version tag. If the version tag already exists, the workflow requires it to
+point to the exact commit being built. It never moves a tag. Bump the version
+when releasing different code. A matching tag pushed manually is also supported.
+
+Changing repository visibility alone does not publish an existing draft.
+For the first public launch, review the prepared draft and publish it manually,
+or run Release on its matching tag after making the repository public.
+
+Before merging a version bump, document compatibility, migration steps, and
+known limitations in the PR; GitHub generates notes from the merged changes.
+The `GITHUB_TOKEN` needs only the workflow's declared contents/package write
+permissions. Tag creation and publication happen in the same workflow, so no
+personal access token or chained tag-trigger workflow is required.
+
+GHCR package visibility is separate from repository visibility. Make the package
+public when you choose to announce it. The source bundle can always build the
+bridge locally, without access to a prebuilt image.
 
 GitHub source archives include the root LICENSE automatically. Retain all
 applicable license texts when repackaging. Do not bundle Minecraft binaries or

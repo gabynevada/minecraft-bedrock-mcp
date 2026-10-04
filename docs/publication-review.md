@@ -55,7 +55,7 @@ Dependabot configuration and repository vulnerability alerts are enabled/prepare
 
 - Typechecking (source and tests), lint, formatting, build, and generated-pack
   synchronization passed.
-- 971 unit tests passed, with zero failures.
+- 979 unit tests passed, with zero failures.
 - The release bundle was extracted outside the checkout and the documented
   persistent setup run against BDS 1.26.52.3. Docker-only installation was also
   checked with no host `node_modules` or behavior-pack dependencies.
@@ -69,7 +69,9 @@ Dependabot configuration and repository vulnerability alerts are enabled/prepare
 
 ## Final publication steps
 
-Merge the preparation change after CI passes, create a draft tagged release,
-review its artifacts, and switch repository visibility when ready. Enable
+The prepared initial release is v0.1.0. Merge the preparation change after CI
+passes to activate version-change release automation (private repositories
+produce drafts). Review its artifacts and switch repository visibility when
+ready; visibility changes alone do not publish existing drafts. Enable
 GitHub private vulnerability reporting and push protection after publication;
 verify default-branch protection and GHCR package visibility separately.

@@ -1,45 +1,96 @@
 name: Release
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
 jobs:
-  package:
+  plan:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.2"
-      - name: Verify version matches tag
-        run: test "$GITHUB_REF_NAME" = "v$(bun -e 'console.log(require("./package.json").version)')"
+      - name: Plan release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(bun -e 'console.log(require("./package.json").version)')"
+          existing_draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          export RELEASE_PUBLISHED=false
+          if [ "$existing_draft" = false ]; then export RELEASE_PUBLISHED=true; fi
+          bun scripts/release-plan.mjs
+  package:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      packages: write
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
       - run: bun install --frozen-lockfile
       - run: bun run release:package
       - run: bun run typecheck && bun run typecheck:tests && bun run lint && bun run format:check && bun test
       - name: Check generated output
         run: git diff --exit-code -- behavior-pack/src behavior-pack/scripts THIRD_PARTY_NOTICES.md
+      - name: Verify real Bedrock behavior
+        run: bun run test:bds:full
+      - name: Verify or create release tag
+        run: |
+          if git rev-parse "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
+          else
+            git tag "$RELEASE_TAG" "$GITHUB_SHA"
+            git push origin "$RELEASE_TAG"
+          fi
       - name: Build and push bridge image
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker build -f Dockerfile.bridge -t "$image:$GITHUB_REF_NAME" .
-          docker push "$image:$GITHUB_REF_NAME"
-      - name: Create or refresh draft release
+          docker build -f Dockerfile.bridge -t "$image:$RELEASE_TAG" .
+          docker push "$image:$RELEASE_TAG"
+      - name: Create or refresh release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]; then
-              gh release upload "$GITHUB_REF_NAME" release/* --clobber
-            else
-              echo "Release already published; preserving its existing artifacts."
-            fi
+          # Read current visibility, rather than relying on a stale event payload.
+          private="$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+            gh release upload "$RELEASE_TAG" release/* --clobber
+            gh release edit "$RELEASE_TAG" --target "$GITHUB_SHA" --prerelease="$RELEASE_PRERELEASE"
           else
-            gh release create "$GITHUB_REF_NAME" release/* --verify-tag --draft --title "Bedrock MCP Bridge $GITHUB_REF_NAME" --generate-notes
+            args=(--verify-tag --draft --title "Bedrock MCP Bridge $RELEASE_TAG" --generate-notes)
+            if [ "$RELEASE_PRERELEASE" = true ]; then args+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" release/* "${args[@]}"
+          fi
+          if [ "$private" = false ]; then
+            gh release edit "$RELEASE_TAG" --draft=false
+          else
+            echo "Repository is private; release remains a draft for review."
           fi
