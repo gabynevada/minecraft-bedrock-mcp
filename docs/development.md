@@ -11,6 +11,10 @@ bun start        # run the compiled dist/server-pack.js
 bun test         # run the test suite
 ```
 
+After switching revisions that remove or rename source files, remove `dist/`
+before running `bun run build`. TypeScript emits current modules but does not
+delete obsolete output from earlier builds.
+
 ## Module conventions
 
 `tsconfig.json` uses `"module"`/`"moduleResolution": "nodenext"`. Under ESM,
@@ -44,8 +48,10 @@ with their canonical source changes.
 Shared repository instructions live in [AGENTS.md](../AGENTS.md). Project skills
 live in [`.agents/skills/`](../.agents/skills/), which Codex discovers automatically.
 Claude Code uses the same files through the relative `.claude/skills` symlink.
-Edit skills at their canonical `.agents/skills/` paths. Archived evaluation runs
-and skill snapshots live in `.agents/skill-evals/`, outside skill discovery.
+Edit skills at their canonical `.agents/skills/` paths. Keep reusable evaluation
+cases in each skill's `evals/` directory. Store generated evaluation runs and
+historical skill snapshots outside the checkout; retain concise findings and
+reproduction instructions when they explain current limitations.
 
 Start your harness from this repository. If you use the local `codex-work`
 wrapper, a read-only discovery smoke test is:

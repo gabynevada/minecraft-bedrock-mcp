@@ -95,8 +95,9 @@ renewal/idempotency, cancellation, combat and ownership interruption, expiry,
 height-aware arrival, witnessed-only trail use, repeated shuffling, returning
 through visited terrain, and recovery authorization/cooldown.
 
-The broader release matrix in [the plan](guardian-navigation-plan.md) remains
-the iteration roadmap: doorways, U-shaped obstacles, hazardous gaps, natural
+The broader release matrix remains in the
+[gameplay roadmap](gameplay-roadmap.md#guardian-navigation): doorways,
+U-shaped obstacles, hazardous gaps, natural
 terrain, multiple guardians, sprint limits and live cross-dimension/respawn
 scenarios. Swimming, ladders and parkour are not supported by this navigator.
 Hunt/resupply/raw-navigation migration is intentionally a later rollout.
