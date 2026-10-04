@@ -211,6 +211,8 @@ async function main(): Promise<number> {
     // ── Player-scoped checks (best-effort: need the bot logged in) ──────────
     const botOnline = await waitForBot(client);
     if (!botOnline) {
+      if (process.env["BDS_REQUIRE_BOT"] === "1")
+        throw new Error("Required network test player did not connect");
       const why =
         "bot never logged in (likely BDS↔bedrock-protocol version drift)";
       skip(`player "${BOT}" get_location`, why);

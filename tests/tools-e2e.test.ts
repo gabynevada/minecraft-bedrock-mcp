@@ -245,9 +245,13 @@ describe("player tools", () => {
       player_name: "Kai",
     });
     expect(out.isError).toBe(false);
-    expect(out.text).toContain('"x": 10');
+    expect(out.raw.result?.["structuredContent"]).toMatchObject({
+      data: { result: { x: 10 } },
+    });
     // The pack reports feet position; y is that block, not 1.63 below it.
-    expect(out.text).toContain('"y": 64');
+    expect(out.raw.result?.["structuredContent"]).toMatchObject({
+      data: { result: { y: 64 } },
+    });
   });
 
   test("player get_location converts yaw to compass bearing", async () => {
@@ -268,7 +272,9 @@ describe("player tools", () => {
           player_name: "Kai",
         });
         expect(out.isError).toBe(false);
-        expect(out.text).toContain(`"compass_bearing": ${bearing}`);
+        expect(out.raw.result?.["structuredContent"]).toMatchObject({
+          data: { result: { rotation: { compass_bearing: bearing } } },
+        });
       }
     } finally {
       kai.rotation.y = original;

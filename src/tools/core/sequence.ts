@@ -4,62 +4,67 @@ import { agentSchema } from "../../agent/schema.js";
 import { z } from "zod";
 import { BaseTool, type SequenceStep } from "../base/tool.js";
 import type { ToolCallResult, InputSchema } from "../../types.js";
-import { SchemaToZodConverter } from "../../utils/schema-converter.js";
-import { runSequence } from "../../utils/sequence-runner.js";
+import { compileToolInputSchema } from "../../utils/tool-schema-cache.js";
+import {
+  cancelledResult,
+  runSequence,
+  validateSequenceSteps,
+} from "../../utils/sequence-runner.js";
+
+const controls = {
+  wait_time: z.number().min(0).max(60).optional(),
+  on_error: z.enum(["stop", "continue", "retry"]).optional(),
+  retry_count: z.number().int().min(1).max(10).optional(),
+};
+const stepSchema = z.union([
+  z
+    .object({
+      tool: z.string().min(1),
+      arguments: z.record(z.string(), z.unknown()),
+      ...controls,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("wait"),
+      tool: z.string().optional(),
+      ...controls,
+    })
+    .strict(),
+  z
+    .object({ tool: z.string().min(1), type: z.string().min(1), ...controls })
+    .passthrough()
+    .refine(
+      (step) => !("arguments" in step),
+      "Use tool and arguments without legacy type/inline parameters"
+    ),
+]);
+const sequenceSchema = z
+  .object({
+    steps: z.array(stepSchema).min(1).max(100),
+    description: z.string().optional(),
+  })
+  .strict();
 
 export interface GlobalSequenceStep extends SequenceStep {
-  tool: string;
+  tool?: string | undefined;
 }
 
 export class SequenceTool extends BaseTool {
   readonly name = "sequence";
   readonly description =
-    'Run ordered steps across tools, retaining each result and image. Each step has tool, type (action/op), and tool parameters. Example: [{tool:"world",type:"set_time",time:6000},{tool:"block_query",type:"get",x:0,y:64,z:0}]. For tools without action/op, type:"execute". Wait with type:"wait",wait_time:2; other wait_time values delay after the step. on_error:stop (default), continue (overall result still fails), or retry. Retries repeat mutations; use only when safe. No nested sequences.';
+    'Run 1-100 ordered calls as {tool,arguments,...controls}, retaining every result/image. All inputs are validated before execution. Example: [{tool:"world",arguments:{action:"set_time",time:6000}}]. Wait with {type:"wait",wait_time:2}; wait_time on calls delays afterward. Controls: on_error stop (default), continue (overall result still fails), or retry; retry_count is additional attempts. Cancellation stops all policies. Unknown outcomes/non-retryable failures are never retried. Legacy {tool,type,...parameters} is supported. No nested sequences; agent.batch remains available.';
+  override readonly nativeInputSchema = sequenceSchema;
   private toolRegistry = new Map<string, BaseTool>();
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
       steps: {
         type: "array",
-        description: "1-100 ordered steps",
-        items: {
-          type: "object",
-          description: "Tool call plus sequence controls",
-          properties: {
-            tool: {
-              type: "string",
-              description: "Registered tool name; ignored for wait",
-            },
-            type: {
-              type: "string",
-              description:
-                "Tool action/op, execute for tools without one, or wait",
-            },
-            wait_time: {
-              type: "number",
-              description: "Seconds to wait (0-60)",
-              minimum: 0,
-              maximum: 60,
-            },
-            on_error: {
-              type: "string",
-              description: "Failure policy",
-              enum: ["stop", "continue", "retry"],
-            },
-            retry_count: {
-              type: "number",
-              description: "Additional attempts (default 3)",
-              minimum: 1,
-              maximum: 10,
-            },
-          },
-          required: ["type"],
-        },
+        description:
+          "1-100 calls: {tool,arguments,...controls}, legacy inline calls, or {type:wait,wait_time}",
       },
-      description: {
-        type: "string",
-        description: "Optional label for this sequence",
-      },
+      description: { type: "string", description: "Optional sequence label" },
     },
     required: ["steps"],
   };
@@ -67,69 +72,93 @@ export class SequenceTool extends BaseTool {
     this.toolRegistry = tools;
   }
 
-  async execute(args: {
-    steps: GlobalSequenceStep[];
-    description?: string;
-  }): Promise<ToolCallResult> {
-    // Validate every tool call before any mutation to avoid partially executing malformed plans.
+  async execute(args: unknown): Promise<ToolCallResult> {
+    const parsedPlan = sequenceSchema.safeParse(args);
+    if (!parsedPlan.success)
+      return this.createErrorResponse(
+        `Invalid sequence: ${parsedPlan.error.message}`
+      );
+    const steps: GlobalSequenceStep[] = parsedPlan.data.steps.map((step) => ({
+      ...step,
+      type: "type" in step ? step.type : "execute",
+    }));
+    const invalid = validateSequenceSteps(steps);
+    if (invalid) return this.createErrorResponse(invalid);
+    const signal = agentContext.getStore()?.signal;
+    if (signal?.aborted) return cancelledResult();
     const prepared = new Map<
       SequenceStep,
       { tool: BaseTool; args: Record<string, unknown> }
     >();
-    if (Array.isArray(args.steps))
-      for (const step of args.steps) {
-        if (!step || step.type === "wait") continue;
-        const tool = this.toolRegistry.get(step.tool);
-        if (!tool)
-          return this.createErrorResponse(
-            `Tool '${step.tool}' not found in registry`
-          );
-        if (
-          tool === this ||
-          step.type === "sequence" ||
-          step["action"] === "sequence" ||
-          step["category"] === "sequence"
-        )
-          return this.createErrorResponse("Nested sequences are not supported");
-        const {
-          tool: _tool,
-          type,
-          wait_time: _wait,
-          on_error: _error,
-          retry_count: _retry,
-          ...params
-        } = step;
+    for (const step of steps) {
+      if (step.type === "wait" && !("arguments" in step)) continue;
+      const tool = step.tool ? this.toolRegistry.get(step.tool) : undefined;
+      if (!tool)
+        return this.createErrorResponse(
+          `Tool '${step.tool}' not found in registry`
+        );
+      const {
+        tool: _tool,
+        type,
+        wait_time: _wait,
+        on_error: _error,
+        retry_count: _retry,
+        ...params
+      } = step;
+      const input =
+        "arguments" in step
+          ? { ...(step["arguments"] as Record<string, unknown>) }
+          : { ...params };
+      if (!("arguments" in step)) {
         const properties = tool.inputSchema.properties;
-        const input = { ...params };
         if (properties["op"]) input["op"] = type;
         else if (
           properties["action"] &&
           (type !== "execute" || tool.inputSchema.required?.includes("action"))
         )
           input["action"] = type;
-        const parsed = (
-          tool.nativeInputSchema ??
-          z
-            .object(new SchemaToZodConverter().convert(tool.inputSchema))
-            .strict()
-        ).safeParse(input);
-        if (!parsed.success)
-          return this.createErrorResponse(
-            `Invalid ${step.tool} step: ${parsed.error.message}`
-          );
-        if (tool.name === "agent") {
-          const agent = agentSchema.safeParse(parsed.data);
-          if (!agent.success)
-            return this.createErrorResponse(
-              `Invalid agent step: ${agent.error.message}`
-            );
-          if (agent.data.action !== "status")
-            parsed.data["request_id"] ??= randomUUID();
-        }
-        prepared.set(step, { tool, args: parsed.data });
       }
+      if (
+        tool === this ||
+        tool.name === "sequence" ||
+        input["action"] === "sequence" ||
+        input["category"] === "sequence"
+      )
+        return this.createErrorResponse("Nested sequences are not supported");
+      const schema = compileToolInputSchema(tool)["~standard"];
+      let parsed = await schema.validate(input);
+      // Native-only tools may omit legacy InputSchema metadata; let their
+      // canonical validator identify the legacy action/op discriminator.
+      if (
+        parsed.issues &&
+        !("arguments" in step) &&
+        type !== "execute" &&
+        !tool.inputSchema.properties["action"] &&
+        !tool.inputSchema.properties["op"]
+      ) {
+        const action = await schema.validate({ ...input, action: type });
+        parsed = action.issues
+          ? await schema.validate({ ...input, op: type })
+          : action;
+      }
+      if (parsed.issues)
+        return this.createErrorResponse(
+          `Invalid ${step.tool} step: ${JSON.stringify(parsed.issues)}`
+        );
+      const validated = parsed.value;
+      if (tool.name === "agent") {
+        const agent = agentSchema.safeParse(validated);
+        if (!agent.success)
+          return this.createErrorResponse(
+            `Invalid agent step: ${agent.error.message}`
+          );
+        if (agent.data.action !== "status")
+          validated["request_id"] ??= randomUUID();
+      }
+      prepared.set(step, { tool, args: validated });
+    }
     return runSequence(
-      args.steps,
+      steps,
       async (step) => {
         const call = prepared.get(step);
         if (!call) return this.createErrorResponse("Invalid sequence step");
@@ -140,7 +169,8 @@ export class SequenceTool extends BaseTool {
             )
           : call.tool.execute(call.args);
       },
-      (seconds) => this.delay(seconds)
+      (seconds) => this.delay(seconds),
+      signal
     );
   }
 }

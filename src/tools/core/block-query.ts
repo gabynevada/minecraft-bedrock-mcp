@@ -1,7 +1,6 @@
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema, type Property } from "../../types.js";
 import { z } from "zod";
-import { SchemaToZodConverter } from "../../utils/schema-converter.js";
 import type { Vector3 } from "../../types/minecraft.js";
 import type { Bounds3 } from "../../scan/types.js";
 import { readVolume } from "../../scan/reader.js";
@@ -82,9 +81,41 @@ export class BlockQueryTool extends BaseTool {
       })
       .strict(),
     z
-      .object(new SchemaToZodConverter().convert(this.inputSchema))
-      .omit({ bounds: true, palette: true })
-      .extend({ op: z.enum(["get", "find"]) }),
+      .object({
+        op: z.literal("get"),
+        x: z.number().int(),
+        y: z.number().int().min(-64).max(319),
+        z: z.number().int(),
+      })
+      .strict(),
+    z
+      .object({
+        op: z.literal("find"),
+        from: z
+          .object({
+            x: z.number().int(),
+            y: z.number().int().min(-64).max(319),
+            z: z.number().int(),
+          })
+          .strict(),
+        to: z
+          .object({
+            x: z.number().int(),
+            y: z.number().int().min(-64).max(319),
+            z: z.number().int(),
+          })
+          .strict(),
+        blockType: z.string().regex(/^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/),
+      })
+      .strict()
+      .refine(
+        (args) =>
+          (Math.abs(args.to.x - args.from.x) + 1) *
+            (Math.abs(args.to.y - args.from.y) + 1) *
+            (Math.abs(args.to.z - args.from.z) + 1) <=
+          MAX_FIND_VOLUME,
+        `find volume exceeds ${MAX_FIND_VOLUME}. Shrink the box.`
+      ),
   ]);
 
   async execute(args: {
@@ -106,6 +137,11 @@ export class BlockQueryTool extends BaseTool {
     }
 
     try {
+      if (!["get", "find", "read"].includes(args.op))
+        return this.createErrorResponse(`Unknown op: ${args.op}`);
+      const validated = this.nativeInputSchema.safeParse(args);
+      if (!validated.success)
+        return this.createErrorResponse(validated.error.message);
       const op = args.op;
 
       if (op === "read") {

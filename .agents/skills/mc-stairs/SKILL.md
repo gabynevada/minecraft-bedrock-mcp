@@ -85,18 +85,18 @@ Rail column(s): the column(s) one block outside the walkable span on each **open
 
 ### 4. Build the flight (one batch)
 
-**Command order matters.** The top tread sits _at_ `slabY` (the upper floor's slab level), so it lands inside the §5 stairwell-hole rectangle. If you cut the hole after laying treads, the `air` fill erases the top tread. **Always emit the §5 hole `fill … air` first, then treads, then stringer, then rail, then guard rail.** In one batch, commands run in array order — put the air fill at the front.
+**Command order matters.** The top tread sits _at_ `slabY` (the upper floor's slab level), so it lands inside the §5 stairwell-hole rectangle. If you cut the hole after laying treads, the `air` fill erases the top tread. **Always emit the §5 hole `fill … air` first, then any solid support wedges, then treads, then stringer, then rail, then guard rail.** In one batch, commands run in array order — put the air fill at the front.
 
-**a) Treads** — at each step, the walkable columns:
-
-```
-fill {x_w0} {y_step} {t}  {x_w1} {y_step} {t}  {material}_stairs ["weirdo_direction"=N]
-```
-
-**b) Wedge fill — `solid` style ONLY.** Skip entirely for `open`:
+**a) Wedge fill — `solid` style ONLY.** Skip entirely for `open`. Place supports before treads so the fill cannot erase them:
 
 ```
 fill {x_w0} {y_start} {t}  {x_w1} {y_step} {t}  {material}_planks
+```
+
+**b) Treads** — replace the top support row with stairs across the walkable columns:
+
+```
+fill {x_w0} {y_step} {t}  {x_w1} {y_step} {t}  {material}_stairs ["weirdo_direction"=N]
 ```
 
 **c) Stringer (balustrade)** — on every **open/railed** side, a stair block at tread height. This is what the fence stands on:
@@ -201,7 +201,7 @@ Step i → y=70+i, z=727−i: (70,727)(71,726)(72,725)(73,724)(74,723)(75,722).
 #    Must precede the treads: the top tread (y75 z722) sits in this rectangle and would be erased if cut after.
 fill -43 75 722 -42 75 727 air
 
-# a) Treads (walkable x −43,−42)
+# b) Treads (walkable x −43,−42)
 setblock -43 70 727 oak_stairs ["weirdo_direction"=3]   (… +1y/−1z each step, x −43 and −42)
 setblock -43 75 722 oak_stairs ["weirdo_direction"=3]   ...
 

@@ -1,4 +1,5 @@
-import { runSequence } from "../../utils/sequence-runner.js";
+import { abortableDelay, runSequence } from "../../utils/sequence-runner.js";
+import { agentContext } from "../../agent/context.js";
 import {
   Tool,
   InputSchema,
@@ -9,7 +10,7 @@ import type { World } from "../../types/minecraft.js";
 import type { z } from "zod";
 import type { StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 
-/** Keep strict native branches intact in MCP discovery and validation. */
+/** Keep strict native branches intact and reference reused schemas in discovery. */
 export function nativeObjectSchema(
   schema: z.ZodType<Record<string, unknown>>
 ): StandardSchemaWithJSON<unknown, Record<string, unknown>> {
@@ -20,11 +21,17 @@ export function nativeObjectSchema(
       jsonSchema: {
         input: (options) => ({
           type: "object",
-          ...standard.jsonSchema.input(options),
+          ...standard.jsonSchema.input({
+            ...options,
+            libraryOptions: { reused: "ref", ...options.libraryOptions },
+          }),
         }),
         output: (options) => ({
           type: "object",
-          ...standard.jsonSchema.output(options),
+          ...standard.jsonSchema.output({
+            ...options,
+            libraryOptions: { reused: "ref", ...options.libraryOptions },
+          }),
         }),
       },
     },
@@ -37,9 +44,9 @@ export function nativeObjectSchema(
 export interface SequenceStep {
   type: string;
   [key: string]: unknown;
-  wait_time?: number;
-  on_error?: "continue" | "stop" | "retry";
-  retry_count?: number;
+  wait_time?: number | undefined;
+  on_error?: "continue" | "stop" | "retry" | undefined;
+  retry_count?: number | undefined;
 }
 
 /**
@@ -434,7 +441,8 @@ export abstract class BaseTool implements Tool {
     return runSequence(
       steps,
       (step, index) => this.executeSequenceStep(step, index),
-      (seconds) => this.delay(seconds)
+      (seconds) => this.delay(seconds),
+      agentContext.getStore()?.signal
     );
   }
 
@@ -474,7 +482,7 @@ export abstract class BaseTool implements Tool {
    * @protected
    */
   protected delay(seconds: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    return abortableDelay(seconds, agentContext.getStore()?.signal);
   }
 
   /**

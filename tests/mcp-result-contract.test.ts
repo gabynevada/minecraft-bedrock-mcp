@@ -105,12 +105,12 @@ describe("MCP tool result contract", () => {
     }
   });
 
-  test("modular validation failures and partial batches carry isError", async () => {
+  test("schema rejections and partial batches carry isError", async () => {
     const invalid = await h.client.callTool("block_query", { op: "get" });
     expect(invalid.raw.result?.["isError"]).toBe(true);
-    expect(invalid.raw.result?.["structuredContent"]).toMatchObject({
-      success: false,
-    });
+    // Required coordinates are rejected by the SDK before the handler runs;
+    // only handler results carry the registered output envelope.
+    expect(invalid.raw.result?.["structuredContent"]).toBeUndefined();
     const batch = await h.client.callTool("batch", {
       commands: ["say hello", ""],
     });

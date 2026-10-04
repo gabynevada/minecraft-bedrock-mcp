@@ -213,7 +213,7 @@ One bridge serves two MCP connections to the same world:
 
 | Endpoint     | Credential                           | Tools                                                      |
 | ------------ | ------------------------------------ | ---------------------------------------------------------- |
-| `/mcp`       | `MCP_BRIDGE_TOKEN`                   | All 20 administrative tools                                |
+| `/mcp`       | `MCP_BRIDGE_TOKEN`                   | All 22 administrative tools                                |
 | `/mcp/agent` | A token from `MCP_AGENT_CREDENTIALS` | `agent`, `agent_goal`, `observe`, and gameplay-only `jobs` |
 
 Enable named players and configure one stable owner identity per team:
@@ -745,8 +745,11 @@ visible equipment can be saved by an admin `leave` before shutdown as described
 above. Restricted characters are exempt from automatic 60-second suspension.
 
 The pack API on port 8059 is a **trusted internal interface**, not an authenticated
-agent endpoint. Both Compose configurations keep it unpublished; keep it private
-when deploying without Docker too. A gameplay worker must not also have access
+agent endpoint. Regular Compose keeps it unpublished on its container network.
+VMware uses host networking and explicitly sets `PACK_BIND_HOST=127.0.0.1`; BDS
+reaches it through its loopback `bridge` host entry. Standalone deployments must
+choose a private bind address or firewall boundary too. `PACK_BIND_HOST` defaults
+to `0.0.0.0` for container-to-container connectivity. A gameplay worker must not also have access
 to admin credentials, Docker/host administration, or that internal network if the
 restriction is intended as an enforced boundary.
 
@@ -784,10 +787,11 @@ The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `ag
 ### Core Tools
 
 - `agent` - Named simulated players: create, list, join, rename, appearance, status, inventory inspection, navigation, movement, turn, jump, equip, mine, place, interact, use, attack, stop, respawn and gameplay batch; admin-only leave/remove and spawn overrides
+- `agent_goal` - Bounded follow, farm, retreat, protect and hunt goals, with ownership, progress and cancellation
 - `player` - Player management (location, items, abilities)
-- `blocks` - Block operations (place, remove, fill)
+- `blocks` - Typed block placement and fills, with explicit permutation states and placement modes
 - `world` - Time, weather, online players, connection information and chat
-- `camera` - Move a player's camera for cinematics (viewpoint, fade) — shows the human, not the agent
+- `camera` - In-game viewpoints and fades for explicitly selected players (`player_name`, `players`, or `all_players:true`)
 - `system` - Scoreboard and UI display
 - `minecraft_wiki` - Wiki search
 - `sequence` - Multi-tool chaining execution
@@ -881,7 +885,145 @@ The separate `build_*` tools, `spawn`, `send_message`, and `world` action `run_c
 {"tool":"execute_command","arguments":{"command":"time set day"}}
 ```
 
-For targeted chat, use `player` action `send_message` or `world` action `send_message` with `target`. Sequences use the registered tool name and its action/op as `type`; tools without an action/op use `type:"execute"`. Sequences retain per-step data and images, stop on errors by default, and report failure even with `on_error:"continue"`. Retries repeat the operation; use them only when repeating a mutation is appropriate. Nested cross-tool sequences are rejected.
+For targeted chat, use `player` action `send_message` or `world` action
+`send_message` with `target`. New sequences should use `{tool,arguments}`;
+legacy `{tool,type,...parameters}` calls remain supported. See the input and
+result contracts below before migrating automation.
+
+### Input and execution contracts
+
+Use `tools/list` as the input reference. `agent`, `jobs`, `agent_goal`, `observe`,
+`persistent_data`, `blocks`, and `camera` publish their strict execution schemas,
+including action-specific required fields and selector alternatives. Unknown or
+mixed-action fields are rejected. `sequence` validates every child against that
+tool's registered schema before executing the first step; this validates input,
+not whether the world will still satisfy the operation when it runs.
+
+Agent actions and goals require exactly one character selector where applicable;
+batch/job steps have typed physical-action bodies and cannot inject another
+character or request ID. Gameplay discovery omits privileged lifecycle actions,
+spawn overrides and command jobs. Goal starts expose their model, behavior and
+limit constraints; detailed policy help is available at
+`minecraft://help/agent-goal` on both endpoints.
+
+`persistent_data` accepts strings, finite numbers, booleans and JSON values.
+Player scope requires `player`; world scope rejects it. `get`, `set` and `delete`
+require `key`; only `set` accepts `value`. Objects/arrays are serialized to JSON,
+and values above 32 KiB are rejected before a sequence starts.
+
+Block edits take a plain `block_id` and a separate typed `states` map. Inline
+state syntax in `block_id` is rejected. `set_block` supports `replace`, `keep`
+and `destroy`; `fill_area` additionally supports `hollow` and `outline`.
+`keep` preserves non-air blocks, `destroy` drops replaced blocks, `hollow` clears
+the interior, and `outline` preserves it. Coordinates are integers, Y is
+−64..319, and fills cover at most 32,768 inclusive cells in either corner order.
+For example:
+
+```json
+{
+  "action": "set_block",
+  "x": 0,
+  "y": 64,
+  "z": 0,
+  "block_id": "oak_log",
+  "states": { "pillar_axis": "x" },
+  "mode": "keep"
+}
+```
+
+Camera calls require exactly one of `player_name`, `players` or
+`all_players:true`. The last option snapshots the currently online players;
+there is no implicit broadcast. A new operation supersedes earlier timers only
+for its selected players. Animated calls and camera sequences clear their view
+by default; `auto_clear:false` retains it. `reset` clears the view; restoring
+movement or camera-input permissions requires the corresponding `set_mode`.
+
+```json
+{
+  "action": "smooth_move",
+  "player_name": "ExactPlayerName",
+  "x": 0,
+  "y": 70,
+  "z": 0,
+  "look_at_x": 0,
+  "look_at_y": 64,
+  "look_at_z": 4,
+  "duration": 2
+}
+```
+
+Cross-tool sequences accept 1–100 calls and standalone waits:
+
+```json
+{
+  "steps": [
+    {
+      "tool": "blocks",
+      "arguments": {
+        "action": "set_block",
+        "x": 0,
+        "y": 64,
+        "z": 0,
+        "block_id": "stone"
+      }
+    },
+    { "type": "wait", "wait_time": 0.5 },
+    {
+      "tool": "block_query",
+      "arguments": { "op": "get", "x": 0, "y": 64, "z": 0 }
+    }
+  ]
+}
+```
+
+In legacy calls, `type` supplies the tool's `action`/`op`; tools without one use
+`type:"execute"`. Keep `wait_time`, `on_error` and `retry_count` outside
+`arguments`. Waits are 0–60 seconds; retry counts are 1–10 additional attempts.
+Failures stop by default. `on_error:"continue"` keeps going but the overall result
+still fails. Cancellation stops subsequent calls, waits and retries, and preserves
+completed results. Nested cross-tool and tool-local sequences are rejected;
+`agent.batch` remains available.
+
+**Never replay an unknown mutation outcome.** `outcome:"unknown"` or
+`retryable:false` prevents sequence retries even when `on_error:"retry"` is set.
+Inspect status or read the world to reconcile what happened. Cancellation cannot
+undo an already executed mutation. An absent retry flag does not establish that
+repeating a mutation is safe; preserve documented agent/job retry identifiers.
+
+### Results and resources
+
+Tool execution returns one JSON envelope as both `structuredContent` and the
+first text content block. Parse the text as JSON when structured output is
+unavailable. The common fields are `success`, optional `message`, `data`, `error`,
+`code`, `outcome`, `retryable`, and `delivery`; MCP `isError` reflects `success`.
+Images are separate content blocks. SDK input errors occur before tool execution
+and may use the SDK's validation-error format.
+
+The inline JSON threshold is 32 KiB per envelope; the same JSON is carried in both
+text and structured output, so this is not a 32 KiB limit on the whole response.
+At most four images totaling 2 MiB of base64 text are included inline. Larger
+results return `delivery` metadata and, when retained, a resource link. Read its
+index, concatenate the JSON page `chunk` strings by following `next`, then parse
+the assembled JSON. Images have separate indexed URIs.
+
+Retention is best effort: at most 16 results and 32 MiB across the bridge, for up
+to five minutes. The shared FIFO can evict an older result earlier, including
+when another principal produces large results. Result resources enforce the
+original authenticated role and principal; a controller ID is not an access
+boundary. Oversized results that cannot be retained report `delivery` as
+unavailable. Fetch promptly and never rerun a mutation to retrieve its details.
+
+| Resource                                      | Access                | Use                                                                                                 |
+| --------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------- |
+| `minecraft://help/agent-goal`                 | Both roles            | Goal policies and constraints                                                                       |
+| `minecraft://results/{id}/{part}`             | Owning role/principal | Exact JSON pages and images from a returned result link                                             |
+| `minecraft://blocks/{block}`                  | Admin                 | Runtime block defaults and valid state values                                                       |
+| `minecraft://block-catalog/{prefix}/{offset}` | Admin                 | Search block IDs by substring, 64 per page; `_` means all IDs, start at `0` and follow `nextOffset` |
+| `minecraft://diagnostics/tools`               | Admin                 | Per-operation calls, failures, response bytes and recent latency                                    |
+
+Diagnostics retain no arguments, identities or result payloads. Counts cover
+handlers that ran; SDK input rejections are excluded. For implementation details,
+see [tool and resource architecture](docs/architecture.md).
 
 Unsupported player ping, Xbox ID, UUID and device ID are reported as `null`, as are unmeasured world latency and player capacity. `uniqueId` remains the scripting entity ID.
 
@@ -942,6 +1084,35 @@ bun run build    # type-check + emit ESM to dist/ via tsc
 bun start        # run the compiled dist/server-pack.js
 bun test         # run the test suite
 ```
+
+### Real-Bedrock test profiles
+
+Use the [local-test-world skill](.agents/skills/local-test-world/SKILL.md) for
+native validation on a disposable world. Rebuild the pack after source edits.
+The [suite manifest](tests/bds/suite-manifest.ts) declares `core`, `agents`,
+`recovery` and `goals` profiles with their prerequisites:
+
+- `core`: basic checks, standard scene, scan, tool catalog, block contracts and resources.
+- `agents`: named players, restricted access and camera targeting; requires the bridge's `MCP_AGENT_MODE=manual` and the test credentials described above.
+- `recovery`: modern transport and jobs restart checks; also requires host Docker access.
+- `goals`: goal scenarios; consult the fixture's model configuration before selecting it.
+
+Against an already running disposable stack:
+
+```sh
+BDS_TEST_PROFILES=core bun tests/bds/run-suites.ts
+# With manual agent mode and test credentials configured on the bridge:
+BDS_TEST_PROFILES=core,agents bun tests/bds/run-suites.ts
+```
+
+`bun run test:bds:full` builds the disposable Compose stack, runs `core`, and
+tears it down. Its network-player checks are optional by default; use
+`BDS_REQUIRE_BOT=1 bun run test:bds:full` to fail if the bot cannot join. An
+optional bot skip is not evidence that player checks passed. The suite runner
+writes selected/not-selected outcomes to `BDS_SUITE_REPORT` (default
+`/tmp/mcp-bds-suite-results.json` in the runner's environment); profile results
+must be reported separately, and a core pass does not imply recovery or goal
+coverage.
 
 ## VMware Fusion Bedrock Host
 

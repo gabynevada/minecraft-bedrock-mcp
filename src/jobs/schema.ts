@@ -1,25 +1,34 @@
 import { z } from "zod";
-import { agentSchema } from "../agent/schema.js";
+import {
+  agentJobStepSchema,
+  agentSelectorFields,
+  withAgentSelector,
+} from "../agent/schema.js";
 import { JOB_LIMITS } from "./protocol.js";
-const point = z
-  .object({
-    x: z.number().int().min(-30_000_000).max(30_000_000),
-    y: z.number().int().min(-64).max(319),
-    z: z.number().int().min(-30_000_000).max(30_000_000),
-  })
-  .strict();
+const point = z.strictObject({
+  x: z.number().int().min(-30_000_000).max(30_000_000),
+  y: z.number().int().min(-64).max(319),
+  z: z.number().int().min(-30_000_000).max(30_000_000),
+});
 const states = z
   .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
   .optional();
 const block = z.string().min(1).max(256);
+const agentOperation = z.strictObject({
+  type: z.literal("agent"),
+  input: agentJobStepSchema,
+});
 const operation = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("command"), command: z.string().max(8192) }),
+  z.strictObject({ type: z.literal("set"), position: point, block, states }),
   z
-    .object({ type: z.literal("command"), command: z.string().max(8192) })
-    .strict(),
-  z.object({ type: z.literal("set"), position: point, block, states }).strict(),
-  z
-    .object({ type: z.literal("fill"), from: point, to: point, block, states })
-    .strict()
+    .strictObject({
+      type: z.literal("fill"),
+      from: point,
+      to: point,
+      block,
+      states,
+    })
     .refine(
       (a) =>
         (Math.abs(a.from.x - a.to.x) + 1) *
@@ -28,74 +37,61 @@ const operation = z.discriminatedUnion("type", [
         4096,
       "Split fills into at most 4096 blocks"
     ),
-  z
-    .object({
-      type: z.literal("agent"),
-      input: z.record(z.string(), z.unknown()),
-    })
-    .strict()
-    .superRefine((a, ctx) => {
-      if (
-        ![
-          "navigate",
-          "move",
-          "turn",
-          "jump",
-          "equip",
-          "mine",
-          "place",
-          "interact",
-          "use",
-          "attack",
-          "respawn",
-        ].includes(String(a.input["action"]))
-      )
-        ctx.addIssue({ code: "custom", message: "Gameplay operations only" });
-      const result = agentSchema.safeParse({
-        action: "batch",
-        agent: "validation",
-        steps: [a.input],
-      });
-      if (!result.success)
-        ctx.addIssue({ code: "custom", message: result.error.message });
-    }),
+  agentOperation,
 ]);
-export const jobSchema = z
-  .object({
-    action: z.enum([
-      "capabilities",
-      "create",
-      "append",
-      "seal",
-      "status",
-      "results",
-      "cancel",
-    ]),
-    job_id: z.string().max(96).optional(),
-    generation: z.string().max(128).optional(),
-    kind: z.enum(["commands", "agent"]).optional(),
-    agent: z.string().max(32).optional(),
-    agent_id: z.string().max(128).optional(),
-    on_error: z.enum(["stop", "continue"]).optional(),
-    sequence: z.number().int().nonnegative().optional(),
-    operations: z.array(operation).min(1).max(JOB_LIMITS.append).optional(),
-    after: z.number().int().min(-1).optional(),
-  })
-  .strict()
-  .superRefine((a, ctx) => {
-    const fail = (message: string) => ctx.addIssue({ code: "custom", message });
-    if (a.action !== "capabilities" && (!a.job_id || !a.generation))
-      fail("job_id and generation required");
-    if (a.action === "create") {
-      if (!a.kind) fail("kind required");
-      if (
-        a.kind === "agent" &&
-        Number(a.agent !== undefined) + Number(a.agent_id !== undefined) !== 1
-      )
-        fail("One character selector required");
-      if (a.kind === "commands" && (a.agent || a.agent_id))
-        fail("Command jobs have no character");
-    }
-    if (a.action === "append" && (a.sequence === undefined || !a.operations))
-      fail("sequence and operations required");
-  });
+const identity = {
+  job_id: z
+    .string()
+    .min(1)
+    .max(96)
+    .describe("Client-generated timestamp_uuid; retain for retries"),
+  generation: z
+    .string()
+    .min(1)
+    .max(128)
+    .describe("World generation from capabilities; retain when resuming"),
+};
+function makeJobSchema(restricted: boolean) {
+  return z.union([
+    z.strictObject({ action: z.literal("capabilities") }),
+    withAgentSelector(
+      z.strictObject({
+        action: z.literal("create"),
+        ...identity,
+        kind: z.literal("agent"),
+        ...agentSelectorFields,
+        on_error: z.enum(["stop", "continue"]).optional(),
+      })
+    ),
+    ...(!restricted
+      ? [
+          z.strictObject({
+            action: z.literal("create"),
+            ...identity,
+            kind: z.literal("commands"),
+            on_error: z.enum(["stop", "continue"]).optional(),
+          }),
+        ]
+      : []),
+    z.strictObject({
+      action: z.literal("append"),
+      ...identity,
+      sequence: z.number().int().nonnegative(),
+      operations: z
+        .array(restricted ? agentOperation : operation)
+        .min(1)
+        .max(JOB_LIMITS.append),
+    }),
+    z.strictObject({
+      action: z.enum(["seal", "status", "cancel"]),
+      ...identity,
+    }),
+    z.strictObject({
+      action: z.literal("results"),
+      ...identity,
+      after: z.number().int().min(-1).optional(),
+    }),
+  ]);
+}
+export const jobSchema = makeJobSchema(false);
+export const gameplayJobSchema = makeJobSchema(true);

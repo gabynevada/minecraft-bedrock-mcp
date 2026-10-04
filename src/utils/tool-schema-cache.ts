@@ -1,6 +1,7 @@
 import type { StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { nativeObjectSchema, type BaseTool } from "../tools/base/tool.js";
+import { legacyToolInputContract } from "../tools/input-contracts.js";
 import { SchemaToZodConverter } from "./schema-converter.js";
 
 type ToolSchemaSource = Pick<
@@ -17,6 +18,8 @@ export function compileToolInputSchema(
   tool: ToolSchemaSource
 ): RegisteredToolInputSchema {
   if (tool.nativeInputSchema) return nativeObjectSchema(tool.nativeInputSchema);
+  const canonical = legacyToolInputContract(tool.name, tool.inputSchema);
+  if (canonical) return nativeObjectSchema(canonical);
   const schema = z.object(new SchemaToZodConverter().convert(tool.inputSchema));
   return ["agent", "observe", "agent_goal"].includes(tool.name)
     ? schema.strict()

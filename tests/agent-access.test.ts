@@ -144,3 +144,83 @@ test("ambiguous or empty credential configuration fails closed", () => {
     ).toThrow();
   }
 });
+
+test("native contracts reject malformed goals and jobs on both roles", async () => {
+  for (const client of [admin, agent]) {
+    expect(
+      (await client.callTool("agent", { action: "release" })).isError
+    ).toBe(false);
+    expect(
+      (await client.callTool("agent_goal", { action: "list" })).isError
+    ).toBe(false);
+    for (const [name, args] of [
+      ["agent", { action: "navigate", agent: "A" }],
+      [
+        "agent",
+        {
+          action: "batch",
+          agent: "A",
+          steps: [
+            { action: "jump" },
+            { action: "place", position: { x: 0, y: 64, z: 0 } },
+          ],
+        },
+      ],
+      [
+        "agent_goal",
+        {
+          action: "start",
+          agent: "A",
+          request_id: "request",
+          goal: { type: "follow" },
+        },
+      ],
+      ["agent_goal", { action: "wait" }],
+      ["jobs", { action: "create", kind: "agent", agent: "A" }],
+      [
+        "jobs",
+        {
+          action: "append",
+          job_id: "id",
+          generation: "g",
+          sequence: 0,
+          operations: [
+            { type: "agent", input: { action: "move", forward: 1 } },
+          ],
+        },
+      ],
+    ] as const) {
+      const response = await client.callTool(name, args);
+      expect(response.isError).toBe(true);
+      expect(response.text).not.toContain("WORLD_UNAVAILABLE");
+    }
+  }
+  const restricted = await agent.listToolDefinitions();
+  const jobs = restricted.find((t) => t.name === "jobs")!;
+  expect(JSON.stringify(jobs.inputSchema)).not.toContain('"commands"');
+  expect(JSON.stringify(jobs.inputSchema)).not.toContain('"fill"');
+  expect(
+    (
+      await agent.callTool("jobs", {
+        action: "create",
+        job_id: "id",
+        generation: "g",
+        kind: "commands",
+      })
+    ).isError
+  ).toBe(true);
+});
+
+test("gameplay can read goal help while admin capability resources remain hidden", async () => {
+  const help = await agent.readResource("minecraft://help/agent-goal");
+  expect(JSON.stringify(help)).toContain("Protect");
+  const templates = await agent.listResourceTemplates();
+  expect(JSON.stringify(templates)).not.toContain("minecraft://blocks/");
+  for (const uri of [
+    "minecraft://blocks/stone",
+    "minecraft://block-catalog/stone/0",
+    "minecraft://diagnostics/tools",
+  ]) {
+    expect((await agent.readResource(uri)).error).toBeDefined();
+  }
+});

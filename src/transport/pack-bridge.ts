@@ -7,6 +7,7 @@ import type {
   BlockWriteBatchOptions,
 } from "../types/block-writes.js";
 import { takeTasks, TaskPerformance } from "./task-performance.js";
+import type { SetBlockOptions, FillBlocksOptions } from "../types/minecraft.js";
 import { UncertainBlockWriteError } from "../utils/integration/write-errors.js";
 /**
  * PackBridge — HTTP-polling bridge between the Bun MCP server and a Minecraft
@@ -95,7 +96,17 @@ export interface TaskEntityOp {
 export interface TaskBlockQueryOp {
   type: "blockQueryOp";
   id: string;
-  op: "get" | "scan" | "find" | "heightmap" | "view" | "loaded";
+  op:
+    | "get"
+    | "scan"
+    | "find"
+    | "heightmap"
+    | "view"
+    | "loaded"
+    | "describe"
+    | "catalog";
+  prefix?: string;
+  offset?: number;
   x?: number;
   y?: number;
   z?: number;
@@ -148,6 +159,7 @@ export interface TaskBlockWriteOp {
   op: "set" | "fill";
   blockId: string;
   blockStates?: Record<string, string | number | boolean>;
+  mode?: "replace" | "keep" | "destroy" | "hollow" | "outline";
   location?: Vec3;
   from?: Vec3;
   to?: Vec3;
@@ -251,6 +263,7 @@ export interface HelloBody {
     simulatedPlayer?: boolean;
     biomes?: boolean;
     bulkBlockWrites?: boolean;
+    blockWriteModes?: boolean;
     regionReadiness?: boolean;
   };
   packVersion: string;
@@ -282,6 +295,20 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/** A lost acknowledgement is not evidence that a dispatched operation failed. */
+export class PackTaskError extends Error {
+  readonly retryable: boolean;
+  constructor(
+    message: string,
+    readonly outcome: "unknown" | "not_started",
+    readonly code: string
+  ) {
+    super(message);
+    this.name = "PackTaskError";
+    this.retryable = outcome === "not_started";
+  }
+}
+
 export class PackBridge {
   private taskQueue: Task[] = [];
   agentGeneration: string | null = null;
@@ -298,6 +325,7 @@ export class PackBridge {
   private _lastPollAt = 0;
   private _supportsBiomes = false;
   supportsBulkBlockWrites = false;
+  supportsBlockWriteModes = false;
   private supportsRegionReadiness = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
@@ -316,7 +344,8 @@ export class PackBridge {
     private readonly port: number,
     private readonly cmdTimeoutMs = 10000,
     /** Seconds without a poll before treating pack as disconnected. */
-    private readonly pollTimeoutSec = 15
+    private readonly pollTimeoutSec = 15,
+    readonly bindHost = process.env["PACK_BIND_HOST"]?.trim() || "0.0.0.0"
   ) {
     this.world = new PackWorldAdapter(this);
   }
@@ -327,9 +356,11 @@ export class PackBridge {
     this.httpServer = createServer((req, res) => {
       void this.handleRequest(req, res);
     });
-    this.httpServer.listen(this.port, () => {
+    this.httpServer.listen(this.port, this.bindHost, () => {
       if (process.stdin.isTTY !== false) {
-        console.error(`PackBridge HTTP server listening on port ${this.port}`);
+        console.error(
+          `PackBridge HTTP server listening on ${this.bindHost}:${this.port}`
+        );
       }
     });
 
@@ -394,7 +425,13 @@ export class PackBridge {
 
   enqueueTask(task: Task): Promise<TaskResult> {
     if (!this._connected) {
-      return Promise.reject(new Error("Pack not connected"));
+      return Promise.reject(
+        new PackTaskError(
+          "Pack not connected",
+          "not_started",
+          "PACK_NOT_CONNECTED"
+        )
+      );
     }
     if (this.pending.has(task.id))
       return Promise.reject(new Error("DUPLICATE_TASK_ID"));
@@ -404,23 +441,42 @@ export class PackBridge {
     if (this.pending.size >= 512 || this.pendingBytes + bytes > 8_388_608)
       return Promise.reject(new Error("BRIDGE_BACKPRESSURE"));
     const signal = agentContext.getStore()?.signal;
-    if (signal?.aborted) return Promise.reject(new Error("REQUEST_CANCELLED"));
+    if (signal?.aborted)
+      return Promise.reject(
+        new PackTaskError(
+          "REQUEST_CANCELLED",
+          "not_started",
+          "REQUEST_CANCELLED"
+        )
+      );
     return new Promise<TaskResult>((resolve, reject) => {
       const cleanup = (): void => signal?.removeEventListener("abort", abort);
       const abort = (): void => {
         clearTimeout(timer);
+        const outcome =
+          this.pending.get(task.id)?.dispatchedAt === undefined
+            ? "not_started"
+            : "unknown";
         this.finishPending(task.id, "cancelled");
         this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
         cleanup();
-        reject(new Error("REQUEST_CANCELLED"));
+        reject(
+          new PackTaskError("REQUEST_CANCELLED", outcome, "REQUEST_CANCELLED")
+        );
       };
       const timer = setTimeout(() => {
         cleanup();
+        const outcome =
+          this.pending.get(task.id)?.dispatchedAt === undefined
+            ? "not_started"
+            : "unknown";
         this.finishPending(task.id, "timedOut");
         this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
         reject(
-          new Error(
-            `Task timed out (${this.cmdTimeoutMs}ms): ${JSON.stringify(task)}`
+          new PackTaskError(
+            `Task timed out (${this.cmdTimeoutMs}ms); outcome ${outcome}: ${task.type}`,
+            outcome,
+            "PACK_TASK_TIMEOUT"
           )
         );
       }, this.cmdTimeoutMs);
@@ -507,6 +563,15 @@ export class PackBridge {
   blockWriteOp(
     args: Omit<TaskBlockWriteOp, "type" | "id">
   ): Promise<TaskResult> {
+    if (args.mode && args.mode !== "replace" && !this.supportsBlockWriteModes) {
+      return Promise.reject(
+        new PackTaskError(
+          "Connected behavior pack does not support block placement modes; rebuild and redeploy it.",
+          "not_started",
+          "BLOCK_MODES_UNSUPPORTED"
+        )
+      );
+    }
     return this.enqueueTask({
       type: "blockWriteOp",
       id: randomUUID(),
@@ -568,6 +633,8 @@ export class PackBridge {
         this._supportsBiomes = body.capabilities?.biomes === true;
         this.supportsBulkBlockWrites =
           body.capabilities?.bulkBlockWrites === true;
+        this.supportsBlockWriteModes =
+          body.capabilities?.blockWriteModes === true;
         this.supportsRegionReadiness =
           body.capabilities?.regionReadiness === true;
         this._worldName = body.worldName ?? "Unknown";
@@ -720,7 +787,13 @@ export class PackBridge {
     this._players = [];
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
-      p.reject(new Error(`Pack disconnected: ${reason}`));
+      p.reject(
+        new PackTaskError(
+          `Pack disconnected: ${reason}`,
+          p.dispatchedAt === undefined ? "not_started" : "unknown",
+          "PACK_DISCONNECTED"
+        )
+      );
       this.finishPending(id, "failed");
     }
     this.taskQueue.length = 0;
@@ -858,7 +931,7 @@ export class PackWorldAdapter {
   }> {
     const x = location?.x ?? 0;
     const z = location?.z ?? 0;
-    const yMax = location?.y ?? 320;
+    const yMax = location?.y ?? 319;
 
     const task: TaskDimQuery = {
       type: "dimQuery",
@@ -869,6 +942,7 @@ export class PackWorldAdapter {
       yMax,
     };
     const r = await this.bridge.enqueueTask(task);
+    if (r.statusCode < 0) throw new Error(r.statusMessage);
     if (r.data != null) {
       return r.data as {
         blockName: string;
@@ -881,29 +955,60 @@ export class PackWorldAdapter {
   async setBlock(
     location: Vec3,
     blockId: string,
-    options?: { states?: Record<string, string | number | boolean> }
+    options?: SetBlockOptions
   ): Promise<void> {
-    await this.bridge.blockWriteOp({
+    if (options?.mode && !["replace", "keep", "destroy"].includes(options.mode))
+      throw new PackTaskError(
+        "Unsupported set block mode",
+        "not_started",
+        "INVALID_BLOCK_MODE"
+      );
+    const r = await this.bridge.blockWriteOp({
       op: "set",
       blockId,
       location,
       ...(options?.states ? { blockStates: options.states } : {}),
+      ...(options?.mode
+        ? { mode: options.mode as NonNullable<TaskBlockWriteOp["mode"]> }
+        : {}),
     });
+    if (r.statusCode < 0) throw new Error(r.statusMessage);
   }
 
   async fillBlocks(
     from: Vec3,
     to: Vec3,
     blockId: string,
-    options?: { states?: Record<string, string | number | boolean> }
+    options?: FillBlocksOptions
   ): Promise<number> {
+    if (options?.replaceBlock !== undefined)
+      throw new PackTaskError(
+        "Filtered replacement is not supported",
+        "not_started",
+        "INVALID_BLOCK_OPTIONS"
+      );
+    if (
+      options?.mode &&
+      !["replace", "keep", "destroy", "hollow", "outline"].includes(
+        options.mode
+      )
+    )
+      throw new PackTaskError(
+        "Unsupported fill block mode",
+        "not_started",
+        "INVALID_BLOCK_MODE"
+      );
     const r = await this.bridge.blockWriteOp({
       op: "fill",
       blockId,
       from,
       to,
       ...(options?.states ? { blockStates: options.states } : {}),
+      ...(options?.mode
+        ? { mode: options.mode as NonNullable<TaskBlockWriteOp["mode"]> }
+        : {}),
     });
+    if (r.statusCode < 0) throw new Error(r.statusMessage);
     const d = r.data as { placed?: number } | undefined;
     return d?.placed ?? 0;
   }

@@ -78,6 +78,7 @@ doc/
 .codex/config.toml
 
 # Checked-in architecture and evaluation reports
+!docs/architecture.md
 !docs/mcp-modern-architecture.md
 !docs/jev-evaluation.md
 !docs/protect-goal-plan.md
@@ -87,6 +88,10 @@ doc/
 !docs/guardian-navigation-evaluation.md
 !docs/terrain-inspection-evaluation.md
 !docs/tool-performance.md
+!docs/tool-surface-audit-2026-10-04.md
+!docs/tool-surface-audit-2026-10-04.metrics.json
+!docs/tool-contract-implementation.md
+!docs/tool-contract-implementation.metrics.json
 
 # Local Antigravity (agy) MCP config: agy does not expand env vars, so this
 # holds the literal bridge URL and token (copy from mcp_config.example.json)

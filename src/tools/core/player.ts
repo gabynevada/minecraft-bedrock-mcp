@@ -215,7 +215,10 @@ export class PlayerTool extends BaseTool {
         message: "TARGET_REMOVED: use agent or agent_id",
       };
     if (args.agent !== undefined || args.agent_id !== undefined) {
-      if (args.player_name)
+      if (
+        (args.agent !== undefined && args.agent_id !== undefined) ||
+        args.player_name !== undefined
+      )
         return {
           success: false,
           message:
@@ -500,7 +503,11 @@ export class PlayerTool extends BaseTool {
           return await this.executeSequence(
             args.steps.map((step) => ({
               ...step,
-              ...(args.player_name && !step["player_name"] && !step["target"]
+              ...(args.player_name &&
+              step["player_name"] === undefined &&
+              step["agent"] === undefined &&
+              step["agent_id"] === undefined &&
+              !step["target"]
                 ? { player_name: args.player_name }
                 : {}),
             })) as SequenceStep[]
@@ -603,6 +610,10 @@ export class PlayerTool extends BaseTool {
     // shape `execute` expects.
     const playerArgs: Parameters<PlayerTool["execute"]>[0] = {
       action: step.type,
+      ...(typeof step["agent"] === "string" ? { agent: step["agent"] } : {}),
+      ...(typeof step["agent_id"] === "string"
+        ? { agent_id: step["agent_id"] }
+        : {}),
       ...(step["target"] === "self" ? { target: "self" as const } : {}),
       ...(typeof step.player_name === "string"
         ? { player_name: step.player_name }

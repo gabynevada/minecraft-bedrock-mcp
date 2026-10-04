@@ -1,271 +1,208 @@
-import { BaseTool, SequenceStep } from "../base/tool.js";
-import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
-import {
-  SetBlockMode,
-  FillBlocksMode,
-  type FillBlocksOptions,
-} from "../../types/minecraft.js";
+import { z } from "zod";
+import { BaseTool, type SequenceStep } from "../base/tool.js";
+import type { ToolCallResult, InputSchema } from "../../types.js";
 import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
+import { PackTaskError } from "../../transport/pack-bridge.js";
 
-/**
- * High-level block operation tool
- * Specialized in block placement, area filling, and information retrieval
- */
+const coordinate = z.number().int();
+const blockY = coordinate.min(-64).max(319);
+const position = { x: coordinate, y: blockY, z: coordinate };
+const states = z.record(
+  z.string().min(1),
+  z.union([z.string(), z.number().finite(), z.boolean()])
+);
+const block = {
+  block_id: z.string().regex(/^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/),
+  states: states.optional(),
+};
+const setFields = {
+  ...position,
+  ...block,
+  mode: z.enum(["replace", "keep", "destroy"]).optional(),
+};
+const fillFields = {
+  ...position,
+  x2: coordinate,
+  y2: blockY,
+  z2: coordinate,
+  ...block,
+  mode: z.enum(["replace", "keep", "destroy", "hollow", "outline"]).optional(),
+};
+const topFields = {
+  x: coordinate.optional(),
+  y: blockY.optional(),
+  z: coordinate.optional(),
+};
+const controls = {
+  wait_time: z.number().min(0).max(60).optional(),
+  on_error: z.enum(["stop", "continue", "retry"]).optional(),
+  retry_count: z.number().int().min(1).max(10).optional(),
+};
+const stepSchema = z.discriminatedUnion("type", [
+  z
+    .object({ type: z.literal("set_block"), ...setFields, ...controls })
+    .strict(),
+  z
+    .object({ type: z.literal("fill_area"), ...fillFields, ...controls })
+    .strict(),
+  z
+    .object({
+      type: z.literal("get_top_solid_block"),
+      ...topFields,
+      ...controls,
+    })
+    .strict(),
+  z.object({ type: z.literal("wait"), ...controls }).strict(),
+]);
+const actionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("set_block"), ...setFields }).strict(),
+  z.object({ action: z.literal("fill_area"), ...fillFields }).strict(),
+  z.object({ action: z.literal("get_top_solid_block"), ...topFields }).strict(),
+  z
+    .object({
+      action: z.literal("sequence"),
+      steps: z.array(stepSchema).min(1).max(100),
+    })
+    .strict(),
+]);
+
+/** Validate every embedded operation before any sequence can mutate the world. */
+const blocksSchema = actionSchema.superRefine((args, context) => {
+  const actions =
+    args.action === "sequence"
+      ? args.steps.map(({ type, ...params }, index) => ({
+          action: type,
+          params,
+          path: ["steps", index],
+        }))
+      : [{ action: args.action, params: args, path: [] }];
+  for (const { action, params, path } of actions) {
+    if (action === "fill_area" && "x2" in params && "x" in params) {
+      const volume =
+        (Math.abs(params.x2 - params.x) + 1) *
+        (Math.abs(params.y2 - params.y) + 1) *
+        (Math.abs(params.z2 - params.z) + 1);
+      if (volume > 32768)
+        context.addIssue({
+          code: "custom",
+          path,
+          message: `Area too large (${volume} blocks). Maximum is 32768 blocks.`,
+        });
+    }
+    if (action === "get_top_solid_block") {
+      const p = params as { x?: number; z?: number; y?: number };
+      if (
+        (p.x === undefined) !== (p.z === undefined) ||
+        (p.y !== undefined && p.x === undefined)
+      ) {
+        context.addIssue({
+          code: "custom",
+          path,
+          message:
+            "Provide both x and z, with optional y, or omit all coordinates.",
+        });
+      }
+    }
+  }
+});
+
+/** Typed block edits in the overworld, with explicit placement semantics. */
 export class BlocksTool extends BaseTool {
   readonly name = "blocks";
   readonly description =
-    "Block operations: single block placement, area filling, terrain analysis. Actions: set_block(single), fill_area(large_regions), get_top_solid_block(surface_level). Perfect for construction and terraforming — to read or see what is already there, use `scan` / `block_query`. Examples: set_block(x,y,z,stone), fill_area(x1,y1,z1 to x2,y2,z2,dirt), supports replace/keep/destroy modes";
-
+    "Edit overworld blocks: set_block(x,y,z,block_id,states?,mode?), fill_area(x,y,z,x2,y2,z2,block_id,states?,mode?), get_top_solid_block(x?,z?,y?). Coordinates are integers; Y -64..319, fills at most 32768 inclusive cells, either corner order. states is a typed map (string/number/boolean), never inline in block_id. keep preserves non-air; destroy drops replaced blocks; hollow clears the interior; outline preserves it. For reads use block_query or scan. sequence accepts 1-100 typed steps, preflighted before edits.";
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
       action: {
         type: "string",
-        description: "Block operation to perform",
+        description: "Block operation",
         enum: ["set_block", "fill_area", "get_top_solid_block", "sequence"],
-      },
-      x: { type: "number", description: "X coordinate" },
-      y: { type: "number", description: "Y coordinate" },
-      z: { type: "number", description: "Z coordinate" },
-      x2: {
-        type: "number",
-        description: "Second X coordinate for area operations",
-      },
-      y2: {
-        type: "number",
-        description: "Second Y coordinate for area operations",
-      },
-      z2: {
-        type: "number",
-        description: "Second Z coordinate for area operations",
-      },
-      block_id: {
-        type: "string",
-        description:
-          "Block ID (e.g., minecraft:stone, minecraft:dirt, minecraft:air)",
-      },
-      mode: {
-        type: "string",
-        description: "Block placement/fill mode",
-        enum: ["replace", "keep", "destroy", "hollow", "outline"],
-      },
-      steps: {
-        type: "array",
-        description:
-          'Array of block actions for sequence. Each step should have "type" field and relevant parameters.',
       },
     },
     required: ["action"],
   };
+  override readonly nativeInputSchema = blocksSchema;
 
-  /**
-   * Executes a block operation
-   *
-   * @param args - Block operation parameters
-   * @param args.action - The action to execute (set_block, fill_area, get_top_solid_block, etc.)
-   * @param args.x - X coordinate
-   * @param args.y - Y coordinate
-   * @param args.z - Z coordinate
-   * @param args.x2 - End X coordinate (for fill_area)
-   * @param args.y2 - End Y coordinate (for fill_area)
-   * @param args.z2 - End Z coordinate (for fill_area)
-   * @param args.block_id - The block ID (for set_block, fill_area)
-   * @param args.mode - The placement mode (replace, hollow, keep, etc.)
-   * @returns The tool execution result
-   */
-  async execute(args: {
-    action: string;
-    x?: number;
-    y?: number;
-    z?: number;
-    x2?: number;
-    y2?: number;
-    z2?: number;
-    block_id?: string;
-    mode?: string;
-    steps?: SequenceStep[];
-  }): Promise<ToolCallResult> {
-    if (!this.world) {
-      return {
-        success: false,
-        message: "World not available. Ensure Minecraft is connected.",
-      };
-    }
-
+  async execute(input: unknown): Promise<ToolCallResult> {
+    const parsed = blocksSchema.safeParse(input);
+    if (!parsed.success) return this.createErrorResponse(parsed.error.message);
+    if (!this.world)
+      return this.createErrorResponse(
+        "World not available. Ensure Minecraft is connected."
+      );
+    const args = parsed.data;
     try {
-      const { action } = args;
-      let result: ToolCallData;
-      let message: string;
-
-      switch (action) {
-        case "set_block": {
-          if (
-            args.x === undefined ||
-            args.y === undefined ||
-            args.z === undefined ||
-            !args.block_id
-          ) {
-            return {
-              success: false,
-              message:
-                "Coordinates (x,y,z) and block_id required for set_block",
-            };
-          }
-
-          if (!this.validateCoordinates(args.x, args.y, args.z)) {
-            return {
-              success: false,
-              message: "Invalid coordinates. Y must be between -64 and 320.",
-            };
-          }
-
-          const setOptions =
-            args.mode && args.mode !== "replace"
-              ? { mode: args.mode as SetBlockMode }
-              : undefined;
-
-          {
-            const sx = args.x,
-              sy = args.y,
-              sz = args.z;
-            const sBlock = this.normalizeBlockId(args.block_id);
-            await withLoadedRegion(
-              this.world,
-              { minX: sx, minY: sy, minZ: sz, maxX: sx, maxY: sy, maxZ: sz },
-              () =>
-                this.world!.setBlock(
-                  { x: sx, y: sy, z: sz },
-                  sBlock,
-                  setOptions
-                )
-            );
-          }
-
-          message = `Block ${args.block_id} set at (${args.x}, ${args.y}, ${args.z})`;
-          if (args.mode && args.mode !== "replace") {
-            message += ` with mode: ${args.mode}`;
-          }
-          break;
-        }
-
-        case "fill_area": {
-          if (
-            args.x === undefined ||
-            args.y === undefined ||
-            args.z === undefined ||
-            args.x2 === undefined ||
-            args.y2 === undefined ||
-            args.z2 === undefined ||
-            !args.block_id
-          ) {
-            return {
-              success: false,
-              message:
-                "All coordinates (x,y,z,x2,y2,z2) and block_id required for fill_area",
-            };
-          }
-
-          if (
-            !this.validateCoordinates(args.x, args.y, args.z) ||
-            !this.validateCoordinates(args.x2, args.y2, args.z2)
-          ) {
-            return {
-              success: false,
-              message:
-                "Invalid coordinates. Y values must be between -64 and 320.",
-            };
-          }
-
-          // Calculate volume for safety check
-          const volume =
-            Math.abs(args.x2 - args.x + 1) *
-            Math.abs(args.y2 - args.y + 1) *
-            Math.abs(args.z2 - args.z + 1);
-
-          if (volume > 32768) {
-            return {
-              success: false,
-              message: `Area too large (${volume} blocks). Maximum is 32768 blocks.`,
-            };
-          }
-
-          let fillOptions: FillBlocksOptions | undefined = undefined;
-          if (args.mode && args.mode !== "replace") {
-            // Guarded above against "replace", so this is always a
-            // non-replace fill mode (Destroy/Hollow/Keep/Outline).
-            fillOptions = {
-              mode: args.mode as
-                | FillBlocksMode.Destroy
-                | FillBlocksMode.Hollow
-                | FillBlocksMode.Keep
-                | FillBlocksMode.Outline,
-            };
-          }
-
-          {
-            const fx = args.x,
-              fy = args.y,
-              fz = args.z;
-            const fx2 = args.x2,
-              fy2 = args.y2,
-              fz2 = args.z2;
-            const fBlock = this.normalizeBlockId(args.block_id);
-            result = await withLoadedRegion(
-              this.world,
-              { minX: fx, minY: fy, minZ: fz, maxX: fx2, maxY: fy2, maxZ: fz2 },
-              () =>
-                this.world!.fillBlocks(
-                  { x: fx, y: fy, z: fz },
-                  { x: fx2, y: fy2, z: fz2 },
-                  fBlock,
-                  fillOptions
-                )
-            );
-          }
-
-          message = `Filled ${String(result)} blocks with ${args.block_id} from (${args.x},${args.y},${args.z}) to (${args.x2},${args.y2},${args.z2})`;
-          if (args.mode && args.mode !== "replace") {
-            message += ` with mode: ${args.mode}`;
-          }
-          break;
-        }
-
-        case "get_top_solid_block": {
-          const location =
-            args.x !== undefined && args.z !== undefined
-              ? { x: args.x, y: args.y || 320, z: args.z }
-              : undefined;
-
-          const topSolid = await this.world.getTopSolidBlock(location);
-          // TopSolidBlockResult is a JSON-serializable { blockName, location }.
-          result = topSolid as unknown as ToolCallData;
-
-          if (location) {
-            message = `Top solid block found at (${args.x}, ${topSolid.location?.y ?? "none"}, ${args.z})`;
-          } else {
-            message = "Top solid block found at current location";
-          }
-          break;
-        }
-
-        case "sequence":
-          if (!args.steps) {
-            return this.createErrorResponse(
-              "steps array is required for sequence action"
-            );
-          }
-          return await this.executeSequence(args.steps as SequenceStep[]);
-
-        default:
-          return { success: false, message: `Unknown action: ${action}` };
+      if (args.action === "sequence")
+        return await this.executeSequence(args.steps as SequenceStep[]);
+      if (args.action === "get_top_solid_block") {
+        const location =
+          args.x !== undefined && args.z !== undefined
+            ? { x: args.x, y: args.y ?? 319, z: args.z }
+            : undefined;
+        const result = await this.world.getTopSolidBlock(location);
+        return {
+          success: true,
+          message: "Top solid block query completed",
+          data: { action: args.action, result, timestamp: Date.now() },
+        };
       }
-
+      const blockId = this.normalizeBlockId(args.block_id);
+      const options = {
+        ...(args.states ? { states: args.states } : {}),
+        ...(args.mode ? { mode: args.mode } : {}),
+      };
+      if (args.action === "set_block") {
+        const location = { x: args.x, y: args.y, z: args.z };
+        await withLoadedRegion(
+          this.world,
+          {
+            minX: args.x,
+            minY: args.y,
+            minZ: args.z,
+            maxX: args.x,
+            maxY: args.y,
+            maxZ: args.z,
+          },
+          () => this.world!.setBlock(location, blockId, options)
+        );
+        return {
+          success: true,
+          message: `Processed ${blockId} at (${args.x}, ${args.y}, ${args.z}) with mode ${args.mode ?? "replace"}${args.mode === "keep" ? "; existing non-air blocks preserved" : ""}`,
+          data: { action: args.action, timestamp: Date.now() },
+        };
+      }
+      const from = {
+        x: Math.min(args.x, args.x2),
+        y: Math.min(args.y, args.y2),
+        z: Math.min(args.z, args.z2),
+      };
+      const to = {
+        x: Math.max(args.x, args.x2),
+        y: Math.max(args.y, args.y2),
+        z: Math.max(args.z, args.z2),
+      };
+      const placed = await withLoadedRegion(
+        this.world,
+        {
+          minX: from.x,
+          minY: from.y,
+          minZ: from.z,
+          maxX: to.x,
+          maxY: to.y,
+          maxZ: to.z,
+        },
+        () => this.world!.fillBlocks(from, to, blockId, options)
+      );
       return {
         success: true,
-        message: message,
+        message: `Filled ${placed} cells with mode ${args.mode ?? "replace"}`,
         data: {
-          action,
-          ...(result !== undefined ? { result, volume: result } : {}),
+          action: args.action,
+          result: placed,
+          volume: placed,
+          from,
+          to,
           timestamp: Date.now(),
         },
       };
@@ -273,46 +210,30 @@ export class BlocksTool extends BaseTool {
       return {
         success: false,
         message: `Block operation error: ${error instanceof Error ? error.message : String(error)}`,
+        ...(error instanceof PackTaskError
+          ? {
+              outcome: error.outcome,
+              retryable: error.retryable,
+              code: error.code,
+            }
+          : {}),
       };
     }
   }
 
-  /**
-   * Block-specific sequence step execution
-   *
-   * @param step - The step to execute
-   * @param index - The index of the step
-   * @returns The step execution result
-   *
-   * @protected
-   * @override
-   */
   protected override async executeSequenceStep(
     step: SequenceStep,
     index: number
   ): Promise<ToolCallResult> {
-    // The "wait" step is handled by the base class
-    if (step.type === "wait") {
+    if (step.type === "wait")
       return await super.executeSequenceStep(step, index);
-    }
-
-    // Execute the block-specific step. The step carries the action as its
-    // `type` plus optional, loosely-typed parameters; narrow each one to the
-    // shape `execute` expects.
-    const blocksArgs: Parameters<BlocksTool["execute"]>[0] = {
-      action: step.type,
-      ...(typeof step.x === "number" ? { x: step.x } : {}),
-      ...(typeof step.y === "number" ? { y: step.y } : {}),
-      ...(typeof step.z === "number" ? { z: step.z } : {}),
-      ...(typeof step.x2 === "number" ? { x2: step.x2 } : {}),
-      ...(typeof step.y2 === "number" ? { y2: step.y2 } : {}),
-      ...(typeof step.z2 === "number" ? { z2: step.z2 } : {}),
-      ...(typeof step.block_id === "string" ? { block_id: step.block_id } : {}),
-      ...(typeof step.mode === "string" ? { mode: step.mode } : {}),
-      ...(Array.isArray(step.steps)
-        ? { steps: step.steps as SequenceStep[] }
-        : {}),
-    };
-    return await this.execute(blocksArgs);
+    const {
+      type,
+      wait_time: _wait,
+      on_error: _policy,
+      retry_count: _retries,
+      ...params
+    } = step;
+    return this.execute({ action: type, ...params });
   }
 }

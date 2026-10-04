@@ -1,48 +1,188 @@
+import { z } from "zod";
+import { agentContext, type AgentContext } from "../../agent/context.js";
 import { BaseTool } from "../base/tool.js";
-import { InputSchema, ToolCallResult } from "../../types.js";
+import type { InputSchema, ToolCallResult } from "../../types.js";
+import {
+  cancelledResult,
+  throwIfAborted,
+} from "../../utils/sequence-runner.js";
 
-/**
- * Parameters accepted by the camera tool. Also used to describe a single
- * shot within a camera sequence, hence the optional `type`/`wait_time`.
- */
-interface CameraArgs {
-  action?: string;
-  type?: string;
-  x?: number;
-  y?: number;
-  z?: number;
-  look_at_x?: number;
-  look_at_y?: number;
-  look_at_z?: number;
-  entity?: string;
-  pitch?: number;
-  yaw?: number;
-  duration?: number;
-  easing?: string;
-  fade_in?: number;
-  fade_hold?: number;
-  fade_out?: number;
-  color?: string;
-  mode?: string;
+const coordinate = z.number().min(-30_000_000).max(30_000_000);
+const position = {
+  x: coordinate,
+  y: z.number().min(-64).max(320),
+  z: coordinate,
+};
+const aim = {
+  look_at_x: coordinate.optional(),
+  look_at_y: position.y.optional(),
+  look_at_z: coordinate.optional(),
+  entity: z
+    .string()
+    .min(1)
+    .max(512)
+    // Reject command separators and NUL before constructing a command.
+    // oxlint-disable-next-line no-control-regex
+    .regex(/^[^\r\n\u0000]+$/)
+    .optional(),
+  pitch: z.number().min(-90).max(90).optional(),
+  yaw: z.number().min(-180).max(180).optional(),
+};
+const animation = {
+  duration: z.number().min(0.1).max(60).optional(),
+  easing: z.enum(["linear", "smooth", "bounce", "elastic"]).optional(),
+};
+const fade = {
+  fade_in: z.number().min(0).max(60).optional(),
+  fade_hold: z.number().min(0).max(60).optional(),
+  fade_out: z.number().min(0).max(60).optional(),
+  color: z.enum(["black", "white", "red", "green", "blue"]).optional(),
+};
+const mode = z.enum([
+  "first_person",
+  "third_person",
+  "front_view",
+  "enable_movement",
+  "disable_movement",
+  "enable_camera_control",
+  "disable_camera_control",
+]);
+const exactName = z
+  .string()
+  .min(1)
+  .max(64)
+  // oxlint-disable-next-line no-control-regex
+  .regex(/^[^@\r\n\u0000][^\r\n\u0000]*$/);
+const targeting = {
+  player_name: exactName.optional(),
+  players: z.array(exactName).min(1).max(100).optional(),
+  all_players: z.literal(true).optional(),
+};
+
+/** Expand optional aim groups so discovery rejects partial/ambiguous directions. */
+function withAim<T extends z.ZodObject>(schema: T) {
+  const shape: T["shape"] = schema.shape;
+  return [
+    z.strictObject({ ...shape }),
+    z.strictObject({
+      ...shape,
+      look_at_x: coordinate,
+      look_at_y: position.y,
+      look_at_z: coordinate,
+    }),
+    z.strictObject({ ...shape, entity: aim.entity.unwrap() }),
+    z.strictObject({
+      ...shape,
+      pitch: aim.pitch.unwrap(),
+      yaw: aim.yaw.unwrap(),
+    }),
+  ] as const;
+}
+function withOptionalPosition<T extends z.ZodObject>(schema: T) {
+  const shape: T["shape"] = schema.shape;
+  return [
+    z.strictObject({ ...shape }),
+    z.strictObject({ ...shape, ...position }),
+  ] as const;
+}
+const shotSchema = z
+  .union([
+    ...withAim(z.strictObject({ type: z.literal("move_to"), ...position })),
+    ...withAim(
+      z.strictObject({
+        type: z.literal("smooth_move"),
+        ...position,
+        ...animation,
+      })
+    ),
+    ...withOptionalPosition(
+      z.strictObject({
+        type: z.literal("track_entity"),
+        entity: aim.entity.unwrap(),
+        ...animation,
+      })
+    ),
+    z.strictObject({ type: z.literal("fade"), ...fade }),
+    z.strictObject({
+      type: z.literal("wait"),
+      wait_time: z.number().min(0).max(60).optional(),
+    }),
+    z.strictObject({ type: z.literal("reset") }),
+    z.strictObject({ type: z.literal("set_mode"), mode }),
+  ])
+  .meta({ id: "cameraShot" });
+const cameraActions = [
+  ...withAim(z.strictObject({ action: z.literal("move_to"), ...position })),
+  ...withAim(
+    z.strictObject({
+      action: z.literal("smooth_move"),
+      ...position,
+      ...animation,
+      auto_clear: z.boolean().optional(),
+    })
+  ),
+  ...withOptionalPosition(
+    z.strictObject({
+      action: z.literal("track_entity"),
+      entity: aim.entity.unwrap(),
+      ...animation,
+      auto_clear: z.boolean().optional(),
+    })
+  ),
+  z.strictObject({ action: z.literal("fade"), ...fade }),
+  z.strictObject({ action: z.literal("reset") }),
+  z.strictObject({ action: z.literal("set_mode"), mode }),
+  z.strictObject({
+    action: z.literal("sequence"),
+    shots: z.array(shotSchema).min(1).max(100),
+    auto_clear: z.boolean().optional(),
+  }),
+] as const;
+/** Concrete strict variants avoid intersection-of-unions JSON Schema ambiguity. */
+function withTargets<T extends z.ZodObject>(
+  schema: T
+): z.ZodType<Record<string, unknown>> {
+  const shape: T["shape"] = schema.shape;
+  return z.union([
+    z.strictObject({ ...shape, player_name: exactName }),
+    z.strictObject({ ...shape, players: targeting.players.unwrap() }),
+    z.strictObject({ ...shape, all_players: z.literal(true) }),
+  ]);
+}
+const cameraSchema = z.union(cameraActions.map(withTargets));
+type CameraShot = z.infer<typeof shotSchema>;
+// Execution reads only dispatch/target fields here; each shot is already fully
+// validated by the concrete native branches above.
+interface CameraArgs extends Record<string, unknown> {
+  action: string;
+  player_name?: string;
+  players?: string[];
+  all_players?: true;
   auto_clear?: boolean;
-  wait_time?: number;
-  shots?: CameraArgs[];
+  duration?: number;
+  shots?: CameraShot[];
+}
+interface Ownership {
+  targets: string[];
+  signal: AbortSignal | undefined;
+  context: AgentContext | undefined;
+  timer?: ReturnType<typeof setTimeout>;
+  abort?: () => void;
+  cleanup?: Promise<ToolCallResult[]>;
 }
 
-/**
- * Minecraft Camera Control Tool - Optimized for AI Usage
- * Provides simplified camera manipulation for Minecraft Bedrock Edition
- * Actions are grouped logically to reduce decision complexity for AI systems
- */
+/** Each player has one active camera owner; later calls invalidate earlier timers. */
 export class CameraTool extends BaseTool {
   readonly name = "camera";
-  readonly description = `Moves a PLAYER's in-game camera — what the human sees on their screen — for cinematics: move_to (position camera), smooth_move (animated movement), track_entity (follow targets), fade (screen effects), reset (clear camera), set_mode (view presets), plus sequences. It does NOT show you, the agent, anything: to see the world yourself, use \`scan\` (images). Needs a player online and cheats enabled.`;
-
+  readonly description =
+    "Control human players' in-game cameras. Select exact player_name, players, or deliberately all_players:true (snapshots currently online players). Actions: move_to, smooth_move, track_entity, fade, reset, set_mode, sequence. Use scan for agent images. New calls supersede earlier camera timers only for their targets. Cancellation clears only still-owned cameras. reset clears the view; input permissions are changed only by set_mode. Animated actions and sequences auto-clear by default; move_to/set_mode persist until reset.";
+  override readonly nativeInputSchema = cameraSchema;
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
       action: {
         type: "string",
+        description: "Camera action",
         enum: [
           "move_to",
           "smooth_move",
@@ -52,509 +192,262 @@ export class CameraTool extends BaseTool {
           "set_mode",
           "sequence",
         ],
-        description:
-          "Camera action: move_to=instant positioning, smooth_move=animated movement, track_entity=follow entities, fade=screen effects, reset=clear camera, set_mode=view presets/controls, sequence=cinematic camera sequences",
       },
-      x: { type: "number", description: "Camera X coordinate" },
-      y: { type: "number", description: "Camera Y coordinate" },
-      z: { type: "number", description: "Camera Z coordinate" },
-      look_at_x: {
-        type: "number",
-        description: "X coordinate to look at (optional)",
-      },
-      look_at_y: {
-        type: "number",
-        description: "Y coordinate to look at (optional)",
-      },
-      look_at_z: {
-        type: "number",
-        description: "Z coordinate to look at (optional)",
-      },
-      entity: {
-        type: "string",
-        description:
-          "Entity selector to look at or track (@p=nearest player, @e=entities)",
-      },
-      pitch: {
-        type: "number",
-        minimum: -90,
-        maximum: 90,
-        description: "Vertical angle: -90=down, 0=horizon, 90=up",
-      },
-      yaw: {
-        type: "number",
-        minimum: -180,
-        maximum: 180,
-        description: "Horizontal angle: 0=north, 90=west, -90=east, 180=south",
-      },
-      duration: {
-        type: "number",
-        minimum: 0.1,
-        default: 3.0,
-        description: "Animation time in seconds (default: 3)",
-      },
-      easing: {
-        type: "string",
-        enum: ["linear", "smooth", "bounce", "elastic"],
-        default: "smooth",
-        description:
-          "Animation style: linear=constant, smooth=ease in/out, bounce=bouncy, elastic=springy",
-      },
-      fade_in: {
-        type: "number",
-        minimum: 0,
-        default: 1,
-        description: "Fade in time in seconds",
-      },
-      fade_hold: {
-        type: "number",
-        minimum: 0,
-        default: 1,
-        description: "Hold time in seconds",
-      },
-      fade_out: {
-        type: "number",
-        minimum: 0,
-        default: 1,
-        description: "Fade out time in seconds",
-      },
-      color: {
-        type: "string",
-        enum: ["black", "white", "red", "green", "blue"],
-        default: "black",
-        description: "Fade color",
-      },
-      mode: {
-        type: "string",
-        enum: [
-          "first_person",
-          "third_person",
-          "front_view",
-          "enable_movement",
-          "disable_movement",
-          "enable_camera_control",
-          "disable_camera_control",
-        ],
-        description: "View mode or control setting",
-      },
-      auto_clear: {
-        type: "boolean",
-        default: true,
-        description: "Automatically clear camera after action completes",
-      },
-      shots: {
+      player_name: { type: "string", description: "Exact online player name" },
+      players: {
         type: "array",
-        description:
-          'Array of camera shots for sequence action. Each shot executes after the previous one completes. Each shot object should have a "type" field (move_to, smooth_move, track_entity, fade, wait) plus relevant parameters like x,y,z coordinates, duration, etc.',
+        description: "Exact online player names",
+        items: { type: "string", description: "Player name" },
+      },
+      all_players: {
+        type: "boolean",
+        description: "Explicitly target a snapshot of every online player",
       },
     },
     required: ["action"],
   };
+  private readonly owners = new Map<string, Ownership>();
+  private readonly operations = new Set<Ownership>();
 
-  async execute(args: CameraArgs): Promise<ToolCallResult> {
-    const { action } = args;
+  /** Stop deferred work when the server closes. Does not mutate the world. */
+  dispose(): void {
+    for (const owner of this.operations) this.release(owner);
+  }
 
+  private release(owner: Ownership): void {
+    if (owner.timer) clearTimeout(owner.timer);
+    if (owner.abort) owner.signal?.removeEventListener("abort", owner.abort);
+    for (const target of owner.targets)
+      if (this.owners.get(target) === owner) this.owners.delete(target);
+    this.operations.delete(owner);
+  }
+
+  private reserve(targets: string[], signal?: AbortSignal): Ownership {
+    const owner: Ownership = {
+      targets,
+      signal,
+      context: agentContext.getStore(),
+    };
+    const previous = new Set(targets.map((name) => this.owners.get(name)));
+    for (const target of targets) this.owners.set(target, owner);
+    for (const old of previous)
+      if (old && !old.targets.some((name) => this.owners.get(name) === old))
+        this.release(old);
+    this.operations.add(owner);
+    owner.abort = () => {
+      owner.cleanup ??= this.clearOwned(owner);
+    };
+    signal?.addEventListener("abort", owner.abort, { once: true });
+    if (signal?.aborted) owner.abort();
+    return owner;
+  }
+
+  /** Cleanup intentionally outlives the cancelled request, but never a newer owner. */
+  private async clearOwned(owner: Ownership): Promise<ToolCallResult[]> {
+    if (owner.timer) clearTimeout(owner.timer);
+    const clear = async () => {
+      const results: ToolCallResult[] = [];
+      for (const target of owner.targets) {
+        if (this.owners.get(target) !== owner) continue;
+        this.owners.delete(target);
+        results.push(
+          await this.executeCommand(`camera ${JSON.stringify(target)} clear`)
+        );
+      }
+      this.release(owner);
+      return results;
+    };
+    return owner.context
+      ? agentContext.run({ ...owner.context, signal: undefined }, clear)
+      : clear();
+  }
+
+  async execute(input: unknown): Promise<ToolCallResult> {
+    const parsed = cameraSchema.safeParse(input);
+    if (!parsed.success)
+      return this.createErrorResponse(
+        `Invalid camera input: ${parsed.error.message}`
+      );
+    const args = parsed.data as CameraArgs;
+    const signal = agentContext.getStore()?.signal;
+    if (signal?.aborted)
+      return cancelledResult("Camera cancelled before execution");
+    let owner: Ownership | undefined;
     try {
-      switch (action) {
-        case "move_to":
-          return await this.moveTo(args);
-
-        case "smooth_move":
-          return await this.smoothMove(args);
-
-        case "track_entity":
-          return await this.trackEntity(args);
-
-        case "fade":
-          return await this.fadeEffect(args);
-
-        case "reset":
-          return await this.resetCamera();
-
-        case "set_mode":
-          return await this.setMode(args);
-
-        case "sequence":
-          return await this.executeCameraSequence(args);
-
-        default:
-          return this.createErrorResponse(`Unknown camera action: ${action}`);
-      }
-    } catch (error) {
-      return this.createErrorResponse(
-        `Camera error: ${error instanceof Error ? error.message : String(error)}`
+      if (!this.world)
+        return this.createErrorResponse("Minecraft world not connected");
+      const online = (await this.world.getPlayers()).map(
+        (player) => player.name
       );
-    }
-  }
-
-  /**
-   * Instantly moves camera to position with optional look direction
-   * Combines position setting with look_at coordinates, entity, or pitch/yaw angles
-   */
-  private async moveTo(args: CameraArgs): Promise<ToolCallResult> {
-    const { x, y, z, look_at_x, look_at_y, look_at_z, entity, pitch, yaw } =
-      args;
-
-    if (
-      x === undefined ||
-      y === undefined ||
-      z === undefined ||
-      !this.validateCoordinates(x, y, z)
-    ) {
-      return this.createErrorResponse("Invalid camera coordinates");
-    }
-
-    const commands: string[] = [];
-
-    // Set camera position
-    commands.push(`camera @a set minecraft:free pos ${x} ${y} ${z}`);
-
-    // Set look direction based on available parameters
-    if (
-      look_at_x !== undefined &&
-      look_at_y !== undefined &&
-      look_at_z !== undefined
-    ) {
-      if (!this.validateCoordinates(look_at_x, look_at_y, look_at_z)) {
-        return this.createErrorResponse("Invalid look_at coordinates");
-      }
-      commands.push(
-        `camera @a set minecraft:free facing ${look_at_x} ${look_at_y} ${look_at_z}`
-      );
-    } else if (entity) {
-      commands.push(`camera @a set minecraft:free facing ${entity}`);
-    } else if (pitch !== undefined && yaw !== undefined) {
-      if (pitch < -90 || pitch > 90 || yaw < -180 || yaw > 180) {
+      const targets = [
+        ...new Set(
+          args.all_players ? online : (args.players ?? [args.player_name!])
+        ),
+      ];
+      if (!targets.length)
+        return this.createErrorResponse("No players online for camera action");
+      const missing = targets.filter((name) => !online.includes(name));
+      if (missing.length)
         return this.createErrorResponse(
-          "Invalid rotation: pitch (-90 to 90), yaw (-180 to 180)"
+          `Players not online: ${missing.join(", ")}`
         );
-      }
-      commands.push(`camera @a set minecraft:free rot ${pitch} ${yaw}`);
-    }
-
-    // A camera setup is all-or-nothing: halt if any sub-command fails.
-    return this.executeBatch(commands, true);
-  }
-
-  /**
-   * Smoothly animates camera movement with easing
-   * Supports movement to coordinates with look direction and automatic clearing
-   */
-  private async smoothMove(args: CameraArgs): Promise<ToolCallResult> {
-    const {
-      x,
-      y,
-      z,
-      look_at_x,
-      look_at_y,
-      look_at_z,
-      entity,
-      pitch,
-      yaw,
-      duration = 3,
-      easing = "smooth",
-      auto_clear = true,
-    } = args;
-
-    if (
-      x === undefined ||
-      y === undefined ||
-      z === undefined ||
-      !this.validateCoordinates(x, y, z)
-    ) {
-      return this.createErrorResponse("Invalid camera coordinates");
-    }
-
-    if (duration < 0.1) {
-      return this.createErrorResponse("Duration must be at least 0.1 seconds");
-    }
-
-    const easingMap: { [key: string]: string } = {
-      linear: "linear",
-      smooth: "in_out_cubic",
-      bounce: "out_bounce",
-      elastic: "out_elastic",
-    };
-
-    const easingType = easingMap[easing] || "in_out_cubic";
-    let command: string;
-
-    // Build command based on look direction
-    if (
-      look_at_x !== undefined &&
-      look_at_y !== undefined &&
-      look_at_z !== undefined
-    ) {
-      if (!this.validateCoordinates(look_at_x, look_at_y, look_at_z)) {
-        return this.createErrorResponse("Invalid look_at coordinates");
-      }
-      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${look_at_x} ${look_at_y} ${look_at_z}`;
-    } else if (entity) {
-      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${entity}`;
-    } else if (pitch !== undefined && yaw !== undefined) {
-      if (pitch < -90 || pitch > 90 || yaw < -180 || yaw > 180) {
-        return this.createErrorResponse(
-          "Invalid rotation: pitch (-90 to 90), yaw (-180 to 180)"
-        );
-      }
-      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} rot ${pitch} ${yaw}`;
-    } else {
-      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z}`;
-    }
-
-    const result = await this.executeCommand(command);
-
-    if (auto_clear && result.success) {
-      setTimeout(
-        () => {
-          // executeCommand never rejects; failures come back as results.
-          void this.executeCommand("camera @a clear");
-        },
-        (duration + 0.5) * 1000
-      );
-    }
-
-    return result;
-  }
-
-  /**
-   * Makes camera track and follow an entity with smooth movement
-   */
-  private async trackEntity(args: CameraArgs): Promise<ToolCallResult> {
-    const {
-      entity,
-      x,
-      y,
-      z,
-      duration = 3,
-      easing = "smooth",
-      auto_clear = true,
-    } = args;
-
-    if (!entity) {
-      return this.createErrorResponse(
-        "Entity selector is required for tracking"
-      );
-    }
-
-    if (x !== undefined && y !== undefined && z !== undefined) {
-      if (!this.validateCoordinates(x, y, z)) {
-        return this.createErrorResponse("Invalid camera coordinates");
-      }
-    }
-
-    const easingMap: { [key: string]: string } = {
-      linear: "linear",
-      smooth: "in_out_cubic",
-      bounce: "out_bounce",
-      elastic: "out_elastic",
-    };
-
-    const easingType = easingMap[easing] || "in_out_cubic";
-
-    let command: string;
-    if (x !== undefined && y !== undefined && z !== undefined) {
-      command = `camera @a set minecraft:free ease ${duration} ${easingType} pos ${x} ${y} ${z} facing ${entity}`;
-    } else {
-      command = `camera @a set minecraft:free facing ${entity}`;
-    }
-
-    const result = await this.executeCommand(command);
-
-    if (auto_clear && result.success && duration > 0) {
-      setTimeout(
-        () => {
-          // executeCommand never rejects; failures come back as results.
-          void this.executeCommand("camera @a clear");
-        },
-        (duration + 0.5) * 1000
-      );
-    }
-
-    return result;
-  }
-
-  /**
-   * Creates screen fade effect with color and timing
-   */
-  private async fadeEffect(args: CameraArgs): Promise<ToolCallResult> {
-    const { fade_in = 1, fade_hold = 1, fade_out = 1, color = "black" } = args;
-
-    if (fade_in < 0 || fade_hold < 0 || fade_out < 0) {
-      return this.createErrorResponse("Fade times must be non-negative");
-    }
-
-    const colorMap: { [key: string]: [number, number, number] } = {
-      black: [0, 0, 0],
-      white: [255, 255, 255],
-      red: [255, 0, 0],
-      green: [0, 255, 0],
-      blue: [0, 0, 255],
-    };
-
-    const [r, g, b] = colorMap[color] || [0, 0, 0];
-
-    const command = `camera @a fade time ${fade_in} ${fade_hold} ${fade_out} color ${r} ${g} ${b}`;
-    return this.executeCommand(command);
-  }
-
-  /**
-   * Resets camera to normal view
-   */
-  private async resetCamera(): Promise<ToolCallResult> {
-    return this.executeCommand("camera @a clear");
-  }
-
-  /**
-   * Sets view mode or controls player input permissions
-   */
-  private async setMode(args: CameraArgs): Promise<ToolCallResult> {
-    const { mode } = args;
-
-    if (!mode) {
-      return this.createErrorResponse("Mode parameter is required");
-    }
-
-    switch (mode) {
-      case "first_person":
-        return this.executeCommand("camera @a set minecraft:first_person");
-
-      case "third_person":
-        return this.executeCommand("camera @a set minecraft:third_person");
-
-      case "front_view":
-        return this.executeCommand(
-          "camera @a set minecraft:third_person_front"
-        );
-
-      case "enable_movement":
-        return this.executeCommand("inputpermission set @a movement enabled");
-
-      case "disable_movement":
-        return this.executeCommand("inputpermission set @a movement disabled");
-
-      case "enable_camera_control":
-        return this.executeCommand("inputpermission set @a camera enabled");
-
-      case "disable_camera_control":
-        return this.executeCommand("inputpermission set @a camera disabled");
-
-      default:
-        return this.createErrorResponse(`Unknown mode: ${mode}`);
-    }
-  }
-
-  /**
-   * Executes a sequence of camera shots with proper timing
-   * Enables cinematic camera work by chaining multiple shots automatically
-   */
-  private async executeCameraSequence(
-    args: CameraArgs
-  ): Promise<ToolCallResult> {
-    const { shots } = args;
-
-    if (!shots || !Array.isArray(shots) || shots.length === 0) {
-      return this.createErrorResponse(
-        "Shots array is required for sequence action"
-      );
-    }
-
-    try {
-      let totalDuration = 0;
-      const results: string[] = [];
-
-      // Execute shots sequentially with proper timing
-      for (let i = 0; i < shots.length; i++) {
-        const shot = shots[i];
-        if (shot === undefined) {
-          continue;
+      throwIfAborted(signal);
+      owner = this.reserve(targets, signal);
+      let result: ToolCallResult;
+      if (args.action === "sequence") {
+        const results: ToolCallResult[] = [];
+        for (const shot of args.shots!) {
+          throwIfAborted(signal);
+          const shotResult = await this.runShot(shot, owner);
+          results.push(shotResult);
+          if (!shotResult.success) break;
+          if (shot.type !== "wait") await this.delay(this.duration(shot));
         }
-        const shotResult = await this.executeSingleShot(shot);
-
-        if (!shotResult.success) {
-          return this.createErrorResponse(
-            `Shot ${i + 1} failed: ${shotResult.message || "Unknown error"}`
+        result = {
+          ...results.find((shot) => !shot.success),
+          success: results.every((shot) => shot.success),
+          data: { results, skipped: args.shots!.length - results.length },
+          message: `Camera sequence: ${results.length}/${args.shots!.length} shots executed`,
+        };
+        if (args.auto_clear !== false) {
+          const cleanup = await this.clearOwned(owner);
+          if (cleanup.some((clear) => !clear.success))
+            result = {
+              ...result,
+              success: false,
+              message: "Camera sequence cleanup failed",
+              data: { ...(result.data as Record<string, unknown>), cleanup },
+            };
+        }
+      } else {
+        result = await this.runShot(
+          { ...args, type: args.action } as CameraShot,
+          owner
+        );
+      }
+      throwIfAborted(signal);
+      if (
+        result.success &&
+        (args.action === "smooth_move" || args.action === "track_entity") &&
+        args.auto_clear !== false
+      ) {
+        const scheduled = owner;
+        owner.timer = setTimeout(
+          () => {
+            scheduled.cleanup ??= this.clearOwned(scheduled);
+          },
+          ((args.duration ?? 3) + 0.5) * 1000
+        );
+        owner.timer.unref?.();
+      } else this.release(owner);
+      return {
+        ...result,
+        data: {
+          ...(result.data as Record<string, unknown> | undefined),
+          targets,
+        },
+      };
+    } catch (error) {
+      let cleanup: ToolCallResult[] = [];
+      if (owner) {
+        owner.cleanup ??= this.clearOwned(owner);
+        cleanup = await owner.cleanup;
+      }
+      return signal?.aborted
+        ? {
+            ...cancelledResult(
+              "Camera cancelled; cleanup attempted for still-owned targets"
+            ),
+            data: { targets: owner?.targets ?? [], cleanup },
+          }
+        : this.createErrorResponse(
+            `Camera error: ${error instanceof Error ? error.message : String(error)}`
           );
-        }
-
-        results.push(`Shot ${i + 1}: ${shotResult.message || "Executed"}`);
-
-        // Calculate and wait for shot duration
-        const shotDuration = this.calculateShotDuration(shot);
-        totalDuration += shotDuration;
-
-        // Wait for this shot to complete before starting the next
-        if (i < shots.length - 1 && shotDuration > 0) {
-          await this.delay(shotDuration);
-        }
-      }
-
-      return this.createSuccessResponse(
-        `Camera sequence completed: ${shots.length} shots executed over ${totalDuration.toFixed(1)}s\n` +
-          results.join("\n")
-      );
-    } catch (error) {
-      return this.createErrorResponse(
-        `Sequence execution failed: ${error instanceof Error ? error.message : String(error)}`
-      );
     }
   }
 
-  /**
-   * Executes a single shot within a sequence
-   */
-  private async executeSingleShot(shot: CameraArgs): Promise<ToolCallResult> {
-    const { type } = shot;
-
-    switch (type) {
-      case "move_to":
-        return await this.moveTo(shot);
-
-      case "smooth_move":
-        // Disable auto_clear for sequence shots
-        return await this.smoothMove({ ...shot, auto_clear: false });
-
-      case "track_entity":
-        return await this.trackEntity({ ...shot, auto_clear: false });
-
-      case "fade":
-        return await this.fadeEffect(shot);
-
-      case "wait": {
-        const waitTime = shot.wait_time || 1;
-        await this.delay(waitTime);
-        return this.createSuccessResponse(`Waited ${waitTime}s`);
-      }
-
-      default:
-        return this.createErrorResponse(`Unknown shot type: ${type}`);
+  private async runShot(
+    shot: CameraShot,
+    owner: Ownership
+  ): Promise<ToolCallResult> {
+    throwIfAborted(owner.signal);
+    if (!owner.targets.some((name) => this.owners.get(name) === owner))
+      return cancelledResult("Camera action superseded by a newer call");
+    if (shot.type === "wait") {
+      await this.delay(shot.wait_time ?? 1);
+      return this.createSuccessResponse(`Waited ${shot.wait_time ?? 1}s`);
     }
+    const results: ToolCallResult[] = [];
+    for (const target of owner.targets) {
+      throwIfAborted(owner.signal);
+      if (this.owners.get(target) !== owner) continue;
+      const result = await this.executeCommand(
+        this.command(shot, JSON.stringify(target))
+      );
+      results.push(result);
+      if (!result.success) break;
+    }
+    return {
+      ...results.find((result) => !result.success),
+      success: results.every((result) => result.success),
+      message:
+        results.find((result) => !result.success)?.message ??
+        `Camera ${shot.type}`,
+      data: { results },
+    };
   }
 
-  /**
-   * Calculates the duration of a single shot for timing purposes
-   */
-  private calculateShotDuration(shot: CameraArgs): number {
-    const { type } = shot;
-
-    switch (type) {
-      case "move_to":
-        return 0.1; // Instant movement, small buffer
-
-      case "smooth_move":
-      case "track_entity":
-        return shot.duration || 3;
-
-      case "fade":
-        return (
-          (shot.fade_in || 1) + (shot.fade_hold || 1) + (shot.fade_out || 1)
-        );
-
-      case "wait":
-        return shot.wait_time || 1;
-
-      default:
-        return 0.1;
+  private command(
+    shot: Exclude<CameraShot, { type: "wait" }>,
+    target: string
+  ): string {
+    const prefix = `camera ${target}`;
+    if (shot.type === "reset") return `${prefix} clear`;
+    if (shot.type === "set_mode") {
+      const presets: Record<string, string> = {
+        first_person: "first_person",
+        third_person: "third_person",
+        front_view: "third_person_front",
+      };
+      if (presets[shot.mode])
+        return `${prefix} set minecraft:${presets[shot.mode]}`;
+      return `inputpermission set ${target} ${shot.mode.endsWith("movement") ? "movement" : "camera"} ${shot.mode.startsWith("enable") ? "enabled" : "disabled"}`;
     }
+    if (shot.type === "fade") {
+      const colors = {
+        black: "0 0 0",
+        white: "255 255 255",
+        red: "255 0 0",
+        green: "0 255 0",
+        blue: "0 0 255",
+      };
+      return `${prefix} fade time ${shot.fade_in ?? 1} ${shot.fade_hold ?? 1} ${shot.fade_out ?? 1} color ${colors[shot.color ?? "black"]}`;
+    }
+    let command = `${prefix} set minecraft:free`;
+    if (shot.type !== "move_to") {
+      const easing = {
+        linear: "linear",
+        smooth: "in_out_cubic",
+        bounce: "out_bounce",
+        elastic: "out_elastic",
+      };
+      command += ` ease ${shot.duration ?? 3} ${easing[shot.easing ?? "smooth"]}`;
+    }
+    if ("x" in shot && shot.x !== undefined)
+      command += ` pos ${shot.x} ${shot.y} ${shot.z}`;
+    if ("entity" in shot && shot.entity) command += ` facing ${shot.entity}`;
+    else if ("look_at_x" in shot && shot.look_at_x !== undefined)
+      command += ` facing ${shot.look_at_x} ${shot.look_at_y} ${shot.look_at_z}`;
+    else if ("pitch" in shot && shot.pitch !== undefined)
+      command += ` rot ${shot.pitch} ${shot.yaw}`;
+    return command;
+  }
+
+  private duration(shot: CameraShot): number {
+    if (shot.type === "smooth_move" || shot.type === "track_entity")
+      return shot.duration ?? 3;
+    if (shot.type === "fade")
+      return (shot.fade_in ?? 1) + (shot.fade_hold ?? 1) + (shot.fade_out ?? 1);
+    return 0;
   }
 }
