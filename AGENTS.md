@@ -22,6 +22,12 @@ Install dependencies with `bun install --frozen-lockfile`. Use the scripts in
 the change. CI runs all of these after `bun run pack:build` and checks that
 the committed pack output matches its source.
 
+Shared protocol and scheduler sources are canonical in `src/agent/protocol.ts`
+and `src/jobs/{protocol,engine}.ts`. `bun run pack:build` generates their
+pack-compatible copies with `scripts/sync-pack-sources.mjs` before compiling.
+Edit the canonical sources, and commit the generated pack sources and scripts.
+Use `npm --prefix behavior-pack run sync:check` to check for stale copies.
+
 For changes that need real Minecraft validation, use the `local-test-world`
 skill. For in-game building, player actions, and verification, select the
 matching skill under `.agents/skills/`.

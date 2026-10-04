@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 
@@ -26,6 +28,39 @@ function normalizeDirection(direction: string): Direction {
     ? (direction as Direction)
     : "+y";
 }
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  x1: z
+    .number()
+    .describe("Starting X coordinate (east-west, can be negative like -50)"),
+  y1: z
+    .number()
+    .describe(
+      "Starting Y coordinate (height, usually 64-100 for ground level)"
+    ),
+  z1: z
+    .number()
+    .describe("Starting Z coordinate (north-south, can be negative like -100)"),
+  x2: z.number().describe("Ending X coordinate (east-west, can be negative)"),
+  y2: z
+    .number()
+    .describe(
+      "Ending Y coordinate (height, can be higher than y1 for tall structures)"
+    ),
+  z2: z.number().describe("Ending Z coordinate (north-south, can be negative)"),
+  material: z.string().describe("Block material to use").optional(),
+  hollow: z
+    .boolean()
+    .describe("Create hollow cube (default: false)")
+    .optional(),
+  direction: z
+    .enum(["+x", "+y", "+z", "-x", "-y", "-z", "custom"])
+    .describe(
+      "Orientation direction: +x, +y, +z, -x, -y, -z, or custom for advanced rotation"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building cube structures
@@ -65,63 +100,8 @@ export class BuildCubeTool extends BuildingTool {
   readonly name = "build_cube";
   readonly description =
     "Build CUBE/RECTANGLE: box, rectangle, wall, platform, room, house frame. Define with 2 corners (x1,y1,z1) to (x2,y2,z2). Coordinates can be positive or negative (e.g. x:-50, z:-100). Supports sequences for automation.";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      x1: {
-        type: "number",
-        description:
-          "Starting X coordinate (east-west, can be negative like -50)",
-      },
-      y1: {
-        type: "number",
-        description:
-          "Starting Y coordinate (height, usually 64-100 for ground level)",
-      },
-      z1: {
-        type: "number",
-        description:
-          "Starting Z coordinate (north-south, can be negative like -100)",
-      },
-      x2: {
-        type: "number",
-        description: "Ending X coordinate (east-west, can be negative)",
-      },
-      y2: {
-        type: "number",
-        description:
-          "Ending Y coordinate (height, can be higher than y1 for tall structures)",
-      },
-      z2: {
-        type: "number",
-        description: "Ending Z coordinate (north-south, can be negative)",
-      },
-      material: {
-        type: "string",
-        description: "Block material to use",
-        default: "minecraft:stone",
-      },
-      hollow: {
-        type: "boolean",
-        description: "Create hollow cube (default: false)",
-        default: false,
-      },
-      direction: {
-        type: "string",
-        description:
-          "Orientation direction: +x, +y, +z, -x, -y, -z, or custom for advanced rotation",
-        enum: ["+x", "+y", "+z", "-x", "-y", "-z", "custom"],
-        default: "+y",
-      },
-    },
-    required: ["x1", "y1", "z1", "x2", "y2", "z2"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a cube structure

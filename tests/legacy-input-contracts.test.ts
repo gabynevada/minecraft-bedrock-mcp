@@ -317,6 +317,7 @@ describe("canonical legacy administrator contracts", () => {
   test("every invalid later legacy operation is rejected before the first sequence mutation", async () => {
     let mutations = 0;
     class Sentinel extends BaseTool {
+      readonly nativeInputSchema = z.object({});
       readonly name = "sentinel";
       readonly description = "test";
       readonly inputSchema = { type: "object", properties: {} };
@@ -358,9 +359,10 @@ describe("canonical legacy administrator contracts", () => {
       ).issues
     ).toBeUndefined();
   });
-  test("partial synthetic named tools keep converter fallback and explicit system categories remain valid", async () => {
+  test("same-name tools use their own schema and explicit system categories remain valid", async () => {
     const synthetic = compileToolInputSchema({
       name: "world",
+      nativeInputSchema: z.object({ action: z.literal("set_time") }),
       inputSchema: {
         type: "object",
         properties: {
@@ -598,7 +600,7 @@ test("player sequence forwards per-step managed selectors and preserves parent d
       }) as unknown as Player
   );
   const tool = new PlayerTool();
-  tool.setSocketBEInstances({
+  tool.setWorld({
     localPlayer: players[0],
     getPlayers: async () => players,
   } as unknown as World);

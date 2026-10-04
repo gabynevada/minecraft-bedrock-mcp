@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { describe, expect, test } from "bun:test";
 import { scanSchema } from "../src/scan/schema.js";
 import type { InputSchema } from "../src/types.js";
@@ -19,10 +20,16 @@ describe("tool schema cache", () => {
     const admin = {
       name: "agent",
       inputSchema: actionSchema(["list", "create", "remove"]),
+      nativeInputSchema: z
+        .object({ action: z.enum(["list", "create", "remove"]) })
+        .strict(),
     };
     const gameplay = {
       name: "agent",
       inputSchema: actionSchema(["list", "create"]),
+      nativeInputSchema: z
+        .object({ action: z.enum(["list", "create"]) })
+        .strict(),
     };
     const adminSchema = cache.get(admin);
     const gameplaySchema = cache.get(gameplay);
@@ -47,6 +54,7 @@ describe("tool schema cache", () => {
       const schema = new ToolSchemaCache().get({
         name,
         inputSchema: actionSchema(["list"]),
+        nativeInputSchema: z.object({ action: z.literal("list") }).strict(),
       });
       expect(
         (
@@ -59,9 +67,12 @@ describe("tool schema cache", () => {
     }
   );
 
-  test("preserves ordinary tools' top-level stripping and nested passthrough", async () => {
+  test("preserves the tool-owned stripping and passthrough choices", async () => {
     const schema = new ToolSchemaCache().get({
       name: "blocks",
+      nativeInputSchema: z.object({
+        position: z.object({ x: z.number() }).passthrough(),
+      }),
       inputSchema: {
         type: "object",
         properties: {

@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { inputContract, toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 
@@ -35,6 +37,44 @@ const KNOWN_EFFECTS = new Set([
   "darkness",
 ]);
 
+const inputFields = {
+  op: z
+    .enum(["add", "list", "remove", "clear"])
+    .describe("Operation to perform"),
+  player: z.string().describe("Target player name"),
+  effect: z
+    .string()
+    .describe(
+      "Effect id (e.g. speed, regeneration, night_vision) — required for add/remove"
+    )
+    .optional(),
+  duration: z
+    .number()
+    .min(0)
+    .describe("Effect duration in seconds (add only, default 30)")
+    .optional(),
+  amplifier: z
+    .number()
+    .min(0)
+    .max(255)
+    .describe("Effect level (add only, 0-255, default 0)")
+    .optional(),
+  particles: z
+    .boolean()
+    .describe("Show effect particles (add only, default true)")
+    .optional(),
+};
+
+function createInputSchema() {
+  const { branch } = inputContract("effects", inputFields, "op");
+  return z.union([
+    branch("add", ["duration", "amplifier", "particles"], ["player", "effect"]),
+    branch("remove", [], ["player", "effect"]),
+    branch("list", [], ["player"]),
+    branch("clear", [], ["player"]),
+  ]);
+}
+
 /**
  * Status-effect control for a named player via the scripting API
  * (Player.addEffect / getEffects / removeEffect). No command round-trip.
@@ -44,38 +84,8 @@ export class EffectsTool extends BaseTool {
   readonly description =
     "Apply/query/remove Minecraft status effects on a named player. Ops: add(effect,duration seconds,amplifier 0-255,particles), list(active effects: type/duration/amplifier), remove(one effect type), clear(all effects). Effect names are validated; an invalid name returns the valid list.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      op: {
-        type: "string",
-        description: "Operation to perform",
-        enum: ["add", "list", "remove", "clear"],
-      },
-      player: { type: "string", description: "Target player name" },
-      effect: {
-        type: "string",
-        description:
-          "Effect id (e.g. speed, regeneration, night_vision) — required for add/remove",
-      },
-      duration: {
-        type: "number",
-        description: "Effect duration in seconds (add only, default 30)",
-        minimum: 0,
-      },
-      amplifier: {
-        type: "number",
-        description: "Effect level (add only, 0-255, default 0)",
-        minimum: 0,
-        maximum: 255,
-      },
-      particles: {
-        type: "boolean",
-        description: "Show effect particles (add only, default true)",
-      },
-    },
-    required: ["op", "player"],
-  };
+  override readonly nativeInputSchema = createInputSchema();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   async execute(args: {
     op: string;

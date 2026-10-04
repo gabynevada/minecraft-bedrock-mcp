@@ -84,7 +84,7 @@ export async function removeTrackedTickingAreas(world: World): Promise<void> {
  * Run `fn` with a temporary ticking area covering `region` so writes land even
  * when no player is nearby. The ticking area is always removed afterward.
  *
- * @param world  socket-be World (has runCommand)
+ * @param world  World adapter (has runCommand)
  * @param region target bounds (any corner order)
  * @param fn     write operation; context reports whether the guard was acquired
  * @param settleMs fallback wait after adding the area (chunk gen). A confirmed
@@ -131,7 +131,7 @@ export async function withLoadedRegion<T>(
       const res = context
         ? await agentContext.run({ ...context, signal: undefined }, add)
         : await add();
-      // socket-be: statusCode < 0 means failure.
+      // A negative command status means failure.
       const statusCode: number = res.statusCode;
       added = statusCode >= 0;
       addUncertain = false;
@@ -165,7 +165,7 @@ export async function withLoadedRegion<T>(
     }
 
     // A never-generated chunk can take several seconds to come online even
-    // after the ticking area is added. If the write throws (socket-be throws
+    // after the ticking area is added. If the write throws (some adapters throw
     // on setblock/fill failure), retry while the area is still held, with
     // increasing backoff, before giving up.
     if (!added) {
@@ -226,7 +226,7 @@ export async function withLoadedRegion<T>(
 
 /**
  * True when a fill error is the benign "0 blocks filled" case — Bedrock
- * returns this (and socket-be throws on it) when every target block is
+ * returns this (and some adapters throw on it) when every target block is
  * already the requested block. That is a successful no-op, not a failure.
  */
 export function isBenignZeroFill(err: unknown): boolean {

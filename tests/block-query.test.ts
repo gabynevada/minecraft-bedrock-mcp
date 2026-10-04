@@ -17,7 +17,7 @@ function makeTool(
     },
   } as unknown as World;
   const tool = new BlockQueryTool();
-  tool.setSocketBEInstances(world);
+  tool.setWorld(world);
   return { tool, calls };
 }
 

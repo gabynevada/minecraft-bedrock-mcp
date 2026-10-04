@@ -46,7 +46,7 @@ export const bdsSuites = [
     id: "access",
     path: "tests/bds/agent-access.ts",
     profile: "agents",
-    requires: "manual mode and README test credentials",
+    requires: "manual mode and docs/INTEGRATION-TESTING.md test credentials",
   },
   {
     id: "camera",
@@ -58,13 +58,15 @@ export const bdsSuites = [
     id: "modern-recovery",
     path: "tests/bds/mcp-modern.ts",
     profile: "recovery",
-    requires: "host Docker access, manual mode, README test credentials",
+    requires:
+      "host Docker access, manual mode, docs/INTEGRATION-TESTING.md test credentials",
   },
   {
     id: "jobs-recovery",
     path: "tests/bds/jobs.ts",
     profile: "recovery",
-    requires: "host Docker access, manual mode, README test credentials",
+    requires:
+      "host Docker access, manual mode, docs/INTEGRATION-TESTING.md test credentials",
   },
   {
     id: "goals",

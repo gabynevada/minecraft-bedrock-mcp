@@ -1,26 +1,7 @@
 /**
- * Local Minecraft Bedrock type surface.
- *
- * These interfaces replace the `socket-be` npm package as the type provider for
- * this codebase. `socket-be` is being removed entirely; nothing in the tool /
- * util / test layer ever depended on socket-be's *runtime* — the tools were
- * only ever duck-typed against it and the real runtime implementations are the
- * adapter classes in {@link file://./../transport/pack-bridge.ts}:
- *
- *   - `PackWorldAdapter`      implements {@link World}
- *   - `PackPlayerAdapter`     implements {@link Player}
- *   - `PackScoreboardAdapter` implements {@link Scoreboard}
- *
- * Those adapters are the source of truth for the actual contract. The shapes
- * below were extracted from socket-be's `index.d.cts` declarations, then
- * narrowed to *only* the members the codebase actually references (plus what
- * the pack adapters implement). A few return/parameter types are intentionally
- * widened relative to socket-be so that both the socket-be-derived call sites
- * and the pack adapters remain structurally assignable (noted inline).
- *
- * server-pack.ts passes the world adapter in via `as unknown as World`,
- * so exact nominal identity is not required — only
- * structural compatibility with the members listed here.
+ * Minecraft operations exposed by the HTTP bridge adapters.
+ * Adapters explicitly implement these interfaces; tools depend only on this
+ * runtime contract and never on the native behavior-pack scripting handles.
  */
 
 import type {
@@ -31,10 +12,7 @@ import type {
 
 // ─── Geometry ────────────────────────────────────────────────────────────────
 
-/**
- * A 3D vector / world location. Mirrors `@minecraft/server`'s `Vector3` (which
- * socket-be re-exported). Used for player locations and block targets.
- */
+/** A three-dimensional world location or vector. */
 export interface Vector3 {
   x: number;
   y: number;
@@ -43,15 +21,7 @@ export interface Vector3 {
 
 // ─── Weather ─────────────────────────────────────────────────────────────────
 
-/**
- * Weather condition for a world.
- *
- * Extracted from socket-be's `WeatherType` enum. `src/tools/core/world.ts`
- * references `WeatherType.Clear`, `WeatherType.Rain`, and `WeatherType.Thunder`
- * and passes the value to `World.setWeather()`. The string values match
- * socket-be (and `@minecraft/server`) exactly so command building / any string
- * coercion (`PackWorldAdapter` lowercases `String(weatherType)`) keeps working.
- */
+/** Weather names accepted by the world adapter; commands normalize them to lowercase. */
 export enum WeatherType {
   /** Clear weather. */
   Clear = "Clear",
@@ -63,35 +33,17 @@ export enum WeatherType {
 
 // ─── Game mode ───────────────────────────────────────────────────────────────
 
-/**
- * A world / player game mode. Extracted from socket-be's `GameMode` enum
- * (string values identical, including the lowercase deprecated aliases — the
- * codebase's `PlayerTool.normalizeGameMode` returns the lowercase members,
- * which is the string form Minecraft's `/gamemode` command expects). Passed to
- * `Player.setGameMode()`, which only needs `String(mode)`.
- */
+/** Game modes accepted by the player adapter; command serialization uses lowercase. */
 export enum GameMode {
   Adventure = "Adventure",
-  /** @deprecated Renamed to `Adventure` */
-  adventure = "adventure",
   Creative = "Creative",
-  /** @deprecated Renamed to `Creative` */
-  creative = "creative",
   Spectator = "Spectator",
-  /** @deprecated Renamed to `Spectator` */
-  spectator = "spectator",
   Survival = "Survival",
-  /** @deprecated Renamed to `Survival` */
-  survival = "survival",
 }
 
 // ─── Player abilities ────────────────────────────────────────────────────────
 
-/**
- * A toggleable player ability. Extracted from socket-be's `AbilityType` enum
- * (string values identical). `src/tools/core/player.ts` passes
- * `args.ability as AbilityType` into `Player.updateAbility()`.
- */
+/** Player abilities accepted by the Bedrock ability command. */
 export enum AbilityType {
   Mayfly = "mayfly",
   Mute = "mute",
@@ -100,11 +52,7 @@ export enum AbilityType {
 
 // ─── Command execution ───────────────────────────────────────────────────────
 
-/**
- * Options accepted by {@link World.runCommand}. Extracted from socket-be's
- * `CommandOptions`. `src/utils/integration/ensure-loaded.ts` passes
- * `{ timeout: 2000 }`.
- */
+/** Optional command execution settings for runtime adapters. */
 export interface CommandOptions {
   /** If true, return immediately without waiting for a Minecraft response. */
   noResponse?: boolean;
@@ -114,14 +62,7 @@ export interface CommandOptions {
   version?: string | number;
 }
 
-/**
- * Result of running a command. Extracted from socket-be's `CommandResult<T>`
- * (there `statusCode` is the `CommandStatusCode` enum; the codebase only ever
- * reads it as a `number` — `statusCode < 0` means failure — so it is typed as
- * `number` here). Extra command-specific fields may also be present, hence the
- * index signature. `PackWorldAdapter.runCommand` returns exactly this shape
- * (`{ statusCode, statusMessage, data? }`).
- */
+/** Command result. Negative statusCode means failure; extra structured fields are allowed. */
 export interface CommandResult {
   /** Negative means the command failed. */
   statusCode: number;
@@ -133,24 +74,14 @@ export interface CommandResult {
 
 // ─── Block write options ─────────────────────────────────────────────────────
 
-/**
- * Placement mode for {@link World.setBlock}. Extracted from socket-be's
- * `SetBlockMode` enum (string values identical — they are the literal
- * `/setblock` oldBlockHandling tokens). `src/tools/core/blocks.ts` casts
- * `args.mode as SetBlockMode`.
- */
+/** Native set-block placement modes. */
 export enum SetBlockMode {
   Destroy = "destroy",
   Keep = "keep",
   Replace = "replace",
 }
 
-/**
- * Fill mode for {@link World.fillBlocks}. Extracted from socket-be's
- * `FillBlocksMode` enum (string values identical — the literal `/fill`
- * tileName tokens). `src/tools/core/blocks.ts` references `FillBlocksMode`
- * members `Destroy` / `Hollow` / `Keep` / `Outline`.
- */
+/** Native fill placement modes. */
 export enum FillBlocksMode {
   Destroy = "destroy",
   Hollow = "hollow",
@@ -159,39 +90,29 @@ export enum FillBlocksMode {
   Replace = "replace",
 }
 
-/**
- * Options for {@link World.setBlock}. Extracted from socket-be's
- * `SetBlockOptions`. Kept loose since the build path passes block IDs only.
- */
+/** Options for a single native block write. */
 export interface SetBlockOptions {
   states?: Record<string, string | number | boolean>;
   mode?: string;
 }
 
-/**
- * Options for {@link World.fillBlocks}. Extracted from socket-be's
- * `FillBlocksOptions` union, simplified to the fields the build path may use.
- */
+/** Options for native fill operations. */
 export interface FillBlocksOptions {
   states?: Record<string, string | number | boolean>;
   mode?: string;
   replaceBlock?: unknown;
 }
 
-/** Result of {@link World.getTopSolidBlock}. From socket-be's `TopSolidBlockResult`. */
+/** Top solid block and its world location. */
 export interface TopSolidBlockResult {
-  /** Block identifier (socket-be omits the namespace; pack mode includes it). */
+  /** Block identifier (includes the minecraft namespace). */
   blockName: string;
   location: Vector3;
 }
 
 // ─── Player ──────────────────────────────────────────────────────────────────
 
-/**
- * Result of {@link Player.query}. Subset of socket-be's `QueryTargetResult`
- * used for rotation and explicit scan targets. Current packs return location
- * and dimension from the same query; older adapters may omit those fields.
- */
+/** Position and rotation returned by a native player query. */
 export interface PlayerQueryResult {
   /** Horizontal (yaw) rotation in degrees. */
   yRot: number;
@@ -202,37 +123,20 @@ export interface PlayerQueryResult {
   location?: Vector3;
 }
 
-/**
- * Title fade/stay timing. Extracted from socket-be's `TitleTimeOptions`
- * (all values in ticks). `src/tools/core/system.ts` builds this for
- * `ScreenDisplay.setTitle` / `ScreenDisplay.setTitleDuration`.
- */
+/** Title fade-in, stay and fade-out durations in game ticks. */
 export interface TitleTimeOptions {
   fadeIn: number;
   stay: number;
   fadeOut: number;
 }
 
-/**
- * Options for {@link ScreenDisplay.setTitle}. Extracted from socket-be's
- * `TitleDisplayOptions`. `subtitle` widened to `string` only (the call site
- * never passes a `RawMessage`).
- */
+/** Optional subtitle and title timing. */
 export interface TitleDisplayOptions {
   subtitle?: string;
   times?: TitleTimeOptions;
 }
 
-/**
- * A player's on-screen display (title / subtitle / action bar). Extracted
- * from socket-be's `ScreenDisplay` class, narrowed to the members
- * `src/tools/core/system.ts` calls. Message params are widened to `string`
- * (the codebase only ever passes strings).
- *
- * NOTE: `PackPlayerAdapter` does NOT currently implement `onScreenDisplay`
- * (see {@link Player.onScreenDisplay}). Kept on the interface so the existing
- * `SystemTool` UI code type-checks.
- */
+/** Player-scoped display operations, implemented through Bedrock commands. */
 export interface ScreenDisplay {
   readonly isValid: boolean;
   setTitle(title: string, options?: TitleDisplayOptions): Promise<void>;
@@ -251,15 +155,7 @@ export interface PlayerInventoryItem {
   nameTag?: string;
 }
 
-/**
- * A connected player. Members below are those referenced by
- * `src/tools/core/player.ts` / `src/tools/core/world.ts` /
- * `src/tools/core/system.ts`, and implemented by `PackPlayerAdapter`.
- *
- * Note: socket-be types `uniqueId` as `number`; `PackPlayerAdapter` exposes it
- * as `string`. The codebase only echoes it into a data object, so it is widened
- * to `string | number` for structural compatibility with both.
- */
+/** Connected player operations implemented by PackPlayerAdapter. */
 export interface Player {
   // ── Identity / state ──────────────────────────────────────────────────────
   readonly name: string;
@@ -267,20 +163,12 @@ export interface Player {
   readonly uniqueId: string | number | null;
   readonly uuid: string | null;
   readonly deviceId: string | null;
-  /** Only defined on a Bedrock server (may be `undefined` in socket-be). */
+  /** Server-provided Xbox identity when available. */
   readonly xuid: string | null | undefined;
   readonly isValid: boolean;
   readonly isLoaded: boolean;
   readonly isLocalPlayer: boolean;
-  /**
-   * On-screen title/subtitle/action-bar display. From socket-be's
-   * `Player.onScreenDisplay`. Referenced by `src/tools/core/system.ts`.
-   *
-   * NOTE: not implemented by `PackPlayerAdapter` — accessing it at runtime in
-   * pack mode will currently be `undefined`. The orchestrator must wire a
-   * ScreenDisplay adapter (title/actionbar via commands) into the pack
-   * player for `SystemTool`'s UI actions to work in pack mode.
-   */
+  /** Player-scoped title, subtitle and action-bar display. */
   readonly onScreenDisplay: ScreenDisplay;
 
   // ── Queries ───────────────────────────────────────────────────────────────
@@ -310,23 +198,14 @@ export interface Player {
 
 // ─── Scoreboard ──────────────────────────────────────────────────────────────
 
-/**
- * Scoreboard display slot. Extracted from socket-be's `DisplaySlotId` enum
- * (string values identical — the literal `/scoreboard objectives setdisplay`
- * slot tokens). `src/tools/core/system.ts` casts `args.display_slot as
- * DisplaySlotId` into `Scoreboard.setDisplay()`.
- */
+/** Scoreboard display slots. */
 export enum DisplaySlotId {
   BelowName = "belowname",
   List = "list",
   Sidebar = "sidebar",
 }
 
-/**
- * Scoreboard sort order. Extracted from socket-be's `ObjectiveSortOrder` enum
- * (string values identical). `src/tools/core/system.ts` casts
- * `args.sort_order as ObjectiveSortOrder` into `Scoreboard.setDisplay()`.
- */
+/** Scoreboard sort order. */
 export enum ObjectiveSortOrder {
   Ascending = "ascending",
   Descending = "descending",
@@ -475,26 +354,7 @@ export interface PersistOpArgs {
 
 // ─── World ───────────────────────────────────────────────────────────────────
 
-/**
- * The connected Minecraft world — the central handle every tool receives via
- * `BaseTool.setSocketBEInstances(world)`. Members below are those
- * referenced across `src/tools/**` and `src/utils/integration/**`, and
- * implemented by `PackWorldAdapter`.
- *
- * Compatibility notes vs. socket-be:
- *  - `connectedAt`: socket-be types it `number`; `PackWorldAdapter` returns
- *    `Date | null`. Widened to `Date | number | null` (the value is only ever
- *    echoed into a data object).
- *  - `runCommand`: socket-be returns `CommandResult<R>`; the pack adapter
- *    returns the same `{ statusCode, statusMessage, ... }` shape. Typed as
- *    `Promise<CommandResult>`. Consumers read `.statusCode` / `.statusMessage`.
- *  - `getWeather`: socket-be returns `WeatherType`; the pack adapter returns
- *    the string `"unknown"`. Widened to `WeatherType | string`.
- *  - `setBlock` / `fillBlocks`: referenced by
- *    `src/utils/integration/build-executor.ts`. Now implemented by
- *    `PackWorldAdapter` via the native `blockWriteOp` task (uses
- *    `dimension.setBlock` / `dimension.fillBlocks` + `BlockPermutation`).
- */
+/** Connected world operations supplied to tools through setWorld. */
 export interface World {
   // ── Properties ────────────────────────────────────────────────────────────
   readonly name: string;
@@ -524,7 +384,7 @@ export interface World {
   // ── World queries ─────────────────────────────────────────────────────────
   getTopSolidBlock(location?: Vector3): Promise<TopSolidBlockResult>;
 
-  // ── Blocks (socket-be build path) ─────────────────────────────────────────
+  // ── Blocks (native pack writes) ─────────────────────────────────────────
   setBlock(
     location: Vector3,
     blockId: string,

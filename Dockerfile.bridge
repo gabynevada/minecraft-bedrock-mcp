@@ -10,6 +10,6 @@ COPY src/ ./src/
 EXPOSE 8059 8060
 
 HEALTHCHECK --interval=2s --timeout=2s --retries=20 \
-  CMD wget -qO- http://localhost:8059/api/status || exit 1
+  CMD wget -qO- http://127.0.0.1:8059/api/status || exit 1
 
 CMD ["bun", "run", "src/server-pack.ts", "--port=8059"]

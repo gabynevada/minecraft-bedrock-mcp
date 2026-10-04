@@ -1,7 +1,7 @@
 import { BaseTool } from "../base/tool.js";
-import { ToolCallResult, InputSchema, type Property } from "../../types.js";
+import { ToolCallResult, InputSchema } from "../../types.js";
 import { z } from "zod";
-import { SchemaToZodConverter } from "../../utils/schema-converter.js";
+import { toolInputMetadata } from "../schema-helpers.js";
 import type { Bounds3 } from "../../scan/types.js";
 import { readVolume } from "../../scan/reader.js";
 import { exportSchematic, validatePalette } from "../../scan/export.js";
@@ -95,95 +95,61 @@ export class SchematicTool extends BaseTool {
   private static readonly MAX_REGIONS = 8000;
   private static readonly MAX_VOXELS = 2_000_000;
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description:
-          "capture reads a region; place writes a schematic (default).",
-        enum: ["capture", "place"],
-      },
-      bounds: {
-        ...z.toJSONSchema(bounds3Schema),
-        description:
-          "Exact inclusive integer min/max corners (capture). Y -64..319.",
-      } as unknown as Property,
-      origin: {
-        type: "object",
-        description:
-          "Optional offset added to every coordinate (default 0,0,0)",
-        properties: {
-          x: { type: "number", description: "X offset" },
-          y: { type: "number", description: "Y offset" },
-          z: { type: "number", description: "Z offset" },
-        },
-      },
-      regions: {
-        type: "array",
-        description: "Boxes to place. Omit x2/y2/z2 for a single block.",
-        items: {
-          type: "object",
-          description: "One box {x,y,z,x2,y2,z2,block}",
-          properties: {
-            x: { type: "number", description: "Box corner X" },
-            y: { type: "number", description: "Box corner Y" },
-            z: { type: "number", description: "Box corner Z" },
-            x2: { type: "number", description: "Opposite corner X (optional)" },
-            y2: { type: "number", description: "Opposite corner Y (optional)" },
-            z2: { type: "number", description: "Opposite corner Z (optional)" },
-            block: {
-              type: "string",
-              description: "Block id to fill the box with",
-            },
-            states: {
-              type: "object",
-              description:
-                "Block permutation states (preserves orientation, axis, slab half, etc.)",
-            },
-          },
-          required: ["x", "y", "z", "block"],
-        },
-      },
-      palette: {
-        type: "array",
-        description:
-          "Place: block ID per voxel index (empty string/skip preserve, air obeys air_mode). Capture: optional output filter of at most 24 block IDs.",
-        items: { type: "string", description: "Block id or skip marker" },
-      },
-      paletteStates: {
-        type: "array",
-        description:
-          "Permutation states per palette index; same block id may occupy several indices with different states.",
-        items: {
-          type: "object",
-          description: "Block permutation state names and values",
-        },
-      },
-      air_mode: {
-        type: "string",
-        enum: ["skip", "place"],
-        description:
-          "Voxel air handling: skip (legacy default) preserves existing blocks; place clears known air. Empty string and skip always preserve. Capture exports place for exact copies.",
-      },
-      size: {
-        type: "array",
-        description: "Voxel grid size [sx, sy, sz]",
-        items: { type: "number", description: "dimension" },
-      },
-      voxels: {
-        type: "array",
-        description:
-          "RLE pairs [count, paletteIndex], x-fastest then z then y.",
-        items: {
-          type: "array",
-          description: "A [count, paletteIndex] pair",
-          items: { type: "number", description: "count or paletteIndex" },
-        },
-      },
-    },
-    required: [],
+  private readonly placeFields = {
+    action: z.literal("place").optional(),
+    origin: z
+      .object({
+        x: z.number().optional(),
+        y: z.number().optional(),
+        z: z.number().optional(),
+      })
+      .passthrough()
+      .describe("Offset added to every coordinate (default 0,0,0)")
+      .optional(),
+    regions: z
+      .array(
+        z
+          .object({
+            x: z.number(),
+            y: z.number(),
+            z: z.number(),
+            x2: z.number().optional(),
+            y2: z.number().optional(),
+            z2: z.number().optional(),
+            block: z.string(),
+            states: z.record(z.string(), z.unknown()).optional(),
+          })
+          .passthrough()
+      )
+      .describe(
+        "Boxes to place. Omit x2/y2/z2 for a single block; states preserve block orientation."
+      )
+      .optional(),
+    palette: z
+      .array(z.string())
+      .describe(
+        "Block ID per voxel index; empty string and skip preserve existing blocks."
+      )
+      .optional(),
+    paletteStates: z
+      .array(z.record(z.string(), z.unknown()))
+      .describe("Permutation states per palette index.")
+      .optional(),
+    air_mode: z
+      .enum(["skip", "place"])
+      .describe("skip preserves existing air cells; place clears known air.")
+      .optional(),
+    size: z.array(z.number()).describe("Voxel grid size [sx,sy,sz]").optional(),
+    voxels: z
+      .array(z.array(z.number()))
+      .describe("RLE [count,paletteIndex] pairs, x-fastest then z then y.")
+      .optional(),
   };
+  readonly inputSchema: InputSchema = toolInputMetadata({
+    ...this.placeFields,
+    action: z.enum(["capture", "place"]).optional(),
+    bounds: bounds3Schema.optional(),
+  });
 
   override readonly nativeInputSchema = z.union([
     z
@@ -196,10 +162,7 @@ export class SchematicTool extends BaseTool {
           .optional(),
       })
       .strict(),
-    z
-      .object(new SchemaToZodConverter().convert(this.inputSchema))
-      .omit({ bounds: true })
-      .extend({ action: z.literal("place").optional() }),
+    z.object(this.placeFields),
   ]);
 
   async execute(args: SchematicArgs): Promise<ToolCallResult> {

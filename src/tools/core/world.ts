@@ -1,6 +1,70 @@
+import { z } from "zod";
+import { inputContract, toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
 import { WeatherType } from "../../types/minecraft.js";
+
+const inputFields = {
+  action: z
+    .enum([
+      "set_time",
+      "get_time",
+      "get_day",
+      "set_weather",
+      "get_weather",
+      "get_players",
+      "get_world_info",
+      "send_message",
+      "get_connection_info",
+      "sequence",
+    ])
+    .describe("World management action to perform"),
+  time: z
+    .number()
+    .min(0)
+    .max(24000)
+    .describe(
+      "Time in ticks (0-24000, where 0=dawn, 6000=noon, 12000=dusk, 18000=midnight)"
+    )
+    .optional(),
+  weather: z
+    .enum(["clear", "rain", "thunder"])
+    .describe("Weather type to set")
+    .optional(),
+  duration: z
+    .number()
+    .min(0)
+    .describe("Weather duration in ticks (optional)")
+    .optional(),
+  message: z.string().describe("Message to send to all players").optional(),
+  target: z
+    .string()
+    .describe("Target player for message (optional, defaults to all players)")
+    .optional(),
+  steps: z
+    .array(z.unknown())
+    .describe(
+      'Array of world actions for sequence. Each step should have "type" field and relevant parameters.'
+    )
+    .optional(),
+};
+
+function createInputSchema() {
+  const { branch, actions } = inputContract("world", inputFields);
+  return actions([
+    ...[
+      "get_time",
+      "get_day",
+      "get_weather",
+      "get_players",
+      "get_world_info",
+      "get_connection_info",
+    ].map((a) => branch(a)),
+    branch("set_time", [], ["time"]),
+    branch("set_weather", ["duration"], ["weather"]),
+    branch("send_message", ["target"], ["message"]),
+  ]);
+}
 
 /**
  * World management tool
@@ -11,59 +75,8 @@ export class WorldTool extends BaseTool {
   readonly description =
     "World time/weather, online players and connection information. Actions: set_time, get_time, get_day, set_weather, get_weather, get_players, get_world_info, get_connection_info, send_message (all players, or target), sequence. For raw commands use execute_command.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "World management action to perform",
-        enum: [
-          "set_time",
-          "get_time",
-          "get_day",
-          "set_weather",
-          "get_weather",
-          "get_players",
-          "get_world_info",
-          "send_message",
-          "get_connection_info",
-          "sequence",
-        ],
-      },
-      time: {
-        type: "number",
-        description:
-          "Time in ticks (0-24000, where 0=dawn, 6000=noon, 12000=dusk, 18000=midnight)",
-        minimum: 0,
-        maximum: 24000,
-      },
-      weather: {
-        type: "string",
-        description: "Weather type to set",
-        enum: ["clear", "rain", "thunder"],
-      },
-      duration: {
-        type: "number",
-        description: "Weather duration in ticks (optional)",
-        minimum: 0,
-      },
-      message: {
-        type: "string",
-        description: "Message to send to all players",
-      },
-      target: {
-        type: "string",
-        description:
-          "Target player for message (optional, defaults to all players)",
-      },
-      steps: {
-        type: "array",
-        description:
-          'Array of world actions for sequence. Each step should have "type" field and relevant parameters.',
-      },
-    },
-    required: ["action"],
-  };
+  override readonly nativeInputSchema = createInputSchema();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Executes a world management operation

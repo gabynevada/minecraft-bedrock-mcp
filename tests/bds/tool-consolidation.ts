@@ -138,6 +138,44 @@ try {
       );
     });
     await check(
+      "sequence preflight rejects invalid shapes and batches before earlier writes",
+      async () => {
+        await call("execute_command", {
+          command: "setblock 74 -60 34 cobblestone",
+        });
+        for (const step of [
+          { tool: "build_shape", arguments: { shape: "cube" } },
+          {
+            tool: "build_shape",
+            arguments: { shape: "sphere", params: { centerX: 80, radius: -1 } },
+          },
+          { tool: "batch", arguments: { commands: [] } },
+          {
+            tool: "batch",
+            arguments: { commands: Array(1001).fill("time set day") },
+          },
+        ]) {
+          const result = await call(
+            "sequence",
+            {
+              steps: [
+                {
+                  tool: "execute_command",
+                  arguments: { command: "setblock 74 -60 34 diamond_block" },
+                },
+                step,
+              ],
+            },
+            true
+          );
+          assert(result.isError);
+          await call("execute_command", {
+            command: "testforblock 74 -60 34 cobblestone",
+          });
+        }
+      }
+    );
+    await check(
       "entities.spawn supports ring, grid and scatter; query/tag/remove still work",
       async () => {
         for (const pattern of ["ring", "grid", "scatter"]) {

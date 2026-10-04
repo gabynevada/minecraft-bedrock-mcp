@@ -1,5 +1,3 @@
-import { WebSocket } from "ws";
-
 // Tool type definitions (kept for compatibility with existing tools)
 // Note: When using the MCP SDK, these are mainly used internally by the tools and are registered with the SDK as Zod schemas
 
@@ -43,20 +41,6 @@ export interface Property {
   items?: Property;
   properties?: Record<string, Property>;
   required?: string[];
-}
-
-// Server type definitions
-
-/**
- * Information about the connected Minecraft player
- * Holds the WebSocket connection and player identification info
- *
- * @interface ConnectedPlayer
- */
-export interface ConnectedPlayer {
-  ws: WebSocket | null;
-  name: string;
-  id: string;
 }
 
 /**

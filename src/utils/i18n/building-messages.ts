@@ -62,7 +62,7 @@ export const BUILD_ERRORS: LocaleMessages = {
 
     // World state
     WORLD_NOT_AVAILABLE:
-      "World not available. Ensure Minecraft is connected via WebSocket",
+      "World not available. Ensure the behavior pack is polling the bridge",
     BUILD_IN_PROGRESS: "Another build operation is in progress",
 
     // Internal errors
@@ -120,7 +120,7 @@ export const BUILD_ERRORS: LocaleMessages = {
 
     // World state
     WORLD_NOT_AVAILABLE:
-      "ワールドが利用できません。MinecraftがWebSocketで接続されているか確認してください",
+      "ワールドが利用できません。ビヘイビアーパックがブリッジに接続しているか確認してください",
     BUILD_IN_PROGRESS: "別の建築操作が進行中です",
 
     // Internal errors

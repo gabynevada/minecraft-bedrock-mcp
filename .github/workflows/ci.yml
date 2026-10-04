@@ -41,5 +41,5 @@ jobs:
       - name: Build
         run: bun run build
 
-      - name: Check committed behavior pack output is up to date
-        run: git diff --exit-code -- behavior-pack/scripts
+      - name: Check generated behavior pack sources and output are up to date
+        run: git diff --exit-code -- behavior-pack/src behavior-pack/scripts

@@ -1,3 +1,4 @@
+// Generated from src/jobs/protocol.ts by scripts/sync-pack-sources.mjs. Do not edit.
 import type { AgentInput, AgentTask, Point } from "./agent-protocol.js";
 export const JOB_LIMITS = {
   active: 8,

@@ -15,7 +15,7 @@ function makeTool(result: {
     },
   } as unknown as World;
   const tool = new EntitiesTool();
-  tool.setSocketBEInstances(world);
+  tool.setWorld(world);
   return { tool, calls };
 }
 

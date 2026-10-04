@@ -1,7 +1,66 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { calculateParaboloidPositions } from "../../../utils/geometry/index.js";
 import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  centerX: z
+    .number()
+    .describe(
+      "Center X coordinate (east-west position of paraboloid base center)"
+    ),
+  centerY: z
+    .number()
+    .describe(
+      "Center Y coordinate (height/vertical position of paraboloid base, typically 64-100)"
+    ),
+  centerZ: z
+    .number()
+    .describe(
+      "Center Z coordinate (north-south position of paraboloid base center)"
+    ),
+  radius: z
+    .number()
+    .min(2)
+    .max(50)
+    .describe(
+      "Maximum radius at the top of the paraboloid in blocks. Small: 3-5, Medium: 8-12, Large: 15-20"
+    ),
+  height: z
+    .number()
+    .min(1)
+    .max(50)
+    .describe(
+      "Height of the paraboloid in blocks. Small: 5-8, Medium: 10-15, Large: 20-30"
+    ),
+  material: z
+    .string()
+    .describe(
+      "Block type to build with (e.g. stone, glass, wool, concrete, etc.)"
+    )
+    .optional(),
+  hollow: z
+    .boolean()
+    .describe(
+      "Make it hollow (true) for dish shell, or solid (false) for full paraboloid"
+    )
+    .optional(),
+  axis: z
+    .enum(["x", "y", "z"])
+    .describe(
+      "Paraboloid axis direction: x (east-west), y (up-down), z (north-south)"
+    )
+    .optional(),
+  direction: z
+    .enum(["positive", "negative"])
+    .describe(
+      "Opening direction: positive (opens toward +axis), negative (opens toward -axis)"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building paraboloid (satellite-dish-shaped) structures
@@ -42,73 +101,8 @@ export class BuildParaboloidTool extends BuildingTool {
   readonly name = "build_paraboloid";
   readonly description =
     "Build PARABOLOID: satellite dish, bowl, dish, parabolic. Requires: centerX,centerY,centerZ,radius,height. Optional: axis,direction";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      centerX: {
-        type: "number",
-        description:
-          "Center X coordinate (east-west position of paraboloid base center)",
-      },
-      centerY: {
-        type: "number",
-        description:
-          "Center Y coordinate (height/vertical position of paraboloid base, typically 64-100)",
-      },
-      centerZ: {
-        type: "number",
-        description:
-          "Center Z coordinate (north-south position of paraboloid base center)",
-      },
-      radius: {
-        type: "number",
-        description:
-          "Maximum radius at the top of the paraboloid in blocks. Small: 3-5, Medium: 8-12, Large: 15-20",
-        minimum: 2,
-        maximum: 50,
-      },
-      height: {
-        type: "number",
-        description:
-          "Height of the paraboloid in blocks. Small: 5-8, Medium: 10-15, Large: 20-30",
-        minimum: 1,
-        maximum: 50,
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build with (e.g. stone, glass, wool, concrete, etc.)",
-        default: "minecraft:stone",
-      },
-      hollow: {
-        type: "boolean",
-        description:
-          "Make it hollow (true) for dish shell, or solid (false) for full paraboloid",
-        default: false,
-      },
-      axis: {
-        type: "string",
-        description:
-          "Paraboloid axis direction: x (east-west), y (up-down), z (north-south)",
-        enum: ["x", "y", "z"],
-        default: "y",
-      },
-      direction: {
-        type: "string",
-        description:
-          "Opening direction: positive (opens toward +axis), negative (opens toward -axis)",
-        enum: ["positive", "negative"],
-        default: "positive",
-      },
-    },
-    required: ["centerX", "centerY", "centerZ", "radius", "height"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a paraboloid (satellite-dish-shaped) structure

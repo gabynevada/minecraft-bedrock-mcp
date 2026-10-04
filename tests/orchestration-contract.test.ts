@@ -5,6 +5,7 @@ import { nativeObjectSchema } from "../src/tools/base/tool.js";
 import { agentContext, type AgentContext } from "../src/agent/context.js";
 import { jobSchema } from "../src/jobs/schema.js";
 import { BaseTool } from "../src/tools/base/tool.js";
+import { BatchTool } from "../src/tools/core/batch.js";
 import { CameraTool } from "../src/tools/core/camera.js";
 import { SequenceTool } from "../src/tools/core/sequence.js";
 import type { InputSchema, ToolCallResult } from "../src/types.js";
@@ -46,7 +47,7 @@ function cameraFixture() {
   cameras.push(tool);
   const commands: string[] = [];
   const players = ["Alice", "Bob"];
-  tool.setSocketBEInstances({
+  tool.setWorld({
     getPlayers: async () => players.map((name) => ({ name })),
   } as unknown as World);
   tool.setCommandExecutor(async (command) => {
@@ -57,6 +58,43 @@ function cameraFixture() {
 }
 
 describe("sequence contracts", () => {
+  test.each([
+    { commands: [] },
+    { commands: Array.from({ length: 1001 }, () => "say too-many") },
+  ])(
+    "out-of-bounds batches cannot follow an earlier mutation (case %#)",
+    async ({ commands }) => {
+      const child = new RecordingTool("sample");
+      const batch = new BatchTool();
+      const sequence = new SequenceTool();
+      sequence.setToolRegistry(
+        new Map<string, BaseTool>([
+          [child.name, child],
+          [batch.name, batch],
+        ])
+      );
+      const result = await sequence.execute({
+        steps: [
+          { tool: "sample", arguments: { value: 1 } },
+          { tool: "batch", arguments: { commands } },
+        ],
+      });
+      expect(result.success).toBe(false);
+      expect(result.message).toContain("Invalid batch step");
+      expect(child.calls).toHaveLength(0);
+      const validate = new AjvJsonSchemaValidator().getValidator(
+        nativeObjectSchema(batch.nativeInputSchema)[
+          "~standard"
+        ].jsonSchema.input({ target: "draft-2020-12" })
+      );
+      expect(validate({ commands }).valid).toBe(false);
+      expect(validate({ commands: ["say valid"] }).valid).toBe(true);
+      expect(
+        validate({ commands: Array.from({ length: 1000 }, () => "say valid") })
+          .valid
+      ).toBe(true);
+    }
+  );
   test("conventional arguments and legacy calls share canonical validation", async () => {
     const child = new RecordingTool("sample");
     const sequence = new SequenceTool();
@@ -378,7 +416,7 @@ describe("camera ownership", () => {
     }
     const tool = new FastCamera();
     cameras.push(tool);
-    tool.setSocketBEInstances({
+    tool.setWorld({
       getPlayers: async () => [{ name: "Alice" }],
     } as unknown as World);
     tool.setCommandExecutor(async () => ({ success: true }));

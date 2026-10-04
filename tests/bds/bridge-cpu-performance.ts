@@ -11,15 +11,12 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { z } from "zod";
 import { BuildShapeTool } from "../../src/tools/advanced/building/build-shape.js";
-import { nativeObjectSchema } from "../../src/tools/base/tool.js";
 import { BiomeTool } from "../../src/tools/core/biome.js";
 import { BlocksTool } from "../../src/tools/core/blocks.js";
 import { LookTool } from "../../src/tools/core/look.js";
 import { ScanTool } from "../../src/tools/core/scan.js";
 import { SchematicTool } from "../../src/tools/core/schematic.js";
-import { SchemaToZodConverter } from "../../src/utils/schema-converter.js";
 import {
   compileToolInputSchema,
   ToolSchemaCache,
@@ -92,42 +89,33 @@ const schemaTools = [
 const schemaCache = new ToolSchemaCache();
 schemaTools.forEach((tool) => schemaCache.get(tool));
 const schemaRequestsPerSample = 200;
-const schemas = ["previous-per-request", "native-first", "cached"].map(
-  (mode) => {
-    const measurement = measure(() => {
-      let compiled = 0;
-      for (let i = 0; i < schemaRequestsPerSample; i++) {
-        const converter = new SchemaToZodConverter();
-        for (const tool of schemaTools) {
-          if (mode === "cached") {
-            schemaCache.get(tool);
-          } else if (mode === "native-first") {
-            compileToolInputSchema(tool);
-          } else {
-            // Previous registration converted even a native tool's fallback.
-            const shape = converter.convert(tool.inputSchema);
-            if (tool.nativeInputSchema)
-              nativeObjectSchema(tool.nativeInputSchema);
-            else z.object(shape);
-          }
-          compiled++;
+const schemas = ["native", "cached"].map((mode) => {
+  const measurement = measure(() => {
+    let compiled = 0;
+    for (let i = 0; i < schemaRequestsPerSample; i++) {
+      for (const tool of schemaTools) {
+        if (mode === "cached") {
+          schemaCache.get(tool);
+        } else {
+          compileToolInputSchema(tool);
         }
+        compiled++;
       }
-      return compiled;
-    });
-    const row = {
-      mode,
-      tools: schemaTools.map((tool) => tool.name),
-      requestsPerSample: schemaRequestsPerSample,
-      medianMsPerRequest: measurement.medianMs / schemaRequestsPerSample,
-      timesMsPerRequest: measurement.times.map(
-        (ms) => ms / schemaRequestsPerSample
-      ),
-    };
-    console.log(JSON.stringify(row));
-    return row;
-  }
-);
+    }
+    return compiled;
+  });
+  const row = {
+    mode,
+    tools: schemaTools.map((tool) => tool.name),
+    requestsPerSample: schemaRequestsPerSample,
+    medianMsPerRequest: measurement.medianMs / schemaRequestsPerSample,
+    timesMsPerRequest: measurement.times.map(
+      (ms) => ms / schemaRequestsPerSample
+    ),
+  };
+  console.log(JSON.stringify(row));
+  return row;
+});
 const compression = [];
 for (const name of existsSync(output)
   ? readdirSync(output).filter((n) => n.endsWith(".png"))

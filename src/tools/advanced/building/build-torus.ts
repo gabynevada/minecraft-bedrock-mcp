@@ -1,7 +1,48 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { calculateTorusPositions } from "../../../utils/geometry/index.js";
 import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  centerX: z.number().describe("Center X coordinate"),
+  centerY: z.number().describe("Center Y coordinate"),
+  centerZ: z.number().describe("Center Z coordinate"),
+  majorRadius: z
+    .number()
+    .min(3)
+    .max(50)
+    .describe(
+      "Outer ring size (how big the overall donut is). Small ring=8, Medium ring=15, Large ring=30. This determines the donut hole size"
+    ),
+  minorRadius: z
+    .number()
+    .min(1)
+    .max(20)
+    .describe(
+      "Tube thickness (how thick the donut ring is). Thin tube=2, Medium tube=4, Thick tube=8. Must be smaller than majorRadius"
+    ),
+  material: z
+    .string()
+    .describe(
+      "Block type to build with (e.g. stone for foundations, glass for decorative rings, water for fountains)"
+    )
+    .optional(),
+  hollow: z
+    .boolean()
+    .describe(
+      "Make it hollow (true) for ring shell only, or solid (false) for full torus structure"
+    )
+    .optional(),
+  axis: z
+    .enum(["x", "y", "z"])
+    .describe(
+      "Torus axis (normal to the plane): x (YZ-plane torus), y (XZ-plane torus), z (XY-plane torus)"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building torus (donut-shaped) structures
@@ -42,63 +83,8 @@ export class BuildTorusTool extends BuildingTool {
   readonly name = "build_torus";
   readonly description =
     "Build TORUS: donut, ring, circular fountain, arena seating, portal. Requires: centerX,centerY,centerZ,majorRadius,minorRadius. Optional: axis";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      centerX: {
-        type: "number",
-        description: "Center X coordinate",
-      },
-      centerY: {
-        type: "number",
-        description: "Center Y coordinate",
-      },
-      centerZ: {
-        type: "number",
-        description: "Center Z coordinate",
-      },
-      majorRadius: {
-        type: "number",
-        description:
-          "Outer ring size (how big the overall donut is). Small ring=8, Medium ring=15, Large ring=30. This determines the donut hole size",
-        minimum: 3,
-        maximum: 50,
-      },
-      minorRadius: {
-        type: "number",
-        description:
-          "Tube thickness (how thick the donut ring is). Thin tube=2, Medium tube=4, Thick tube=8. Must be smaller than majorRadius",
-        minimum: 1,
-        maximum: 20,
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build with (e.g. stone for foundations, glass for decorative rings, water for fountains)",
-        default: "minecraft:stone",
-      },
-      hollow: {
-        type: "boolean",
-        description:
-          "Make it hollow (true) for ring shell only, or solid (false) for full torus structure",
-        default: false,
-      },
-      axis: {
-        type: "string",
-        description:
-          "Torus axis (normal to the plane): x (YZ-plane torus), y (XZ-plane torus), z (XY-plane torus)",
-        enum: ["x", "y", "z"],
-        default: "y",
-      },
-    },
-    required: ["centerX", "centerY", "centerZ", "majorRadius", "minorRadius"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a torus (donut-shaped) structure

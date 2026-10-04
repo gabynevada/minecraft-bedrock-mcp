@@ -1,8 +1,42 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BaseTool } from "../../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { executeBuildWithOptimization } from "../../../utils/integration/build-executor.js";
 import { calculateLinePositions } from "../../../utils/geometry/index.js";
 import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  x1: z
+    .number()
+    .describe("Starting X coordinate (east-west position where line begins)"),
+  y1: z
+    .number()
+    .describe(
+      "Starting Y coordinate (height where line begins, typically 64 for ground level)"
+    ),
+  z1: z
+    .number()
+    .describe("Starting Z coordinate (north-south position where line begins)"),
+  x2: z
+    .number()
+    .describe("Ending X coordinate (east-west position where line ends)"),
+  y2: z
+    .number()
+    .describe(
+      "Ending Y coordinate (height where line ends, can be different for slopes/ramps)"
+    ),
+  z2: z
+    .number()
+    .describe("Ending Z coordinate (north-south position where line ends)"),
+  material: z
+    .string()
+    .describe(
+      "Block type to build the line with (e.g. stone, cobblestone, wood, concrete)"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building straight-line structures
@@ -40,53 +74,8 @@ export class BuildLineTool extends BaseTool {
   readonly name = "build_line";
   readonly description =
     "Build a straight line of blocks between two points. Perfect for paths, roads, fences, bridges, pillars, or structural frameworks. Example: from (0,64,0) to (10,80,10) creates a diagonal line useful for building supports or artistic structures";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      x1: {
-        type: "number",
-        description:
-          "Starting X coordinate (east-west position where line begins)",
-      },
-      y1: {
-        type: "number",
-        description:
-          "Starting Y coordinate (height where line begins, typically 64 for ground level)",
-      },
-      z1: {
-        type: "number",
-        description:
-          "Starting Z coordinate (north-south position where line begins)",
-      },
-      x2: {
-        type: "number",
-        description: "Ending X coordinate (east-west position where line ends)",
-      },
-      y2: {
-        type: "number",
-        description:
-          "Ending Y coordinate (height where line ends, can be different for slopes/ramps)",
-      },
-      z2: {
-        type: "number",
-        description:
-          "Ending Z coordinate (north-south position where line ends)",
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build the line with (e.g. stone, cobblestone, wood, concrete)",
-        default: "minecraft:stone",
-      },
-    },
-    required: ["x1", "y1", "z1", "x2", "y2", "z2"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a straight-line structure

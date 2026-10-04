@@ -430,7 +430,7 @@ existing pack read primitives and renderers. The public scan interface now has
 three strict actions (`survey`, `inspect`, `validate_site`). Exact reads moved
 to `block_query.read`; state-preserving exports moved to `schematic.capture`.
 README, active build/verification skills, sequence callers and regression
-fixtures were migrated together. See [the current API](../README.md#terrain-inspection).
+fixtures were migrated together. See [the current API](tools.md#terrain-inspection).
 
 The shared reader tries loaded blocks immediately, then retries only missing
 coordinates under a scoped temporary lease. It reconciles missing, malformed

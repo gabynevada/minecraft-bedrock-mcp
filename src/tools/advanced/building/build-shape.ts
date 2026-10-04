@@ -2,7 +2,6 @@ import { z } from "zod";
 import { BaseTool } from "../../base/tool.js";
 import type { InputSchema, ToolCallResult } from "../../../types.js";
 import type { World } from "../../../types/minecraft.js";
-import { SchemaToZodConverter } from "../../../utils/schema-converter.js";
 import { BuildCubeTool } from "./build-cube.js";
 import { BuildLineTool } from "./build-line.js";
 import { BuildSphereTool } from "./build-sphere.js";
@@ -17,7 +16,12 @@ import { BuildHyperboloidTool } from "./build-hyperboloid.js";
 /** One public entry point; geometry implementations remain independently testable. */
 export class BuildShapeTool extends BaseTool {
   readonly name = "build_shape";
-  private readonly shapes: Map<string, BaseTool> = new Map(
+  private readonly shapes = new Map<
+    string,
+    BaseTool & {
+      nativeInputSchema: z.ZodObject<Record<string, z.ZodType>>;
+    }
+  >(
     [
       new BuildCubeTool(),
       new BuildLineTool(),
@@ -30,6 +34,30 @@ export class BuildShapeTool extends BaseTool {
       new BuildParaboloidTool(),
       new BuildHyperboloidTool(),
     ].map((tool) => [tool.name.replace("build_", ""), tool])
+  );
+  private readonly parameterSchemas = new Map(
+    [...this.shapes].map(([shape, tool]) => {
+      const { action: _action, ...fields } = tool.nativeInputSchema.shape;
+      return [shape, z.object(fields).strict()];
+    })
+  );
+  override readonly nativeInputSchema = z.union(
+    [...this.shapes.keys()].flatMap((shape) => [
+      z
+        .object({
+          shape: z.literal(shape),
+          action: z.literal("describe"),
+          params: z.record(z.string(), z.unknown()).optional(),
+        })
+        .strict(),
+      z
+        .object({
+          shape: z.literal(shape),
+          action: z.literal("build").optional(),
+          params: this.parameterSchemas.get(shape)!,
+        })
+        .strict(),
+    ])
   );
   readonly description =
     'Build geometric shapes with optimized placement and chunk loading. Choose shape and pass its parameters in params. action:"describe" returns the selected shape\'s exact parameter schema without changing the world. Default action is build. Example: {shape:"sphere",params:{centerX:0,centerY:70,centerZ:0,radius:4,material:"stone"}}. Cube/line use x1,y1,z1,x2,y2,z2; other shapes have shape-specific radii, heights or control points. Use schematic for mixed materials and block states.';
@@ -55,9 +83,9 @@ export class BuildShapeTool extends BaseTool {
     required: ["shape"],
   };
 
-  override setSocketBEInstances(world: World | null): void {
-    super.setSocketBEInstances(world);
-    this.shapes.forEach((tool) => tool.setSocketBEInstances(world));
+  override setWorld(world: World | null): void {
+    super.setWorld(world);
+    this.shapes.forEach((tool) => tool.setWorld(world));
   }
 
   override setCommandExecutor(
@@ -72,32 +100,19 @@ export class BuildShapeTool extends BaseTool {
     action?: string;
     params?: Record<string, unknown>;
   }): Promise<ToolCallResult> {
-    const tool = this.shapes.get(args.shape);
-    if (!tool) return this.createErrorResponse(`Unknown shape: ${args.shape}`);
+    const validated = this.nativeInputSchema.safeParse(args);
+    if (!validated.success)
+      return this.createErrorResponse(
+        `Invalid shape input: ${validated.error.message}`
+      );
+    const tool = this.shapes.get(args.shape)!;
     if (args.action === "describe") {
-      const { action: _action, ...properties } = tool.inputSchema.properties;
       return this.createSuccessResponse(`Parameters for ${args.shape}`, {
         shape: args.shape,
         description: tool.description,
-        schema: { ...tool.inputSchema, properties },
+        schema: z.toJSONSchema(this.parameterSchemas.get(args.shape)!),
       });
     }
-    if (args.action !== undefined && args.action !== "build")
-      return this.createErrorResponse("action must be build or describe");
-    if (
-      !args.params ||
-      typeof args.params !== "object" ||
-      Array.isArray(args.params)
-    )
-      return this.createErrorResponse("params is required when building");
-    const schema = z
-      .object(new SchemaToZodConverter().convert(tool.inputSchema))
-      .strict();
-    const parsed = schema.safeParse({ ...args.params, action: "build" });
-    if (!parsed.success)
-      return this.createErrorResponse(
-        `Invalid ${args.shape} parameters: ${parsed.error.message}`
-      );
-    return tool.execute(parsed.data);
+    return tool.execute({ ...validated.data.params, action: "build" });
   }
 }

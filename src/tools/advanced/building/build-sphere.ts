@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { calculateSpherePositions } from "../../../utils/geometry/index.js";
@@ -25,6 +27,46 @@ function normalizeDirection(direction: string): Direction {
     ? (direction as Direction)
     : "+y";
 }
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  centerX: z
+    .number()
+    .describe("Center X coordinate (east-west position of sphere center)"),
+  centerY: z
+    .number()
+    .describe(
+      "Center Y coordinate (height/vertical position of sphere center, typically 64-100)"
+    ),
+  centerZ: z
+    .number()
+    .describe("Center Z coordinate (north-south position of sphere center)"),
+  radius: z
+    .number()
+    .min(1)
+    .max(20)
+    .describe(
+      "Radius of the sphere in blocks (how big the sphere is). Small: 3-5, Medium: 8-12, Large: 15-20"
+    ),
+  material: z
+    .string()
+    .describe(
+      "Block type to build with (e.g. stone, glass, wool, concrete, etc.)"
+    )
+    .optional(),
+  hollow: z
+    .boolean()
+    .describe(
+      "Make it hollow (true) for sphere shell/dome, or solid (false) for full sphere"
+    )
+    .optional(),
+  direction: z
+    .enum(["+x", "+y", "+z", "-x", "-y", "-z", "custom"])
+    .describe(
+      "Orientation direction: +x, +y, +z, -x, -y, -z, or custom for advanced rotation"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building spherical structures
@@ -64,59 +106,8 @@ export class BuildSphereTool extends BuildingTool {
   readonly name = "build_sphere";
   readonly description =
     "Build SPHERE: ball, dome, round structure, planet, orb. Specify center (centerX,centerY,centerZ) + radius. Coordinates can be positive or negative (e.g. centerX:-25, centerZ:-75). Perfect for domes, decorations, planets, bubbles.";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      centerX: {
-        type: "number",
-        description:
-          "Center X coordinate (east-west position of sphere center)",
-      },
-      centerY: {
-        type: "number",
-        description:
-          "Center Y coordinate (height/vertical position of sphere center, typically 64-100)",
-      },
-      centerZ: {
-        type: "number",
-        description:
-          "Center Z coordinate (north-south position of sphere center)",
-      },
-      radius: {
-        type: "number",
-        description:
-          "Radius of the sphere in blocks (how big the sphere is). Small: 3-5, Medium: 8-12, Large: 15-20",
-        minimum: 1,
-        maximum: 20,
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build with (e.g. stone, glass, wool, concrete, etc.)",
-        default: "minecraft:stone",
-      },
-      hollow: {
-        type: "boolean",
-        description:
-          "Make it hollow (true) for sphere shell/dome, or solid (false) for full sphere",
-        default: false,
-      },
-      direction: {
-        type: "string",
-        description:
-          "Orientation direction: +x, +y, +z, -x, -y, -z, or custom for advanced rotation",
-        enum: ["+x", "+y", "+z", "-x", "-y", "-z", "custom"],
-        default: "+y",
-      },
-    },
-    required: ["centerX", "centerY", "centerZ", "radius"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a spherical structure

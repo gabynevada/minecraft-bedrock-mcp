@@ -1,3 +1,10 @@
+import { z } from "zod";
+import {
+  toolInputMetadata,
+  constrain,
+  coordinateGroup,
+  managedSelector,
+} from "../schema-helpers.js";
 import type { AgentSnapshot } from "../../agent/protocol.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
@@ -49,6 +56,88 @@ interface LookArgs {
   quality?: string;
 }
 
+const inputFields = {
+  agent: z.string().describe("Named managed player").optional(),
+  agent_id: z.string().describe("Stable managed player ID").optional(),
+  player_name: z
+    .string()
+    .describe(
+      "Look through this player's eyes (default: the local/first player)"
+    )
+    .optional(),
+  x: z
+    .number()
+    .describe("Camera EYE X (overrides the player's position)")
+    .optional(),
+  y: z
+    .number()
+    .describe(
+      "Camera EYE Y — standing on a floor at Y=f, eyes are at f+2.62 (feet f+1 plus 1.62)"
+    )
+    .optional(),
+  z: z.number().describe("Camera EYE Z").optional(),
+  yaw: z
+    .number()
+    .describe(
+      "Facing in degrees, Minecraft convention: 0=south(+Z), 90=west, 180=north, -90=east"
+    )
+    .optional(),
+  pitch: z
+    .number()
+    .min(-89)
+    .max(89)
+    .describe("Degrees; positive looks down, negative up (-89..89)")
+    .optional(),
+  look_at_x: z
+    .number()
+    .describe("Aim at this point instead of yaw/pitch (X)")
+    .optional(),
+  look_at_y: z.number().describe("Aim point Y").optional(),
+  look_at_z: z.number().describe("Aim point Z").optional(),
+  fov: z
+    .number()
+    .min(30)
+    .max(120)
+    .describe("Horizontal field of view in degrees (default 80)")
+    .optional(),
+  distance: z
+    .number()
+    .min(8)
+    .max(128)
+    .describe("How far rays travel, in blocks (default 64)")
+    .optional(),
+  quality: z
+    .enum(["low", "medium", "high"])
+    .describe(
+      "Ray grid: low 96×54 (fastest), medium 160×90 (default), high 240×135"
+    )
+    .optional(),
+};
+
+function createInputSchema() {
+  return z.union(
+    constrain(
+      constrain(
+        constrain(
+          [z.object(inputFields).strict()],
+          coordinateGroup(["x", "y", "z"], inputFields)
+        ),
+        coordinateGroup(["look_at_x", "look_at_y", "look_at_z"], inputFields)
+      ),
+      managedSelector([
+        "x",
+        "y",
+        "z",
+        "yaw",
+        "pitch",
+        "look_at_x",
+        "look_at_y",
+        "look_at_z",
+      ])
+    )
+  );
+}
+
 /**
  * First-person view: what a player standing somewhere would actually see.
  *
@@ -81,63 +170,8 @@ export class LookTool extends BaseTool {
   readonly description =
     "See the world FIRST-PERSON, as a player standing there would: returns an image from the camera's eye (real block shapes, edges outlined, distant blocks fogged, rays see through glass so you can look into rooms through windows) plus what's under the crosshair, which blocks fill the view, and which mobs are visible or hidden behind blocks. Camera defaults to a player's eyes and facing; or pass x,y,z (EYE position) and aim with yaw/pitch or look_at_x/y/z. Use it to check a room from inside, a view from a window, or how a build looks from where someone will stand. For overhead/plan/elevation views use `scan`.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      agent: { type: "string", description: "Named managed player" },
-      agent_id: { type: "string", description: "Stable managed player ID" },
-      player_name: {
-        type: "string",
-        description:
-          "Look through this player's eyes (default: the local/first player)",
-      },
-      x: {
-        type: "number",
-        description: "Camera EYE X (overrides the player's position)",
-      },
-      y: {
-        type: "number",
-        description:
-          "Camera EYE Y — standing on a floor at Y=f, eyes are at f+2.62 (feet f+1 plus 1.62)",
-      },
-      z: { type: "number", description: "Camera EYE Z" },
-      yaw: {
-        type: "number",
-        description:
-          "Facing in degrees, Minecraft convention: 0=south(+Z), 90=west, 180=north, -90=east",
-      },
-      pitch: {
-        type: "number",
-        description: "Degrees; positive looks down, negative up (-89..89)",
-        minimum: -89,
-        maximum: 89,
-      },
-      look_at_x: {
-        type: "number",
-        description: "Aim at this point instead of yaw/pitch (X)",
-      },
-      look_at_y: { type: "number", description: "Aim point Y" },
-      look_at_z: { type: "number", description: "Aim point Z" },
-      fov: {
-        type: "number",
-        description: "Horizontal field of view in degrees (default 80)",
-        minimum: 30,
-        maximum: 120,
-      },
-      distance: {
-        type: "number",
-        description: "How far rays travel, in blocks (default 64)",
-        minimum: 8,
-        maximum: 128,
-      },
-      quality: {
-        type: "string",
-        description:
-          "Ray grid: low 96×54 (fastest), medium 160×90 (default), high 240×135",
-        enum: ["low", "medium", "high"],
-      },
-    },
-  };
+  override readonly nativeInputSchema = createInputSchema();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   async execute(args: LookArgs): Promise<ToolCallResult> {
     if (this.characterOnly && !args.agent && !args.agent_id)

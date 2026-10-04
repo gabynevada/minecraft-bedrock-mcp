@@ -4,8 +4,10 @@
   "description": "Behavior pack that connects BDS to the MCP bridge server",
   "private": true,
   "scripts": {
-    "build": "tsc",
-    "dev": "tsc --watch"
+    "sync": "node ../scripts/sync-pack-sources.mjs",
+    "sync:check": "node ../scripts/sync-pack-sources.mjs --check",
+    "build": "npm run sync && tsc",
+    "dev": "npm run sync && tsc --watch"
   },
   "devDependencies": {
     "@minecraft/server": "2.11.0-beta.1.26.52-stable",
