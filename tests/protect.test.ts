@@ -953,8 +953,22 @@ test("bridge search lets native tracking reacquire without issuing stale turns",
       };
       return o;
     },
-    act: async () => {
-      throw new Error("bridge must not turn during native tracking");
+    act: async (input) => {
+      expect(input.behavior).toMatchObject({
+        kind: "escort",
+        continuous: true,
+      });
+      return {
+        ...v.self,
+        action: {
+          action_id: input.request_id!,
+          action: input.action,
+          state: "completed",
+          reason: null,
+          elapsed_ticks: 0,
+          evidence: { outcome: "escort_intent_accepted" },
+        },
+      };
     },
   }).run(goal, v.protection!, {
     signal: abort.signal,
@@ -970,7 +984,7 @@ test("bridge search lets native tracking reacquire without issuing stale turns",
     },
   });
   expect(r.state).toBe("cancelled");
-  expect(r.actions).toBe(0);
+  expect(r.actions).toBe(1);
   expect(observations).toBe(2);
   expect(progress.tracking?.reacquisitions).toBe(1);
 });
@@ -1907,7 +1921,7 @@ test("an approaching hostile is offered as preemptive defense and labeled as not
   });
 });
 
-test("after a second without the ward the controller searches its last witnessed position", async () => {
+test("lost contact immediately renews native escort to search witnessed history", async () => {
   const v = view();
   v.visible = v.visible.filter((e) => e.entity_id !== "ward");
   v.tick = 200;
@@ -1950,7 +1964,8 @@ test("after a second without the ward the controller searches its last witnessed
   expect(r.state).toBe("cancelled");
   expect(sent).toHaveLength(1);
   expect(sent[0]?.behavior).toMatchObject({
-    kind: "search",
+    kind: "escort",
+    continuous: true,
     follow_distance: 3,
   });
 });
@@ -2174,4 +2189,119 @@ test("attackers stay confirmed for 30 s by default, up to 5 minutes, while calm 
   expect(protectPlan(goal, v).routine).toBeUndefined();
   v.tick = 202;
   expect(protectPlan(goal, v).routine).toBeNull();
+});
+
+test("walk-first teleport recovery is explicit and requires persistent protection", () => {
+  expect(
+    protectGoalSchema.safeParse({
+      type: "protect",
+      player: "Ward",
+      navigation: { recovery: "walk_then_teleport" },
+    }).success
+  ).toBe(false);
+  expect(
+    protectGoalSchema.parse({
+      type: "protect",
+      player: "Ward",
+      persistent: true,
+      navigation: { recovery: "walk_then_teleport" },
+    }).navigation?.recovery
+  ).toBe("walk_then_teleport");
+  expect(
+    protectGoalSchema.parse({
+      type: "protect",
+      player: "Ward",
+      navigation: { recovery: "never" },
+    }).navigation?.recovery
+  ).toBe("never");
+});
+
+test("a calm escort is stopped before awaiting a tactical model response", async () => {
+  const v = view();
+  damage(v);
+  v.self.navigation = {
+    state: "walking",
+    registration: "r",
+    expires_tick: v.tick + 80,
+    replans: 0,
+    failed_plans: 0,
+    stalled_ticks: 0,
+    useful_distance: 1,
+    recovery_attempts: 0,
+    teleports: 0,
+  };
+  const sent: AgentInput[] = [];
+  const abort = new AbortController();
+  const result = await new ProtectController({
+    observe: async () => v,
+    act: async (input) => {
+      sent.push(input);
+      return {
+        ...v.self,
+        action: {
+          action_id: input.request_id!,
+          action: input.action,
+          state: "completed",
+          reason: null,
+          elapsed_ticks: 0,
+          evidence: {},
+        },
+      };
+    },
+  }).run(goal, v.protection!, {
+    signal: abort.signal,
+    maxActions: 10,
+    expiresAt: Date.now() + 1000,
+    generation: "g",
+    progress: { phase: "starting", observed_damage: 0, questions: 0 },
+    evaluate: async () => {
+      expect(sent.map((x) => x.action)).toEqual(["stop"]);
+      abort.abort();
+      throw new Error("cancelled decision");
+    },
+    onProgress: () => {},
+  });
+  expect(result.state).toBe("cancelled");
+  expect(sent).toHaveLength(1);
+});
+
+test("periodic calm check-ins do not interrupt an active walking escort", async () => {
+  const v = view();
+  v.visible = v.visible.filter((e) => e.entity_id !== "enemy");
+  v.visible[0]!.position.z = 6;
+  // A healing alternative makes a check-in meaningful when stationary.
+  v.self.health = 14;
+  v.self.navigation = {
+    state: "walking",
+    registration: "r",
+    expires_tick: v.tick + 80,
+    replans: 0,
+    failed_plans: 0,
+    stalled_ticks: 0,
+    useful_distance: 1,
+    recovery_attempts: 0,
+    teleports: 0,
+  };
+  const sent: AgentInput[] = [];
+  let decisions = 0;
+  await new ProtectController({
+    observe: async () => structuredClone(v),
+    act: async (input) => {
+      sent.push(input);
+      return v.self;
+    },
+  }).run({ ...goal, calm_check_ms: 1 }, v.protection!, {
+    signal: new AbortController().signal,
+    maxActions: 10,
+    expiresAt: Date.now() + 400,
+    generation: "g",
+    progress: { phase: "starting", observed_damage: 0, questions: 0 },
+    evaluate: async () => {
+      decisions++;
+      return modelResponse(protectPlan(goal, v));
+    },
+    onProgress: () => {},
+  });
+  expect(decisions).toBe(0);
+  expect(sent).toEqual([]);
 });

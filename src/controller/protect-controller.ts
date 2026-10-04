@@ -33,6 +33,7 @@ export interface ProtectProgress extends TacticalProgress<
   /** Persistent protection: automatic recoveries instead of escalation. */
   guardian?: PersistentRecovery;
   incoming?: ProtectionView["incoming"];
+  navigation?: import("../agent/protocol.js").NavigationView;
 }
 /** Native failures meaning the attacker or ward briefly left view. */
 const VISIBILITY_FAILURES = [
@@ -133,6 +134,8 @@ export class ProtectController {
         selfDamageBase + (v.protection.observed_self_damage ?? 0);
       o.progress.aggression = v.protection.events.slice(-8);
       if (v.protection.incoming) o.progress.incoming = v.protection.incoming;
+      if (v.self.navigation) o.progress.navigation = v.self.navigation;
+      else delete o.progress.navigation;
       t.observed(v);
       return v;
     };
@@ -158,6 +161,59 @@ export class ProtectController {
             tick: v.tick,
           };
         const plan = protectPlan(goal, v);
+        const navigation = v.self.navigation;
+        const moving =
+          navigation?.registration === registration.registration &&
+          (navigation.expires_tick ?? 0) > v.tick &&
+          !["interrupted", "expired"].includes(navigation.state);
+        const keepEscort = async () => {
+          if (!moving || (navigation!.expires_tick ?? 0) - v.tick <= 40) {
+            o.progress.routine_decisions =
+              (o.progress.routine_decisions ?? 0) + 1;
+            await t.act(
+              {
+                action: "behavior",
+                behavior: {
+                  kind: "escort",
+                  registration: registration.registration,
+                  follow_distance: goal.follow_distance,
+                  continuous: true,
+                },
+              },
+              v
+            );
+          }
+          report(
+            navigation?.state === "blocked"
+              ? "impaired"
+              : navigation?.state === "holding"
+                ? "watch"
+                : navigation?.state === "searching"
+                  ? "search"
+                  : "escort"
+          );
+          await wait(100, o.signal);
+        };
+        const recentThreat =
+          v.protection!.events.some((e) => v.tick - e.tick <= 200) ||
+          v.protection!.incoming?.threats.some(
+            (threat) => threat.expires_tick >= v.tick
+          );
+        const missing = [
+          "TARGET_NOT_VISIBLE",
+          "TARGET_DIMENSION_CHANGED",
+          "TARGET_UNAVAILABLE",
+        ].includes(plan.reason ?? "");
+        if (missing && !recentThreat) {
+          lostAt ||= Date.now();
+          if (
+            !goal.persistent &&
+            Date.now() - lostAt >= goal.lost_contact_timeout_ms
+          )
+            return t.finish("needs_plan", "TARGET_LOST");
+          await keepEscort();
+          continue;
+        }
         // Knockback temporarily removes ground-step affordances. Reobserve
         // without issuing movement, spending model quota, or weakening guards.
         // Keep one deadline across intervening lost-contact observations.
@@ -223,6 +279,7 @@ export class ProtectController {
         // Calm moments follow rules, with an occasional Jev check-in when
         // there is more than one real option to weigh.
         const checkIn =
+          (!moving || navigation!.state === "holding") &&
           plan.routine !== undefined &&
           goal.calm_check_ms > 0 &&
           Date.now() - lastJevAt >= goal.calm_check_ms &&
@@ -231,6 +288,24 @@ export class ProtectController {
             0
           ) > 1;
         const routine = checkIn ? undefined : plan.routine;
+        if (
+          !checkIn &&
+          ((routine === null && moving) ||
+            ["escort", "regroup"].includes(
+              routine?.input?.behavior?.kind ?? ""
+            ))
+        ) {
+          delete o.progress.reassessment;
+          delete o.progress.combat_recovery;
+          o.progress.decision_source = "routine";
+          if (o.resupplyWanted?.(v) && routine === null)
+            return t.finish("needs_plan", "RESUPPLY_NEEDED");
+          await keepEscort();
+          continue;
+        }
+        // Tactical decisions and other actions take exclusive ownership. Stop
+        // the previous escort before awaiting inference, even if it returns late.
+        if (moving) await t.act({ action: "stop" }, v);
         const only =
           routine === null ||
           (Object.keys(plan.branches).length === 1 &&

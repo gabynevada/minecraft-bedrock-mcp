@@ -32,6 +32,8 @@ export interface NativeBehavior {
   registration: string;
   style?: "melee" | "bow";
   follow_distance?: number;
+  /** Escort intent acceptance/renewal; locomotion runs under a short native lease. */
+  continuous?: boolean;
 }
 export interface AgentInput {
   /** Internal goal-controller action; intentionally absent from the public schema. */
@@ -146,8 +148,9 @@ export interface ProtectionConfig {
   /** Treat witnessed hostile mobs near the ward as confirmed attackers. */
   engage_hostiles?: boolean;
   hostile_radius?: number;
-  /** Persistent guardians teleport beside an unseen online ward, like a tamed wolf. */
+  /** Permit registration without sight and explicit, evidence-based recovery. */
   rejoin?: boolean;
+  navigation_recovery?: "walk_then_teleport" | "never";
 }
 /** Native hunt assignment: pursue and fight the named players. */
 export interface HuntConfig {
@@ -321,7 +324,39 @@ export interface AgentAction {
   elapsed_ticks: number;
   evidence: Record<string, unknown>;
 }
+/** Live locomotion evidence, separate from the receipt accepting an intent. */
+export interface NavigationView {
+  state:
+    | "idle"
+    | "walking"
+    | "routing"
+    | "holding"
+    | "airborne"
+    | "searching"
+    | "blocked"
+    | "interrupted"
+    | "expired";
+  registration?: string;
+  expires_tick?: number;
+  target?: Point;
+  remaining_distance?: number;
+  full_path?: boolean;
+  replans: number;
+  failed_plans: number;
+  stalled_ticks: number;
+  useful_distance: number;
+  recovery_attempts: number;
+  teleports: number;
+  reason?: string;
+  last_teleport?: {
+    reason: string;
+    tick: number;
+    stalled_ticks: number;
+    recovery_attempts: number;
+  };
+}
 export interface AgentSnapshot {
+  navigation?: NavigationView;
   identity: string;
   agent_id?: string;
   name?: string;

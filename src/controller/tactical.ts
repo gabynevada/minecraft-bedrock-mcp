@@ -224,6 +224,7 @@ export function behaviorProgressed(
         : kind === "recover"
           ? e["outcome"] === "consumed"
           : Number(e["distance_moved"] ?? 0) > 0.1 ||
+            e["outcome"] === "escort_intent_accepted" ||
             e["outcome"] === "escort_distance_reached" ||
             e["outcome"] === "regroup_distance_reached" ||
             (typeof e["outcome"] === "string" &&

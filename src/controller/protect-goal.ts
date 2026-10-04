@@ -133,6 +133,9 @@ async function registerProtection(
       ? { engage_hostiles: true, hostile_radius: goal.hostile_radius }
       : {}),
     ...(goal.persistent ? { rejoin: true } : {}),
+    navigation_recovery:
+      goal.navigation?.recovery ??
+      (goal.persistent ? "walk_then_teleport" : "never"),
   });
   if (!registered.success)
     throw new Error(registered.message ?? "PROTECTION_UNAVAILABLE");

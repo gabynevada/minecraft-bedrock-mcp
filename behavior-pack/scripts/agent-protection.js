@@ -1,7 +1,10 @@
 import { world, system } from "@minecraft/server";
 import { pointInSight } from "./entity-visual.js";
+import { apart, hazardous } from "./agent-navigation.js";
 import { witnessed, noticed, struckBy, hostile, onEntityHurt, joinedAt, lowerShield, holdsShield, newTrack, refreshTrack, searchGaze, estimateThreats, } from "./agent-perception.js";
 const records = new Map();
+// Cooldown survives registration/session retries, but never stores target positions.
+const rejoins = new Map();
 let subscribed = false, sequence = 0;
 /** A ward that just joined gets this long for its chunks to load. */
 const REJOIN_SETTLE_MS = 5000;
@@ -110,6 +113,7 @@ function spotNear(ward) {
                 const floor = dim.getBlock({ ...feet, y: feet.y - 1 });
                 if (!floor?.isSolid ||
                     floor.isLiquid ||
+                    hazardous(floor.typeId) ||
                     !dim.getBlock(feet)?.isAir ||
                     !dim.getBlock({ ...feet, y: feet.y + 1 })?.isAir)
                     continue;
@@ -123,7 +127,7 @@ function spotNear(ward) {
         }
     return undefined;
 }
-/** Wolf-style return: appear beside the ward, facing it. */
+/** Recovery authorized by recoverEscort: appear at a checked landing spot. */
 function rejoinWard(p, ward) {
     if ((ward.getComponent("minecraft:health")?.currentValue ?? 0) <= 0)
         throw new Error("TARGET_DEAD");
@@ -160,13 +164,8 @@ export function registerProtection(agent, owner, p, config, valid) {
             pointInSight(p.dimension, eye, head))
             // Close and in plain view: turn to face the ward; escort walks from here.
             p.lookAtLocation(head);
-        else if (Date.now() - joinedAt(ward.id) < REJOIN_SETTLE_MS)
-            throw new Error("REJOIN_PENDING");
-        else
-            rejoinWard(p, ward);
-        // A turn or teleport can settle on the next tick; the caller retries.
-        if (!witnessed(p, ward))
-            throw new Error("REJOIN_PENDING");
+        // Registration grants an assignment, never a teleport. A later authorized
+        // escort intent must establish failure or sustained extreme separation.
         target = ward;
     }
     if (!target)
@@ -183,9 +182,17 @@ export function registerProtection(agent, owner, p, config, valid) {
         damage: 0,
         selfDamage: 0,
         incomplete: false,
-        lastSeen: Date.now(),
+        lastSeen: witnessed(p, target) ? Date.now() : 0,
         memory: new Map(),
-        tracking: newTrack(target, system.currentTick),
+        tracking: witnessed(p, target)
+            ? newTrack(target, system.currentTick)
+            : {
+                ...newTrack(p, -1000000),
+                state: "searching",
+            },
+        trail: witnessed(p, target)
+            ? [{ position: { ...target.location }, tick: system.currentTick }]
+            : [],
     };
     records.set(agent, r);
     return protectionView(agent, owner);
@@ -283,7 +290,14 @@ export function trackProtection(agent, owner, steer) {
         records.delete(agent);
         return;
     }
-    const target = world.getEntity(r.victim);
+    let target = world.getEntity(r.victim);
+    if (!target?.isValid && r.config.rejoin) {
+        target = world
+            .getAllPlayers()
+            .find((e) => e.name === r.name && e.id !== r.player.id);
+        if (target)
+            r.victim = target.id;
+    }
     if (!target?.isValid || target.dimension.id !== r.player.dimension.id)
         return;
     const t = r.tracking, now = system.currentTick;
@@ -300,6 +314,14 @@ export function trackProtection(agent, owner, steer) {
     if (steer && glance)
         r.player.lookAtLocation(t.head);
     if (witnessed(r.player, target)) {
+        const previous = r.trail[r.trail.length - 1];
+        if (previous && apart(previous.position, target.location) > 12)
+            r.trail = [];
+        if (!previous || apart(previous.position, target.location) >= 0.75) {
+            r.trail.push({ position: { ...target.location }, tick: now });
+            if (r.trail.length > 128)
+                r.trail.shift();
+        }
         refreshTrack(t, target, now);
         r.lastSeen = Date.now();
         if (steer && !focus)
@@ -381,12 +403,16 @@ export function protectionView(agent, owner) {
         observed_self_damage: r.selfDamage,
         incoming: incomingThreats(agent, owner),
         incomplete: r.incomplete,
-        tracking: {
-            state: r.tracking.state,
-            last_seen_tick: r.tracking.tick,
-            last_seen_position: { ...r.tracking.position },
-            reacquisitions: r.tracking.reacquisitions,
-        },
+        ...(r.tracking.tick >= 0
+            ? {
+                tracking: {
+                    state: r.tracking.state,
+                    last_seen_tick: r.tracking.tick,
+                    last_seen_position: { ...r.tracking.position },
+                    reacquisitions: r.tracking.reacquisitions,
+                },
+            }
+            : {}),
         ...(reason ? { reason } : {}),
     };
 }
@@ -466,6 +492,89 @@ export function lastSeenWard(agent, owner, registration) {
         tracking: t.state === "tracking",
         age_ticks: system.currentTick - t.tick,
     };
+}
+/** A witnessed destination or the next retained corner; never hidden live motion. */
+export function escortDestination(agent, owner, registration) {
+    checkProtectionActive(agent, owner, registration);
+    const r = records.get(agent);
+    const target = world.getEntity(r.victim);
+    if (target?.isValid && target.dimension.id !== r.player.dimension.id) {
+        r.trail = [];
+        return undefined;
+    }
+    const reached = (pt) => apart(r.player.location, pt) < 0.75 &&
+        Math.abs(r.player.location.y - pt.y) < 0.6;
+    let passed = -1;
+    for (let i = 0; i < r.trail.length; i++)
+        if (reached(r.trail[i].position))
+            passed = i;
+    if (passed >= 0)
+        r.trail.splice(0, passed + 1);
+    if (target?.isValid &&
+        target.dimension.id === r.player.dimension.id &&
+        witnessed(r.player, target))
+        return { ...target.location };
+    r.trail = r.trail.filter((pt) => system.currentTick - pt.tick <= 600);
+    while (r.trail.length && reached(r.trail[0].position))
+        r.trail.shift();
+    if (r.trail[0])
+        return { ...r.trail[0].position };
+    // The final sighting can fall between sampled trail points. Reach it before
+    // searching, particularly when a stair obscures the ward's next step.
+    return system.currentTick - r.tracking.tick <= 600 &&
+        !reached(r.tracking.position)
+        ? { ...r.tracking.position }
+        : undefined;
+}
+/** Explicit persistent recovery. Loss of sight alone never authorizes teleport. */
+export function recoverEscort(agent, owner, registration, view) {
+    checkProtectionActive(agent, owner, registration);
+    const r = records.get(agent), p = r.player;
+    if (!r.config.rejoin || r.config.navigation_recovery === "never")
+        return false;
+    const ward = world
+        .getAllPlayers()
+        .find((e) => e.name === r.name && e.id !== p.id);
+    if (!ward ||
+        (ward.getComponent("minecraft:health")?.currentValue ?? 0) <= 0) {
+        delete r.separatedAt;
+        return false;
+    }
+    const tick = system.currentTick;
+    const differentDimension = ward.dimension.id !== p.dimension.id;
+    const separated = differentDimension || apart(p.location, ward.location) > 64;
+    if (separated)
+        r.separatedAt ?? (r.separatedAt = tick);
+    else
+        delete r.separatedAt;
+    const reason = r.separatedAt !== undefined && tick - r.separatedAt >= 60
+        ? differentDimension
+            ? "DIMENSION_CHANGED"
+            : "EXTREME_SEPARATION"
+        : view.stalled_ticks >= 120 && view.recovery_attempts >= 2
+            ? "NAVIGATION_FAILED"
+            : undefined;
+    if (!reason ||
+        Date.now() - joinedAt(ward.id) < REJOIN_SETTLE_MS ||
+        tick - (rejoins.get(agent) ?? -Infinity) < 300)
+        return false;
+    rejoinWard(p, ward);
+    rejoins.set(agent, tick);
+    if (rejoins.size > 256)
+        rejoins.delete(rejoins.keys().next().value);
+    view.teleports++;
+    view.last_teleport = {
+        reason,
+        tick,
+        stalled_ticks: view.stalled_ticks,
+        recovery_attempts: view.recovery_attempts,
+    };
+    r.victim = ward.id;
+    r.tracking = newTrack(ward, tick);
+    r.trail = [{ position: { ...ward.location }, tick }];
+    r.lastSeen = Date.now();
+    delete r.separatedAt;
+    return true;
 }
 /** Tick of the latest hit or sighting involving the ward or guardian,
  * attributed or not, or -1. */

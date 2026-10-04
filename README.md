@@ -338,9 +338,31 @@ recent, attributable damage to that player or to the guardian itself. Create/joi
 }
 ```
 
+Calm escort movement runs continuously in the behavior pack under a renewable
+four-second intent, with no Jev call for each movement correction. The guardian
+catches up on dry ground, retains useful routes and follows witnessed positions
+around corners. Other actions, combat, pause/cancel and expiry stop that intent.
+Status exposes `protection.navigation` (and native `self.navigation`) with route
+failures, progress, contact loss and teleport evidence; an intent receipt means
+it was accepted, not that the character reached its destination.
+
+Set `persistent:true` to rejoin, respawn and optionally restock from a `resupply`
+chest. Persistent guardians default to
+`navigation:{"recovery":"walk_then_teleport"}`: they walk first. Teleporting
+requires at least six game seconds without useful progress and distinct route
+recovery attempts, or separation beyond 64 blocks for three game seconds.
+Dimension changes are a separate settled recovery case. Recovery waits for the
+player's chunks after joining, requires a safe landing and has a 15-game-second
+cooldown. Losing sight alone never teleports. Use
+`navigation:{"recovery":"never"}` to disable automatic teleports. Non-persistent
+protection defaults to `never`; teleport recovery requires persistence. Swimming,
+ladders and parkour are not part of dry-ground escort navigation.
+
 Provide exactly one of `player` (actual player name, not a name tag) or
-`player_entity_id`. Acquisition requires visibility. The goal binds the entity
-identity; pause/resume retains that binding and clears old aggression evidence.
+`player_entity_id`. Non-persistent acquisition requires visibility; persistent
+protection should use the player name so it can resolve a new entity after
+relogging. The goal binds the entity identity; pause/resume retains that binding
+and clears old aggression evidence.
 Mob type alone does not authorize an attack. Unknown attackers and environmental
 damage never authorize retaliation; attacking players additionally requires
 `allow_player_retaliation:true`. The pack enforces evidence expiry, ownership,
