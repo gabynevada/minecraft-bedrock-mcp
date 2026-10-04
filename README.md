@@ -58,11 +58,11 @@ stack resets its world and uses different configuration from the persistent setu
 This bridge requires **MCP 2026-07-28**. Use a compatible host and the repository's
 `.mcp.json`, or copy `.codex/config.example.toml` to the gitignored
 `.codex/config.toml` and set its URL. The client environment must contain
-`MCP_BRIDGE_TOKEN` matching the bridge. The included client can check connectivity:
+`MCP_BRIDGE_TOKEN` matching the bridge. For the persistent quick start, list tools
+using the included container client:
 
 ```sh
-# For the disposable stack; use your configured token for a persistent server.
-MCP_BRIDGE_TOKEN=e2e-token bun tools/mcp-client.ts
+docker compose -f compose.quickstart.yml exec -T bridge bun tools/mcp-client.ts
 ```
 
 The default URL is `http://localhost:8060/mcp`; set `MCP_URL` for another bridge.

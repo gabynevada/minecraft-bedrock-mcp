@@ -30,7 +30,16 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker build -f Dockerfile.bridge -t "$image:$GITHUB_REF_NAME" .
           docker push "$image:$GITHUB_REF_NAME"
-      - name: Create draft release
+      - name: Create or refresh draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --draft --title "Bedrock MCP Bridge $GITHUB_REF_NAME" --generate-notes
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]; then
+              gh release upload "$GITHUB_REF_NAME" release/* --clobber
+            else
+              echo "Release already published; preserving its existing artifacts."
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" release/* --verify-tag --draft --title "Bedrock MCP Bridge $GITHUB_REF_NAME" --generate-notes
+          fi

@@ -15,6 +15,8 @@ requests focused and explain the user-visible behavior and validation.
 
 ## Development
 
+Use a Git clone for development; release bundles are intended for deployment.
+
 Install Bun 1.4+, Node.js/npm, and Docker with Compose for real-game testing.
 
 ```sh

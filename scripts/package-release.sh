@@ -16,7 +16,7 @@ rm -f "$pack"
 # An explicit allowlist prevents inclusion of .env, credentials, and local worlds.
 tar -czf "release/bedrock-mcp-bridge-$version.tar.gz" \
   README.md LICENSE THIRD_PARTY_NOTICES.md CONTRIBUTING.md SECURITY.md \
-  package.json bun.lock tsconfig.json AGENTS.md .agents/skills Dockerfile.bridge .dockerignore .env.example \
+  package.json bun.lock tsconfig.json AGENTS.md .agents/skills Dockerfile.bridge .dockerignore .env.example .mcp.json .codex/config.example.toml \
   compose.quickstart.yml src dist docs \
   behavior-pack/manifest.json behavior-pack/permissions.json behavior-pack/scripts \
   behavior-pack/src behavior-pack/package.json behavior-pack/package-lock.json behavior-pack/tsconfig.json behavior-pack/.npmrc \
