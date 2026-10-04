@@ -1,3 +1,10 @@
+import {
+  registryPrefix,
+  serializeAgent,
+  loadAgentRecords,
+  type Managed,
+  type RemovedAgent,
+} from "./agent-registry.js";
 import { startEscort } from "./agent-escort.js";
 import { startAssignedBehavior } from "./agent-behavior.js";
 import { startResupply } from "./agent-resupply.js";
@@ -33,7 +40,6 @@ import {
 import {
   spawnSimulatedPlayer,
   getPlayerSkin,
-  type PlayerSkinData,
   type SimulatedPlayer,
 } from "@minecraft/server-gametest";
 import type {
@@ -41,8 +47,6 @@ import type {
   AgentInput,
   AgentAction,
   AgentSnapshot,
-  AgentProfile,
-  AgentAppearance,
 } from "./agent-protocol.js";
 
 import {
@@ -55,135 +59,15 @@ import {
 } from "./agent-appearance.js";
 import { gameplayPolicyError } from "./agent-protocol.js";
 export const agentGeneration = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-interface Running {
-  result: AgentAction;
-  start: number;
-  end: number;
-  check: () => boolean;
-  lastPosition: Vector3;
-  progressTick: number;
-  cancelUse?: () => void;
-}
-interface Managed {
-  escort?: ReturnType<typeof startEscort>;
-  lastNavigation?: import("./agent-protocol.js").NavigationView;
-  identity: string;
-  owner: string;
-  principal?: string;
-  profile: AgentProfile;
-  player?: SimulatedPlayer;
-  renewed: number;
-  released: number | null;
-  history: Map<string, { signature: string; result: AgentAction }>;
-  seen: Set<string>;
-  current?: Running;
-  last?: AgentAction;
-  name: string;
-  appearance: AgentAppearance;
-  nativeSkin?: PlayerSkinData;
-  revision: number;
-  equipment?: SavedEquipment;
-  /** Live gear snapshot so a server restart does not lose it. */
-  checkpoint?: SavedEquipment;
-  checkpointKey?: string;
-  equipmentState:
-    | "none"
-    | "saved"
-    | "live"
-    | "transferring"
-    | "recovery_required";
-  queue: AgentInput[];
-  createId?: string;
-  createSignature?: string;
-  loadError?: string;
-  batch?: {
-    result: AgentAction;
-    steps: AgentInput[];
-    index: number;
-    results: AgentAction[];
-  };
-}
 const agents = new Map<string, Managed>();
-interface RemovedAgent {
-  version: 1;
-  removed: true;
-  identity: string;
-  name: string;
-  createId?: string;
-  createSignature?: string;
-  removeId: string;
-  removeSignature: string;
-}
 const removedAgents = new Map<string, RemovedAgent>();
-const registryPrefix = "mcp_agents:";
 let loaded = false;
 function persist(m: Managed): void {
-  const value = JSON.stringify({
-    version: 1,
-    identity: m.identity,
-    principal: m.principal,
-    name: m.name,
-    profile: m.profile,
-    appearance: m.appearance,
-    nativeSkin: m.nativeSkin,
-    revision: m.revision,
-    equipment: m.equipment,
-    equipmentState: m.equipmentState,
-    checkpoint: m.checkpoint,
-    createId: m.createId,
-    createSignature: m.createSignature,
-    receipts: [...m.history.entries()]
-      .filter(
-        ([, v]) =>
-          ["create", "join", "leave", "rename", "appearance"].includes(
-            v.result.action
-          ) && ["completed", "failed"].includes(v.result.state)
-      )
-      .slice(-16),
-  });
-  if (value.length > 15000) error("AGENT_RECORD_TOO_LARGE");
-  world.setDynamicProperty(registryPrefix + m.identity, value);
+  world.setDynamicProperty(registryPrefix + m.identity, serializeAgent(m));
 }
 function loadRegistry(): void {
   if (loaded) return;
-  for (const key of world
-    .getDynamicPropertyIds()
-    .filter((k) => k.startsWith(registryPrefix))) {
-    const value = world.getDynamicProperty(key);
-    if (typeof value !== "string") continue;
-    const record = JSON.parse(value);
-    if (record.version !== 1) error("UNSUPPORTED_AGENT_RECORD_VERSION");
-    if (record.removed) {
-      removedAgents.set(record.identity, record);
-      continue;
-    }
-    const m: Managed = {
-      ...record,
-      owner: "",
-      renewed: 0,
-      released: Date.now(),
-      history: new Map(record.receipts ?? []),
-      seen: new Set(
-        (record.receipts ?? []).map((entry: [string, unknown]) => entry[0])
-      ),
-      queue: [],
-    };
-    if (m.equipmentState === "transferring")
-      m.equipmentState = "recovery_required";
-    if (m.equipmentState === "live" && m.checkpoint) {
-      // Simulated players do not survive a restart, so replaying the last
-      // live snapshot cannot duplicate gear. Later changes are lost.
-      m.equipment = m.checkpoint;
-      m.equipmentState = "saved";
-      m.loadError = "Equipment restored from the last live checkpoint";
-    } else if (m.equipmentState === "live") {
-      m.equipmentState = "none";
-      m.loadError =
-        "Equipment was not saved before the previous server shutdown";
-    }
-    m.checkpoint = undefined;
-    agents.set(m.identity, m);
-  }
+  loadAgentRecords(world, agents, removedAgents);
   loaded = true;
 }
 /** Snapshot live gear when it changes; a dead agent's drops void the snapshot. */

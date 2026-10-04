@@ -1,3 +1,4 @@
+// Generated from src/agent/protocol.ts by scripts/sync-pack-sources.mjs. Do not edit.
 /** Agent wire contract. Keep the pack and bridge copies identical (tested). */
 export interface Point {
   x: number;

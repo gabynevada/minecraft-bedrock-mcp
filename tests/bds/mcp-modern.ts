@@ -1,4 +1,4 @@
-/** Run against the disposable BDS stack with README's test credentials. */
+/** Run against the disposable BDS stack with docs/INTEGRATION-TESTING.md test credentials. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";

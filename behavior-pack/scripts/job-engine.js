@@ -1,3 +1,4 @@
+// Generated from src/jobs/engine.ts by scripts/sync-pack-sources.mjs. Do not edit.
 import { JOB_LIMITS as L } from "./job-protocol.js";
 /** Pure pack-resident scheduler. No promises or transport lifetime owns a job. */
 export class JobEngine {

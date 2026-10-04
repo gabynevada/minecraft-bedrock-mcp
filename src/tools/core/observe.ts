@@ -33,7 +33,7 @@ export class ObserveTool extends BaseTool {
     };
     if (!image) return this.agents.observe(target);
     const view = new LookTool(true, () => this.agents.visibleEntities(target));
-    view.setSocketBEInstances(this.world);
+    view.setWorld(this.world);
     view.setSelfResolver((s) => this.agents.selfState(s));
     const result = await view.execute({
       ...(selector.agent ? { agent: selector.agent } : {}),

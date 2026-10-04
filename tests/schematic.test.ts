@@ -88,7 +88,7 @@ function fixture(batched = false) {
     };
   }
   const schematic = new SchematicTool();
-  schematic.setSocketBEInstances(world);
+  schematic.setWorld(world);
   return { blocks, writes, unknown, schematic, batches, world };
 }
 

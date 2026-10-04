@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { MinecraftClient } from "../../src/client/minecraft-client.js";
-import type { JobOperation } from "../../src/client/jobs.js";
+import type { JobOperation, MinecraftJob } from "../../src/client/jobs.js";
 const base = process.env["MCP_URL"] ?? "http://localhost:8060";
 const admin = new MinecraftClient({
   url: new URL("/mcp", base).href,
@@ -18,6 +18,8 @@ const other = new MinecraftClient({
   token: "access-other-token",
 });
 const reports: unknown[] = [];
+const createdCharacters = new Set<string>();
+const characterJobs: MinecraftJob[] = [];
 async function call(
   client: MinecraftClient,
   name: string,
@@ -191,27 +193,57 @@ try {
   pass("typed block edits load remote regions and pass readback");
   await assert.rejects(
     () => restricted.jobs.create({ kind: "commands" }),
-    /OPERATION_FORBIDDEN|[Ii]nvalid/
+    /Input validation error/
   );
   await call(restricted, "agent", { action: "create", name: "StreamWalker" });
+  createdCharacters.add("StreamWalker");
   const gameplay = await restricted.jobs.create({
     kind: "agent",
     agent: "StreamWalker",
   });
+  characterJobs.push(gameplay);
   await assert.rejects(() => other.jobs.resume(gameplay.key), /JOB_NOT_FOUND/);
+  await cmd("scoreboard players set forbidden jobbench 0");
+  const beforeForbidden = await gameplay.status();
   await assert.rejects(
-    () => gameplay.append([{ type: "command", command: "say bypass" }]),
-    /OPERATION_FORBIDDEN/
+    () =>
+      gameplay.append([
+        {
+          type: "command",
+          command: "scoreboard players add forbidden jobbench 1",
+        },
+      ]),
+    /Input validation error/
+  );
+  const afterForbidden = await gameplay.results();
+  for (const field of [
+    "accepted",
+    "completed",
+    "buffered",
+    "next_sequence",
+  ] as const)
+    assert.equal(
+      afterForbidden[field],
+      beforeForbidden[field],
+      `Rejected append changed ${field}`
+    );
+  assert.equal(afterForbidden.accepted, 0);
+  assert.deepEqual(afterForbidden.results, []);
+  await cmd("scoreboard players test forbidden jobbench 0 0");
+  pass(
+    "gameplay command append is rejected by the input contract without accepting or executing work"
   );
   await assert.rejects(
     () => restricted.jobs.create({ kind: "agent", agent: "StreamWalker" }),
     /CONTROL_IN_USE/
   );
   await call(restricted, "agent", { action: "create", name: "StreamPeer" });
+  createdCharacters.add("StreamPeer");
   const peer = await restricted.jobs.create({
     kind: "agent",
     agent: "StreamPeer",
   });
+  characterJobs.push(peer);
   await peer.append([
     { type: "agent", input: { action: "move", forward: 0, duration_ms: 5000 } },
     { type: "agent", input: { action: "turn", yaw: 30 } },
@@ -224,6 +256,7 @@ try {
   await call(restricted, "agent", { action: "join", agent: "StreamPeer" });
   await call(restricted, "agent", { action: "release" });
   await call(admin, "agent", { action: "remove", agent: "StreamPeer" });
+  createdCharacters.delete("StreamPeer");
   pass(
     "independent character jobs, exclusive ownership and gameplay cancellation"
   );
@@ -270,6 +303,7 @@ try {
   });
   await call(restricted, "agent", { action: "release" });
   await call(admin, "agent", { action: "remove", agent: "StreamWalker" });
+  createdCharacters.delete("StreamWalker");
   const wrong = await admin.jobs.create({ kind: "commands" });
   await wrong.cancel();
   await assert.rejects(
@@ -295,6 +329,24 @@ try {
   await assert.rejects(() => admin.jobs.resume(wrong.key), /WORLD_RESTARTED/);
   pass("actual world restart reports unknown outcome and refuses replay");
 } finally {
+  // On assertion failure, release job ownership before removing the characters.
+  // Only touch characters created by this run; never mask the original failure.
+  if (createdCharacters.size) {
+    await Promise.allSettled(characterJobs.map((job) => job.cancel()));
+    await restricted.sdk
+      .callTool({
+        name: "agent",
+        arguments: { action: "release" },
+      })
+      .catch(() => undefined);
+    for (const agent of createdCharacters) {
+      try {
+        await call(admin, "agent", { action: "remove", agent });
+      } catch (error) {
+        console.error(`Cleanup could not remove ${agent}:`, error);
+      }
+    }
+  }
   await admin.close();
   await restricted.close();
   await other.close();

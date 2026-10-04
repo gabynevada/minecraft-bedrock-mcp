@@ -1,3 +1,4 @@
+import { registryPrefix, serializeAgent, loadAgentRecords, } from "./agent-registry.js";
 import { startEscort } from "./agent-escort.js";
 import { startAssignedBehavior } from "./agent-behavior.js";
 import { startResupply } from "./agent-resupply.js";
@@ -14,73 +15,14 @@ import { gameplayPolicyError } from "./agent-protocol.js";
 export const agentGeneration = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const agents = new Map();
 const removedAgents = new Map();
-const registryPrefix = "mcp_agents:";
 let loaded = false;
 function persist(m) {
-    const value = JSON.stringify({
-        version: 1,
-        identity: m.identity,
-        principal: m.principal,
-        name: m.name,
-        profile: m.profile,
-        appearance: m.appearance,
-        nativeSkin: m.nativeSkin,
-        revision: m.revision,
-        equipment: m.equipment,
-        equipmentState: m.equipmentState,
-        checkpoint: m.checkpoint,
-        createId: m.createId,
-        createSignature: m.createSignature,
-        receipts: [...m.history.entries()]
-            .filter(([, v]) => ["create", "join", "leave", "rename", "appearance"].includes(v.result.action) && ["completed", "failed"].includes(v.result.state))
-            .slice(-16),
-    });
-    if (value.length > 15000)
-        error("AGENT_RECORD_TOO_LARGE");
-    world.setDynamicProperty(registryPrefix + m.identity, value);
+    world.setDynamicProperty(registryPrefix + m.identity, serializeAgent(m));
 }
 function loadRegistry() {
     if (loaded)
         return;
-    for (const key of world
-        .getDynamicPropertyIds()
-        .filter((k) => k.startsWith(registryPrefix))) {
-        const value = world.getDynamicProperty(key);
-        if (typeof value !== "string")
-            continue;
-        const record = JSON.parse(value);
-        if (record.version !== 1)
-            error("UNSUPPORTED_AGENT_RECORD_VERSION");
-        if (record.removed) {
-            removedAgents.set(record.identity, record);
-            continue;
-        }
-        const m = {
-            ...record,
-            owner: "",
-            renewed: 0,
-            released: Date.now(),
-            history: new Map(record.receipts ?? []),
-            seen: new Set((record.receipts ?? []).map((entry) => entry[0])),
-            queue: [],
-        };
-        if (m.equipmentState === "transferring")
-            m.equipmentState = "recovery_required";
-        if (m.equipmentState === "live" && m.checkpoint) {
-            // Simulated players do not survive a restart, so replaying the last
-            // live snapshot cannot duplicate gear. Later changes are lost.
-            m.equipment = m.checkpoint;
-            m.equipmentState = "saved";
-            m.loadError = "Equipment restored from the last live checkpoint";
-        }
-        else if (m.equipmentState === "live") {
-            m.equipmentState = "none";
-            m.loadError =
-                "Equipment was not saved before the previous server shutdown";
-        }
-        m.checkpoint = undefined;
-        agents.set(m.identity, m);
-    }
+    loadAgentRecords(world, agents, removedAgents);
     loaded = true;
 }
 /** Snapshot live gear when it changes; a dead agent's drops void the snapshot. */

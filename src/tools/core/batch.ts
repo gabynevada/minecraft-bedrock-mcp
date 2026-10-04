@@ -1,9 +1,30 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import {
   withLoadedRegion,
   RegionBounds,
 } from "../../utils/integration/ensure-loaded.js";
+
+/** Bound runtime and sequence preflight to the same batch size. */
+const MAX_COMMANDS = 1000;
+
+const inputFields = {
+  commands: z
+    .array(z.string().describe('A single Minecraft command (no leading "/")'))
+    .min(1)
+    .max(MAX_COMMANDS)
+    .describe(
+      'Array of Minecraft command strings to run in order (no leading "/"). Example: ["fill 0 64 0 9 64 9 stone","summon zombie 5 65 5"]'
+    ),
+  stop_on_error: z
+    .boolean()
+    .describe(
+      "Stop at the first failing command instead of running the rest (default: false)"
+    )
+    .optional(),
+};
 
 /**
  * Generic raw-command batch tool.
@@ -35,8 +56,6 @@ export class BatchTool extends BaseTool {
   readonly description =
     "Run many raw Minecraft commands in ONE call (server-side, throttled, chunk-loaded). Pass `commands` as an array of command strings (no leading slash). Block-affecting commands with absolute coordinates are kept chunk-loaded automatically. Returns a per-command success tally plus failures. Use this instead of issuing many execute_command calls (e.g. hundreds of fill/summon).";
 
-  /** Bound runtime: refuse absurd batches outright. */
-  private static readonly MAX_COMMANDS = 1000;
   /** Only echo full per-command results for small batches (token safety). */
   private static readonly DETAIL_LIMIT = 25;
   /** Cap the failures list so a fully-failing huge batch can't token-bomb. */
@@ -63,26 +82,8 @@ export class BatchTool extends BaseTool {
     structure: [[3, 4, 5]],
   };
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      commands: {
-        type: "array",
-        description:
-          'Array of Minecraft command strings to run in order (no leading "/"). Example: ["fill 0 64 0 9 64 9 stone","summon zombie 5 65 5"]',
-        items: {
-          type: "string",
-          description: 'A single Minecraft command (no leading "/")',
-        },
-      },
-      stop_on_error: {
-        type: "boolean",
-        description:
-          "Stop at the first failing command instead of running the rest (default: false)",
-      },
-    },
-    required: ["commands"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields);
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Parse a finite signed number from a command token. Returns null for
@@ -160,9 +161,9 @@ export class BatchTool extends BaseTool {
         "commands must be a non-empty array of strings"
       );
     }
-    if (commands.length > BatchTool.MAX_COMMANDS) {
+    if (commands.length > MAX_COMMANDS) {
       return this.createErrorResponse(
-        `Too many commands (${commands.length}). Max ${BatchTool.MAX_COMMANDS} per call; split into multiple batches.`
+        `Too many commands (${commands.length}). Max ${MAX_COMMANDS} per call; split into multiple batches.`
       );
     }
 

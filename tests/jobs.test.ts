@@ -1,6 +1,6 @@
 import type { Client } from "@modelcontextprotocol/client";
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { JobEngine } from "../src/jobs/engine.js";
 import { jobSchema } from "../src/jobs/schema.js";
@@ -59,17 +59,14 @@ function fixture() {
 }
 const command = (s: string): JobOperation => ({ type: "command", command: s });
 const summary = (r: { data?: unknown }) => r.data as JobSummary;
-test("pack protocol and scheduler stay identical to tested bridge copies", () => {
-  for (const [src, pack] of [
-    ["protocol", "job-protocol"],
-    ["engine", "job-engine"],
-  ]) {
-    const expected = readFileSync(`src/jobs/${src}.ts`, "utf8")
-      .replace("../agent/protocol.js", "./agent-protocol.js")
-      .split("./protocol.js")
-      .join("./job-protocol.js");
-    expect(readFileSync(`behavior-pack/src/${pack}.ts`, "utf8")).toBe(expected);
-  }
+test("generated pack protocols and scheduler match the tested canonical sources", () => {
+  const result = spawnSync(
+    process.execPath,
+    ["scripts/sync-pack-sources.mjs", "--check"],
+    { encoding: "utf8" }
+  );
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
 });
 test("50,000 operations stream in order with bounded memory, receipts and precise counts", () => {
   const f = fixture();

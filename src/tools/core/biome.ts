@@ -1,3 +1,10 @@
+import { z } from "zod";
+import {
+  inputContract,
+  toolInputMetadata,
+  constrain,
+  type Shape,
+} from "../schema-helpers.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import type { BiomeOpArgs, Vector3 } from "../../types/minecraft.js";
@@ -42,6 +49,77 @@ function exclusive<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+const inputFields = {
+  op: z.enum(["locate", "get", "list"]).describe("Operation to perform"),
+  biome: z
+    .string()
+    .describe("Biome to locate, e.g. cherry_grove or minecraft:jungle")
+    .optional(),
+  player: z
+    .string()
+    .describe(
+      "Player whose position is the origin (locate/get). Defaults to the only online player."
+    )
+    .optional(),
+  x: z.number().describe("Origin X (instead of player)").optional(),
+  y: z.number().describe("Origin Y (default 64)").optional(),
+  z: z.number().describe("Origin Z (instead of player)").optional(),
+  dimension: z
+    .enum(["overworld", "nether", "the_end"])
+    .describe(
+      "Dimension for x/y/z. locate infers it from the biome when omitted."
+    )
+    .optional(),
+  max_radius: z
+    .number()
+    .min(64)
+    .max(4000)
+    .describe("locate: search radius in blocks (default 2048, max 4000)")
+    .optional(),
+  filter: z
+    .string()
+    .describe("list: keep ids containing this text or carrying this tag")
+    .optional(),
+};
+
+function createInputSchema() {
+  const { branch, required } = inputContract("biome", inputFields, "op");
+  const origin: Shape[] = [
+    {
+      player: required("player"),
+      x: z.never().optional(),
+      y: z.never().optional(),
+      z: z.never().optional(),
+    },
+    {
+      player: z.never().optional(),
+      x: required("x"),
+      z: required("z"),
+      y: inputFields["y"]!,
+    },
+    {
+      player: z.never().optional(),
+      x: z.never().optional(),
+      y: z.never().optional(),
+      z: z.never().optional(),
+    },
+  ];
+  return z.union([
+    branch("list", ["filter"]),
+    ...constrain(
+      [
+        branch("get", ["player", "x", "y", "z", "dimension"]),
+        branch(
+          "locate",
+          ["player", "x", "y", "z", "dimension", "max_radius"],
+          ["biome"]
+        ),
+      ],
+      origin
+    ),
+  ]);
+}
+
 /**
  * Biome lookup through the scripting API. Read-only: it reports where a
  * biome is and never moves anyone.
@@ -51,45 +129,8 @@ export class BiomeTool extends BaseTool {
   readonly description =
     'Find and identify biomes (read-only; never moves players). Ops: locate(nearest biome by name from player or x,z; computed from the world seed so it works in unexplored chunks; approximate like /locate; returns x/z, distance and compass bearing — move players separately with the player tool), get(biome at player or x,y,z; loaded chunks only), list(biome ids and tags, optional filter). Names accept Bedrock ids, Java names and fragments, e.g. "cherry grove", "mushroom_fields". Nether/End biomes search their own dimension.';
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      op: {
-        type: "string",
-        description: "Operation to perform",
-        enum: ["locate", "get", "list"],
-      },
-      biome: {
-        type: "string",
-        description: "Biome to locate, e.g. cherry_grove or minecraft:jungle",
-      },
-      player: {
-        type: "string",
-        description:
-          "Player whose position is the origin (locate/get). Defaults to the only online player.",
-      },
-      x: { type: "number", description: "Origin X (instead of player)" },
-      y: { type: "number", description: "Origin Y (default 64)" },
-      z: { type: "number", description: "Origin Z (instead of player)" },
-      dimension: {
-        type: "string",
-        description:
-          "Dimension for x/y/z. locate infers it from the biome when omitted.",
-        enum: ["overworld", "nether", "the_end"],
-      },
-      max_radius: {
-        type: "number",
-        description: `locate: search radius in blocks (default ${DEFAULT_MAX_RADIUS}, max ${MAX_RADIUS})`,
-        minimum: 64,
-        maximum: MAX_RADIUS,
-      },
-      filter: {
-        type: "string",
-        description: "list: keep ids containing this text or carrying this tag",
-      },
-    },
-    required: ["op"],
-  };
+  override readonly nativeInputSchema = createInputSchema();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   private biomeCache: { key: string; biomes: BiomeInfo[] } | null = null;
 

@@ -83,7 +83,7 @@ export abstract class BaseTool implements Tool {
   abstract readonly name: string;
   abstract readonly description: string;
   abstract readonly inputSchema: InputSchema;
-  readonly nativeInputSchema?: z.ZodType<Record<string, unknown>>;
+  abstract readonly nativeInputSchema: z.ZodType<Record<string, unknown>>;
 
   protected world: World | null = null;
   protected batchExecutor?: (
@@ -154,12 +154,12 @@ export abstract class BaseTool implements Tool {
   /**
    * Sets the World instance (the pack adapter, or null when disconnected)
    */
-  public setSocketBEInstances(world: World | null): void {
+  public setWorld(world: World | null): void {
     this.world = world;
   }
 
   /**
-   * Sets the command execution function (for backward compatibility)
+   * Sets the command executor used by command-backed tools
    */
   public setCommandExecutor(
     executor: (command: string) => Promise<ToolCallResult>

@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { inputContract, toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
 
@@ -85,6 +87,114 @@ type WikiResult =
   | { error: string }
   | null;
 
+const inputFields = {
+  action: z
+    .enum(["search", "get_page", "get_page_summary", "get_section", "sequence"])
+    .describe("Wiki search action to perform"),
+  query: z
+    .string()
+    .describe(
+      'Search query (e.g., "give command", "diamond sword", "teleport", "setblock")'
+    )
+    .optional(),
+  page_title: z
+    .string()
+    .describe("Specific wiki page title to retrieve")
+    .optional(),
+  title: z
+    .string()
+    .describe("Wiki page title (alternative parameter name for compatibility)")
+    .optional(),
+  section: z
+    .string()
+    .describe("Specific section name within a page")
+    .optional(),
+  focus: z
+    .enum([
+      "commands",
+      "blocks",
+      "items",
+      "entities",
+      "mechanics",
+      "bedrock_edition",
+      "education_edition",
+    ])
+    .describe("Focus area for search results")
+    .optional(),
+  steps: z
+    .array(
+      z
+        .object({
+          type: z
+            .enum([
+              "search",
+              "get_page",
+              "get_page_summary",
+              "get_section",
+              "wait",
+            ])
+            .describe("Wiki action type"),
+          query: z
+            .string()
+            .describe("Search query for search action")
+            .optional(),
+          title: z
+            .string()
+            .describe("Page title for get_page/get_section actions")
+            .optional(),
+          page_title: z
+            .string()
+            .describe("Alternative page title parameter")
+            .optional(),
+          section: z
+            .string()
+            .describe("Section name for get_section action")
+            .optional(),
+          focus: z
+            .enum([
+              "commands",
+              "blocks",
+              "items",
+              "entities",
+              "mechanics",
+              "bedrock_edition",
+              "education_edition",
+            ])
+            .describe("Search focus area")
+            .optional(),
+          wait_time: z
+            .number()
+            .describe("Wait time in seconds after this step")
+            .optional(),
+        })
+        .passthrough()
+        .describe("Wiki sequence step")
+    )
+    .describe(
+      'Array of wiki search actions for sequence. Example: [{"type":"search","query":"give command","focus":"commands"},{"type":"get_page","title":"Commands/give"},{"type":"get_section","title":"Commands/give","section":"Syntax"}]. Use this to break down information gathering into manageable steps instead of getting overwhelming responses.'
+    )
+    .optional(),
+};
+
+function createInputSchema() {
+  const { branch, actions } = inputContract("minecraft_wiki", inputFields);
+  return actions([
+    branch("search", ["focus"], ["query"]),
+    ...["get_page", "get_page_summary", "get_section"].flatMap((action) => [
+      branch(
+        action,
+        ["title"],
+        ["page_title", ...(action === "get_section" ? ["section"] : [])]
+      ),
+      branch(
+        action,
+        ["page_title"],
+        ["title", ...(action === "get_section" ? ["section"] : [])]
+      ),
+    ]),
+  ]);
+}
+
 /**
  * Minecraft Wiki search tool
  * Uses the MediaWiki API to search for information on the Minecraft Wiki
@@ -95,110 +205,8 @@ export class MinecraftWikiTool extends BaseTool {
   readonly description =
     "Search Minecraft Wiki for Bedrock Edition and Education Edition commands, blocks, items, entities, and game mechanics. Excludes Java Edition-only features. Retrieves Minecraft Wiki reference content; check edition-specific details. Use sequence action for step-by-step information gathering: 1) search for topic, 2) get specific page, 3) get detailed section - reduces overwhelming responses.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Wiki search action to perform",
-        enum: [
-          "search",
-          "get_page",
-          "get_page_summary",
-          "get_section",
-          "sequence",
-        ],
-      },
-      query: {
-        type: "string",
-        description:
-          'Search query (e.g., "give command", "diamond sword", "teleport", "setblock")',
-      },
-      page_title: {
-        type: "string",
-        description: "Specific wiki page title to retrieve",
-      },
-      title: {
-        type: "string",
-        description:
-          "Wiki page title (alternative parameter name for compatibility)",
-      },
-      section: {
-        type: "string",
-        description: "Specific section name within a page",
-      },
-      focus: {
-        type: "string",
-        description: "Focus area for search results",
-        enum: [
-          "commands",
-          "blocks",
-          "items",
-          "entities",
-          "mechanics",
-          "bedrock_edition",
-          "education_edition",
-        ],
-      },
-      steps: {
-        type: "array",
-        description:
-          'Array of wiki search actions for sequence. Example: [{"type":"search","query":"give command","focus":"commands"},{"type":"get_page","title":"Commands/give"},{"type":"get_section","title":"Commands/give","section":"Syntax"}]. Use this to break down information gathering into manageable steps instead of getting overwhelming responses.',
-        items: {
-          type: "object",
-          description: "Wiki sequence step",
-          properties: {
-            type: {
-              type: "string",
-              enum: [
-                "search",
-                "get_page",
-                "get_page_summary",
-                "get_section",
-                "wait",
-              ],
-              description: "Wiki action type",
-            },
-            query: {
-              type: "string",
-              description: "Search query for search action",
-            },
-            title: {
-              type: "string",
-              description: "Page title for get_page/get_section actions",
-            },
-            page_title: {
-              type: "string",
-              description: "Alternative page title parameter",
-            },
-            section: {
-              type: "string",
-              description: "Section name for get_section action",
-            },
-            focus: {
-              type: "string",
-              enum: [
-                "commands",
-                "blocks",
-                "items",
-                "entities",
-                "mechanics",
-                "bedrock_edition",
-                "education_edition",
-              ],
-              description: "Search focus area",
-            },
-            wait_time: {
-              type: "number",
-              description: "Wait time in seconds after this step",
-            },
-          },
-          required: ["type"],
-        },
-      },
-    },
-    required: ["action"],
-  };
+  override readonly nativeInputSchema = createInputSchema();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Executes a Minecraft Wiki search

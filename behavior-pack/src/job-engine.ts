@@ -1,3 +1,4 @@
+// Generated from src/jobs/engine.ts by scripts/sync-pack-sources.mjs. Do not edit.
 import { JOB_LIMITS as L } from "./job-protocol.js";
 import type {
   JobOperation,

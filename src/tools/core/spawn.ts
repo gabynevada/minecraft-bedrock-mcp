@@ -1,9 +1,35 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import {
   withLoadedRegion,
   RegionBounds,
 } from "../../utils/integration/ensure-loaded.js";
+
+const inputFields = {
+  entity: z
+    .string()
+    .describe("Entity id to summon (e.g. zombie, creeper, minecraft:ravager)"),
+  count: z
+    .number()
+    .describe("How many to spawn (1-200; values above are clamped)"),
+  x: z.number().describe("Center X coordinate"),
+  y: z.number().describe("Center Y coordinate"),
+  z: z.number().describe("Center Z coordinate"),
+  radius: z
+    .number()
+    .describe("Spread radius in blocks around the center (default 6)")
+    .optional(),
+  pattern: z
+    .enum(["ring", "grid", "scatter"])
+    .describe("Placement pattern around the center")
+    .optional(),
+  y_offset: z
+    .number()
+    .describe("Vertical offset added to center Y for every entity (default 0)")
+    .optional(),
+};
 
 /**
  * Bulk entity spawning tool.
@@ -27,38 +53,8 @@ export class SpawnTool extends BaseTool {
   /** Hard safety cap to avoid accidentally crashing the server. */
   private static readonly MAX_COUNT = 200;
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      entity: {
-        type: "string",
-        description:
-          "Entity id to summon (e.g. zombie, creeper, minecraft:ravager)",
-      },
-      count: {
-        type: "number",
-        description: `How many to spawn (1-${SpawnTool.MAX_COUNT}; values above are clamped)`,
-      },
-      x: { type: "number", description: "Center X coordinate" },
-      y: { type: "number", description: "Center Y coordinate" },
-      z: { type: "number", description: "Center Z coordinate" },
-      radius: {
-        type: "number",
-        description: "Spread radius in blocks around the center (default 6)",
-      },
-      pattern: {
-        type: "string",
-        description: "Placement pattern around the center",
-        enum: ["ring", "grid", "scatter"],
-      },
-      y_offset: {
-        type: "number",
-        description:
-          "Vertical offset added to center Y for every entity (default 0)",
-      },
-    },
-    required: ["entity", "count", "x", "y", "z"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields);
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   async execute(args: {
     entity: string;

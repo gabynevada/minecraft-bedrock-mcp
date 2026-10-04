@@ -1,5 +1,5 @@
 /** Restricted MCP acceptance test. Run only against the disposable test world.
- * Configure MCP_AGENT_CREDENTIALS as documented in README before running.
+ * Configure MCP_AGENT_CREDENTIALS as documented in docs/INTEGRATION-TESTING.md before running.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -20,6 +20,8 @@ const b = new McpTestClient(url, otherToken, undefined, "/mcp/agent");
 const out = process.env["MC_SHOTS"] ?? "/tmp/mcp-agent-access";
 mkdirSync(out, { recursive: true });
 const names = ["AccessBuilder", "AccessVisible", "AccessHidden"];
+const quotaName = "AccessOverQuota";
+const fixtureNames = [...names, quotaName];
 const checks: { name: string; passed: boolean; error?: string }[] = [];
 let counter = 0;
 async function call(
@@ -49,6 +51,18 @@ const command = (command: string, allowError = false) =>
 async function agent(client: McpTestClient, args: Record<string, unknown>) {
   return data<AgentSnapshot>(await call(client, "agent", args));
 }
+async function removeFixtureAgent(name: string) {
+  const result = await call(
+    admin,
+    "agent",
+    { action: "remove", agent: name },
+    true
+  );
+  assert(
+    !result.isError || result.text.includes("AGENT_NOT_FOUND"),
+    `Could not clean up fixture agent ${name}: ${result.text}`
+  );
+}
 async function check(name: string, fn: () => Promise<void>) {
   try {
     await fn();
@@ -66,8 +80,7 @@ try {
   await command("tickingarea remove access_fixture", true);
   await command("tickingarea add 20 -64 16 31 -40 28 access_fixture true");
   await new Promise((r) => setTimeout(r, 500));
-  for (const name of names)
-    await call(admin, "agent", { action: "remove", agent: name }, true);
+  for (const name of fixtureNames) await removeFixtureAgent(name);
   await command("fill 23 -60 20 29 -57 25 air", true);
   await command("testforblock 24 -61 20 grass_block");
   await command("fill 23 -60 23 25 -58 23 stone");
@@ -112,7 +125,7 @@ try {
       "jobs",
       "observe",
     ]);
-    assert.equal((await admin.listTools()).length, 21);
+    assert.equal((await admin.listTools()).length, 22);
     for (const tool of [
       "execute_command",
       "player",
@@ -153,13 +166,17 @@ try {
             await call(
               another,
               "agent",
-              { action: "create", name: "AccessOverQuota" },
+              { action: "create", name: quotaName },
               true
             )
-          ).text.includes("AGENT_QUOTA_EXCEEDED")
+          ).text.includes("AGENT_QUOTA_EXCEEDED"),
+          "Expected the third team agent to exceed its quota; configure team max_agents=2 as documented in docs/INTEGRATION-TESTING.md"
         );
       } finally {
         await another.close();
+        // A misconfigured quota or regression can create this agent. Remove it
+        // immediately so it cannot obstruct the later vision/placement checks.
+        await removeFixtureAgent(quotaName);
       }
     }
   );
@@ -425,15 +442,28 @@ try {
     );
   }
 } finally {
-  await a.close();
-  await b.close();
-  for (const name of [...names, "AccessOverQuota"])
-    await call(admin, "agent", { action: "remove", agent: name }, true);
-  await command("fill 23 -60 23 25 -58 23 air", true);
-  await command("setblock 24 -60 21 air", true);
-  await command("tickingarea remove access_fixture", true);
-  await admin.close();
+  const cleanupErrors: string[] = [];
+  const cleanup = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (error) {
+      cleanupErrors.push(String(error));
+    }
+  };
+  // Release controller leases before administrative removal. A failed restart
+  // check may have closed admin, so reconnect before attempting every cleanup.
+  await cleanup(() => a.close());
+  await cleanup(() => b.close());
+  await cleanup(() => admin.connect());
+  for (const name of fixtureNames)
+    await cleanup(() => removeFixtureAgent(name));
+  await cleanup(() => command("fill 23 -60 23 25 -58 23 air", true));
+  await cleanup(() => command("setblock 24 -60 21 air", true));
+  await cleanup(() => command("tickingarea remove access_fixture", true));
+  await cleanup(() => command("tickingarea remove access_recovery", true));
+  await cleanup(() => admin.close());
   writeFileSync(`${out}/checks.json`, JSON.stringify(checks, null, 2));
+  assert.equal(cleanupErrors.length, 0, cleanupErrors.join("\n"));
 }
 assert(
   checks.length === (process.env["MCP_ACCESS_RESTART_TEST"] === "1" ? 8 : 7) &&

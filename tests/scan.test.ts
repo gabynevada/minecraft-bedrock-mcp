@@ -67,7 +67,7 @@ function fixture() {
     },
   } as unknown as World;
   const tool = new ScanTool();
-  tool.setSocketBEInstances(world);
+  tool.setWorld(world);
   return {
     tool,
     world,
@@ -318,7 +318,7 @@ describe("scan task contract", () => {
       expect(
         (await agentContext.run(c, () => f.tool.execute(args))).success
       ).toBe(false);
-    f.tool.setSocketBEInstances(f.world);
+    f.tool.setWorld(f.world);
     expect(
       (await agentContext.run(context("a", "1"), () => f.tool.execute(args)))
         .success
@@ -329,7 +329,7 @@ describe("scan task contract", () => {
     const original = f.world.blockQueryOp.bind(f.world);
     f.world.blockQueryOp = async (a) => {
       const r = await original(a);
-      f.tool.setSocketBEInstances(f.world);
+      f.tool.setWorld(f.world);
       return r;
     };
     const r = await f.tool.execute({ action: "inspect", bounds });

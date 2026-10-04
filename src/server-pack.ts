@@ -10,10 +10,7 @@ import { agentContext, type AgentContext } from "./agent/context.js";
 /**
  * server-pack.ts — MCP server using the behavior-pack transport.
  *
- * Same feature surface as before (same tools, same token-optimization /
- * error-hint / response-formatting behavior) but the MCP transport is now
- * Streamable HTTP instead of stdio, and the bridge runs as a long-lived
- * service. A Bedrock behavior pack still connects automatically via HTTP
+ * The bridge is a long-lived service exposing Streamable HTTP MCP. A Bedrock behavior pack still connects automatically via HTTP
  * polling (POST /api/hello, GET /api/poll, POST /api/results, POST /api/event)
  * against the PackBridge HTTP port.
  *
@@ -72,10 +69,6 @@ import { ToolPerformance } from "./transport/tool-performance.js";
 import { agentGoalHelp } from "./controller/goal-help.js";
 import { ToolSchemaCache } from "./utils/tool-schema-cache.js";
 import { enrichErrorWithHints } from "./utils/error-hints.js";
-
-// Local Minecraft type surface (replaces the removed `socket-be` package).
-// Used only for the structural cast in updateToolsWithBridgeAdapters.
-import type { World } from "./types/minecraft.js";
 
 function asDataRecord(
   data: ToolCallResult["data"]
@@ -169,9 +162,7 @@ export class MinecraftPackMCPServer {
 
     this.bridge.onDisconnect(() => {
       console.error("Behavior pack disconnected.");
-      [...this.tools, ...this.gameplayTools].forEach((t) =>
-        t.setSocketBEInstances(null)
-      );
+      [...this.tools, ...this.gameplayTools].forEach((t) => t.setWorld(null));
     });
 
     this.bridge.onPlayerJoin((name: string) => {
@@ -195,13 +186,8 @@ export class MinecraftPackMCPServer {
   }
 
   private updateToolsWithBridgeAdapters(): void {
-    // The adapter is duck-type compatible with the local World type
-    // surface. The cast is safe because all methods the tools call are
-    // implemented by the pack adapter.
-    const world = this.bridge.world as unknown as World;
-    [...this.tools, ...this.gameplayTools].forEach((t) =>
-      t.setSocketBEInstances(world)
-    );
+    const world = this.bridge.world;
+    [...this.tools, ...this.gameplayTools].forEach((t) => t.setWorld(world));
   }
 
   private initializeTools(): void {
@@ -248,7 +234,7 @@ export class MinecraftPackMCPServer {
         t.setSelfResolver((selector) => this.agents.self(selector));
       if (t instanceof LookTool)
         t.setSelfResolver((selector) => this.agents.selfState(selector));
-      t.setSocketBEInstances(null); // will be set when pack connects
+      t.setWorld(null); // will be set when pack connects
     });
 
     const sequenceTool = this.tools.find((t) => t.name === "sequence") as
@@ -536,7 +522,7 @@ export class MinecraftPackMCPServer {
   /**
    * Stop both listeners without exiting the process. Used by the integration
    * harness (where `process.exit` would kill the test runner) and by the
-   * in-process `--auto-test` mode.
+   * in-process test harness.
    */
   async stopForTest(): Promise<void> {
     if (this.shuttingDown) return;
@@ -619,17 +605,6 @@ const splitEnvList = (name: string): string[] | undefined => {
 // built `dist/server-pack.js`). Importing this module (e.g. from the
 // integration-test harness) must not bind ports or install signal handlers.
 if (import.meta.main) {
-  if (process.argv.includes("--auto-test")) {
-    // The integration sweep runs the full stack against an in-memory world.
-    // It lives in tests/ (kept out of the dist build), so route there.
-    console.error(
-      "The --auto-test sweep moved to `bun run test:auto` " +
-        "(tests/auto-test.ts). It boots this server + a fake pack and " +
-        "exercises every tool end-to-end."
-    );
-    process.exit(2);
-  }
-
   const server = new MinecraftPackMCPServer();
 
   void server.start(

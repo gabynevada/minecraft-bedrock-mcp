@@ -1,7 +1,7 @@
 {
   "name": "minecraft-bedrock-education-mcp",
   "version": "2.0.0",
-  "description": "TypeScript-based MCP server for controlling Minecraft Bedrock Edition and Education Edition via WebSocket with hierarchical tools for player, agent, world, and building operations",
+  "description": "MCP server for Minecraft Bedrock Dedicated Server using an HTTP-polling behavior pack",
   "type": "module",
   "main": "dist/server-pack.js",
   "scripts": {
@@ -10,11 +10,10 @@
     "start": "bun dist/server-pack.js",
     "dev": "bun run src/server-pack.ts",
     "debug": "bun --inspect src/server-pack.ts",
-    "pack:build": "cd behavior-pack && npm ci && npx tsc",
+    "pack:build": "cd behavior-pack && npm ci && npm run build",
     "test": "bun test",
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage",
-    "test:build": "tsc && echo 'Build test completed'",
     "test:auto": "bun run tests/auto-test.ts",
     "test:auto:watch": "bun --watch run tests/auto-test.ts",
     "test:bds": "bun run tests/bds/verify.ts",
@@ -29,13 +28,11 @@
     "@modelcontextprotocol/client": "^2.1.0",
     "@modelcontextprotocol/node": "^2.1.0",
     "@modelcontextprotocol/server": "^2.1.0",
-    "ws": "^8.21.3",
     "zod": "^4.6.5"
   },
   "devDependencies": {
     "@types/bun": "^1.4.2",
     "@types/node": "^26.6.2",
-    "@types/ws": "^8.18.1",
     "bedrock-protocol": "^3.60.1",
     "oxfmt": "^0.70.0",
     "oxlint": "^1.85.0",
@@ -46,7 +43,6 @@
   "keywords": [
     "minecraft",
     "bedrock",
-    "websocket",
     "mcp",
     "model-context-protocol",
     "typescript",

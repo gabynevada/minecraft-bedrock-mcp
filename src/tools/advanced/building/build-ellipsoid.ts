@@ -1,7 +1,49 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { calculateEllipsoidPositions } from "../../../utils/geometry/index.js";
 import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  centerX: z.number().describe("Center X coordinate"),
+  centerY: z.number().describe("Center Y coordinate"),
+  centerZ: z.number().describe("Center Z coordinate"),
+  radiusX: z
+    .number()
+    .min(1)
+    .max(50)
+    .describe(
+      "Width radius (east-west stretch). Large=wide shape, Small=narrow shape. Example: 10=wide, 5=narrow"
+    ),
+  radiusY: z
+    .number()
+    .min(1)
+    .max(50)
+    .describe(
+      "Height radius (vertical stretch). Large=tall shape, Small=flat shape. Example: 15=tall dome, 3=flat pancake"
+    ),
+  radiusZ: z
+    .number()
+    .min(1)
+    .max(50)
+    .describe(
+      "Depth radius (north-south stretch). Large=deep shape, Small=shallow shape. Example: 8=deep, 4=shallow"
+    ),
+  material: z
+    .string()
+    .describe(
+      "Block type to build with (e.g. stone, glass, concrete, wool for colorful sculptures)"
+    )
+    .optional(),
+  hollow: z
+    .boolean()
+    .describe(
+      "Make it hollow (true) for shell/room inside, or solid (false) for full ellipsoid sculpture"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building ellipsoid structures
@@ -41,70 +83,8 @@ export class BuildEllipsoidTool extends BuildingTool {
   readonly name = "build_ellipsoid";
   readonly description =
     "Build an ellipsoid (stretched/oval sphere) structure. Perfect for egg shapes, stretched domes, oval rooms, or artistic sculptures. Different radii create unique shapes. Example: radiusX=10, radiusY=5, radiusZ=10 creates a flattened dome";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      centerX: {
-        type: "number",
-        description: "Center X coordinate",
-      },
-      centerY: {
-        type: "number",
-        description: "Center Y coordinate",
-      },
-      centerZ: {
-        type: "number",
-        description: "Center Z coordinate",
-      },
-      radiusX: {
-        type: "number",
-        description:
-          "Width radius (east-west stretch). Large=wide shape, Small=narrow shape. Example: 10=wide, 5=narrow",
-        minimum: 1,
-        maximum: 50,
-      },
-      radiusY: {
-        type: "number",
-        description:
-          "Height radius (vertical stretch). Large=tall shape, Small=flat shape. Example: 15=tall dome, 3=flat pancake",
-        minimum: 1,
-        maximum: 50,
-      },
-      radiusZ: {
-        type: "number",
-        description:
-          "Depth radius (north-south stretch). Large=deep shape, Small=shallow shape. Example: 8=deep, 4=shallow",
-        minimum: 1,
-        maximum: 50,
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build with (e.g. stone, glass, concrete, wool for colorful sculptures)",
-        default: "minecraft:stone",
-      },
-      hollow: {
-        type: "boolean",
-        description:
-          "Make it hollow (true) for shell/room inside, or solid (false) for full ellipsoid sculpture",
-        default: false,
-      },
-    },
-    required: [
-      "centerX",
-      "centerY",
-      "centerZ",
-      "radiusX",
-      "radiusY",
-      "radiusZ",
-    ],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds an ellipsoid structure

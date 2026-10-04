@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BaseTool } from "../../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { executeBuildWithOptimization } from "../../../utils/integration/build-executor.js";
@@ -7,6 +9,50 @@ import {
 } from "../../../utils/geometry/bezier-calculator.js";
 import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
 import { getErrorMessage } from "../../../utils/i18n/building-messages.js";
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  startX: z.number().describe("Start point X coordinate (curve beginning)"),
+  startY: z
+    .number()
+    .describe("Start point Y coordinate (height of curve start)"),
+  startZ: z.number().describe("Start point Z coordinate (curve beginning)"),
+  endX: z.number().describe("End point X coordinate (curve end)"),
+  endY: z.number().describe("End point Y coordinate (height of curve end)"),
+  endZ: z.number().describe("End point Z coordinate (curve end)"),
+  controlPoints: z
+    .array(
+      z
+        .object({
+          x: z.number().describe("Control point X coordinate"),
+          y: z.number().describe("Control point Y coordinate"),
+          z: z.number().describe("Control point Z coordinate"),
+        })
+        .passthrough()
+        .describe("Control point with x, y, z coordinates")
+    )
+    .describe(
+      "Control points that define curve shape. Array of {x, y, z} objects. 1 point = quadratic curve, 2 points = cubic curve, 3+ points = higher degree curves. Minimum 1, maximum 10 control points."
+    ),
+  material: z
+    .string()
+    .describe("Block type to build with (e.g. stone, gold_block, quartz_block)")
+    .optional(),
+  segments: z
+    .number()
+    .min(10)
+    .max(1000)
+    .describe(
+      "Number of segments (more = smoother curve). Auto-calculated if not specified. Range: 10-1000"
+    )
+    .optional(),
+  adaptive: z
+    .boolean()
+    .describe(
+      "Use adaptive segment calculation based on curve length (recommended for best results)"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building Bezier curve structures
@@ -50,84 +96,8 @@ export class BuildBezierTool extends BaseTool {
   readonly description =
     "Build BEZIER CURVE: smooth curved path, arch, bridge, decorative curve. Specify start point (startX,startY,startZ) + end point (endX,endY,endZ) + control points array. Control points define curve shape. 1 control point = quadratic curve (simple arch), 2+ control points = cubic/higher curves (complex shapes). Perfect for bridges, arches, decorative paths, roller coaster tracks.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      startX: {
-        type: "number",
-        description: "Start point X coordinate (curve beginning)",
-      },
-      startY: {
-        type: "number",
-        description: "Start point Y coordinate (height of curve start)",
-      },
-      startZ: {
-        type: "number",
-        description: "Start point Z coordinate (curve beginning)",
-      },
-      endX: {
-        type: "number",
-        description: "End point X coordinate (curve end)",
-      },
-      endY: {
-        type: "number",
-        description: "End point Y coordinate (height of curve end)",
-      },
-      endZ: {
-        type: "number",
-        description: "End point Z coordinate (curve end)",
-      },
-      controlPoints: {
-        type: "array",
-        description:
-          "Control points that define curve shape. Array of {x, y, z} objects. 1 point = quadratic curve, 2 points = cubic curve, 3+ points = higher degree curves. Minimum 1, maximum 10 control points.",
-        items: {
-          type: "object",
-          description: "Control point with x, y, z coordinates",
-          properties: {
-            x: { type: "number", description: "Control point X coordinate" },
-            y: { type: "number", description: "Control point Y coordinate" },
-            z: { type: "number", description: "Control point Z coordinate" },
-          },
-          required: ["x", "y", "z"],
-        },
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build with (e.g. stone, gold_block, quartz_block)",
-        default: "minecraft:stone",
-      },
-      segments: {
-        type: "number",
-        description:
-          "Number of segments (more = smoother curve). Auto-calculated if not specified. Range: 10-1000",
-        minimum: 10,
-        maximum: 1000,
-      },
-      adaptive: {
-        type: "boolean",
-        description:
-          "Use adaptive segment calculation based on curve length (recommended for best results)",
-        default: true,
-      },
-    },
-    required: [
-      "startX",
-      "startY",
-      "startZ",
-      "endX",
-      "endY",
-      "endZ",
-      "controlPoints",
-    ],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a Bezier curve structure

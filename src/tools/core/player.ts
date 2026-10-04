@@ -1,6 +1,166 @@
+import { z } from "zod";
+import {
+  inputContract,
+  toolInputMetadata,
+  strings,
+  managedSelector,
+  type Shape,
+} from "../schema-helpers.js";
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
 import { GameMode, AbilityType } from "../../types/minecraft.js";
+
+const inputFields = {
+  agent: z.string().describe("Named managed player").optional(),
+  agent_id: z.string().describe("Stable managed player ID").optional(),
+  action: z
+    .enum([
+      "get_info",
+      "get_location",
+      "teleport",
+      "face",
+      "get_inventory",
+      "send_message",
+      "give_item",
+      "set_gamemode",
+      "add_levels",
+      "get_abilities",
+      "set_ability",
+      "get_tags",
+      "check_tag",
+      "get_ping",
+      "list_all_players",
+      "sequence",
+    ])
+    .describe(
+      "Player operation to perform: get_info (returns player details), get_location (returns exact coordinates x,y,z including NEGATIVE values like x:-45.7, z:-123.2, plus rotation data), send_message (chat to player), give_item (add to inventory), set_gamemode (survival/creative/adventure/spectator), add_levels (XP), get/set_ability (mayfly/mute/worldbuilder), get/check_tag, get_ping, list_all_players. Use get_location before building to know exact position."
+    ),
+  player_name: z
+    .string()
+    .describe("Target player name (optional, defaults to local player)")
+    .optional(),
+  message: z.string().describe("Message to send to player").optional(),
+  item_id: z
+    .string()
+    .describe("Item ID to give (e.g., minecraft:diamond, minecraft:iron_sword)")
+    .optional(),
+  amount: z.number().min(1).max(64).describe("Item amount (1-64)").optional(),
+  gamemode: z
+    .enum(["survival", "creative", "adventure", "spectator"])
+    .describe("Game mode to set")
+    .optional(),
+  levels: z.number().min(1).describe("Experience levels to add").optional(),
+  ability: z
+    .enum(["mayfly", "mute", "worldbuilder"])
+    .describe("Player ability to modify")
+    .optional(),
+  ability_value: z
+    .boolean()
+    .describe("Enable or disable the ability")
+    .optional(),
+  tag: z.string().describe("Tag to check for").optional(),
+  x: z.number().describe("X coordinate (for teleport)").optional(),
+  y: z.number().describe("Y coordinate (for teleport)").optional(),
+  z: z.number().describe("Z coordinate (for teleport)").optional(),
+  y_rot: z
+    .number()
+    .describe(
+      "Minecraft yaw rotation for teleport or face: 0=south, -90=east, 90=west, ±180=north"
+    )
+    .optional(),
+  x_rot: z
+    .number()
+    .describe(
+      "Minecraft pitch rotation for teleport or face: -90=look up, 0=level, 90=look down"
+    )
+    .optional(),
+  face_direction: z
+    .enum(["north", "south", "east", "west"])
+    .describe(
+      "Cardinal direction to face (for face action). y_rot/x_rot take precedence if also provided."
+    )
+    .optional(),
+  can_destroy: z
+    .array(z.unknown())
+    .describe("Blocks this item can destroy (optional)")
+    .optional(),
+  can_place_on: z
+    .array(z.unknown())
+    .describe("Blocks this item can be placed on (optional)")
+    .optional(),
+  keep_on_death: z
+    .boolean()
+    .describe("Keep item on death (optional)")
+    .optional(),
+  steps: z
+    .array(
+      z
+        .object({
+          type: z
+            .string()
+            .describe(
+              "Player action: get_info, get_location, send_message, give_item, set_gamemode, add_levels, get_abilities, set_ability, get_tags, check_tag, get_ping"
+            ),
+          wait_time: z
+            .number()
+            .min(0)
+            .max(60)
+            .describe("Seconds to wait after this step (0-60)")
+            .optional(),
+          on_error: z
+            .enum(["continue", "stop", "retry"])
+            .describe(
+              "Error handling: continue (ignore), stop (halt), retry (try again)"
+            )
+            .optional(),
+        })
+        .passthrough()
+        .describe("Individual sequence step")
+    )
+    .describe(
+      'Array of player sequence steps. Each step needs "type" (action) and params. Optional: "wait_time" (seconds), "on_error" (continue/stop/retry). Example: [{type:"send_message",message:"Hello!"},{type:"set_gamemode",gamemode:"creative",wait_time:1}]'
+    )
+    .optional(),
+};
+
+function createInputSchema() {
+  const { branch, actions } = inputContract("player", inputFields);
+  const selector = ["player_name", "agent", "agent_id"];
+  const call = (
+    action: string,
+    allowed: string[] = [],
+    needed: string[] = [],
+    extra: Shape = {}
+  ) => branch(action, [...selector, ...allowed], needed, "action", extra);
+  return actions(
+    [
+      ...[
+        "get_info",
+        "get_location",
+        "get_inventory",
+        "get_abilities",
+        "get_tags",
+        "get_ping",
+        "list_all_players",
+      ].map((a) => call(a)),
+      call("teleport", ["y_rot", "x_rot"], ["x", "y", "z"]),
+      call("face", ["x_rot", "face_direction"], ["y_rot"]),
+      call("face", ["x_rot", "y_rot"], ["face_direction"]),
+      call("send_message", [], ["message"]),
+      call("give_item", ["amount", "keep_on_death"], ["item_id"], {
+        can_destroy: strings.optional(),
+        can_place_on: strings.optional(),
+      }),
+      // Omitting gamemode intentionally resets it to the world's default.
+      call("set_gamemode", ["gamemode"]),
+      call("add_levels", [], ["levels"]),
+      call("set_ability", [], ["ability", "ability_value"]),
+      call("check_tag", [], ["tag"]),
+    ],
+    selector,
+    managedSelector()
+  );
+}
 
 /**
  * Player operation tool
@@ -23,150 +183,8 @@ export class PlayerTool extends BaseTool {
   readonly description =
     "PLAYER management: info/location/movement/inventory/abilities/gamemode. Actions: get_info/location (player details), teleport (move to x,y,z), face (change look direction), get_inventory (list held items), send_message, give_item, set_gamemode, add_levels, get/set_ability, get/check_tag, get_ping, list_all_players. Supports sequences.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      agent: { type: "string", description: "Named managed player" },
-      agent_id: { type: "string", description: "Stable managed player ID" },
-      action: {
-        type: "string",
-        description:
-          "Player operation to perform: get_info (returns player details), get_location (returns exact coordinates x,y,z including NEGATIVE values like x:-45.7, z:-123.2, plus rotation data), send_message (chat to player), give_item (add to inventory), set_gamemode (survival/creative/adventure/spectator), add_levels (XP), get/set_ability (mayfly/mute/worldbuilder), get/check_tag, get_ping, list_all_players. Use get_location before building to know exact position.",
-        enum: [
-          "get_info",
-          "get_location",
-          "teleport",
-          "face",
-          "get_inventory",
-          "send_message",
-          "give_item",
-          "set_gamemode",
-          "add_levels",
-          "get_abilities",
-          "set_ability",
-          "get_tags",
-          "check_tag",
-          "get_ping",
-          "list_all_players",
-          "sequence",
-        ],
-      },
-      player_name: {
-        type: "string",
-        description: "Target player name (optional, defaults to local player)",
-      },
-      message: {
-        type: "string",
-        description: "Message to send to player",
-      },
-      item_id: {
-        type: "string",
-        description:
-          "Item ID to give (e.g., minecraft:diamond, minecraft:iron_sword)",
-      },
-      amount: {
-        type: "number",
-        description: "Item amount (1-64)",
-        minimum: 1,
-        maximum: 64,
-        default: 1,
-      },
-      gamemode: {
-        type: "string",
-        description: "Game mode to set",
-        enum: ["survival", "creative", "adventure", "spectator"],
-      },
-      levels: {
-        type: "number",
-        description: "Experience levels to add",
-        minimum: 1,
-      },
-      ability: {
-        type: "string",
-        description: "Player ability to modify",
-        enum: ["mayfly", "mute", "worldbuilder"],
-      },
-      ability_value: {
-        type: "boolean",
-        description: "Enable or disable the ability",
-      },
-      tag: {
-        type: "string",
-        description: "Tag to check for",
-      },
-      x: {
-        type: "number",
-        description: "X coordinate (for teleport)",
-      },
-      y: {
-        type: "number",
-        description: "Y coordinate (for teleport)",
-      },
-      z: {
-        type: "number",
-        description: "Z coordinate (for teleport)",
-      },
-      y_rot: {
-        type: "number",
-        description:
-          "Minecraft yaw rotation for teleport or face: 0=south, -90=east, 90=west, ±180=north",
-      },
-      x_rot: {
-        type: "number",
-        description:
-          "Minecraft pitch rotation for teleport or face: -90=look up, 0=level, 90=look down",
-      },
-      face_direction: {
-        type: "string",
-        description:
-          "Cardinal direction to face (for face action). y_rot/x_rot take precedence if also provided.",
-        enum: ["north", "south", "east", "west"],
-      },
-      can_destroy: {
-        type: "array",
-        description: "Blocks this item can destroy (optional)",
-      },
-      can_place_on: {
-        type: "array",
-        description: "Blocks this item can be placed on (optional)",
-      },
-      keep_on_death: {
-        type: "boolean",
-        description: "Keep item on death (optional)",
-        default: false,
-      },
-      steps: {
-        type: "array",
-        description:
-          'Array of player sequence steps. Each step needs "type" (action) and params. Optional: "wait_time" (seconds), "on_error" (continue/stop/retry). Example: [{type:"send_message",message:"Hello!"},{type:"set_gamemode",gamemode:"creative",wait_time:1}]',
-        items: {
-          type: "object",
-          description: "Individual sequence step",
-          properties: {
-            type: {
-              type: "string",
-              description:
-                "Player action: get_info, get_location, send_message, give_item, set_gamemode, add_levels, get_abilities, set_ability, get_tags, check_tag, get_ping",
-            },
-            wait_time: {
-              type: "number",
-              description: "Seconds to wait after this step (0-60)",
-              minimum: 0,
-              maximum: 60,
-            },
-            on_error: {
-              type: "string",
-              enum: ["continue", "stop", "retry"],
-              description:
-                "Error handling: continue (ignore), stop (halt), retry (try again)",
-            },
-          },
-          required: ["type"],
-        },
-      },
-    },
-    required: ["action"],
-  };
+  override readonly nativeInputSchema = createInputSchema();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Executes a player operation
@@ -560,15 +578,15 @@ export class PlayerTool extends BaseTool {
   private normalizeGameMode(gameMode: string): GameMode {
     switch (gameMode.toLowerCase()) {
       case "survival":
-        return GameMode.survival;
+        return GameMode.Survival;
       case "creative":
-        return GameMode.creative;
+        return GameMode.Creative;
       case "adventure":
-        return GameMode.adventure;
+        return GameMode.Adventure;
       case "spectator":
-        return GameMode.spectator;
+        return GameMode.Spectator;
       default:
-        return GameMode.survival;
+        return GameMode.Survival;
     }
   }
 

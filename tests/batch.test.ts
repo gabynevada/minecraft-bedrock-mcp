@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { expect, test, describe } from "bun:test";
 import type { World } from "../src/types/minecraft.js";
 import { BatchTool } from "../src/tools/core/batch.js";
@@ -46,7 +47,7 @@ function makeTool(
 } {
   const tool = new BatchTool();
   const { world, calls } = makeFakeWorld(tickingArea);
-  tool.setSocketBEInstances(world);
+  tool.setWorld(world);
   tool.setCommandExecutor(executor);
   return { tool, calls };
 }
@@ -256,6 +257,7 @@ describe("BatchTool.execute", () => {
 
 /** Concrete BaseTool subclass exposing the protected executeBatch helper. */
 class HarnessTool extends BaseTool {
+  readonly nativeInputSchema = z.object({});
   readonly name = "harness";
   readonly description = "test";
   readonly inputSchema: InputSchema = { type: "object", properties: {} };

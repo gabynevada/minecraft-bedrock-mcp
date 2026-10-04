@@ -1,3 +1,10 @@
+import { z } from "zod";
+import {
+  inputContract,
+  toolInputMetadata,
+  controls,
+  wait,
+} from "../schema-helpers.js";
 import { BaseTool, SequenceStep } from "../base/tool.js";
 import { ToolCallResult, ToolCallData, InputSchema } from "../../types.js";
 import { DisplaySlotId, ObjectiveSortOrder } from "../../types/minecraft.js";
@@ -23,6 +30,127 @@ interface SystemArgs {
   steps?: SequenceStep[];
 }
 
+const inputFields = {
+  category: z
+    .enum(["scoreboard", "screen", "sequence"])
+    .describe("System category to use"),
+  action: z.string().describe("Action to perform within the category"),
+  objective_id: z.string().describe("Scoreboard objective ID").optional(),
+  display_name: z.string().describe("Display name for objective").optional(),
+  player_name: z
+    .string()
+    .describe("Target player name (optional, defaults to local player)")
+    .optional(),
+  score: z.number().describe("Score value").optional(),
+  display_slot: z
+    .enum(["sidebar", "list", "belowname"])
+    .describe("Display slot for scoreboard")
+    .optional(),
+  sort_order: z
+    .enum(["ascending", "descending"])
+    .describe("Sort order for scoreboard")
+    .optional(),
+  title: z.string().describe("Title text").optional(),
+  subtitle: z.string().describe("Subtitle text").optional(),
+  message: z.string().describe("Action bar message").optional(),
+  fade_in: z
+    .number()
+    .describe("Fade in duration in ticks (default: 10)")
+    .optional(),
+  stay: z.number().describe("Stay duration in ticks (default: 70)").optional(),
+  fade_out: z
+    .number()
+    .describe("Fade out duration in ticks (default: 20)")
+    .optional(),
+  steps: z
+    .array(z.unknown())
+    .describe(
+      'Array of system actions for sequence. Each step should have "category" and "action" fields and relevant parameters.'
+    )
+    .optional(),
+};
+
+function createInputSchema() {
+  const { branch } = inputContract("system", inputFields);
+  const score = (
+    action: string,
+    allowed: string[] = [],
+    needed: string[] = []
+  ) =>
+    branch(action, allowed, needed, "action", {
+      category: z.literal("scoreboard"),
+    });
+  const screen = (
+    action: string,
+    allowed: string[] = [],
+    needed: string[] = []
+  ) =>
+    branch(action, ["player_name", ...allowed], needed, "action", {
+      category: z.literal("screen"),
+    });
+  const branches = [
+    score("list_objectives"),
+    score("create_objective", ["display_name"], ["objective_id"]),
+    score("remove_objective", [], ["objective_id"]),
+    score("get_score", ["player_name"], ["objective_id"]),
+    ...["set_score", "add_score", "remove_score"].map((a) =>
+      score(a, ["player_name"], ["objective_id", "score"])
+    ),
+    score("reset_score", ["player_name", "objective_id"]),
+    score("get_all_scores", ["player_name"]),
+    score("set_display", ["objective_id", "sort_order"], ["display_slot"]),
+    screen(
+      "show_title",
+      ["subtitle", "fade_in", "stay", "fade_out"],
+      ["title"]
+    ),
+    screen("update_subtitle", [], ["subtitle"]),
+    screen("show_action_bar", [], ["message"]),
+    screen("set_title_duration", [], ["fade_in", "stay", "fade_out"]),
+    ...["clear_title", "reset_title", "check_screen_valid"].map((a) =>
+      screen(a)
+    ),
+  ];
+  // Legacy system steps use type as category; an explicit category is also
+  // accepted. They retain action as the operation discriminator.
+  const steps = branches.flatMap((b) => [
+    z
+      .object({
+        ...b.shape,
+        category: b.shape["category"]!.optional(),
+        type: b.shape["category"]!,
+        ...controls,
+      })
+      .strict(),
+    z
+      .object({
+        ...b.shape,
+        type: z
+          .string()
+          .min(1)
+          .regex(
+            /^(?!wait$)[\s\S]+$/,
+            "Use an ordinary wait step without a system category"
+          ),
+        ...controls,
+      })
+      .strict(),
+  ]);
+  return z.union([
+    ...branches,
+    z
+      .object({
+        category: z.literal("sequence"),
+        action: z.string(),
+        steps: z
+          .array(z.union([...steps, wait]))
+          .min(1)
+          .max(100),
+      })
+      .strict(),
+  ]);
+}
+
 /**
  * Minecraft system tool
  * Specialized in scoreboards, screen displays, and system features
@@ -36,81 +164,8 @@ export class SystemTool extends BaseTool {
     "category=sequence: run multiple system steps in order. " +
     "Use for scoreboards/game stats, on-screen titles & action bars, and player UI notifications.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      category: {
-        type: "string",
-        description: "System category to use",
-        enum: ["scoreboard", "screen", "sequence"],
-      },
-      action: {
-        type: "string",
-        description: "Action to perform within the category",
-      },
-      // Scoreboard parameters
-      objective_id: {
-        type: "string",
-        description: "Scoreboard objective ID",
-      },
-      display_name: {
-        type: "string",
-        description: "Display name for objective",
-      },
-      player_name: {
-        type: "string",
-        description: "Target player name (optional, defaults to local player)",
-      },
-      score: {
-        type: "number",
-        description: "Score value",
-      },
-      display_slot: {
-        type: "string",
-        description: "Display slot for scoreboard",
-        enum: ["sidebar", "list", "belowname"],
-      },
-      sort_order: {
-        type: "string",
-        description: "Sort order for scoreboard",
-        enum: ["ascending", "descending"],
-      },
-      // Screen display parameters
-      title: {
-        type: "string",
-        description: "Title text",
-      },
-      subtitle: {
-        type: "string",
-        description: "Subtitle text",
-      },
-      message: {
-        type: "string",
-        description: "Action bar message",
-      },
-      fade_in: {
-        type: "number",
-        description: "Fade in duration in ticks (default: 10)",
-        default: 10,
-      },
-      stay: {
-        type: "number",
-        description: "Stay duration in ticks (default: 70)",
-        default: 70,
-      },
-      fade_out: {
-        type: "number",
-        description: "Fade out duration in ticks (default: 20)",
-        default: 20,
-      },
-      steps: {
-        type: "array",
-        description:
-          'Array of system actions for sequence. Each step should have "category" and "action" fields and relevant parameters.',
-      },
-    },
-    required: ["category", "action"],
-  };
+  override readonly nativeInputSchema = createInputSchema();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Executes a system feature

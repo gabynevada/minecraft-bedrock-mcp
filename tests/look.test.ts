@@ -13,7 +13,7 @@ const close = (a: number, b: number) =>
 
 test("look rejects partial camera and aim coordinates before resolving a player", async () => {
   const tool = new LookTool();
-  tool.setSocketBEInstances({} as World);
+  tool.setWorld({} as World);
   for (const args of [{ x: 1, y: 2 }, { look_at_x: 1 }]) {
     const result = await tool.execute(args);
     expect(result.success).toBe(false);
@@ -118,7 +118,7 @@ describe("LookTool", () => {
       getPlayers: async () => [],
     } as unknown as World;
     const tool = new LookTool();
-    tool.setSocketBEInstances(world);
+    tool.setWorld(world);
     const res = await tool.execute({});
     expect(res.success).toBe(false);
     expect(res.message).toContain("Pass x, y, z");
@@ -156,7 +156,7 @@ describe("LookTool", () => {
       },
     } as unknown as World;
     const tool = new LookTool();
-    tool.setSocketBEInstances(world);
+    tool.setWorld(world);
     const res = await tool.execute({ x: 0, y: 70, z: 0, quality: "high" });
     expect(res.success).toBe(true);
     expect(res.images).toHaveLength(1);

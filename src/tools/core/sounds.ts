@@ -1,5 +1,33 @@
+import { z } from "zod";
+import { inputContract, toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
+
+const inputFields = {
+  op: z.enum(["play_player", "play_world"]).describe("Operation to perform"),
+  player: z
+    .string()
+    .describe("Target player name (required for play_player)")
+    .optional(),
+  sound: z.string().describe("Minecraft sound id, e.g. random.levelup"),
+  volume: z
+    .number()
+    .min(0)
+    .describe("Volume (default 1.0; >1 increases audible range)")
+    .optional(),
+  pitch: z.number().min(0).describe("Pitch (0.5-2.0, default 1.0)").optional(),
+  x: z.number().describe("Sound X (required for play_world)").optional(),
+  y: z.number().describe("Sound Y (required for play_world)").optional(),
+  z: z.number().describe("Sound Z (required for play_world)").optional(),
+};
+
+function createInputSchema() {
+  const { branch } = inputContract("sounds", inputFields, "op");
+  return z.union([
+    branch("play_player", ["volume", "pitch"], ["sound", "player"]),
+    branch("play_world", ["volume", "pitch"], ["sound", "x", "y", "z"]),
+  ]);
+}
 
 /**
  * Play a Minecraft sound to one player (client-side) or at a world location
@@ -12,38 +40,8 @@ export class SoundsTool extends BaseTool {
   readonly description =
     "Play a Minecraft sound. Ops: play_player(sound for one named player only, client-side), play_world(sound at a world location, heard by nearby players). Params: sound id (e.g. random.levelup, mob.ghast.scream), volume (0-1+, default 1), pitch (0.5-2, default 1), location (required for play_world). Unknown sound ids silently no-op.";
 
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      op: {
-        type: "string",
-        description: "Operation to perform",
-        enum: ["play_player", "play_world"],
-      },
-      player: {
-        type: "string",
-        description: "Target player name (required for play_player)",
-      },
-      sound: {
-        type: "string",
-        description: "Minecraft sound id, e.g. random.levelup",
-      },
-      volume: {
-        type: "number",
-        description: "Volume (default 1.0; >1 increases audible range)",
-        minimum: 0,
-      },
-      pitch: {
-        type: "number",
-        description: "Pitch (0.5-2.0, default 1.0)",
-        minimum: 0,
-      },
-      x: { type: "number", description: "Sound X (required for play_world)" },
-      y: { type: "number", description: "Sound Y (required for play_world)" },
-      z: { type: "number", description: "Sound Z (required for play_world)" },
-    },
-    required: ["op", "sound"],
-  };
+  override readonly nativeInputSchema = createInputSchema();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   async execute(args: {
     op: string;

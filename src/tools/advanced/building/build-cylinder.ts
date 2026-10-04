@@ -1,7 +1,60 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { calculateCylinderPositions } from "../../../utils/geometry/index.js";
 import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  centerX: z
+    .number()
+    .describe(
+      "Center X coordinate (east-west position where the cylinder will be centered)"
+    ),
+  centerY: z
+    .number()
+    .describe(
+      "Bottom Y coordinate (ground level height where cylinder starts, typically 64)"
+    ),
+  centerZ: z
+    .number()
+    .describe(
+      "Center Z coordinate (north-south position where the cylinder will be centered)"
+    ),
+  radius: z
+    .number()
+    .min(1)
+    .max(30)
+    .describe(
+      "Radius in blocks (how wide the cylinder is). Thin: 2-4, Medium: 5-10, Wide: 15-30"
+    ),
+  height: z
+    .number()
+    .min(1)
+    .max(50)
+    .describe(
+      "Height in blocks (how tall the cylinder is). Short: 5-10, Medium: 15-25, Tall: 30-50"
+    ),
+  material: z
+    .string()
+    .describe(
+      "Block type to build with (e.g. stone, brick, concrete, wood, etc.)"
+    )
+    .optional(),
+  hollow: z
+    .boolean()
+    .describe(
+      "Make it hollow (true) for cylinder shell/walls only, or solid (false) for full cylinder"
+    )
+    .optional(),
+  axis: z
+    .enum(["y", "x", "z"])
+    .describe(
+      "Direction the cylinder extends: y=vertical (normal tower), x=horizontal east-west, z=horizontal north-south"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building cylinder structures
@@ -41,66 +94,8 @@ export class BuildCylinderTool extends BuildingTool {
   readonly name = "build_cylinder";
   readonly description =
     "Build CYLINDER: tower, pillar, column, chimney, pipe, tube. Requires: centerX,centerY,centerZ,radius,height. Optional: axis";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      centerX: {
-        type: "number",
-        description:
-          "Center X coordinate (east-west position where the cylinder will be centered)",
-      },
-      centerY: {
-        type: "number",
-        description:
-          "Bottom Y coordinate (ground level height where cylinder starts, typically 64)",
-      },
-      centerZ: {
-        type: "number",
-        description:
-          "Center Z coordinate (north-south position where the cylinder will be centered)",
-      },
-      radius: {
-        type: "number",
-        description:
-          "Radius in blocks (how wide the cylinder is). Thin: 2-4, Medium: 5-10, Wide: 15-30",
-        minimum: 1,
-        maximum: 30,
-      },
-      height: {
-        type: "number",
-        description:
-          "Height in blocks (how tall the cylinder is). Short: 5-10, Medium: 15-25, Tall: 30-50",
-        minimum: 1,
-        maximum: 50,
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build with (e.g. stone, brick, concrete, wood, etc.)",
-        default: "minecraft:stone",
-      },
-      hollow: {
-        type: "boolean",
-        description:
-          "Make it hollow (true) for cylinder shell/walls only, or solid (false) for full cylinder",
-        default: false,
-      },
-      axis: {
-        type: "string",
-        description:
-          "Direction the cylinder extends: y=vertical (normal tower), x=horizontal east-west, z=horizontal north-south",
-        enum: ["y", "x", "z"],
-        default: "y",
-      },
-    },
-    required: ["centerX", "centerY", "centerZ", "radius", "height"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a cylinder structure

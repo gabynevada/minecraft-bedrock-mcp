@@ -1,7 +1,67 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { calculateHyperboloidPositions } from "../../../utils/geometry/index.js";
 import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  centerX: z
+    .number()
+    .describe(
+      "Center X coordinate (east-west position of hyperboloid base center)"
+    ),
+  centerY: z
+    .number()
+    .describe(
+      "Center Y coordinate (height/vertical position of hyperboloid base, typically 64-100)"
+    ),
+  centerZ: z
+    .number()
+    .describe(
+      "Center Z coordinate (north-south position of hyperboloid base center)"
+    ),
+  baseRadius: z
+    .number()
+    .min(3)
+    .max(50)
+    .describe(
+      "Radius at the base in blocks. Small: 5-8, Medium: 10-15, Large: 20-30"
+    ),
+  waistRadius: z
+    .number()
+    .min(1)
+    .max(30)
+    .describe(
+      "Radius at the narrowest point (waist) in blocks. Should be smaller than baseRadius"
+    ),
+  height: z
+    .number()
+    .min(4)
+    .max(100)
+    .describe(
+      "Total height of the hyperboloid in blocks. Small: 10-15, Medium: 20-30, Large: 40-60"
+    ),
+  material: z
+    .string()
+    .describe(
+      "Block type to build with (e.g. stone, glass, wool, concrete, etc.)"
+    )
+    .optional(),
+  hollow: z
+    .boolean()
+    .describe(
+      "Make it hollow (true) for tower shell, or solid (false) for full hyperboloid"
+    )
+    .optional(),
+  axis: z
+    .enum(["x", "y", "z"])
+    .describe(
+      "Hyperboloid axis direction: x (east-west), y (up-down), z (north-south)"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building hyperboloid (cooling-tower-shaped) structures
@@ -42,80 +102,8 @@ export class BuildHyperboloidTool extends BuildingTool {
   readonly name = "build_hyperboloid";
   readonly description =
     "Build HYPERBOLOID: cooling tower, hourglass, nuclear tower. Requires: centerX,centerY,centerZ,baseRadius,waistRadius,height. Optional: axis";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      centerX: {
-        type: "number",
-        description:
-          "Center X coordinate (east-west position of hyperboloid base center)",
-      },
-      centerY: {
-        type: "number",
-        description:
-          "Center Y coordinate (height/vertical position of hyperboloid base, typically 64-100)",
-      },
-      centerZ: {
-        type: "number",
-        description:
-          "Center Z coordinate (north-south position of hyperboloid base center)",
-      },
-      baseRadius: {
-        type: "number",
-        description:
-          "Radius at the base in blocks. Small: 5-8, Medium: 10-15, Large: 20-30",
-        minimum: 3,
-        maximum: 50,
-      },
-      waistRadius: {
-        type: "number",
-        description:
-          "Radius at the narrowest point (waist) in blocks. Should be smaller than baseRadius",
-        minimum: 1,
-        maximum: 30,
-      },
-      height: {
-        type: "number",
-        description:
-          "Total height of the hyperboloid in blocks. Small: 10-15, Medium: 20-30, Large: 40-60",
-        minimum: 4,
-        maximum: 100,
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build with (e.g. stone, glass, wool, concrete, etc.)",
-        default: "minecraft:stone",
-      },
-      hollow: {
-        type: "boolean",
-        description:
-          "Make it hollow (true) for tower shell, or solid (false) for full hyperboloid",
-        default: false,
-      },
-      axis: {
-        type: "string",
-        description:
-          "Hyperboloid axis direction: x (east-west), y (up-down), z (north-south)",
-        enum: ["x", "y", "z"],
-        default: "y",
-      },
-    },
-    required: [
-      "centerX",
-      "centerY",
-      "centerZ",
-      "baseRadius",
-      "waistRadius",
-      "height",
-    ],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a hyperboloid (cooling-tower-shaped) structure

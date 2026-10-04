@@ -93,7 +93,7 @@ job IDs cannot be recreated after retention expiry. Buffer credits bound queued
 operations and bytes; the scheduler shares a three-millisecond / 64-operation
 budget per tick. Transport admission additionally bounds pending work to 512
 tasks / 8 MiB. Results use bounded detail windows, exact outcome counts and a
-capped failure summary. See [streaming jobs](../README.md#streaming-large-jobs-from-code)
+capped failure summary. See [streaming jobs](jobs.md)
 for limits and client usage.
 
 HTTP cancellation of a job-management request does not roll back previously

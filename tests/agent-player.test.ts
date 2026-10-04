@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import { agentSchema } from "../src/agent/schema.js";
 import { agentContext, type AgentContext } from "../src/agent/context.js";
 import { PlayerTool } from "../src/tools/core/player.js";
@@ -84,11 +83,6 @@ test("text-only observation takes one native request and never renders", async (
   expect(h.calls).toHaveLength(1);
 });
 describe("named agents", () => {
-  test("pack and bridge contract stay identical", () => {
-    expect(readFileSync("src/agent/protocol.ts", "utf8")).toBe(
-      readFileSync("behavior-pack/src/agent-protocol.ts", "utf8")
-    );
-  });
   test("explicit selectors replace implicit allocation", () => {
     for (const action of ["status", "join", "leave", "remove", "stop"]) {
       expect(agentSchema.safeParse({ action }).success).toBe(false);

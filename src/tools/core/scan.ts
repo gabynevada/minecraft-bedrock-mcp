@@ -122,8 +122,8 @@ export class ScanTool extends BaseTool {
   };
   private snapshots = new ScanSnapshots();
   private generation = 0;
-  override setSocketBEInstances(world: World | null): void {
-    super.setSocketBEInstances(world);
+  override setWorld(world: World | null): void {
+    super.setWorld(world);
     this.generation++;
     this.snapshots.clear();
   }

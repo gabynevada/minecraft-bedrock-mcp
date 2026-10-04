@@ -6,19 +6,32 @@ control the same world through the behavior pack's HTTP polling interface. See
 [MCP transport architecture](mcp-modern-architecture.md) for request metadata,
 controller leases and protocol migration.
 
+## Source boundaries
+
+`src/transport/pack-bridge.ts` handles pack transport; `pack-adapters.ts` implements
+the world/player interfaces and `pack-errors.ts` classifies transport failures.
+On the pack side, `main.ts` dispatches tasks, `block-ops.ts` handles native block
+operations, and `task-context.ts` shares budget and dimension access.
+`agent-registry.ts` handles agent record serialization and restart recovery. The agent
+protocol and job protocol/scheduler have canonical sources under `src/`; the
+pack build generates their deployable copies. See [development](development.md).
+
 ## Contracts and execution
 
-`BaseTool.nativeInputSchema` is the canonical schema for hardened tools. The
-schema cache passes it to MCP registration through `nativeObjectSchema`, which
-preserves an object root, strict alternatives and reusable `$defs`. The same
-schema validates direct calls and sequence preflight. Concrete alternatives
-encode action-specific fields, exact selectors, typed batch/job bodies and
-role restrictions. For the nine recognized legacy administrator tools (`world`,
-`player`, `system`, `effects`, `entities`, `sounds`, `biome`, `minecraft_wiki` and
-`look`), `src/tools/input-contracts.ts` supplies canonical per-action contracts
-before the generic converter is considered. Native tool schemas take precedence;
-the converter remains a fallback for unrecognized or synthetic definitions.
+Every tool owns a required `BaseTool.nativeInputSchema`. The schema cache passes
+it to MCP registration through `nativeObjectSchema`, which preserves an object
+root, strict alternatives and reusable `$defs`. The same schema validates MCP
+calls and sequence preflight. Internal handler calls must validate their inputs
+through this schema when they accept untrusted data. Tool-specific variants live beside their handlers;
+shared helpers construct strict branches and selectors. Legacy `inputSchema`
+metadata supports inline sequence dispatch, but does not supply discovery or
+validation. There is no tool-name-based contract lookup or JSON-to-Zod fallback.
 Consult `tools/list` for each tool's advertised contract.
+
+`build_shape` publishes a strict branch for every geometry. Building requires
+`params` matching that shape; `action:"describe"` returns the same parameter
+schema. Missing or invalid later shape inputs fail whole-sequence preflight
+before earlier steps mutate the world.
 
 Selector variants are concrete strict objects. Zod intersections involving
 unions can produce discovery schemas whose accepted inputs differ from runtime
@@ -75,7 +88,7 @@ recover. No response limit, timeout or client disconnect authorizes replay.
 Long jobs retain their own identity, generation, sequence numbers and native
 receipts. Accepted jobs and goals are not synchronous sequence transactions;
 acceptance is distinct from completion, and cancelling a caller cannot roll
-back accepted world mutations. See [streaming jobs](../README.md#streaming-large-jobs-from-code)
+back accepted world mutations. See [streaming jobs](jobs.md)
 for their separate limits and retry protocol.
 
 ## Result delivery

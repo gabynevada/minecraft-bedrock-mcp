@@ -1,7 +1,65 @@
+import { z } from "zod";
+import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 import { calculateHelixPositions } from "../../../utils/geometry/index.js";
 import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
+
+const inputFields = {
+  action: z.enum(["build"]).describe("Build action to perform").optional(),
+  centerX: z.number().describe("Center X coordinate"),
+  centerY: z.number().describe("Bottom Y coordinate"),
+  centerZ: z.number().describe("Center Z coordinate"),
+  radius: z
+    .number()
+    .min(1)
+    .max(50)
+    .describe(
+      "How wide the spiral is (distance from center). Small spiral=3, Medium=8, Large=15. Larger radius = wider staircases"
+    ),
+  height: z
+    .number()
+    .min(2)
+    .max(100)
+    .describe(
+      "How tall the spiral is (total vertical height). Short=10, Medium=25, Tall=50. Each turn uses height/turns blocks vertically"
+    ),
+  turns: z
+    .number()
+    .min(0.5)
+    .max(20)
+    .describe(
+      "How many complete rotations. Few turns=gentle slope (1-2), Many turns=steep spiral (5-10). 0.5=half turn, 1.5=one and half turns"
+    ),
+  material: z
+    .string()
+    .describe(
+      "Block type to build with (e.g. stairs for actual staircases, stone for pillars, glowstone for decorative spirals)"
+    )
+    .optional(),
+  clockwise: z
+    .boolean()
+    .describe(
+      "Rotation direction: true=clockwise (right-hand spiral), false=counter-clockwise (left-hand spiral)"
+    )
+    .optional(),
+  axis: z
+    .enum(["x", "y", "z"])
+    .describe(
+      "Helix axis direction: x (east-west), y (up-down), z (north-south)"
+    )
+    .optional(),
+  direction: z
+    .enum(["positive", "negative"])
+    .describe("Growth direction along axis: positive or negative")
+    .optional(),
+  chirality: z
+    .enum(["right", "left"])
+    .describe(
+      "Helix handedness: right (clockwise from growth direction), left (counter-clockwise)"
+    )
+    .optional(),
+};
 
 /**
  * Tool for building helix (spiral) structures
@@ -41,83 +99,8 @@ export class BuildHelixTool extends BuildingTool {
   readonly name = "build_helix";
   readonly description =
     "Build HELIX/SPIRAL: spiral staircase, corkscrew, DNA model, twisted tower. Requires: centerX,centerY,centerZ,radius,height,turns. Optional: axis,direction,chirality";
-  readonly inputSchema: InputSchema = {
-    type: "object",
-    properties: {
-      action: {
-        type: "string",
-        description: "Build action to perform",
-        enum: ["build"],
-        default: "build",
-      },
-      centerX: {
-        type: "number",
-        description: "Center X coordinate",
-      },
-      centerY: {
-        type: "number",
-        description: "Bottom Y coordinate",
-      },
-      centerZ: {
-        type: "number",
-        description: "Center Z coordinate",
-      },
-      radius: {
-        type: "number",
-        description:
-          "How wide the spiral is (distance from center). Small spiral=3, Medium=8, Large=15. Larger radius = wider staircases",
-        minimum: 1,
-        maximum: 50,
-      },
-      height: {
-        type: "number",
-        description:
-          "How tall the spiral is (total vertical height). Short=10, Medium=25, Tall=50. Each turn uses height/turns blocks vertically",
-        minimum: 2,
-        maximum: 100,
-      },
-      turns: {
-        type: "number",
-        description:
-          "How many complete rotations. Few turns=gentle slope (1-2), Many turns=steep spiral (5-10). 0.5=half turn, 1.5=one and half turns",
-        minimum: 0.5,
-        maximum: 20,
-      },
-      material: {
-        type: "string",
-        description:
-          "Block type to build with (e.g. stairs for actual staircases, stone for pillars, glowstone for decorative spirals)",
-        default: "minecraft:stone",
-      },
-      clockwise: {
-        type: "boolean",
-        description:
-          "Rotation direction: true=clockwise (right-hand spiral), false=counter-clockwise (left-hand spiral)",
-        default: true,
-      },
-      axis: {
-        type: "string",
-        description:
-          "Helix axis direction: x (east-west), y (up-down), z (north-south)",
-        enum: ["x", "y", "z"],
-        default: "y",
-      },
-      direction: {
-        type: "string",
-        description: "Growth direction along axis: positive or negative",
-        enum: ["positive", "negative"],
-        default: "positive",
-      },
-      chirality: {
-        type: "string",
-        description:
-          "Helix handedness: right (clockwise from growth direction), left (counter-clockwise)",
-        enum: ["right", "left"],
-        default: "right",
-      },
-    },
-    required: ["centerX", "centerY", "centerZ", "radius", "height", "turns"],
-  };
+  override readonly nativeInputSchema = z.object(inputFields).strict();
+  readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
    * Builds a helix (spiral) structure
