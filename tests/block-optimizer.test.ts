@@ -110,6 +110,43 @@ describe("optimizeBlocks", () => {
     expect(r.fillOperationCount).toBe(3);
     expect(r.compressionRatio).toBe(1);
   });
+
+  test("large sparse diagonals preserve exact coverage, order and input", () => {
+    const positions = Array.from({ length: 512 }, (_, i) => ({
+      x: i,
+      y: (i % 256) - 60,
+      z: 0 - i,
+    }));
+    const input = [...positions].reverse();
+    input.push(positions[0]!); // duplicate must not produce an extra fill
+    const before = structuredClone(input);
+    const result = optimizeBlocks(input);
+    expect(result.originalBlockCount).toBe(512);
+    expect(result.rectangles).toEqual(
+      positions.map((p) => ({ from: p, to: p }))
+    );
+    expect(input).toEqual(before);
+  });
+
+  test("mixed sparse cuboids preserve deterministic non-overlapping coverage", () => {
+    let seed = 12345;
+    for (let trial = 0; trial < 40; trial++) {
+      const positions: Position[] = [];
+      for (let x = -3; x <= 3; x++)
+        for (let y = -2; y <= 2; y++)
+          for (let z = -3; z <= 3; z++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            if (seed % 3) positions.push({ x, y, z });
+          }
+      const r = optimizeBlocks(positions);
+      const covered = r.rectangles.flatMap(expand).map(key);
+      expect(new Set(covered).size).toBe(covered.length);
+      expect(new Set(covered)).toEqual(new Set(positions.map(key)));
+      expect(optimizeBlocks([...positions].reverse()).rectangles).toEqual(
+        r.rectangles
+      );
+    }
+  });
 });
 
 describe("getOptimizationStats", () => {

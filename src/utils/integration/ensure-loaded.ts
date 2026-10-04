@@ -14,6 +14,7 @@ import { agentContext } from "../../agent/context.js";
  */
 
 import type { World } from "../../types/minecraft.js";
+import { UncertainBlockWriteError } from "./write-errors.js";
 
 export interface RegionBounds {
   minX: number;
@@ -39,6 +40,25 @@ let areaSeq = 0;
  * world. The shutdown handler drains this set as a best-effort cleanup.
  */
 export const activeTickingAreas = new Set<string>();
+
+/** Cancellation must stop retry waits without preventing lease cleanup. */
+async function waitForChunks(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const finish = () => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    const abort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
 
 /**
  * Best-effort removal of every ticking area this process still owns. Used by
@@ -67,7 +87,8 @@ export async function removeTrackedTickingAreas(world: World): Promise<void> {
  * @param world  socket-be World (has runCommand)
  * @param region target bounds (any corner order)
  * @param fn     write operation; context reports whether the guard was acquired
- * @param settleMs ms to wait after adding the area before writing (chunk gen)
+ * @param settleMs fallback wait after adding the area (chunk gen). A confirmed
+ *   native readiness check skips this delay; unsupported/unknown probes retain it.
  * @param isComplete optional predicate; when it returns false the write is
  *   retried with backoff while the ticking area is still held. This covers
  *   the case where `fn` does not throw but reports a short/partial result
@@ -82,6 +103,9 @@ export async function withLoadedRegion<T>(
   settleMs: number = 800,
   isComplete?: (result: T) => boolean
 ): Promise<T> {
+  const context = agentContext.getStore();
+  const signal = context?.signal;
+  signal?.throwIfAborted();
   const minX = Math.floor(Math.min(region.minX, region.maxX));
   const minY = Math.floor(Math.min(region.minY, region.maxY));
   const minZ = Math.floor(Math.min(region.minZ, region.maxZ));
@@ -93,23 +117,51 @@ export async function withLoadedRegion<T>(
   const name = `mcpld_${Date.now().toString(36)}_${(areaSeq++).toString(36)}`;
 
   let added = false;
+  let addUncertain = false;
   try {
     try {
-      const res = await world.runCommand(
-        `tickingarea add ${minX} ${minY} ${minZ} ${maxX} ${maxY} ${maxZ} ${name}`
-      );
+      // An add must be acknowledged even if its caller disconnects: otherwise
+      // cancellation can leave an in-flight lease behind that we never remove.
+      const add = () =>
+        world.runCommand(
+          `tickingarea add ${minX} ${minY} ${minZ} ${maxX} ${maxY} ${maxZ} ${name}`
+        );
+      addUncertain = true;
+      activeTickingAreas.add(name);
+      const res = context
+        ? await agentContext.run({ ...context, signal: undefined }, add)
+        : await add();
       // socket-be: statusCode < 0 means failure.
       const statusCode: number = res.statusCode;
       added = statusCode >= 0;
-      if (added) {
-        activeTickingAreas.add(name);
-      }
+      addUncertain = false;
+      if (!added) activeTickingAreas.delete(name);
     } catch {
       added = false; // best-effort; proceed without the guarantee
     }
 
+    signal?.throwIfAborted();
+
     if (added && settleMs > 0) {
-      await new Promise((r) => setTimeout(r, settleMs));
+      const settleUntil = Date.now() + settleMs;
+      let ready = false;
+      if (typeof world.blockQueryOp === "function") {
+        try {
+          const probe = await world.blockQueryOp({
+            op: "loaded",
+            from: { x: minX, y: minY, z: minZ },
+            to: { x: maxX, y: maxY, z: maxZ },
+          });
+          const data = probe.data as { loaded?: unknown } | undefined;
+          ready = probe.statusCode >= 0 && data?.loaded === true;
+        } catch {
+          // Older packs/adapters may not support readiness. Retain the original
+          // settle delay and partial-write backoffs when readiness is unknown.
+          signal?.throwIfAborted();
+        }
+      }
+      signal?.throwIfAborted();
+      if (!ready) await waitForChunks(settleUntil - Date.now(), signal);
     }
 
     // A never-generated chunk can take several seconds to come online even
@@ -117,19 +169,23 @@ export async function withLoadedRegion<T>(
     // on setblock/fill failure), retry while the area is still held, with
     // increasing backoff, before giving up.
     if (!added) {
-      return await fn({ chunkLoaded: false });
+      const result = await fn({ chunkLoaded: false });
+      signal?.throwIfAborted();
+      return result;
     }
     const backoffsMs = [0, 800, 1500, 2500, 4000];
     let lastErr: unknown;
     let lastResult: T | undefined;
     let haveResult = false;
     for (let attempt = 0; attempt < backoffsMs.length; attempt++) {
+      signal?.throwIfAborted();
       const backoff = backoffsMs[attempt] ?? 0;
       if (backoff > 0) {
-        await new Promise((r) => setTimeout(r, backoff));
+        await waitForChunks(backoff, signal);
       }
       try {
         const result = await fn({ chunkLoaded: true });
+        signal?.throwIfAborted();
         lastResult = result;
         haveResult = true;
         // No predicate, or the write is complete: done. Otherwise keep the
@@ -139,6 +195,8 @@ export async function withLoadedRegion<T>(
           return result;
         }
       } catch (err) {
+        signal?.throwIfAborted();
+        if (err instanceof UncertainBlockWriteError) throw err;
         lastErr = err;
       }
     }
@@ -149,9 +207,10 @@ export async function withLoadedRegion<T>(
     }
     throw lastErr;
   } finally {
-    if (added) {
+    if (added || addUncertain) {
       try {
-        const context = agentContext.getStore();
+        // A timed-out add may still have executed. The unique owned name is
+        // safe to remove even when the bridge never acknowledged its creation.
         const remove = () => world.runCommand(`tickingarea remove ${name}`);
         if (context)
           await agentContext.run({ ...context, signal: undefined }, remove);

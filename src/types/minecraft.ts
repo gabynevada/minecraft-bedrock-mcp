@@ -23,6 +23,12 @@
  * structural compatibility with the members listed here.
  */
 
+import type {
+  BlockWriteBatchOptions,
+  BlockWriteOperation,
+  BlockWriteReceipt,
+} from "./block-writes.js";
+
 // ─── Geometry ────────────────────────────────────────────────────────────────
 
 /**
@@ -405,7 +411,7 @@ export interface EntityOpArgs {
 }
 
 export interface BlockQueryOpArgs {
-  op: "get" | "scan" | "find" | "heightmap" | "view";
+  op: "get" | "scan" | "find" | "heightmap" | "view" | "loaded";
   x?: number;
   y?: number;
   z?: number;
@@ -520,6 +526,11 @@ export interface World {
     blockId: string,
     options?: FillBlocksOptions
   ): Promise<number>;
+  /** Ordered, bounded writes. Older adapters may omit this capability. */
+  writeBlocks?(
+    operations: BlockWriteOperation[],
+    options?: BlockWriteBatchOptions
+  ): Promise<BlockWriteReceipt[]>;
 
   // ── Rich scripting-API operations (pack mode only) ────────────────────────
   effectOp(args: EffectOpArgs): Promise<PackOpResult>;

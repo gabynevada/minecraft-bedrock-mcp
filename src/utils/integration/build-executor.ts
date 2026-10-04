@@ -13,11 +13,9 @@ import {
   applyDirectionalTransform,
   DirectionalParams,
 } from "./rotation-transformer.js";
-import {
-  withLoadedRegion,
-  boundsOfRectangles,
-  isBenignZeroFill,
-} from "./ensure-loaded.js";
+import { withLoadedRegion, boundsOfRectangles } from "./ensure-loaded.js";
+import { writeBlockBatches, writeVolume } from "./bulk-writes.js";
+import { UncertainBlockWriteError } from "./write-errors.js";
 
 export interface OptimizedBuildResult {
   success: boolean;
@@ -94,6 +92,7 @@ export async function executeBuildWithOptimization(
       placed: number;
       rectanglesDone: number;
       countEstimated: boolean;
+      placementUncertain: boolean;
     };
 
     // Perform the writes while a temporary ticking area keeps the target
@@ -105,70 +104,63 @@ export async function executeBuildWithOptimization(
     // more than once (backoff retry while sky chunks are still generating),
     // and fillBlocks is idempotent, so each attempt is a clean re-measure
     // rather than an accumulation that would double-count on retry.
+    const operations = optimization.rectangles.map((rect) => ({
+      ...rect,
+      blockId,
+    }));
     const writeAll = async (): Promise<WriteOutcome> => {
       let placed = 0;
       let rectanglesDone = 0;
       let countEstimated = false;
-      for (const rect of optimization.rectangles) {
-        const rectVolume =
-          (Math.abs(rect.to.x - rect.from.x) + 1) *
-          (Math.abs(rect.to.y - rect.from.y) + 1) *
-          (Math.abs(rect.to.z - rect.from.z) + 1);
-        try {
-          // Use setBlock for the 1x1x1 case
-          if (
-            rect.from.x === rect.to.x &&
-            rect.from.y === rect.to.y &&
-            rect.from.z === rect.to.z
-          ) {
-            await world.setBlock(rect.from, blockId);
-            placed += 1;
+      let placementUncertain = false;
+      let failure: WriteFailure | null = null;
+      try {
+        await writeBlockBatches(world, operations, (receipt, index) => {
+          const operation = operations[index]!;
+          if (!receipt.success) {
+            failure = {
+              rect: operation,
+              errorMsg: receipt.error ?? "Block placement failed",
+            };
+            return;
+          }
+          if (typeof receipt.placed === "number") {
+            placed += receipt.placed;
           } else {
-            const filled = await world.fillBlocks(rect.from, rect.to, blockId);
-            if (typeof filled === "number") {
-              placed += filled;
-            } else {
-              // Server did not echo a fill count; fall back to the requested
-              // volume and flag the total as estimated rather than confirmed.
-              placed += rectVolume;
-              countEstimated = true;
-            }
+            // Legacy adapters may omit counts; report the estimate explicitly.
+            placed += writeVolume(operation);
+            countEstimated = true;
           }
           rectanglesDone++;
-        } catch (blockError) {
-          // "0 blocks filled" = every target block was already correct.
-          // That is a successful no-op, not a failure — count 0, keep going.
-          if (isBenignZeroFill(blockError)) {
-            rectanglesDone++;
-            continue;
-          }
-          const errorMsg =
-            blockError instanceof Error
-              ? blockError.message
-              : String(blockError);
-          const errorStack =
-            blockError instanceof Error ? blockError.stack : "N/A";
-          console.error(`[build-executor] Block placement error: ${errorMsg}`);
-          console.error(`[build-executor] Error stack: ${errorStack}`);
-          return {
-            failure: { rect, errorMsg },
-            placed,
-            rectanglesDone,
-            countEstimated,
-          };
-        }
+        });
+      } catch (error) {
+        // Counts from previously acknowledged batches stay valid. The first
+        // unacknowledged rectangle marks where placement became uncertain.
+        failure = {
+          rect: operations[Math.min(rectanglesDone, operations.length - 1)]!,
+          errorMsg: error instanceof Error ? error.message : String(error),
+        };
+        placementUncertain = error instanceof UncertainBlockWriteError;
       }
-      return { failure: null, placed, rectanglesDone, countEstimated };
+      return {
+        failure,
+        placed,
+        rectanglesDone,
+        countEstimated,
+        placementUncertain,
+      };
     };
 
     const requestedTotal = optimization.originalBlockCount;
-    // A write is "complete" only when it neither failed nor came up short.
+    // Retry only confirmed short/failed writes. An unacknowledged batch is a
+    // terminal failure because replay could overwrite linked block states.
     // A short count (no throw) means fillBlocks ran with
     // ignoreChunkBoundErrors and part of the region's chunks were still
     // generating — retry with backoff while the ticking area stays held,
     // mirroring why the `/fill` command path (force-loads chunks) works.
     const isComplete = (o: WriteOutcome): boolean =>
-      o.failure === null && o.placed >= requestedTotal;
+      o.placementUncertain ||
+      (o.failure === null && o.placed >= requestedTotal);
 
     const bounds = boundsOfRectangles(optimization.rectangles);
     const outcome: WriteOutcome = bounds
@@ -191,6 +183,7 @@ export async function executeBuildWithOptimization(
           blocksMissing: optimization.originalBlockCount - actualBlocksPlaced,
           fillOperationsCompleted: placedRectangles,
           fillOperationsTotal: optimization.rectangles.length,
+          ...(outcome.placementUncertain ? { placementUncertain: true } : {}),
           ...additionalData,
         },
       };

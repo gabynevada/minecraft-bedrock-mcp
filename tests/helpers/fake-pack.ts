@@ -132,7 +132,11 @@ export class FakePack {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         packVersion: "1.0.0",
-        capabilities: { biomes: true },
+        capabilities: {
+          biomes: true,
+          bulkBlockWrites: true,
+          regionReadiness: true,
+        },
         worldName: this.world.worldName,
         localPlayer: local ? packPlayer(local, true) : null,
         players: players.map((p, i) => packPlayer(p, i === 0)),

@@ -3,7 +3,6 @@ import { AgentGoalTool } from "./tools/core/agent-goal.js";
 import { JobService } from "./jobs/service.js";
 import { JobsTool } from "./tools/core/jobs.js";
 import { httpLifecycleFromEnv } from "./transport/mcp-http-config.js";
-import { z } from "zod";
 import { AgentService } from "./agent/service.js";
 import { ObserveTool } from "./tools/core/observe.js";
 import { AgentTool } from "./tools/core/agent.js";
@@ -62,7 +61,7 @@ import { BiomeTool } from "./tools/core/biome.js";
 import { SoundsTool } from "./tools/core/sounds.js";
 import { PersistentDataTool } from "./tools/core/persistent-data.js";
 
-import { nativeObjectSchema, type BaseTool } from "./tools/base/tool.js";
+import type { BaseTool } from "./tools/base/tool.js";
 import {
   initializeLocale,
   SupportedLocale,
@@ -71,7 +70,7 @@ import {
   optimizeBuildResult,
   checkResponseSize,
 } from "./utils/token-optimizer.js";
-import { SchemaToZodConverter } from "./utils/schema-converter.js";
+import { ToolSchemaCache } from "./utils/tool-schema-cache.js";
 import { enrichErrorWithHints } from "./utils/error-hints.js";
 
 // Local Minecraft type surface (replaces the removed `socket-be` package).
@@ -99,6 +98,7 @@ export class MinecraftPackMCPServer {
   private bridge: PackBridge;
   private tools: BaseTool[] = [];
   private gameplayTools: BaseTool[] = [];
+  private readonly toolSchemas = new ToolSchemaCache();
   private agents!: AgentService;
   private goals!: GoalService;
   private mcpHttp: McpHttpServer | null = null;
@@ -293,23 +293,15 @@ export class MinecraftPackMCPServer {
   }
 
   private registerModularTools(mcp: McpServer, context: AgentContext): void {
-    const converter = new SchemaToZodConverter();
-
     const registered =
       context.access?.role === "agent" ? this.gameplayTools : this.tools;
     registered.forEach((tool) => {
-      const zodSchema = converter.convert(tool.inputSchema);
-
       mcp.registerTool(
         tool.name,
         {
           title: tool.name,
           description: tool.description,
-          inputSchema: tool.nativeInputSchema
-            ? nativeObjectSchema(tool.nativeInputSchema)
-            : ["agent", "observe", "agent_goal"].includes(tool.name)
-              ? z.object(zodSchema).strict()
-              : z.object(zodSchema),
+          inputSchema: this.toolSchemas.get(tool),
         },
         async (args: Record<string, unknown>, requestContext) => {
           try {

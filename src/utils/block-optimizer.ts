@@ -48,112 +48,111 @@ export function optimizeBlocks(positions: Position[]): OptimizationResult {
   const originalCount = blocks.size;
   const rectangles: Rectangle[] = [];
 
-  // Greedily search for large cuboids first
-  for (let x1 = 0; x1 < xs.length; x1++) {
-    for (let y1 = 0; y1 < ys.length; y1++) {
-      for (let z1 = 0; z1 < zs.length; z1++) {
-        // Check whether the start point is still available
-        const x1v = xs[x1];
-        const y1v = ys[y1];
-        const z1v = zs[z1];
-        if (x1v === undefined || y1v === undefined || z1v === undefined)
-          continue;
-        const startKey = `${x1v},${y1v},${z1v}`;
-        if (!blocks.has(startKey)) continue;
+  // Visit only occupied starts in the same X/Y/Z order as the old grid walk.
+  // Sparse diagonals must not scan the Cartesian product of their axes.
+  const xIndex = new Map(xs.map((x, i) => [x, i]));
+  const yIndex = new Map(ys.map((y, i) => [y, i]));
+  const zIndex = new Map(zs.map((z, i) => [z, i]));
+  const ordered = [...positions].sort(
+    (a, b) => a.x - b.x || a.y - b.y || a.z - b.z
+  );
+  for (const start of ordered) {
+    if (!blocks.has(`${start.x},${start.y},${start.z}`)) continue;
+    const x1 = xIndex.get(start.x)!;
+    const y1 = yIndex.get(start.y)!;
+    const z1 = zIndex.get(start.z)!;
+    const x1v = xs[x1];
+    const y1v = ys[y1];
+    const z1v = zs[z1];
+    if (x1v === undefined || y1v === undefined || z1v === undefined) continue;
+    // Find the largest cuboid starting from this point
+    let maxX = x1,
+      maxY = y1,
+      maxZ = z1;
 
-        // Find the largest cuboid starting from this point
-        let maxX = x1,
-          maxY = y1,
-          maxZ = z1;
-
-        // Expand along the X axis
-        for (let x2 = x1; x2 < xs.length; x2++) {
-          // The grid only stores coordinates that contain blocks, so two
-          // grid-adjacent values may be far apart in world space. A fill is
-          // contiguous, so refuse to span a gap (would over-cover the void).
-          if (x2 > x1) {
-            const prev = xs[x2 - 1];
-            const cur = xs[x2];
-            if (prev === undefined || cur === undefined || cur !== prev + 1)
-              break;
+    // Expand along the X axis
+    for (let x2 = x1; x2 < xs.length; x2++) {
+      // The grid only stores coordinates that contain blocks, so two
+      // grid-adjacent values may be far apart in world space. A fill is
+      // contiguous, so refuse to span a gap (would over-cover the void).
+      if (x2 > x1) {
+        const prev = xs[x2 - 1];
+        const cur = xs[x2];
+        if (prev === undefined || cur === undefined || cur !== prev + 1) break;
+      }
+      let canExpand = true;
+      for (let y = y1; y <= maxY; y++) {
+        for (let z = z1; z <= maxZ; z++) {
+          if (!blocks.has(`${xs[x2]},${ys[y]},${zs[z]}`)) {
+            canExpand = false;
+            break;
           }
-          let canExpand = true;
-          for (let y = y1; y <= maxY; y++) {
-            for (let z = z1; z <= maxZ; z++) {
-              if (!blocks.has(`${xs[x2]},${ys[y]},${zs[z]}`)) {
-                canExpand = false;
-                break;
-              }
-            }
-            if (!canExpand) break;
-          }
-          if (canExpand) maxX = x2;
-          else break;
         }
+        if (!canExpand) break;
+      }
+      if (canExpand) maxX = x2;
+      else break;
+    }
 
-        // Expand along the Y axis
-        for (let y2 = y1; y2 < ys.length; y2++) {
-          if (y2 > y1) {
-            const prev = ys[y2 - 1];
-            const cur = ys[y2];
-            if (prev === undefined || cur === undefined || cur !== prev + 1)
-              break;
+    // Expand along the Y axis
+    for (let y2 = y1; y2 < ys.length; y2++) {
+      if (y2 > y1) {
+        const prev = ys[y2 - 1];
+        const cur = ys[y2];
+        if (prev === undefined || cur === undefined || cur !== prev + 1) break;
+      }
+      let canExpand = true;
+      for (let x = x1; x <= maxX; x++) {
+        for (let z = z1; z <= maxZ; z++) {
+          if (!blocks.has(`${xs[x]},${ys[y2]},${zs[z]}`)) {
+            canExpand = false;
+            break;
           }
-          let canExpand = true;
-          for (let x = x1; x <= maxX; x++) {
-            for (let z = z1; z <= maxZ; z++) {
-              if (!blocks.has(`${xs[x]},${ys[y2]},${zs[z]}`)) {
-                canExpand = false;
-                break;
-              }
-            }
-            if (!canExpand) break;
-          }
-          if (canExpand) maxY = y2;
-          else break;
         }
+        if (!canExpand) break;
+      }
+      if (canExpand) maxY = y2;
+      else break;
+    }
 
-        // Expand along the Z axis
-        for (let z2 = z1; z2 < zs.length; z2++) {
-          if (z2 > z1) {
-            const prev = zs[z2 - 1];
-            const cur = zs[z2];
-            if (prev === undefined || cur === undefined || cur !== prev + 1)
-              break;
+    // Expand along the Z axis
+    for (let z2 = z1; z2 < zs.length; z2++) {
+      if (z2 > z1) {
+        const prev = zs[z2 - 1];
+        const cur = zs[z2];
+        if (prev === undefined || cur === undefined || cur !== prev + 1) break;
+      }
+      let canExpand = true;
+      for (let x = x1; x <= maxX; x++) {
+        for (let y = y1; y <= maxY; y++) {
+          if (!blocks.has(`${xs[x]},${ys[y]},${zs[z2]}`)) {
+            canExpand = false;
+            break;
           }
-          let canExpand = true;
-          for (let x = x1; x <= maxX; x++) {
-            for (let y = y1; y <= maxY; y++) {
-              if (!blocks.has(`${xs[x]},${ys[y]},${zs[z2]}`)) {
-                canExpand = false;
-                break;
-              }
-            }
-            if (!canExpand) break;
-          }
-          if (canExpand) maxZ = z2;
-          else break;
         }
+        if (!canExpand) break;
+      }
+      if (canExpand) maxZ = z2;
+      else break;
+    }
 
-        // Create the cuboid
-        const maxXv = xs[maxX];
-        const maxYv = ys[maxY];
-        const maxZv = zs[maxZ];
-        if (maxXv === undefined || maxYv === undefined || maxZv === undefined)
-          continue;
-        const rect: Rectangle = {
-          from: { x: x1v, y: y1v, z: z1v },
-          to: { x: maxXv, y: maxYv, z: maxZv },
-        };
-        rectangles.push(rect);
+    // Create the cuboid
+    const maxXv = xs[maxX];
+    const maxYv = ys[maxY];
+    const maxZv = zs[maxZ];
+    if (maxXv === undefined || maxYv === undefined || maxZv === undefined)
+      continue;
+    const rect: Rectangle = {
+      from: { x: x1v, y: y1v, z: z1v },
+      to: { x: maxXv, y: maxYv, z: maxZv },
+    };
+    rectangles.push(rect);
 
-        // Remove the blocks that were used
-        for (let x = x1; x <= maxX; x++) {
-          for (let y = y1; y <= maxY; y++) {
-            for (let z = z1; z <= maxZ; z++) {
-              blocks.delete(`${xs[x]},${ys[y]},${zs[z]}`);
-            }
-          }
+    // Remove the blocks that were used
+    for (let x = x1; x <= maxX; x++) {
+      for (let y = y1; y <= maxY; y++) {
+        for (let z = z1; z <= maxZ; z++) {
+          blocks.delete(`${xs[x]},${ys[y]},${zs[z]}`);
         }
       }
     }

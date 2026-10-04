@@ -1,6 +1,13 @@
 import type { JobTask } from "../jobs/protocol.js";
 import { agentContext } from "../agent/context.js";
 import type { AgentTask } from "../agent/protocol.js";
+import type {
+  BlockWriteOperation,
+  BlockWriteReceipt,
+  BlockWriteBatchOptions,
+} from "../types/block-writes.js";
+import { takeTasks, TaskPerformance } from "./task-performance.js";
+import { UncertainBlockWriteError } from "../utils/integration/write-errors.js";
 /**
  * PackBridge — HTTP-polling bridge between the Bun MCP server and a Minecraft
  * behavior pack running inside BDS.
@@ -88,7 +95,7 @@ export interface TaskEntityOp {
 export interface TaskBlockQueryOp {
   type: "blockQueryOp";
   id: string;
-  op: "get" | "scan" | "find" | "heightmap" | "view";
+  op: "get" | "scan" | "find" | "heightmap" | "view" | "loaded";
   x?: number;
   y?: number;
   z?: number;
@@ -146,6 +153,13 @@ export interface TaskBlockWriteOp {
   to?: Vec3;
 }
 
+export interface TaskBlockWriteBatchOp {
+  type: "blockWriteBatchOp";
+  id: string;
+  operations: BlockWriteOperation[];
+  stopOnError: boolean;
+}
+
 export interface TaskScoreboardOp {
   type: "scoreboardOp";
   id: string;
@@ -182,6 +196,7 @@ export type Task =
   | TaskSoundOp
   | TaskPersistOp
   | TaskBlockWriteOp
+  | TaskBlockWriteBatchOp
   | TaskScoreboardOp
   | TaskBiomeOp;
 
@@ -214,6 +229,8 @@ export interface TaskResult {
   statusMessage: string;
   /** Extra structured data for rich operations (playerOp, dimQuery). */
   data?: unknown;
+  /** Handler wall time, including cooperative yields; not exclusive CPU. */
+  executionMs?: number;
 }
 
 export interface PackPlayer {
@@ -230,7 +247,12 @@ export interface PackPlayer {
 
 export interface HelloBody {
   agentGeneration?: string;
-  capabilities?: { simulatedPlayer?: boolean; biomes?: boolean };
+  capabilities?: {
+    simulatedPlayer?: boolean;
+    biomes?: boolean;
+    bulkBlockWrites?: boolean;
+    regionReadiness?: boolean;
+  };
   packVersion: string;
   worldName: string;
   localPlayer: PackPlayer | null;
@@ -251,6 +273,9 @@ type ConnectCb = () => void;
 type PlayerCb = (name: string) => void;
 
 interface Pending {
+  task: Task;
+  enqueuedAt: number;
+  dispatchedAt?: number;
   bytes: number;
   resolve: (r: TaskResult) => void;
   reject: (e: Error) => void;
@@ -261,6 +286,8 @@ export class PackBridge {
   private taskQueue: Task[] = [];
   agentGeneration: string | null = null;
   private pending = new Map<string, Pending>();
+  private pendingBytes = 0;
+  private readonly performance = new TaskPerformance();
 
   // State cache — updated by hello + events
   private _worldName = "Unknown";
@@ -270,6 +297,8 @@ export class PackBridge {
   private _connected = false;
   private _lastPollAt = 0;
   private _supportsBiomes = false;
+  supportsBulkBlockWrites = false;
+  private supportsRegionReadiness = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
   readonly world: PackWorldAdapter;
@@ -367,14 +396,12 @@ export class PackBridge {
     if (!this._connected) {
       return Promise.reject(new Error("Pack not connected"));
     }
+    if (this.pending.has(task.id))
+      return Promise.reject(new Error("DUPLICATE_TASK_ID"));
 
     const bytes = Buffer.byteLength(JSON.stringify(task));
     if (bytes > 2_097_152) return Promise.reject(new Error("TASK_BYTES_LIMIT"));
-    const pendingBytes = [...this.pending.values()].reduce(
-      (n, p) => n + p.bytes,
-      0
-    );
-    if (this.pending.size >= 512 || pendingBytes + bytes > 8_388_608)
+    if (this.pending.size >= 512 || this.pendingBytes + bytes > 8_388_608)
       return Promise.reject(new Error("BRIDGE_BACKPRESSURE"));
     const signal = agentContext.getStore()?.signal;
     if (signal?.aborted) return Promise.reject(new Error("REQUEST_CANCELLED"));
@@ -382,14 +409,14 @@ export class PackBridge {
       const cleanup = (): void => signal?.removeEventListener("abort", abort);
       const abort = (): void => {
         clearTimeout(timer);
-        this.pending.delete(task.id);
+        this.finishPending(task.id, "cancelled");
         this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
         cleanup();
         reject(new Error("REQUEST_CANCELLED"));
       };
       const timer = setTimeout(() => {
         cleanup();
-        this.pending.delete(task.id);
+        this.finishPending(task.id, "timedOut");
         this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
         reject(
           new Error(
@@ -400,6 +427,8 @@ export class PackBridge {
 
       signal?.addEventListener("abort", abort, { once: true });
       this.pending.set(task.id, {
+        task,
+        enqueuedAt: Date.now(),
         bytes,
         resolve: (result) => {
           cleanup();
@@ -411,8 +440,28 @@ export class PackBridge {
         },
         timer,
       });
+      this.pendingBytes += bytes;
       this.taskQueue.push(task);
     });
+  }
+
+  private finishPending(
+    id: string,
+    outcome: "completed" | "failed" | "cancelled" | "timedOut",
+    executionMs?: number
+  ): void {
+    const p = this.pending.get(id);
+    if (!p) return;
+    const now = Date.now();
+    this.performance.record(p.task, {
+      outcome,
+      bytes: p.bytes,
+      queueMs: (p.dispatchedAt ?? now) - p.enqueuedAt,
+      roundTripMs: now - p.enqueuedAt,
+      ...(executionMs !== undefined ? { executionMs } : {}),
+    });
+    this.pendingBytes -= p.bytes;
+    this.pending.delete(id);
   }
 
   /** Shortcut: queue a command and return its TaskResult. */
@@ -433,6 +482,13 @@ export class PackBridge {
   blockQueryOp(
     args: Omit<TaskBlockQueryOp, "type" | "id">
   ): Promise<TaskResult> {
+    if (args.op === "loaded" && !this.supportsRegionReadiness)
+      return Promise.resolve({
+        id: "",
+        statusCode: -1,
+        statusMessage:
+          "Connected behavior pack does not support region readiness",
+      });
     return this.enqueueTask({
       type: "blockQueryOp",
       id: randomUUID(),
@@ -510,6 +566,10 @@ export class PackBridge {
           ? (body.agentGeneration ?? null)
           : null;
         this._supportsBiomes = body.capabilities?.biomes === true;
+        this.supportsBulkBlockWrites =
+          body.capabilities?.bulkBlockWrites === true;
+        this.supportsRegionReadiness =
+          body.capabilities?.regionReadiness === true;
         this._worldName = body.worldName ?? "Unknown";
         this._localPlayer = body.localPlayer ?? null;
         this._players = body.players ?? [];
@@ -525,21 +585,52 @@ export class PackBridge {
 
       if (method === "GET" && url === "/api/poll") {
         this._lastPollAt = Date.now();
-        const tasks = this.taskQueue.splice(0, 20);
+        const tasks = takeTasks(
+          this.taskQueue,
+          (id) => this.pending.get(id)?.enqueuedAt ?? Date.now(),
+          Date.now()
+        );
+        for (const task of tasks) {
+          const pending = this.pending.get(task.id);
+          if (pending) pending.dispatchedAt = Date.now();
+        }
         json({ tasks, connected: this._connected });
         return;
       }
 
       if (method === "POST" && url === "/api/results") {
+        this._lastPollAt = Date.now();
         const results = await readJson<TaskResult[]>(req);
         for (const r of results) {
           const p = this.pending.get(r.id);
           if (p) {
             clearTimeout(p.timer);
-            this.pending.delete(r.id);
+            const receipts =
+              p.task.type === "blockWriteBatchOp"
+                ? (r.data as { receipts?: BlockWriteReceipt[] } | undefined)
+                    ?.receipts
+                : undefined;
+            const failed =
+              r.statusCode < 0 ||
+              (Array.isArray(receipts) &&
+                receipts.some((receipt) => !receipt.success));
+            this.finishPending(
+              r.id,
+              failed ? "failed" : "completed",
+              r.executionMs
+            );
             p.resolve(r);
           }
         }
+        json({ ok: true });
+        return;
+      }
+
+      if (method === "POST" && url === "/api/metrics") {
+        const body = await readJson<{ tickIntervalsMs?: number[] }>(req);
+        if (Array.isArray(body.tickIntervalsMs))
+          this.performance.ticks(body.tickIntervalsMs);
+        this._lastPollAt = Date.now();
         json({ ok: true });
         return;
       }
@@ -563,6 +654,9 @@ export class PackBridge {
           worldName: this._worldName,
           playerCount: this._players.length,
           queueDepth: this.taskQueue.length,
+          pendingCount: this.pending.size,
+          pendingBytes: this.pendingBytes,
+          performance: this.performance.snapshot(),
         });
         return;
       }
@@ -627,7 +721,7 @@ export class PackBridge {
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(new Error(`Pack disconnected: ${reason}`));
-      this.pending.delete(id);
+      this.finishPending(id, "failed");
     }
     this.taskQueue.length = 0;
     this.onDisconnectCb?.();
@@ -812,6 +906,70 @@ export class PackWorldAdapter {
     });
     const d = r.data as { placed?: number } | undefined;
     return d?.placed ?? 0;
+  }
+
+  async writeBlocks(
+    operations: BlockWriteOperation[],
+    options: BlockWriteBatchOptions = {}
+  ): Promise<BlockWriteReceipt[]> {
+    if (operations.length > 64)
+      throw new Error("Block write batch capped at 64 operations");
+    if (operations.length === 0) return [];
+    if (this.bridge.supportsBulkBlockWrites) {
+      const result = await this.bridge.enqueueTask({
+        type: "blockWriteBatchOp",
+        id: randomUUID(),
+        operations,
+        stopOnError: options.stopOnError !== false,
+      });
+      if (result.statusCode < 0) throw new Error(result.statusMessage);
+      const data = result.data as
+        | { receipts?: BlockWriteReceipt[] }
+        | undefined;
+      if (!Array.isArray(data?.receipts))
+        throw new Error("Invalid block write batch response");
+      return data.receipts;
+    }
+    const receipts: BlockWriteReceipt[] = [];
+    for (const operation of operations) {
+      const { from, to, blockId, states } = operation;
+      const single = from.x === to.x && from.y === to.y && from.z === to.z;
+      let result: TaskResult;
+      try {
+        result = await this.bridge.blockWriteOp({
+          op: single ? "set" : "fill",
+          blockId,
+          ...(single ? { location: from } : { from, to }),
+          ...(states ? { blockStates: states } : {}),
+        });
+      } catch (error) {
+        // Earlier legacy operations were independently acknowledged. Preserve
+        // their receipts while keeping the current operation non-retryable.
+        throw new UncertainBlockWriteError(
+          error instanceof Error ? error.message : String(error),
+          receipts
+        );
+      }
+      const benign = /0 blocks? filled/i.test(result.statusMessage);
+      const data = result.data as { placed?: number } | undefined;
+      const success = result.statusCode >= 0 || benign;
+      receipts.push(
+        success
+          ? {
+              success: true,
+              ...(benign
+                ? { placed: 0 }
+                : data?.placed !== undefined
+                  ? { placed: data.placed }
+                  : single
+                    ? { placed: 1 }
+                    : {}),
+            }
+          : { success: false, error: result.statusMessage }
+      );
+      if (!success && options.stopOnError !== false) break;
+    }
+    return receipts;
   }
 
   // ── Rich scripting-API operations (delegate to the bridge) ────────────────

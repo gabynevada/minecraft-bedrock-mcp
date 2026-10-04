@@ -3,6 +3,7 @@ import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import type { Player } from "../../types/minecraft.js";
 import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
+import { readBatches } from "../../utils/bounded-reads.js";
 import {
   cameraBasis,
   lookAngles,
@@ -263,13 +264,17 @@ export class LookTool extends BaseTool {
       const tanY = (tanX * height) / width;
       const basis = cameraBasis(yaw, pitch);
 
-      // Cast rows in batches so no single game tick does too much work.
+      // Bound wire payloads; the pack also yields within each ray batch.
       const rows = Math.max(1, Math.floor(MAX_RAYS_PER_CALL / width));
       const palette: string[] = [];
       const paletteIndex = new Map<string, number>();
       const rays = new Int32Array(width * height * VIEW_STRIDE);
       const cast = async () => {
-        for (let rowStart = 0; rowStart < height; rowStart += rows) {
+        const starts = Array.from(
+          { length: Math.ceil(height / rows) },
+          (_, i) => i * rows
+        );
+        await readBatches(starts, 1, async ([rowStart = 0]) => {
           const rowEnd = Math.min(height, rowStart + rows);
           const res = await this.world!.blockQueryOp({
             op: "view",
@@ -307,7 +312,8 @@ export class LookTool extends BaseTool {
             rays[base + k] =
               k % VIEW_STRIDE === 0 && v > 0 ? (remap[v - 1] ?? 0) : v;
           }
-        }
+          return true;
+        });
       };
       if (fromPlayer) {
         // A player keeps the chunks around them loaded already.

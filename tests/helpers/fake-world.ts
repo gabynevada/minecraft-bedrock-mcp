@@ -1,4 +1,8 @@
 import { JobEngine } from "../../src/jobs/engine.js";
+import {
+  BLOCK_WRITE_BATCH_LIMIT,
+  type BlockWriteReceipt,
+} from "../../src/types/block-writes.js";
 import type { EntityVisual } from "../../src/utils/render/views.js";
 /**
  * In-memory Minecraft world model for full-stack integration tests.
@@ -305,6 +309,49 @@ export class FakeWorld {
         return this.handlePersistOp(task);
       case "blockWriteOp":
         return this.handleBlockWriteOp(task);
+      case "blockWriteBatchOp": {
+        if (
+          task.operations.length === 0 ||
+          task.operations.length > BLOCK_WRITE_BATCH_LIMIT
+        ) {
+          return fail(task.id, "Invalid block write batch size");
+        }
+        const receipts: BlockWriteReceipt[] = [];
+        for (const operation of task.operations) {
+          const single =
+            operation.from.x === operation.to.x &&
+            operation.from.y === operation.to.y &&
+            operation.from.z === operation.to.z;
+          const result = this.handleBlockWriteOp({
+            type: "blockWriteOp",
+            id: task.id,
+            op: single ? "set" : "fill",
+            blockId: operation.blockId,
+            ...(single
+              ? { location: operation.from }
+              : { from: operation.from, to: operation.to }),
+            ...(operation.states ? { blockStates: operation.states } : {}),
+          });
+          const success =
+            result.statusCode >= 0 ||
+            result.statusMessage.toLowerCase().includes("0 blocks filled");
+          receipts.push(
+            success
+              ? {
+                  success: true,
+                  placed:
+                    result.statusCode < 0
+                      ? 0
+                      : single
+                        ? 1
+                        : (result.data as { placed: number }).placed,
+                }
+              : { success: false, error: result.statusMessage }
+          );
+          if (!success && task.stopOnError !== false) break;
+        }
+        return ok(task.id, { receipts });
+      }
       case "scoreboardOp":
         return this.handleScoreboardOp(task);
       case "biomeOp":
@@ -772,6 +819,35 @@ export class FakeWorld {
     task: Extract<Task, { type: "blockQueryOp" }>
   ): TaskResult {
     switch (task.op) {
+      case "loaded": {
+        if (!task.from || !task.to)
+          return fail(task.id, "loaded requires from/to");
+        const lo = {
+          x: Math.floor(Math.min(task.from.x, task.to.x)),
+          y: Math.floor(Math.min(task.from.y, task.to.y)),
+          z: Math.floor(Math.min(task.from.z, task.to.z)),
+        };
+        const hi = {
+          x: Math.floor(Math.max(task.from.x, task.to.x)),
+          y: Math.floor(Math.max(task.from.y, task.to.y)),
+          z: Math.floor(Math.max(task.from.z, task.to.z)),
+        };
+        const count =
+          (Math.floor(hi.x / 16) - Math.floor(lo.x / 16) + 1) *
+          (Math.floor(hi.z / 16) - Math.floor(lo.z / 16) + 1) *
+          (Math.floor(hi.y / 16) -
+            Math.floor(lo.y / 16) +
+            1 +
+            Number(hi.y !== Math.max(lo.y, Math.floor(hi.y / 16) * 16)));
+        const loaded =
+          Object.values(lo)
+            .concat(Object.values(hi))
+            .every(Number.isSafeInteger) &&
+          count <= 4096 &&
+          lo.y >= -64 &&
+          hi.y < 320;
+        return ok(task.id, { loaded, checked: loaded ? count : 0 });
+      }
       case "get": {
         if (
           task.x === undefined ||

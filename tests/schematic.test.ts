@@ -1,13 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import type { World } from "../src/types/minecraft.js";
 import { SchematicTool } from "../src/tools/core/schematic.js";
+import type {
+  BlockWriteOperation,
+  BlockWriteReceipt,
+} from "../src/types/block-writes.js";
 
 type States = Record<string, string | number | boolean>;
 type Block = { block: string; states: States };
 type Pos = { x: number; y: number; z: number };
 const key = (p: Pos) => `${p.x},${p.y},${p.z}`;
 
-function fixture() {
+function fixture(batched = false) {
   const blocks = new Map<string, Block>();
   const unknown = new Set<string>();
   const writes: Array<Pos & Block> = [];
@@ -61,15 +65,75 @@ function fixture() {
       return count;
     },
   } satisfies Partial<World> as unknown as World;
+  const batches: BlockWriteOperation[][] = [];
+  if (batched) {
+    world.writeBlocks = async (operations, options) => {
+      expect(options?.stopOnError).toBe(false);
+      batches.push(operations);
+      const receipts: BlockWriteReceipt[] = [];
+      for (const operation of operations) {
+        try {
+          const placed = await world.fillBlocks(
+            operation.from,
+            operation.to,
+            operation.blockId,
+            operation.states ? { states: operation.states } : undefined
+          );
+          receipts.push({ success: true, placed });
+        } catch (error) {
+          receipts.push({ success: false, error: String(error) });
+        }
+      }
+      return receipts;
+    };
+  }
   const schematic = new SchematicTool();
   schematic.setSocketBEInstances(world);
-  return { blocks, writes, unknown, schematic };
+  return { blocks, writes, unknown, schematic, batches, world };
 }
 
 describe("stateful schematic capture and placement", () => {
+  test("unacknowledged batches preserve prior counts without replaying a schematic", async () => {
+    const f = fixture(true);
+    const commands: string[] = [];
+    f.world.runCommand = async (command) => {
+      commands.push(command);
+      return { statusCode: 0, statusMessage: "ok" };
+    };
+    f.world.blockQueryOp = async () => ({
+      statusCode: 0,
+      statusMessage: "ok",
+      data: { loaded: true },
+    });
+    let calls = 0;
+    f.world.writeBlocks = async (operations) => {
+      calls++;
+      if (calls === 2) throw new Error("Connection lost after dispatch");
+      return operations.map(() => ({ success: true, placed: 1 }));
+    };
+    const result = await f.schematic.execute({
+      regions: Array.from({ length: 65 }, (_, i) => ({
+        x: i * 2,
+        y: 64,
+        z: i * 2,
+        block: "stone",
+      })),
+    });
+    expect(result.success).toBe(false);
+    expect(result.data).toMatchObject({
+      placedTotal: 64,
+      requestedTotal: 65,
+      placementUncertain: true,
+    });
+    expect(calls).toBe(2);
+    expect(commands).toHaveLength(2);
+    expect(commands[1]).toStartWith("tickingarea remove");
+    expect(result.message).toContain("additional blocks may have been placed");
+  });
+
   for (const form of ["voxels", "regions"] as const) {
     test(`${form} preserves stairs, logs, slabs, both door halves and known air`, async () => {
-      const f = fixture();
+      const f = fixture(true);
       const source: Array<Pos & Block> = [
         {
           x: 10,
@@ -151,6 +215,7 @@ describe("stateful schematic capture and placement", () => {
         delete input.paletteStates;
       }
       expect((await f.schematic.execute(input)).success).toBe(true);
+      expect(f.batches).toHaveLength(1);
       for (const p of source)
         expect(
           f.blocks.get(key({ x: p.x + 90, y: p.y + 6, z: p.z + 180 }))

@@ -78,7 +78,9 @@ export function encodePng(
     }
   }
 
-  const idat = deflateSync(raw, { level: 9 });
+  // Level 6 preserves every pixel while avoiding level 9's long synchronous
+  // compression stalls on the bridge's HTTP event loop.
+  const idat = deflateSync(raw, { level: 6 });
   const parts = [
     SIGNATURE,
     chunk("IHDR", ihdr),

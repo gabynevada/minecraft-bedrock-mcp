@@ -2,12 +2,15 @@ import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 import { handleBiomeOp } from "./biome-ops.js";
+import { WorkBudget } from "./work-budget.js";
+import { probeLoadedRegion } from "./region-readiness.js";
+import { runTaskBatch } from "./task-results.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
  *
  * This script runs inside Bedrock Dedicated Server (BDS) as a behavior pack.
  * On world load it registers with the MCP bridge server via HTTP, then polls
- * every 3 ticks (~150 ms) for pending tasks (commands + rich operations),
+ * every tick for pending tasks (commands + rich operations),
  * executes them using @minecraft/server scripting APIs, and posts results back.
  * Events (player join/leave) are pushed immediately.
  *
@@ -29,15 +32,18 @@ import { http, HttpRequest, HttpRequestMethod, HttpHeader, } from "@minecraft/se
 // it regardless of host OS — one canonical address, correct by construction.
 const BRIDGE_URL = "http://bridge:8059";
 const PACK_VERSION = "1.0.0";
-// Every tick: each bridge round trip (observe, act) waits at most one tick.
+// Poll when the previous cycle completes; large handlers yield across ticks.
 const POLL_INTERVAL_TICKS = 1; // ~50 ms
+const workBudget = new WorkBudget(() => system.currentTick, () => Date.now(), () => new Promise((resolve) => system.runTimeout(resolve, 1)));
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 async function post(path, body) {
     const req = new HttpRequest(`${BRIDGE_URL}${path}`);
     req.method = HttpRequestMethod.Post;
     req.body = JSON.stringify(body);
     req.headers = [new HttpHeader("Content-Type", "application/json")];
-    await http.request(req);
+    const response = await http.request(req);
+    if (response.status < 200 || response.status >= 300)
+        throw new Error(`Bridge POST ${path} failed: HTTP ${response.status}`);
 }
 /**
  * Polls the bridge. Returns the parsed response (including the bridge's view
@@ -478,7 +484,7 @@ const VIEW_STRIDE = 6;
  * slabs, fences) and continue through glass so rooms are visible through
  * windows. Returned compactly as a palette + VIEW_STRIDE ints per ray.
  */
-function castView(task) {
+async function castView(task) {
     const { eye, forward: f, right: r, up: u } = task;
     const width = task.width ?? 0;
     const height = task.height ?? 0;
@@ -497,6 +503,13 @@ function castView(task) {
     const rays = [];
     for (let j = rowStart; j < rowEnd; j++) {
         for (let i = 0; i < width; i++) {
+            // Checking the native clock for every ray is itself significant work.
+            // At most 16 primary rays (64 glass passes) run between checkpoints.
+            if ((j * width + i) % 16 === 0) {
+                const pause = workBudget.checkpoint();
+                if (pause)
+                    await pause;
+            }
             const sx = ((2 * (i + 0.5)) / width - 1) * tanX;
             const sy = (1 - (2 * (j + 0.5)) / height) * tanY;
             let dx = f.x + sx * r.x + sy * u.x;
@@ -570,9 +583,15 @@ function castView(task) {
     }
     return ok(task.id, { palette, rays, stride: VIEW_STRIDE, rowStart, rowEnd });
 }
-function handleBlockQueryOp(task) {
+async function handleBlockQueryOp(task) {
     try {
         switch (task.op) {
+            case "loaded": {
+                if (!task.from || !task.to)
+                    return fail(task.id, "loaded requires from/to");
+                const dimension = getOverworld();
+                return ok(task.id, await probeLoadedRegion(task.from, task.to, (location) => dimension.getBlock(location)?.isValid === true, () => workBudget.checkpoint()));
+            }
             case "get": {
                 if (task.x === undefined ||
                     task.y === undefined ||
@@ -598,17 +617,23 @@ function handleBlockQueryOp(task) {
                 if (locs.length > MAX_SCAN_LOCATIONS) {
                     return fail(task.id, `scan capped at ${MAX_SCAN_LOCATIONS} locations per call`);
                 }
-                const blocks = locs.map((l) => {
+                const blocks = [];
+                for (const [index, l] of locs.entries()) {
+                    if (index % 16 === 0) {
+                        const pause = workBudget.checkpoint();
+                        if (pause)
+                            await pause;
+                    }
                     const r = readBlock(l);
-                    return {
+                    blocks.push({
                         x: l.x,
                         y: l.y,
                         z: l.z,
                         block: r ? r.block : null,
                         states: r ? r.states : {},
                         loaded: r !== null,
-                    };
-                });
+                    });
+                }
                 return ok(task.id, { blocks });
             }
             case "find": {
@@ -629,10 +654,15 @@ function handleBlockQueryOp(task) {
                     ? task.blockType
                     : `minecraft:${task.blockType}`;
                 const matches = [];
-                let unknown = 0;
+                let unknown = 0, read = 0;
                 for (let y = minY; y <= maxY; y++) {
                     for (let z = minZ; z <= maxZ; z++) {
                         for (let x = minX; x <= maxX; x++) {
+                            if (read++ % 16 === 0) {
+                                const pause = workBudget.checkpoint();
+                                if (pause)
+                                    await pause;
+                            }
                             const r = readBlock({ x, y, z });
                             if (!r)
                                 unknown++;
@@ -649,13 +679,19 @@ function handleBlockQueryOp(task) {
                 });
             }
             case "view":
-                return castView(task);
+                return await castView(task);
             case "heightmap": {
                 const cols = task.columns ?? [];
                 if (cols.length === 0)
                     return fail(task.id, "heightmap requires columns");
                 const yMax = task.yMax ?? 320;
-                const columns = cols.map(({ x, z }) => surfaceColumn(x, z, yMax));
+                const columns = [];
+                for (const { x, z } of cols) {
+                    const pause = workBudget.checkpoint();
+                    if (pause)
+                        await pause;
+                    columns.push(surfaceColumn(x, z, yMax));
+                }
                 return ok(task.id, { columns });
             }
         }
@@ -739,7 +775,7 @@ function handlePersistOp(task) {
         return fail(task.id, String(e));
     }
 }
-function handleBlockWriteOp(task) {
+async function handleBlockWriteOp(task) {
     try {
         const permutation = task.blockStates && Object.keys(task.blockStates).length > 0
             ? BlockPermutation.resolve(task.blockId, task.blockStates)
@@ -761,8 +797,14 @@ function handleBlockWriteOp(task) {
             // false "fully placed" results for sky builds.
             const result = getOverworld().fillBlocks(new BlockVolume(task.from, task.to), permutation, { ignoreChunkBoundErrors: true });
             let placed = 0;
-            for (const _ of result.getBlockLocationIterator())
+            for (const _ of result.getBlockLocationIterator()) {
+                if (placed % 256 === 0) {
+                    const pause = workBudget.checkpoint();
+                    if (pause)
+                        await pause;
+                }
                 placed++;
+            }
             return ok(task.id, { placed });
         }
         return fail(task.id, `Unknown blockWriteOp: ${String(task.op)}`);
@@ -770,6 +812,37 @@ function handleBlockWriteOp(task) {
     catch (e) {
         return fail(task.id, String(e));
     }
+}
+async function handleBlockWriteBatch(task) {
+    if (!Array.isArray(task.operations) ||
+        task.operations.length === 0 ||
+        task.operations.length > 64)
+        return fail(task.id, "Block write batch capped at 64 operations");
+    const receipts = [];
+    for (const operation of task.operations) {
+        const pause = workBudget.checkpoint();
+        if (pause)
+            await pause;
+        const { from, to, blockId, states } = operation;
+        const single = from.x === to.x && from.y === to.y && from.z === to.z;
+        const result = await handleBlockWriteOp({
+            type: "blockWriteOp",
+            id: task.id,
+            blockId,
+            op: single ? "set" : "fill",
+            ...(single ? { location: from } : { from, to }),
+            ...(states ? { blockStates: states } : {}),
+        });
+        const benign = /0 blocks? filled/i.test(result.statusMessage);
+        const data = result.data;
+        const success = result.statusCode >= 0 || benign;
+        receipts.push(success
+            ? { success: true, placed: benign ? 0 : (data?.placed ?? 0) }
+            : { success: false, error: result.statusMessage });
+        if (!success && task.stopOnError !== false)
+            break;
+    }
+    return ok(task.id, { receipts });
 }
 function handleScoreboardOp(task) {
     try {
@@ -811,6 +884,9 @@ function handleScoreboardOp(task) {
     }
 }
 async function executeTask(task) {
+    const pause = workBudget.checkpoint();
+    if (pause)
+        await pause;
     switch (task.type) {
         case "jobOp":
             return Promise.resolve(handleJob(task));
@@ -852,6 +928,8 @@ async function executeTask(task) {
             return Promise.resolve(handlePersistOp(task));
         case "blockWriteOp":
             return Promise.resolve(handleBlockWriteOp(task));
+        case "blockWriteBatchOp":
+            return handleBlockWriteBatch(task);
         case "scoreboardOp":
             return Promise.resolve(handleScoreboardOp(task));
         case "biomeOp":
@@ -894,11 +972,15 @@ async function tick() {
         }
         if (res.tasks.length === 0)
             return;
-        const results = [];
-        for (const task of res.tasks) {
-            results.push(await executeTask(task));
-        }
-        await post("/api/results", results);
+        await runTaskBatch(res.tasks, async (task) => {
+            const started = Date.now();
+            const result = await executeTask(task);
+            return { ...result, executionMs: Date.now() - started };
+        }, (results) => post("/api/results", results), () => Date.now(), (task) => (task.type === "blockQueryOp" &&
+            (task.op === "view" || task.op === "find")) ||
+            task.type === "blockWriteBatchOp" ||
+            task.type === "blockWriteOp" ||
+            (task.type === "biomeOp" && task.op === "locate"));
     }
     catch {
         // Any unexpected failure: force re-registration on the next tick.
@@ -928,7 +1010,12 @@ async function sendHello() {
     await post("/api/hello", {
         packVersion: PACK_VERSION,
         agentGeneration,
-        capabilities: { simulatedPlayer: true, biomes: true },
+        capabilities: {
+            simulatedPlayer: true,
+            biomes: true,
+            bulkBlockWrites: true,
+            regionReadiness: true,
+        },
         worldName: "BDS World",
         localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
         players: players.map(buildPackPlayer),
@@ -958,6 +1045,27 @@ world.beforeEvents.chatSend?.subscribe((ev) => {
 // ─── Startup ──────────────────────────────────────────────────────────────────
 // Single driver: registers, polls, and re-registers on bridge loss. Runs
 // every POLL_INTERVAL_TICKS (~50 ms); the `polling` guard prevents overlap.
+let previousTickAt = 0;
+let tickIntervals = [];
+let metricsPosting = false;
 system.runInterval(() => {
+    const now = Date.now();
+    if (previousTickAt > 0 && tickIntervals.length < 256)
+        tickIntervals.push(Math.max(0, now - previousTickAt));
+    previousTickAt = now;
+    // Wall-clock tick intervals, not CPU/MSPT. Bound memory and keep telemetry
+    // out of block/raycast loops. This heartbeat also covers long native tasks.
+    if (registered && tickIntervals.length >= 100 && !metricsPosting) {
+        const sample = tickIntervals;
+        tickIntervals = [];
+        metricsPosting = true;
+        void post("/api/metrics", { tickIntervalsMs: sample })
+            .catch(() => {
+            /* diagnostics are best-effort; polling owns reconnect */
+        })
+            .finally(() => {
+            metricsPosting = false;
+        });
+    }
     void tick();
 }, POLL_INTERVAL_TICKS);
