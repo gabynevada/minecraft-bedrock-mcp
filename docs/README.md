@@ -28,3 +28,7 @@ measurements and proposed work are not necessarily the current behavior.
 - [Protect goal design](protect-goal-plan.md) and [evaluation](protect-goal-evaluation.md)
 - [Hunt goal design](hunt-goal-plan.md)
 - [Guardian navigation design](guardian-navigation-plan.md) and [evaluation](guardian-navigation-evaluation.md)
+
+- [Contributing](../CONTRIBUTING.md): development and submission guidelines.
+- [Security](../SECURITY.md): private reports and deployment boundaries.
+- [Releases](releases.md): artifacts, notices, and publication.

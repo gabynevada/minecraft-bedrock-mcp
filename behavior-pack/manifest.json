@@ -1,8 +1,8 @@
 {
   "format_version": 2,
   "header": {
-    "name": "Minecraft MCP Bridge",
-    "description": "Connects BDS to the MCP server via HTTP polling. Deploy alongside server-pack.ts.",
+    "name": "Bedrock MCP Bridge",
+    "description": "In-world MCP automation for Minecraft Bedrock Dedicated Server via HTTP polling.",
     "uuid": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     "version": [1, 0, 0],
     "min_engine_version": [1, 21, 0]

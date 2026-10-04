@@ -1,7 +1,7 @@
 {
-  "name": "minecraft-bedrock-education-mcp",
+  "name": "@gabynevada/bedrock-mcp",
   "version": "2.0.0",
-  "description": "MCP server for Minecraft Bedrock Dedicated Server using an HTTP-polling behavior pack",
+  "description": "In-world MCP automation for Minecraft Bedrock Dedicated Server through an HTTP-polling behavior pack",
   "type": "module",
   "main": "dist/server-pack.js",
   "scripts": {
@@ -22,7 +22,9 @@
     "typecheck": "tsc --noEmit",
     "typecheck:tests": "tsc --noEmit -p tests/tsconfig.json",
     "format": "oxfmt",
-    "format:check": "oxfmt --check"
+    "format:check": "oxfmt --check",
+    "setup": "bash scripts/setup.sh",
+    "release:package": "bash scripts/package-release.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "^2.1.0",
@@ -49,11 +51,24 @@
     "claude",
     "ai",
     "automation",
-    "gaming"
+    "gaming",
+    "behavior-pack",
+    "bedrock-dedicated-server"
   ],
-  "author": "mcbk-mcp contributors",
+  "author": "Elvis Nieves Miranda",
+  "contributors": [
+    "mcbk-mcp contributors"
+  ],
   "license": "MIT",
   "engines": {
     "bun": ">=1.4.0"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gabynevada/minecraft-bedrock-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/gabynevada/minecraft-bedrock-mcp/issues"
+  },
+  "homepage": "https://github.com/gabynevada/minecraft-bedrock-mcp#readme"
 }

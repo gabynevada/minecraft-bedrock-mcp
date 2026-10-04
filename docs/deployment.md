@@ -2,7 +2,79 @@
 
 [Project overview](../README.md) · [Documentation index](README.md)
 
-## Persistent Docker world
+## Persistent quick start
+
+The recommended first install is `compose.quickstart.yml`. From a fresh checkout:
+
+```sh
+# Accept only after reading https://www.minecraft.net/eula
+bash scripts/setup.sh --accept-eula
+docker compose -f compose.quickstart.yml up -d --build
+docker compose -f compose.quickstart.yml logs -f minecraft-bedrock bridge
+```
+
+Setup requires Docker Compose, Bash, OpenSSL, `zip`, and `unzip`. It uses the
+compiled pack included in the checkout/release; no host Bun or Node is needed.
+Linux amd64 is native; Apple Silicon/ARM requires Docker amd64 emulation.
+On Windows, run these Bash commands inside WSL2 with Docker integration.
+The template is a minimal flat creative world with Beta APIs enabled. Docker
+imports it only when no world exists; `FORCE_WORLD_COPY=false` preserves it on
+restarts. `FORCE_PACK_COPY=true` updates the bundled behavior pack on startup.
+The game server authenticates players through Xbox services. Gameplay ports
+19132/19133 are published for LAN access; the administrator MCP endpoint is
+published only on 127.0.0.1:8060. The pack HTTP interface is not published.
+
+The generated `.env` has mode 600 and a random 256-bit token. Setup refuses to
+overwrite an existing `.env`. Keep it private. Edit `SERVER_NAME`, `LEVEL_NAME`,
+`BDS_DATA_DIR`, or ports before first startup; changing `LEVEL_NAME` later selects
+a different world. Default world data lives in `.local/data`, outside Git.
+
+After the server starts:
+
+```sh
+docker compose -f compose.quickstart.yml exec -T bridge \
+  bun tools/mcp-client.ts world '{"action":"get_time"}'
+```
+
+The container reads `.env`; external MCP hosts need the same `MCP_BRIDGE_TOKEN` in their
+own environment. Use the repository's client example and a host supporting
+MCP 2026-07-28. Education Edition and Java Edition are not supported targets.
+BDS 1.26.52.3 is the previously tested version; beta APIs require revalidation
+on upgrades. The container downloads the currently available BDS build by
+default because older downloads may disappear.
+
+### Stop, back up, and upgrade
+
+Stop the server before copying world data to obtain a consistent backup:
+
+```sh
+docker compose -f compose.quickstart.yml stop
+# Default data path; adjust if BDS_DATA_DIR was changed.
+mkdir -p .local/backups
+tar -czf ".local/backups/world-$(date +%Y%m%d-%H%M%S).tar.gz" -C .local data
+```
+
+Copy backups to separate storage and do not commit them. Protect any separately
+backed-up `.env` as a credential. To restore, stop the stack and restore the data
+directory from your backup, preserving permissions and the original world name.
+
+After checking out a new release, keep `.env` and `.local/data`, then run:
+
+```sh
+bash scripts/assemble-world-pack.sh
+docker compose -f compose.quickstart.yml up -d --build --force-recreate
+```
+
+If developing from edited pack source, run `bun run pack:build` before assembling
+the world-pack archive. Do not rerun setup or delete the data directory to upgrade. Validate major BDS
+changes against a backup first. The `.mcpack` download is only the add-on;
+BDS still needs world experiments and script permissions configured.
+
+For remote MCP access, use a trusted private network or TLS proxy, configure
+`MCP_ALLOWED_HOSTS`, and intentionally change `MCP_BIND_ADDRESS` if needed.
+Read [SECURITY.md](../SECURITY.md). Never publish port 8059.
+
+## Existing persistent Docker world
 
 Copy `.env.example` to `.env`. Set `BDS_DATA_DIR` to your server data directory
 and replace the placeholder `MCP_BRIDGE_TOKEN` with a strong secret. The default

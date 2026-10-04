@@ -1,0 +1,43 @@
+# Persistent first-run deployment. Prepare with: bash scripts/setup.sh --accept-eula
+name: bedrock-mcp-quickstart
+services:
+  minecraft-bedrock:
+    image: itzg/minecraft-bedrock-server
+    platform: linux/amd64
+    environment:
+      EULA: "${EULA:?Read the Minecraft EULA and run setup --accept-eula}"
+      VERSION: "${BDS_VERSION:-LATEST}"
+      SERVER_NAME: "${SERVER_NAME:-Bedrock MCP Bridge}"
+      LEVEL_NAME: "${LEVEL_NAME:-mcpworld}"
+      GAMEMODE: creative
+      DIFFICULTY: normal
+      ALLOW_CHEATS: "true"
+      ONLINE_MODE: "true"
+      ALLOW_LIST: "false"
+      TRANSPORT: nethernet
+      MC_PACK: /mcp-pack.zip
+      FORCE_WORLD_COPY: "false"
+      FORCE_PACK_COPY: "true"
+      CONTENT_LOG_CONSOLE_OUTPUT_ENABLED: "true"
+    ports:
+      - "${BDS_PORT:-19132}:19132/udp"
+      - "${BDS_PORT_V6:-19133}:19133/udp"
+    volumes:
+      - "${BDS_DATA_DIR:-./.local/data}:/data"
+      - ./.local/mcp-pack.zip:/mcp-pack.zip:ro
+      - ./tests/bds/bds-permissions.json:/data/config/b2c3d4e5-f6a7-8901-bcde-f12345678901/permissions.json:ro
+      - ./tests/bds/bds-permissions.json:/data/config/a1b2c3d4-e5f6-7890-abcd-ef1234567890/permissions.json:ro
+    restart: unless-stopped
+  bridge:
+    image: "${BRIDGE_IMAGE:-bedrock-mcp-bridge:local}"
+    build:
+      context: .
+      dockerfile: Dockerfile.bridge
+    env_file: .env
+    environment:
+      MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:?Run setup to generate a token}"
+      MCP_PORT: "8060"
+      PACK_BIND_HOST: 0.0.0.0
+    ports:
+      - "${MCP_BIND_ADDRESS:-127.0.0.1}:${MCP_PORT:-8060}:8060"
+    restart: unless-stopped

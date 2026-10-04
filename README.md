@@ -1,6 +1,9 @@
-# Minecraft Bedrock MCP
+# Bedrock MCP Bridge
 
-Control a Minecraft Bedrock world through MCP: build structures, inspect terrain,
+**In-world MCP automation for Minecraft Bedrock.**
+
+Connect AI to your world through an HTTP-polling behavior pack, with no WebSocket
+`/connect` step. Build structures, inspect terrain,
 manage players, and run named characters with bounded gameplay goals.
 
 ```text
@@ -12,38 +15,43 @@ cheats and the **Beta APIs** experiment enabled. The current pack uses experimen
 `server`, `server-net`, and `server-gametest` APIs; it was tested on BDS 1.26.52.3.
 Education Edition compatibility is unverified. There is no `/connect` step.
 
-## Quick start
+## Quick start (persistent world)
 
-Install **Bun 1.4 or newer**, Node.js/npm for compiling the behavior pack, and
-Docker with Compose for the local server. BDS runs as Linux amd64; ARM hosts need
-container emulation.
-
-```sh
-bun install --frozen-lockfile
-bun run pack:build
-bun run build
-```
-
-For a first run in a disposable world, use the checked-in test stack. It prepares
-a flat world, activates the pack, and builds a small scene:
+Install **Docker with Compose**, Git, Bash, `zip`, `unzip`, and OpenSSL.
+On Windows, use WSL2 with Docker integration. BDS runs as Linux amd64; ARM
+hosts need container emulation. The quick start uses the checked-in compiled
+pack and builds the bridge in Docker; no host Node.js or Bun is required.
 
 ```sh
-.agents/skills/local-test-world/scripts/bds.sh up --scene
+git clone https://github.com/gabynevada/minecraft-bedrock-mcp.git
+cd minecraft-bedrock-mcp
+# Read the Minecraft EULA before accepting it:
+# https://www.minecraft.net/eula
+bash scripts/setup.sh --accept-eula
+docker compose -f compose.quickstart.yml up -d --build
 ```
 
-This exposes MCP at `http://localhost:8060/mcp` with the disposable test token
-`e2e-token` (or your exported `MCP_BRIDGE_TOKEN`). Its offline world resets on BDS
-restart. See the [local-test-world runbook](.agents/skills/local-test-world/SKILL.md)
-for checks and teardown:
+Setup creates a private `.env` with a random token and packages a flat world with
+Beta APIs and the behavior pack enabled. World data persists in `.local/data`
+across restarts. Setup refuses to overwrite an existing `.env`; see
+[deployment](docs/deployment.md) for configuration, existing worlds, backups,
+and upgrades. Docker downloads BDS on first start; no game binary is included.
+
+Join the server from Minecraft using your host's address and port `19132`.
+MCP is available on this machine at `http://localhost:8060/mcp`. After the
+server finishes starting, check a real round trip through the behavior pack:
 
 ```sh
-.agents/skills/local-test-world/scripts/bds.sh down
+docker compose -f compose.quickstart.yml exec -T bridge \
+  bun tools/mcp-client.ts world '{"action":"get_time"}'
 ```
 
-For a persistent world, copy `.env.example` to `.env`, set `BDS_DATA_DIR` and a
-strong `MCP_BRIDGE_TOKEN`, and follow [persistent deployment](docs/deployment.md).
-The pack API on port 8059 is an unauthenticated internal interface; keep it on the
-private container network. MCP clients use the authenticated port 8060.
+The container already has its token. Other MCP clients must receive `MCP_BRIDGE_TOKEN`
+from that file through their own environment; keep the token private.
+
+For a disposable developer demo, use the
+[local-test-world runbook](.agents/skills/local-test-world/SKILL.md). That test
+stack resets its world and uses different configuration from the persistent setup.
 
 ## Connect an MCP client
 
@@ -83,6 +91,9 @@ explains these boundaries.
 
 ## Development
 
+Install Bun 1.4+ and Node.js 24+/npm, then run `bun install --frozen-lockfile`
+and `bun run pack:build`.
+
 ```sh
 bun run dev               # Run the bridge from TypeScript
 bun run typecheck
@@ -101,6 +112,23 @@ See [development conventions](docs/development.md), [integration testing](docs/I
 and the [documentation index](docs/README.md). Unit and fake-world tests verify
 bridge logic; real BDS tests verify Minecraft behavior.
 
-## License
+## License and attribution
 
 [MIT](LICENSE).
+
+Initially based on [Mming-Lab/minecraft-bedrock-education-mcp](https://github.com/Mming-Lab/minecraft-bedrock-education-mcp),
+licensed under MIT. Independently developed and maintained by
+[Elvis Nieves Miranda](https://github.com/gabynevada).
+
+Redistributions, including Docker images and release archives, must retain the
+copyright notices and full MIT license text in [LICENSE](LICENSE).
+
+## Contributing and support
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) to report bugs or submit changes,
+[SECURITY.md](SECURITY.md) for private vulnerability reporting, and
+[release instructions](docs/releases.md) for packaging and upgrade notes.
+This project is experimental and maintained on a best-effort basis.
+
+Not an official Minecraft product. Not approved by or associated with Mojang
+or Microsoft. Minecraft is a trademark of Mojang/Microsoft.

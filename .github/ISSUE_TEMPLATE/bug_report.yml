@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a reproducible problem
+body:
+  - type: markdown
+    attributes:
+      value: "For vulnerabilities, use SECURITY.md. Remove tokens and private world/player data."
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Bridge version/commit, BDS version, OS/architecture, MCP client, deployment method.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include minimal tool calls and expected versus actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      render: text

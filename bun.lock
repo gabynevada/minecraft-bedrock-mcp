@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "minecraft-bedrock-education-mcp",
+      "name": "@gabynevada/bedrock-mcp",
       "dependencies": {
         "@modelcontextprotocol/client": "^2.1.0",
         "@modelcontextprotocol/node": "^2.1.0",

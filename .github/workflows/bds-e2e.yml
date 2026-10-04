@@ -17,6 +17,9 @@ concurrency:
   group: bds-e2e
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   bds-e2e:
     runs-on: ubuntu-latest
