@@ -1,3 +1,4 @@
+import { notifyAgentChange } from "./agent-events.js";
 import {
   world,
   system,
@@ -19,6 +20,7 @@ import type {
 import type { Assignment } from "./agent-assignment.js";
 import {
   witnessed,
+  playersNamed,
   noticed,
   struckBy,
   onEntityHurt,
@@ -66,6 +68,7 @@ interface Registration {
   quarryDamage: number;
   incomplete: boolean;
   incoming?: ThreatAssessment;
+  threatSignature?: string;
   /** Where the latest felt hit came from. */
   focus?: { head: Point; tick: number };
   /** Head-start seconds last announced; 0 once the hunt has begun. */
@@ -98,9 +101,7 @@ function inArena(r: Registration, p: Point): boolean {
   return !a || Math.hypot(p.x - a.center.x, p.z - a.center.z) <= a.radius;
 }
 function resolve(r: Registration, q: Quarry): Player | undefined {
-  const found = world
-    .getAllPlayers()
-    .filter((e) => e.name === q.name && e.id !== r.player.id);
+  const found = playersNamed(q.name).filter((e) => e.id !== r.player.id);
   const e = found.length === 1 ? found[0] : undefined;
   return e && (!r.allowed || r.allowed(q.name, e)) ? e : undefined;
 }
@@ -173,6 +174,11 @@ function record(r: Registration, evidence: Omit<CombatEvidence, "event_id">) {
     event_id: `hunt-${evidence.tick}-${++sequence}`,
     ...evidence,
   });
+  notifyAgentChange(
+    r.agent,
+    r.owner,
+    evidence.damage > 0 ? "damage" : "threat"
+  );
 }
 /** The hunter's own hit or arrow. */
 function byHunter(r: Registration, source: EntityDamageSource): boolean {
@@ -473,6 +479,16 @@ export function huntThreats(agent: string, owner: string): ThreatAssessment {
     new Set([r.player.id]),
     tick
   );
+  const signature = frame.threats
+    .map(
+      (threat) =>
+        `${threat.source_id}:${threat.threatened_entity_id}:${threat.urgency}`
+    )
+    .sort()
+    .join("|");
+  if (signature && signature !== r.threatSignature)
+    notifyAgentChange(r.agent, r.owner, "threat");
+  r.threatSignature = signature;
   return frame;
 }
 /** Raise an offhand shield while a hit or projectile is imminent. */
@@ -553,7 +569,7 @@ export function checkHunt(
   if (q.state !== "hunting") throw new Error(`QUARRY_${q.state.toUpperCase()}`);
   const e = world.getEntity(target!);
   if (!e?.isValid) throw new Error("HUNT_TARGET_UNAVAILABLE");
-  if (!witnessed(r.player, e)) throw new Error("HUNT_TARGET_NOT_VISIBLE");
+  if (!witnessed(r.player, e, true)) throw new Error("HUNT_TARGET_NOT_VISIBLE");
   if (!inArena(r, r.player.location)) throw new Error("ARENA_EXCEEDED");
 }
 /** Self-defense against a witnessed non-quarry attacker that hit the hunter. */
@@ -582,7 +598,8 @@ function checkRetaliation(
   if (!evidence) throw new Error("AGGRESSION_EXPIRED");
   const e = world.getEntity(attacker!);
   if (!e?.isValid) throw new Error("DEFENSE_TARGET_UNAVAILABLE");
-  if (!witnessed(r.player, e)) throw new Error("DEFENSE_ATTACKER_NOT_VISIBLE");
+  if (!witnessed(r.player, e, true))
+    throw new Error("DEFENSE_ATTACKER_NOT_VISIBLE");
   if (health(e) <= 0) throw new Error("DEFENSE_TARGET_DEAD");
   if (!retaliable(r, e)) throw new Error("DEFENSE_TARGET_EXCLUDED");
   if (!inArena(r, r.player.location)) throw new Error("ARENA_EXCEEDED");

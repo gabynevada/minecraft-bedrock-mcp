@@ -1,3 +1,4 @@
+import { notifyAgentChange } from "./agent-events.js";
 import { world, system } from "@minecraft/server";
 import { pointInSight } from "./entity-visual.js";
 import { apart, hazardous } from "./agent-navigation.js";
@@ -43,6 +44,7 @@ function record(r, evidence) {
         event_id: `combat-${evidence.tick}-${++sequence}`,
         ...evidence,
     });
+    notifyAgentChange(r.agent, r.owner, evidence.damage > 0 ? "damage" : "threat");
 }
 function subscribe() {
     if (subscribed)
@@ -56,11 +58,11 @@ function subscribe() {
                 continue;
             }
             const self = event.hurtEntity.id === r.player.id;
+            if (!self && event.hurtEntity.id !== r.victim)
+                continue;
             const wardSeen = !self && witnessed(r.player, event.hurtEntity);
             // A hit on the ward counts when seen, or when close enough to notice.
-            if (!self &&
-                (event.hurtEntity.id !== r.victim ||
-                    (!wardSeen && !noticed(r.player, event.hurtEntity))))
+            if (!self && !wardSeen && !noticed(r.player, event.hurtEntity))
                 continue;
             if (wardSeen)
                 r.lastSeen = Date.now();
@@ -441,7 +443,7 @@ export function checkDefense(agent, owner, guard, attacker) {
         throw new Error("DEFENSE_TARGET_UNAVAILABLE");
     if (victim.dimension.id !== r.player.dimension.id)
         throw new Error("DEFENSE_DIMENSION_CHANGED");
-    if (!witnessed(r.player, target))
+    if (!witnessed(r.player, target, true))
         throw new Error("DEFENSE_ATTACKER_NOT_VISIBLE");
     // Facing an attacker usually turns the ward out of view between glances.
     // Defense keeps the leash but tolerates a brief gap in sight of the ward.
@@ -659,6 +661,13 @@ export function incomingThreats(agent, owner) {
         e.attacker_id &&
         (e.victim_id === r.victim || e.victim_id === r.player.id));
     frame.threats = estimateThreats(r.player, targets, confirmed.map((e) => e.attacker_id), new Set([r.player.id, r.victim]), tick);
+    const signature = frame.threats
+        .map((threat) => `${threat.source_id}:${threat.threatened_entity_id}:${threat.urgency}`)
+        .sort()
+        .join("|");
+    if (signature && signature !== r.threatSignature)
+        notifyAgentChange(r.agent, r.owner, "threat");
+    r.threatSignature = signature;
     return frame;
 }
 /** The guardian assignment, bound to agent and owner, while one is registered. */

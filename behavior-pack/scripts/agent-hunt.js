@@ -1,5 +1,6 @@
+import { notifyAgentChange } from "./agent-events.js";
 import { world, system, } from "@minecraft/server";
-import { witnessed, noticed, struckBy, onEntityHurt, onEntityDie, holdsShield, lowerShield, newTrack, refreshTrack, searchGaze, estimateThreats, } from "./agent-perception.js";
+import { witnessed, playersNamed, noticed, struckBy, onEntityHurt, onEntityDie, holdsShield, lowerShield, newTrack, refreshTrack, searchGaze, estimateThreats, } from "./agent-perception.js";
 const records = new Map();
 let subscribed = false, sequence = 0;
 /** Turn toward a felt hit this long. */
@@ -26,9 +27,7 @@ function inArena(r, p) {
     return !a || Math.hypot(p.x - a.center.x, p.z - a.center.z) <= a.radius;
 }
 function resolve(r, q) {
-    const found = world
-        .getAllPlayers()
-        .filter((e) => e.name === q.name && e.id !== r.player.id);
+    const found = playersNamed(q.name).filter((e) => e.id !== r.player.id);
     const e = found.length === 1 ? found[0] : undefined;
     return e && (!r.allowed || r.allowed(q.name, e)) ? e : undefined;
 }
@@ -104,6 +103,7 @@ function record(r, evidence) {
         event_id: `hunt-${evidence.tick}-${++sequence}`,
         ...evidence,
     });
+    notifyAgentChange(r.agent, r.owner, evidence.damage > 0 ? "damage" : "threat");
 }
 /** The hunter's own hit or arrow. */
 function byHunter(r, source) {
@@ -392,6 +392,13 @@ export function huntThreats(agent, owner) {
             .map((q) => q.id),
     ];
     frame.threats = estimateThreats(r.player, [{ entity: r.player, role: "guardian" }], attackers, new Set([r.player.id]), tick);
+    const signature = frame.threats
+        .map((threat) => `${threat.source_id}:${threat.threatened_entity_id}:${threat.urgency}`)
+        .sort()
+        .join("|");
+    if (signature && signature !== r.threatSignature)
+        notifyAgentChange(r.agent, r.owner, "threat");
+    r.threatSignature = signature;
     return frame;
 }
 /** Raise an offhand shield while a hit or projectile is imminent. */
@@ -471,7 +478,7 @@ export function checkHunt(agent, owner, guard, target) {
     const e = world.getEntity(target);
     if (!e?.isValid)
         throw new Error("HUNT_TARGET_UNAVAILABLE");
-    if (!witnessed(r.player, e))
+    if (!witnessed(r.player, e, true))
         throw new Error("HUNT_TARGET_NOT_VISIBLE");
     if (!inArena(r, r.player.location))
         throw new Error("ARENA_EXCEEDED");
@@ -495,7 +502,7 @@ function checkRetaliation(agent, owner, guard, attacker) {
     const e = world.getEntity(attacker);
     if (!e?.isValid)
         throw new Error("DEFENSE_TARGET_UNAVAILABLE");
-    if (!witnessed(r.player, e))
+    if (!witnessed(r.player, e, true))
         throw new Error("DEFENSE_ATTACKER_NOT_VISIBLE");
     if (health(e) <= 0)
         throw new Error("DEFENSE_TARGET_DEAD");

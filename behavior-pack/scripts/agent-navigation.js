@@ -1,4 +1,7 @@
+import { FairTickBudget } from "./agent-work-budget.js";
 import { direction, safeMove } from "./agent-observation.js";
+// At most two endpoint searches / six native path requests per world tick.
+const planningBudget = new FairTickBudget(2);
 export const apart = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 export const hazardous = (type) => /lava|magma|fire|cactus|campfire|sweet_berry_bush|powder_snow|wither_rose/.test(type);
 const finite = (p) => [p.x, p.y, p.z].every(Number.isFinite);
@@ -41,6 +44,7 @@ export class GroundNavigator {
         this.sprinting = false;
     }
     stop(state = "idle") {
+        planningBudget.cancel(this);
         try {
             if (this.p.isValid)
                 this.p.stopMoving();
@@ -171,8 +175,10 @@ export class GroundNavigator {
             const now = direction(p.getRotation().y);
             p.moveRelative((dx * now.z - dz * now.x) / len, (dx * now.x + dz * now.z) / len, 1);
             this.view.state = "walking";
-            if (this.view.stalled_ticks < 30)
+            if (this.view.stalled_ticks < 30) {
+                planningBudget.cancel(this);
                 return false;
+            }
             p.stopMoving();
         }
         if (this.route) {
@@ -192,6 +198,17 @@ export class GroundNavigator {
             (apart(this.route.goal, goal) > 3 && tick - this.planned >= 20) ||
             (this.view.stalled_ticks >= 30 && tick - this.planned >= 20);
         if (reroute && tick - this.planned >= 10) {
+            if (!planningBudget.take(this, tick)) {
+                // Waiting for world capacity is not a failed route or lack of progress.
+                this.progressAt += dt;
+                this.view.stalled_ticks = Math.max(0, tick - this.progressAt);
+                if (!this.route) {
+                    p.stopMoving();
+                    this.view.state = "searching";
+                    this.view.reason = "NAVIGATION_BUDGET";
+                }
+                return false;
+            }
             this.planned = tick;
             const endpoints = this.endpoints(goal, this.view.stalled_ticks >= 30);
             this.view.recovery_attempts = this.attempts.size;

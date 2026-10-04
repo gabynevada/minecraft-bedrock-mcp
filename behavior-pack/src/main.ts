@@ -20,6 +20,7 @@ import type {
 import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
+import { takeAgentChanges } from "./agent-events.js";
 import type { AgentSnapshot } from "./agent-protocol.js";
 import { handleBiomeOp } from "./biome-ops.js";
 import { runTaskBatch } from "./task-results.js";
@@ -68,14 +69,20 @@ interface PollResponse {
 
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 
-async function post(path: string, body: unknown): Promise<void> {
+let agentEventToken = "";
+async function post(path: string, body: unknown): Promise<string> {
   const req = new HttpRequest(`${BRIDGE_URL}${path}`);
   req.method = HttpRequestMethod.Post;
   req.body = JSON.stringify(body);
   req.headers = [new HttpHeader("Content-Type", "application/json")];
+  if (path === "/api/agent-events")
+    req.headers.push(
+      new HttpHeader("Authorization", `Bearer ${agentEventToken}`)
+    );
   const response = await http.request(req);
   if (response.status < 200 || response.status >= 300)
     throw new Error(`Bridge POST ${path} failed: HTTP ${response.status}`);
+  return response.body;
 }
 
 /**
@@ -627,7 +634,9 @@ async function tick(): Promise<void> {
         const result = await executeTask(task);
         return { ...result, executionMs: Date.now() - started };
       },
-      (results) => post("/api/results", results),
+      async (results) => {
+        await post("/api/results", results);
+      },
       () => Date.now(),
       (task) =>
         (task.type === "blockQueryOp" &&
@@ -664,7 +673,7 @@ async function sendHello(): Promise<void> {
   const players = world.getPlayers();
   const localPlayer = players[0] ?? null;
 
-  await post("/api/hello", {
+  const response = await post("/api/hello", {
     packVersion: PACK_VERSION,
     agentGeneration,
     capabilities: {
@@ -673,11 +682,15 @@ async function sendHello(): Promise<void> {
       bulkBlockWrites: true,
       blockWriteModes: true,
       regionReadiness: true,
+      agentEvents: true,
     },
     worldName: "BDS World",
     localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
     players: players.map(buildPackPlayer),
   });
+  agentEventToken =
+    (JSON.parse(response) as { agentEventToken?: string }).agentEventToken ??
+    "";
 }
 
 // ─── Event subscriptions ──────────────────────────────────────────────────────
@@ -721,7 +734,23 @@ interface ChatSendEvent {
 let previousTickAt = 0;
 let tickIntervals: number[] = [];
 let metricsPosting = false;
+let agentEventsPosting = false;
 system.runInterval(() => {
+  // Independent of a long task batch; otherwise its completion could delay
+  // the very receipt that wakes the controller. Failures reconcile by polling.
+  if (registered && agentEventToken && !agentEventsPosting) {
+    const changes = takeAgentChanges();
+    if (changes.length) {
+      agentEventsPosting = true;
+      void post("/api/agent-events", { generation: agentGeneration, changes })
+        .catch(() => {
+          /* bounded heartbeat reconciles a dropped hint */
+        })
+        .finally(() => {
+          agentEventsPosting = false;
+        });
+    }
+  }
   const now = Date.now();
   if (previousTickAt > 0 && tickIntervals.length < 256)
     tickIntervals.push(Math.max(0, now - previousTickAt));

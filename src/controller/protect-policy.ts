@@ -1,3 +1,7 @@
+import {
+  combatActivityInstructions,
+  combatBranchInstructions,
+} from "./tactical-prompts.js";
 import { z } from "zod";
 import type {
   AgentInput,
@@ -559,8 +563,7 @@ export function protectPlan(
         )
       : ordered;
   questions["activity"] = {
-    instructions:
-      "Keep the player safe while keeping the protector alive to continue protecting. Code excludes idle watching when a confirmed attacker requires a response or the protector's health is critical. Jev can select escape or escape-and-heal when space is needed, especially under sustained incoming damage. Prefer a direction away from observed attackers without abandoning the protected player. Otherwise recovery is optional: escort/watch or recover. Low and falling protector health is an urgent risk signal, not an attack prohibition. At critical health, compare the time and exposure of healing or evading with finishing a confirmed attacker; choose the action most likely to keep both actors alive. A close weakened attacker may be safer to finish, especially when withdrawal would expose the ward. Do not assume an attack will kill, that a potion can be consumed before the next hit, or that retreat is safe. Use current health of both actors, visible enemy health, recent damage, incoming threats and actual available items. Use estimated incoming_threats to decide whether to pre-arm evasive movement. A threat toward the guardian can justify movement without retaliation. A threat toward the ward is not a reason to dodge on its behalf. Use recent measured outcomes to avoid repeatedly blocked maneuvers; steps alone do not prove an attack was dodged. No visible attacker is not proof that combat has ended. unseen_confirmed_attackers says where out-of-view attackers were last seen. An approaching hostile mob has not attacked yet; stopping it before it reaches the ward is valid defense. Select the confirmed attacker most urgently endangering the protected player during combat. Offensive defense is valid: use visible remaining enemy health, distance to both actors, recent damage evidence and previous strike outcomes to decide whether finishing an attacker is faster and safer than regrouping. Regrouping is an alternative, not an automatic priority. Avoid repeated healing or evasive actions that leave an endangered ward exposed. The chase limit bounds pursuit, not self-defense: beyond it, attackers within strike reach may still be fought, but others require regrouping first; do not request impossible attacks or keep defending in place. Incoming melee pressure makes a lengthy bow charge unsuitable; choose a permitted melee, movement or recovery bundle. Unknown health or intent is not evidence that an enemy is weak or harmless.",
+    instructions: combatActivityInstructions("protect"),
     options: Object.fromEntries(
       required.map((k) => [
         k,
@@ -578,9 +581,17 @@ export function protectPlan(
       ])
     ),
   };
-  for (const [key, options] of Object.entries(branches))
+  for (const key of required) {
+    const options = branches[key]!;
     questions[key] = {
-      instructions: `Assuming activity ${key} is selected, choose its next action and actual inventory item. Match this activity to branch_id in confirmed_attackers. Choose the most useful bounded response; two useful options need not have a single clearly superior answer. Choose reassess only when another fresh observation is needed before a useful action can be chosen. This requests a brief retry, not a strategy change. Consider feedback.last_behavior and observed changes since the previous decision; these are observed outcomes, not guaranteed attribution. Consider range, weapon durability/enchantments, ammunition and recovery needs. Each option is a complete compatible action-item bundle. Use incoming_threats to choose a pre-armed response. Favor backsteps for close melee danger and lateral movement for a projectile path when safe. An armed response waits until its condition is true; proximity alone is not a trigger. Threats toward the ward require protecting the ward; moving the guardian alone does not move the ward. Prefer direct melee if recent outcomes show sidestepping blocked or prevented useful strikes. This preference does not justify reassessment just because left and right are both useful. Consider recent action outcomes: avoid repeating an ineffective approach or attack unchanged. Recovery consumes time while the protected player remains exposed.${key === "escort" && Object.values(options).some((o) => o.input?.behavior?.kind === "guard") ? " This is a quiet watch, not an immediate dodge. Select a safe pre-armed watch direction now even when incoming_threats.threats is empty. Empty threats mean remain stationary while native sensing waits for a future threat, not missing context. No attack or item is required. Reassessing instead leaves the guardian unarmed; equally safe watch directions are all useful." : ""}${key === "regroup" ? " Every listed regroup action has a checked initial step that reduces separation. Choose approach when positional recovery is useful; repeated reassessment does not restore protection. This is bounded movement, not abandoning a weakened attacker automatically. Native code rechecks current visibility and each step." : ""}${key === "escape" ? " Every listed escape direction has passed current floor and leash checks; the executor checks them again during movement. At critical health, promptly choose a listed escape direction to create space, even if no healing item or currently visible attacker is available. Missing an item is not missing context for plain escape. Reassessment does not restore health or create space. Do not repeatedly reassess just because several safe directions are plausible. A completed landing wait means fresh ground options are now available." : ""}${key === "recover" ? " At critical health, use a known healing item promptly. A consumed potion with increased health is successful, even if incoming damage subsequently lowers health. Another available potion can help again; it is not repeating a failed action. Reassessment provides no healing or defense and is not a substitute for an offered escape action." : ""}`,
+      instructions: combatBranchInstructions(
+        key,
+        "protect",
+        key === "escort" &&
+          Object.values(options).some(
+            (o) => o.input?.behavior?.kind === "guard"
+          )
+      ),
       options: {
         ...Object.fromEntries(
           Object.entries(options).map(([k, v]) => [k, v.description])
@@ -589,6 +600,7 @@ export function protectPlan(
           "Briefly reobserve and reconsider because essential context is missing or current options seem ineffective. Do not use just because two useful actions are competitive. Repeated reassessment without an action exhausts the retry budget and escalates to the controlling agent.",
       },
     };
+  }
   return {
     questions,
     branches,
@@ -596,6 +608,7 @@ export function protectPlan(
     state: {
       incoming_threats: p.incoming,
       observed_tick: view.tick,
+      camera_yaw: view.camera.yaw,
       incoming_melee_pressure: incomingMelee,
       positioning: {
         separation,

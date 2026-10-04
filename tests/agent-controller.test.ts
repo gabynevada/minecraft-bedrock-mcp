@@ -3809,3 +3809,210 @@ test("recovery reports an unsafe landing without teleporting and retries when sa
     escort.cancel("TEST_COMPLETE");
   }
 });
+
+// Native performance regressions exercise the real pack at its API boundary.
+test("observation profiles avoid omitted world queries and retain the full default", async () => {
+  const { observeAgent } =
+    await import("../behavior-pack/src/agent-observation.js");
+  const p = new FakePlayer("Observer");
+  const snapshot = {} as AgentSnapshot;
+  const rays = spyOn(dimension, "getBlockFromRay");
+  const blocks = spyOn(dimension, "getBlock");
+  const entities = spyOn(dimension, "getEntities");
+  const components = spyOn(p, "getComponent");
+  try {
+    const escort = observeAgent(p as never, snapshot, "escort");
+    expect(rays).not.toHaveBeenCalled();
+    expect(blocks).not.toHaveBeenCalled();
+    expect(entities).not.toHaveBeenCalled();
+    expect(
+      components.mock.calls.some(([name]) => name === "minecraft:inventory")
+    ).toBe(false);
+    expect(escort.sampling.omitted).toEqual([
+      "blocks",
+      "visible",
+      "inventory",
+      "movement",
+    ]);
+    expect(escort.movement.forward).toBe(false);
+    const combat = observeAgent(p as never, snapshot, "combat");
+    expect(rays).not.toHaveBeenCalled();
+    expect(blocks.mock.calls.length).toBe(48);
+    expect(entities).toHaveBeenCalledTimes(1);
+    expect(combat.sampling.omitted).toEqual(["blocks"]);
+    const full = observeAgent(p as never, snapshot);
+    expect(rays).toHaveBeenCalledTimes(45);
+    expect(full.sampling.rays).toBe(45);
+    expect(full.sampling.omitted).toEqual([]);
+  } finally {
+    rays.mockRestore();
+    blocks.mockRestore();
+    entities.mockRestore();
+    components.mockRestore();
+  }
+});
+
+test("threat estimation rejects irrelevant candidates before visibility rays", async () => {
+  const { estimateThreats } =
+    await import("../behavior-pack/src/agent-perception.js");
+  const observer = new FakePlayer("Observer");
+  const candidates = Array.from({ length: 48 }, (_, i) => {
+    const candidate = new FakePlayer(`Bystander-${i}`);
+    candidate.location.z = 24;
+    return candidate;
+  });
+  const nearby = spyOn(dimension, "getEntities").mockReturnValue(
+    candidates as never
+  );
+  const rays = spyOn(dimension, "getBlockFromRay");
+  try {
+    expect(
+      estimateThreats(
+        observer as never,
+        [{ entity: observer as never, role: "guardian" }],
+        [],
+        new Set(),
+        tick
+      )
+    ).toEqual([]);
+    expect(rays).not.toHaveBeenCalled();
+    estimateThreats(
+      observer as never,
+      [{ entity: observer as never, role: "guardian" }],
+      [candidates[0]!.id],
+      new Set(),
+      tick
+    );
+    expect(rays.mock.calls.length).toBeGreaterThan(0);
+  } finally {
+    nearby.mockRestore();
+    rays.mockRestore();
+  }
+});
+
+test("perception frame reuses stable sightings but invalidates changed poses and fresh authorization", async () => {
+  const { witnessed, withPerceptionFrame } =
+    await import("../behavior-pack/src/agent-perception.js");
+  const observer = new FakePlayer("Observer"),
+    target = new FakePlayer("Target");
+  target.location.z = 24;
+  const rays = spyOn(dimension, "getBlockFromRay");
+  try {
+    withPerceptionFrame(() => {
+      expect(witnessed(observer as never, target as never)).toBe(true);
+      expect(witnessed(observer as never, target as never)).toBe(true);
+      expect(rays).toHaveBeenCalledTimes(1);
+      target.location.z++;
+      expect(witnessed(observer as never, target as never)).toBe(true);
+      expect(rays).toHaveBeenCalledTimes(2);
+      observer.rotation.y = 180;
+      expect(witnessed(observer as never, target as never)).toBe(false);
+      observer.rotation.y = 0;
+      expect(witnessed(observer as never, target as never)).toBe(true);
+      rays.mockReturnValue({} as never);
+      expect(witnessed(observer as never, target as never, true)).toBe(false);
+      expect(witnessed(observer as never, target as never)).toBe(false);
+    });
+    rays.mockReturnValue(undefined);
+    expect(witnessed(observer as never, target as never)).toBe(true);
+    expect(() =>
+      withPerceptionFrame(() => {
+        throw new Error("frame abort");
+      })
+    ).toThrow("frame abort");
+    rays.mockReturnValue({} as never);
+    expect(witnessed(observer as never, target as never)).toBe(false);
+  } finally {
+    rays.mockRestore();
+  }
+});
+
+test("hunt name lookup is shared only within a synchronous frame", async () => {
+  const { playersNamed, withPerceptionFrame } =
+    await import("../behavior-pack/src/agent-perception.js");
+  const { world } = await import("@minecraft/server");
+  const quarry = new FakePlayer("Quarry");
+  players.push(quarry);
+  const reads = spyOn(world, "getAllPlayers");
+  try {
+    withPerceptionFrame(() => {
+      for (let i = 0; i < 16; i++)
+        expect(playersNamed("Quarry")[0]?.id).toBe(quarry.id);
+      expect(reads).toHaveBeenCalledTimes(1);
+      quarry.isValid = false;
+      expect(playersNamed("Quarry")).toEqual([]);
+    });
+    const rejoined = new FakePlayer("Quarry");
+    players.push(rejoined);
+    expect(playersNamed("Quarry")[0]?.id).toBe(rejoined.id);
+    expect(reads).toHaveBeenCalledTimes(2);
+  } finally {
+    reads.mockRestore();
+  }
+});
+
+test("many blocked navigators bound aggregate replans and serve all callers", async () => {
+  const { GroundNavigator } =
+    await import("../behavior-pack/src/agent-navigation.js");
+  const navigators = Array.from(
+    { length: 16 },
+    (_, i) => new GroundNavigator(new FakePlayer(`Nav-${i}`) as never)
+  );
+  const goal = { x: 24, y: -58, z: 40 }; // Height change requires native planning.
+  for (let now = 1000; now < 1008; now++) {
+    const before = navigators.reduce((n, nav) => n + nav.view.replans, 0);
+    for (const nav of navigators) nav.move(goal, now, { distance: 1 });
+    const after = navigators.reduce((n, nav) => n + nav.view.replans, 0);
+    expect(after - before).toBeLessThanOrEqual(6);
+  }
+  expect(navigators.every((nav) => nav.view.replans > 0)).toBe(true);
+  for (const nav of navigators) nav.stop();
+});
+
+test("defense authorization rejects new occlusion after cached same-frame sight", async () => {
+  const f = await behaviorFixture();
+  const { witnessed, withPerceptionFrame } =
+    await import("../behavior-pack/src/agent-perception.js");
+  const { checkDefense } =
+    await import("../behavior-pack/src/agent-protection.js");
+  const rays = spyOn(dimension, "getBlockFromRay");
+  try {
+    withPerceptionFrame(() => {
+      expect(witnessed(f.guard as never, f.enemy as never)).toBe(true);
+      checkDefense(
+        f.input.agent_id!,
+        "owner",
+        f.input.guard!.defense,
+        f.enemy.id
+      );
+      rays.mockReturnValue({} as never);
+      expect(() =>
+        checkDefense(
+          f.input.agent_id!,
+          "owner",
+          f.input.guard!.defense,
+          f.enemy.id
+        )
+      ).toThrow("DEFENSE_ATTACKER_NOT_VISIBLE");
+    });
+  } finally {
+    rays.mockRestore();
+  }
+});
+
+test("hunt authorization rejects new occlusion after cached same-frame sight", async () => {
+  const f = await huntFixture();
+  const { witnessed, withPerceptionFrame } =
+    await import("../behavior-pack/src/agent-perception.js");
+  const rays = spyOn(dimension, "getBlockFromRay");
+  try {
+    withPerceptionFrame(() => {
+      expect(witnessed(f.hunter as never, f.prey as never)).toBe(true);
+      expect(f.check(f.prey)).toBe("ok");
+      rays.mockReturnValue({} as never);
+      expect(f.check(f.prey)).toBe("HUNT_TARGET_NOT_VISIBLE");
+    });
+  } finally {
+    rays.mockRestore();
+  }
+});

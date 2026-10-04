@@ -2,6 +2,7 @@ import {
   world,
   EquipmentSlot,
   type Entity,
+  type Player,
   type EntityDieAfterEvent,
   type EntityHurtAfterEvent,
 } from "@minecraft/server";
@@ -20,8 +21,43 @@ const NEUTRAL_MONSTERS = new Set([
   "minecraft:piglin",
   "minecraft:spider",
 ]);
+/** A synchronous native pass shares perception only until control returns to the
+ * engine. Coordinates and facing are part of the key: turning/moving invalidates
+ * sightings immediately. Combat authorization always requests a fresh sighting. */
+interface PerceptionFrame {
+  sightings: Map<string, { pose: string; seen: boolean }>;
+  players?: Map<string, Player[]>;
+}
+let frame: PerceptionFrame | undefined;
+export function withPerceptionFrame<T>(read: () => T): T {
+  if (frame) return read();
+  frame = { sightings: new Map() };
+  try {
+    return read();
+  } finally {
+    frame = undefined;
+  }
+}
+/** Name resolution is shared by every hunt in this synchronous pass. Entity
+ * validity and health are still checked live by the caller. */
+export function playersNamed(name: string): Player[] {
+  if (!frame) return world.getAllPlayers().filter((p) => p.name === name);
+  if (!frame.players) {
+    frame.players = new Map();
+    for (const p of world.getAllPlayers()) {
+      const named = frame.players.get(p.name) ?? [];
+      named.push(p);
+      frame.players.set(p.name, named);
+    }
+  }
+  return (frame.players.get(name) ?? []).filter((p) => p.isValid);
+}
 /** In the character's field of view, within 32 blocks and not behind a wall. */
-export function witnessed(p: SimulatedPlayer, e: Entity): boolean {
+export function witnessed(
+  p: SimulatedPlayer,
+  e: Entity,
+  fresh = false
+): boolean {
   try {
     if (!e.isValid || p.dimension.id !== e.dimension.id) return false;
     const eye = p.getHeadLocation(),
@@ -31,6 +67,10 @@ export function witnessed(p: SimulatedPlayer, e: Entity): boolean {
     const rot = p.getRotation(),
       yaw = (rot.y * Math.PI) / 180,
       pitch = (rot.x * Math.PI) / 180;
+    const key = `${p.id}:${e.id}`;
+    const pose = `${p.dimension.id}:${e.dimension.id}:${eye.x},${eye.y},${eye.z}:${target.x},${target.y},${target.z}:${rot.x},${rot.y}`;
+    const cached = fresh ? undefined : frame?.sightings.get(key);
+    if (cached?.pose === pose) return cached.seen;
     const forward = {
       x: -Math.sin(yaw) * Math.cos(pitch),
       y: -Math.sin(pitch),
@@ -43,12 +83,13 @@ export function witnessed(p: SimulatedPlayer, e: Entity): boolean {
       d.x * (-Math.sin(yaw) * Math.sin(pitch)) +
       d.y * Math.cos(pitch) +
       d.z * Math.cos(yaw) * Math.sin(pitch);
-    return (
+    const seen =
       depth > 0 &&
       Math.abs(horizontal) <= depth * Math.tan((40 * Math.PI) / 180) &&
       Math.abs(vertical) <= depth * Math.tan((25 * Math.PI) / 180) &&
-      pointInSight(p.dimension, eye, target)
-    );
+      pointInSight(p.dimension, eye, target);
+    frame?.sightings.set(key, { pose, seen });
+    return seen;
   } catch {
     return false;
   }
@@ -238,10 +279,11 @@ export function estimateThreats(
   }))
     candidates.set(e.id, e);
   for (const e of candidates.values()) {
-    if (exclude.has(e.id) || !witnessed(observer, e)) continue;
+    if (exclude.has(e.id)) continue;
     try {
       const projectile = !!e.getComponent("minecraft:projectile");
       if (!projectile && !attackers.includes(e.id)) continue;
+      if (!witnessed(observer, e)) continue;
       const velocity = e.getVelocity();
       for (const { entity, role } of targets) {
         const speed = entity.getVelocity();

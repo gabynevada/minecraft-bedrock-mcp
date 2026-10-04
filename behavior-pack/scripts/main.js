@@ -3,6 +3,7 @@ import { handleBlockQueryOp, handleBlockWriteOp, handleBlockWriteBatch, } from "
 import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
+import { takeAgentChanges } from "./agent-events.js";
 import { handleBiomeOp } from "./biome-ops.js";
 import { runTaskBatch } from "./task-results.js";
 /**
@@ -35,14 +36,18 @@ const PACK_VERSION = "1.0.0";
 // Poll when the previous cycle completes; large handlers yield across ticks.
 const POLL_INTERVAL_TICKS = 1; // ~50 ms
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
+let agentEventToken = "";
 async function post(path, body) {
     const req = new HttpRequest(`${BRIDGE_URL}${path}`);
     req.method = HttpRequestMethod.Post;
     req.body = JSON.stringify(body);
     req.headers = [new HttpHeader("Content-Type", "application/json")];
+    if (path === "/api/agent-events")
+        req.headers.push(new HttpHeader("Authorization", `Bearer ${agentEventToken}`));
     const response = await http.request(req);
     if (response.status < 200 || response.status >= 300)
         throw new Error(`Bridge POST ${path} failed: HTTP ${response.status}`);
+    return response.body;
 }
 /**
  * Polls the bridge. Returns the parsed response (including the bridge's view
@@ -560,7 +565,9 @@ async function tick() {
             const started = Date.now();
             const result = await executeTask(task);
             return { ...result, executionMs: Date.now() - started };
-        }, (results) => post("/api/results", results), () => Date.now(), (task) => (task.type === "blockQueryOp" &&
+        }, async (results) => {
+            await post("/api/results", results);
+        }, () => Date.now(), (task) => (task.type === "blockQueryOp" &&
             (task.op === "view" || task.op === "find")) ||
             task.type === "blockWriteBatchOp" ||
             task.type === "blockWriteOp" ||
@@ -591,7 +598,7 @@ function buildPackPlayer(p) {
 async function sendHello() {
     const players = world.getPlayers();
     const localPlayer = players[0] ?? null;
-    await post("/api/hello", {
+    const response = await post("/api/hello", {
         packVersion: PACK_VERSION,
         agentGeneration,
         capabilities: {
@@ -600,11 +607,15 @@ async function sendHello() {
             bulkBlockWrites: true,
             blockWriteModes: true,
             regionReadiness: true,
+            agentEvents: true,
         },
         worldName: "BDS World",
         localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
         players: players.map(buildPackPlayer),
     });
+    agentEventToken =
+        JSON.parse(response).agentEventToken ??
+            "";
 }
 // ─── Event subscriptions ──────────────────────────────────────────────────────
 world.afterEvents.playerSpawn.subscribe((ev) => {
@@ -633,7 +644,23 @@ world.beforeEvents.chatSend?.subscribe((ev) => {
 let previousTickAt = 0;
 let tickIntervals = [];
 let metricsPosting = false;
+let agentEventsPosting = false;
 system.runInterval(() => {
+    // Independent of a long task batch; otherwise its completion could delay
+    // the very receipt that wakes the controller. Failures reconcile by polling.
+    if (registered && agentEventToken && !agentEventsPosting) {
+        const changes = takeAgentChanges();
+        if (changes.length) {
+            agentEventsPosting = true;
+            void post("/api/agent-events", { generation: agentGeneration, changes })
+                .catch(() => {
+                /* bounded heartbeat reconciles a dropped hint */
+            })
+                .finally(() => {
+                agentEventsPosting = false;
+            });
+        }
+    }
     const now = Date.now();
     if (previousTickAt > 0 && tickIntervals.length < 256)
         tickIntervals.push(Math.max(0, now - previousTickAt));

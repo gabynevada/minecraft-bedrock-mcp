@@ -6,6 +6,8 @@ import {
   type RemovedAgent,
 } from "./agent-registry.js";
 import { startEscort } from "./agent-escort.js";
+import { notifyAgentChange } from "./agent-events.js";
+import { withPerceptionFrame } from "./agent-perception.js";
 import { startAssignedBehavior } from "./agent-behavior.js";
 import { startResupply } from "./agent-resupply.js";
 import {
@@ -61,6 +63,17 @@ import { gameplayPolicyError } from "./agent-protocol.js";
 export const agentGeneration = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const agents = new Map<string, Managed>();
 const removedAgents = new Map<string, RemovedAgent>();
+const checkpointSlots = new WeakMap<Managed, number>();
+function checkpointSlot(m: Managed): number {
+  let slot = checkpointSlots.get(m);
+  if (slot === undefined) {
+    slot = 0;
+    for (let i = 0; i < m.identity.length; i++)
+      slot = (slot * 31 + m.identity.charCodeAt(i)) % 200;
+    checkpointSlots.set(m, slot);
+  }
+  return slot;
+}
 let loaded = false;
 function persist(m: Managed): void {
   world.setDynamicProperty(registryPrefix + m.identity, serializeAgent(m));
@@ -121,12 +134,14 @@ function cancelQueue(m: Managed, reason: string): void {
     if (r) {
       r.state = "cancelled";
       r.reason = reason;
+      notifyAgentChange(m.identity, m.owner, "action", r.action_id);
     }
   }
   m.queue = [];
   if (m.batch) {
     m.batch.result.state = "cancelled";
     m.batch.result.reason = reason;
+    notifyAgentChange(m.identity, m.owner, "action", m.batch.result.action_id);
     m.batch = undefined;
   }
 }
@@ -147,6 +162,7 @@ function stopEscort(m: Managed, reason: string) {
   m.escort.cancel(reason);
   m.lastNavigation = { ...m.escort.view };
   m.escort = undefined;
+  notifyAgentChange(m.identity, m.owner, "navigation");
 }
 function stopNative(p?: SimulatedPlayer): void {
   if (!p?.isValid) return;
@@ -191,6 +207,7 @@ function finish(
       r.reason = `PERSISTENCE_FAILED: ${String(e)}`;
     }
   }
+  notifyAgentChange(m.identity, m.owner, "action", r.action_id);
 }
 function snapshot(
   m: Managed,
@@ -1336,16 +1353,20 @@ export function handleAgent(
       };
     }
     if (task.op === "observe")
-      return {
+      return withPerceptionFrame(() => ({
         id: task.id,
         statusCode: 0,
         statusMessage: "Sampled character observation",
         data: {
-          ...observeAgent(player(managed), snapshot(managed)),
+          ...observeAgent(
+            player(managed),
+            snapshot(managed),
+            task.observation_profile
+          ),
           protection: protectionView(managed.identity, task.owner),
           hunt: huntView(managed.identity, task.owner),
         },
-      };
+      }));
     if (task.op === "perception") {
       const p = player(managed);
       const eye = p.getHeadLocation();
@@ -1534,126 +1555,154 @@ export function handleAgent(
   }
 }
 
-system.runInterval(() => {
-  for (const m of agents.values()) {
-    const now = Date.now();
-    if (m.released === null && now - m.renewed > 15000) {
-      stopEscort(m, "LEASE_EXPIRED");
-      finish(m, "cancelled", "LEASE_EXPIRED");
-      stopNative(m.player);
-      m.released = now;
-      m.owner = "";
-      cancelQueue(m, "LEASE_EXPIRED");
-    }
-    if (
-      !m.principal &&
-      m.released !== null &&
-      now - m.released > 60000 &&
-      m.player?.isValid
-    ) {
-      stopNative(m.player);
-      try {
-        suspend(m);
-        m.loadError = undefined;
-      } catch (e) {
-        m.loadError = String(e);
-      }
-      m.released = now;
-    }
-    if (!m.current && m.batch) {
-      const batch = m.batch;
-      const previous = batch.results[batch.results.length - 1];
-      if (previous && previous.state !== "completed") {
-        batch.result.state = "failed";
-        batch.result.reason = previous.reason;
-        batch.result.evidence["steps"] = batch.results;
-        m.last = batch.result;
-        m.batch = undefined;
-      } else if (batch.index >= batch.steps.length) {
-        batch.result.state = "completed";
-        batch.result.evidence["steps"] = batch.results;
-        m.last = batch.result;
-        m.batch = undefined;
-      } else {
-        const step = {
-          ...batch.steps[batch.index],
-          request_id: `${batch.result.action_id}:${batch.index}`,
-        };
-        batch.index++;
+system.runInterval(
+  () =>
+    withPerceptionFrame(() => {
+      const now = Date.now();
+      for (const m of agents.values()) {
+        if (m.released === null && now - m.renewed > 15000) {
+          stopEscort(m, "LEASE_EXPIRED");
+          finish(m, "cancelled", "LEASE_EXPIRED");
+          stopNative(m.player);
+          m.released = now;
+          m.owner = "";
+          cancelQueue(m, "LEASE_EXPIRED");
+        }
+        if (
+          !m.principal &&
+          m.released !== null &&
+          now - m.released > 60000 &&
+          m.player?.isValid
+        ) {
+          stopNative(m.player);
+          try {
+            suspend(m);
+            m.loadError = undefined;
+          } catch (e) {
+            m.loadError = String(e);
+          }
+          m.released = now;
+        }
+        if (!m.current && m.batch) {
+          const batch = m.batch;
+          const previous = batch.results[batch.results.length - 1];
+          if (previous && previous.state !== "completed") {
+            batch.result.state = "failed";
+            batch.result.reason = previous.reason;
+            batch.result.evidence["steps"] = batch.results;
+            m.last = batch.result;
+            m.batch = undefined;
+            notifyAgentChange(
+              m.identity,
+              m.owner,
+              "action",
+              batch.result.action_id
+            );
+          } else if (batch.index >= batch.steps.length) {
+            batch.result.state = "completed";
+            batch.result.evidence["steps"] = batch.results;
+            m.last = batch.result;
+            m.batch = undefined;
+            notifyAgentChange(
+              m.identity,
+              m.owner,
+              "action",
+              batch.result.action_id
+            );
+          } else {
+            const step = {
+              ...batch.steps[batch.index],
+              request_id: `${batch.result.action_id}:${batch.index}`,
+            };
+            batch.index++;
+            try {
+              // The parent batch owns retries and retains its child evidence.
+              // Private step IDs must not consume the standalone receipt budget.
+              batch.results.push(start(m, step, true, true));
+            } catch (e) {
+              batch.result.state = "failed";
+              batch.result.reason = String(e);
+              m.batch = undefined;
+              notifyAgentChange(
+                m.identity,
+                m.owner,
+                "action",
+                batch.result.action_id
+              );
+            }
+          }
+        }
+        if (!m.current && !m.batch && m.queue.length) {
+          const next = m.queue.shift()!;
+          try {
+            start(m, next, true);
+          } catch (e) {
+            const r = m.history.get(next.request_id!)?.result;
+            if (r) {
+              r.state = "failed";
+              r.reason = String(e);
+              notifyAgentChange(m.identity, m.owner, "action", r.action_id);
+            }
+          }
+        }
         try {
-          // The parent batch owns retries and retains its child evidence.
-          // Private step IDs must not consume the standalone receipt budget.
-          batch.results.push(start(m, step, true, true));
+          if (
+            m.player?.isValid &&
+            (system.currentTick % 200 === checkpointSlot(m) ||
+              (m.checkpoint &&
+                (m.player.getComponent("minecraft:health")?.currentValue ??
+                  0) <= 0))
+          )
+            checkpoint(m);
+        } catch {
+          // A failed snapshot keeps the previous one; the next interval retries.
+        }
+        try {
+          trackAssignment(
+            m.identity,
+            m.owner,
+            !m.current &&
+              !m.batch &&
+              !m.queue.length &&
+              (!m.escort ||
+                ["holding", "searching", "blocked"].includes(
+                  m.escort.view.state
+                ))
+          );
+        } catch {
+          // Entity invalidation during a tick must not stop other characters.
+          // The next observation/authorization check reports lost protection.
+        }
+        if (m.escort) {
+          const previous = m.escort.view.state;
+          try {
+            player(m);
+            if (m.escort.check()) {
+              m.lastNavigation = { ...m.escort.view };
+              m.escort = undefined;
+              notifyAgentChange(m.identity, m.owner, "navigation");
+            } else if (m.escort.view.state !== previous)
+              notifyAgentChange(m.identity, m.owner, "navigation");
+          } catch (e) {
+            stopEscort(m, e instanceof Error ? e.message : String(e));
+          }
+        }
+        if (!m.current) continue;
+        try {
+          const p = player(m, m.current.result.action === "respawn");
+          m.current.result.elapsed_ticks = system.currentTick - m.current.start;
+          if (m.current.check()) finish(m, "completed");
+          else if (system.currentTick >= m.current.end)
+            finish(m, "failed", "TIMEOUT");
+          // Read validity each tick even for actions whose check only uses elapsed time.
+          if (!p.isValid) finish(m, "failed", "PLAYER_LOST");
         } catch (e) {
-          batch.result.state = "failed";
-          batch.result.reason = String(e);
-          m.batch = undefined;
+          finish(m, "failed", e instanceof Error ? e.message : String(e));
         }
       }
-    }
-    if (!m.current && !m.batch && m.queue.length) {
-      const next = m.queue.shift()!;
-      try {
-        start(m, next, true);
-      } catch (e) {
-        const r = m.history.get(next.request_id!)?.result;
-        if (r) {
-          r.state = "failed";
-          r.reason = String(e);
-        }
-      }
-    }
-    try {
-      if (
-        m.player?.isValid &&
-        (system.currentTick % 200 === 0 ||
-          (m.checkpoint &&
-            (m.player.getComponent("minecraft:health")?.currentValue ?? 0) <=
-              0))
-      )
-        checkpoint(m);
-    } catch {
-      // A failed snapshot keeps the previous one; the next interval retries.
-    }
-    try {
-      trackAssignment(
-        m.identity,
-        m.owner,
-        !m.current &&
-          !m.batch &&
-          !m.queue.length &&
-          (!m.escort ||
-            ["holding", "searching", "blocked"].includes(m.escort.view.state))
-      );
-    } catch {
-      // Entity invalidation during a tick must not stop other characters.
-      // The next observation/authorization check reports lost protection.
-    }
-    if (m.escort) {
-      try {
-        player(m);
-        if (m.escort.check()) {
-          m.lastNavigation = { ...m.escort.view };
-          m.escort = undefined;
-        }
-      } catch (e) {
-        stopEscort(m, e instanceof Error ? e.message : String(e));
-      }
-    }
-    if (!m.current) continue;
-    try {
-      const p = player(m, m.current.result.action === "respawn");
-      m.current.result.elapsed_ticks = system.currentTick - m.current.start;
-      if (m.current.check()) finish(m, "completed");
-      else if (system.currentTick >= m.current.end)
-        finish(m, "failed", "TIMEOUT");
-      // Read validity each tick even for actions whose check only uses elapsed time.
-      if (!p.isValid) finish(m, "failed", "PLAYER_LOST");
-    } catch (e) {
-      finish(m, "failed", e instanceof Error ? e.message : String(e));
-    }
-  }
-}, 1);
+    }),
+  1
+);
 
 /** Transfer an idle owned character to a pack-resident job lease. */
 export function acquireAgentJob(task: AgentTask, owner: string): AgentTask {

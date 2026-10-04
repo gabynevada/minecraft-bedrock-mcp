@@ -4,9 +4,15 @@ import type {
   AgentInput,
   AgentObservation,
   ObservedItem,
+  ObservationProfile,
 } from "../agent/protocol.js";
 import type { ControlResult, ControlTransport } from "./controller.js";
-import type { ChoiceQuestion, Decision, DecisionBatch } from "./jev.js";
+import type {
+  ChoiceQuestion,
+  Decision,
+  DecisionBatch,
+  DecisionContext,
+} from "./jev.js";
 
 /** Shared mechanics of Jev-directed combat goals (protect today): guarded
  * action receipts, measured engagement outcomes, the batched decision with
@@ -102,7 +108,8 @@ export interface TacticalOptions<M extends string, E> {
   evaluate: (
     state: unknown,
     questions: Record<string, ChoiceQuestion>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    context?: DecisionContext
   ) => Promise<DecisionBatch>;
 }
 export type Decided<T> =
@@ -112,7 +119,13 @@ export type Decided<T> =
   | { done: ControlResult }
   | { aborted: true };
 /** Recoverable decision faults: reobserve and ask Jev again. */
-const DECISION_FAULTS = ["JEV_UNAVAILABLE", "JEV_CAPACITY", "INVALID_DECISION"];
+const DECISION_FAULTS = [
+  "JEV_UNAVAILABLE",
+  "JEV_CAPACITY",
+  "JEV_STALE",
+  "JEV_SUPERSEDED",
+  "INVALID_DECISION",
+];
 export const wait = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
     if (signal.aborted) {
@@ -263,8 +276,11 @@ export class Tactics<M extends string = never, E = unknown> {
     return this.o.progress;
   }
   /** A fresh observation of the same world and living character. */
-  async observe(generation: string): Promise<AgentObservation> {
-    const v = await this.transport.observe(this.o.signal);
+  async observe(
+    generation: string,
+    profile: ObservationProfile = "combat"
+  ): Promise<AgentObservation> {
+    const v = await this.transport.observe(this.o.signal, profile);
     if (v.generation !== generation || v.self.lifecycle !== "alive")
       throw new Error("WORLD_OR_CHARACTER_CHANGED");
     return v;
@@ -510,13 +526,14 @@ export class Tactics<M extends string = never, E = unknown> {
   async decide<T>(
     state: unknown,
     questions: Record<string, ChoiceQuestion>,
-    resolve: (batch: DecisionBatch) => T
+    resolve: (batch: DecisionBatch) => T,
+    context?: DecisionContext
   ): Promise<Decided<T>> {
     const o = this.o,
       progress = this.progress;
     try {
       const asked = Date.now();
-      const batch = await o.evaluate(state, questions, o.signal);
+      const batch = await o.evaluate(state, questions, o.signal, context);
       progress.decision_latency_ms = Date.now() - asked;
       this.decisions++;
       this.inputTokens += batch.inputTokens;

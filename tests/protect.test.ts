@@ -317,7 +317,7 @@ test("ambiguous permitted choices execute but incompatible choices and abstentio
   damage(v);
   const p = protectPlan(goal, v),
     r = modelResponse(p);
-  r.answers["escort"]!.confidence = 0;
+  r.answers["escape"]!.confidence = 0;
   expect(resolveProtect(p, r).phase).toBe("engage");
   r.answers["attacker_0"]!.confidence = 0.2;
   r.answers["activity"]!.confidence = 0;

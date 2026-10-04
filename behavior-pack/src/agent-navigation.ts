@@ -1,6 +1,10 @@
+import { FairTickBudget } from "./agent-work-budget.js";
 import type { SimulatedPlayer } from "@minecraft/server-gametest";
 import type { NavigationView, Point } from "./agent-protocol.js";
 import { direction, safeMove } from "./agent-observation.js";
+
+// At most two endpoint searches / six native path requests per world tick.
+const planningBudget = new FairTickBudget(2);
 
 export const apart = (a: Point, b: Point) =>
   Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
@@ -58,6 +62,7 @@ export class GroundNavigator {
   constructor(private readonly p: SimulatedPlayer) {}
 
   stop(state: NavigationView["state"] = "idle") {
+    planningBudget.cancel(this);
     try {
       if (this.p.isValid) this.p.stopMoving();
     } catch {
@@ -206,7 +211,10 @@ export class GroundNavigator {
         1
       );
       this.view.state = "walking";
-      if (this.view.stalled_ticks < 30) return false;
+      if (this.view.stalled_ticks < 30) {
+        planningBudget.cancel(this);
+        return false;
+      }
       p.stopMoving();
     }
 
@@ -228,6 +236,17 @@ export class GroundNavigator {
       (apart(this.route.goal, goal) > 3 && tick - this.planned >= 20) ||
       (this.view.stalled_ticks >= 30 && tick - this.planned >= 20);
     if (reroute && tick - this.planned >= 10) {
+      if (!planningBudget.take(this, tick)) {
+        // Waiting for world capacity is not a failed route or lack of progress.
+        this.progressAt += dt;
+        this.view.stalled_ticks = Math.max(0, tick - this.progressAt);
+        if (!this.route) {
+          p.stopMoving();
+          this.view.state = "searching";
+          this.view.reason = "NAVIGATION_BUDGET";
+        }
+        return false;
+      }
       this.planned = tick;
       const endpoints = this.endpoints(goal, this.view.stalled_ticks >= 30);
       this.view.recovery_attempts = this.attempts.size;

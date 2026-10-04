@@ -10,13 +10,14 @@ import type {
   AgentProfile,
   AgentSnapshot,
   AgentTask,
+  ObservationProfile,
 } from "./protocol.js";
 
 /** Application controllers own control leases; the world owns named player records. */
 export class AgentService {
   private readonly controllers = new Map<
     string,
-    { context: AgentContext; agents: Set<string> }
+    { context: AgentContext; agents: Set<string>; closed: AbortController }
   >();
   private timer: ReturnType<typeof setInterval> | null = null;
   private syncing = false;
@@ -26,7 +27,16 @@ export class AgentService {
     private readonly bridge: Pick<
       PackBridge,
       "isConnected" | "agentGeneration" | "enqueueTask"
-    >,
+    > &
+      Partial<
+        Pick<
+          PackBridge,
+          | "supportsAgentEvents"
+          | "agentEventVersion"
+          | "agentCombatEventVersion"
+          | "waitForAgentEvent"
+        >
+      >,
     env: Record<string, string | undefined> = process.env
   ) {
     this.profiles = z
@@ -43,7 +53,11 @@ export class AgentService {
     this.timer.unref();
   }
   opened(context: AgentContext): void {
-    this.controllers.set(context.controllerKey, { context, agents: new Set() });
+    this.controllers.set(context.controllerKey, {
+      context,
+      agents: new Set(),
+      closed: new AbortController(),
+    });
   }
   private profile(ctx: AgentContext): AgentProfile {
     if (ctx.access?.role === "agent")
@@ -58,7 +72,8 @@ export class AgentService {
   private async send(
     ctx: AgentContext,
     op: AgentTask["op"],
-    input: AgentInput
+    input: AgentInput,
+    profile?: ObservationProfile
   ): Promise<ToolCallResult> {
     const generation = this.bridge.agentGeneration;
     if (!this.bridge.isConnected)
@@ -76,6 +91,7 @@ export class AgentService {
       op,
       profile: this.profile(ctx),
       input,
+      ...(profile ? { observation_profile: profile } : {}),
     });
     return {
       success: r.statusCode >= 0,
@@ -186,6 +202,7 @@ export class AgentService {
     const session = this.controllers.get(ctx.controllerKey);
     this.controllers.delete(ctx.controllerKey);
     if (!session) return;
+    session.closed.abort();
     await Promise.all(
       [...session.agents].map(async (agent_id) => {
         try {
@@ -251,14 +268,27 @@ export class AgentService {
     };
     const generation = this.bridge.agentGeneration;
     try {
+      // Capture before submission: a short action can complete before its
+      // initial queued/running snapshot reaches the server.
+      let receiptVersion =
+        input.agent_id && request.request_id
+          ? (this.bridge.agentEventVersion?.(
+              input.agent_id,
+              ctx.controllerKey,
+              request.request_id
+            ) ?? 0)
+          : 0;
       let result = await this.send(ctx, "command", request);
       let snapshot = result.data as AgentSnapshot | undefined;
       if (
         snapshot?.agent_id &&
         result.success &&
         !["status", "list", "inventory"].includes(input.action)
-      )
-        this.controllers.get(ctx.controllerKey)?.agents.add(snapshot.agent_id);
+      ) {
+        const owned = this.controllers.get(ctx.controllerKey)?.agents;
+        if (input.action === "remove") owned?.delete(snapshot.agent_id);
+        else owned?.add(snapshot.agent_id);
+      }
       if (ctx.closed || !this.controllers.has(ctx.controllerKey)) {
         if (snapshot?.agent_id)
           await this.send(ctx, "release", {
@@ -282,7 +312,27 @@ export class AgentService {
         !ctx.closed &&
         this.controllers.has(ctx.controllerKey)
       ) {
-        await new Promise((resolve) => setTimeout(resolve, 150));
+        const actionId = snapshot.action.action_id;
+        await this.waitForChange(
+          snapshot.agent_id!,
+          receiptVersion,
+          Math.min(
+            this.bridge.supportsAgentEvents ? 1000 : 150,
+            deadline - Date.now()
+          ),
+          ctx.signal,
+          actionId
+        );
+        receiptVersion =
+          this.bridge.agentEventVersion?.(
+            snapshot.agent_id!,
+            ctx.controllerKey,
+            actionId
+          ) ?? 0;
+        if (ctx.closed || !this.controllers.has(ctx.controllerKey))
+          return { success: false, message: "SESSION_CLOSED" };
+        if (ctx.signal?.aborted)
+          return { success: false, message: "REQUEST_CANCELLED" };
         if (generation !== this.bridge.agentGeneration)
           return {
             success: false,
@@ -370,10 +420,13 @@ export class AgentService {
       r.data as { entities: import("../utils/render/views.js").SceneEntity[] }
     ).entities;
   }
-  async observe(selector: {
-    agent?: string;
-    agent_id?: string;
-  }): Promise<ToolCallResult> {
+  async observe(
+    selector: {
+      agent?: string;
+      agent_id?: string;
+    },
+    profile?: ObservationProfile
+  ): Promise<ToolCallResult> {
     const ctx = agentContext.getStore();
     if (
       !ctx?.initialized ||
@@ -382,9 +435,76 @@ export class AgentService {
     )
       return { success: false, message: "SESSION_NOT_INITIALIZED" };
     try {
-      return await this.send(ctx, "observe", { action: "status", ...selector });
+      return await this.send(
+        ctx,
+        "observe",
+        { action: "status", ...selector },
+        profile
+      );
     } catch {
       return { success: false, message: "OBSERVATION_UNAVAILABLE" };
+    }
+  }
+  /** Only the authenticated controller that owns the agent can subscribe. */
+  changeVersion(agentId: string): number {
+    const ctx = agentContext.getStore();
+    if (
+      !ctx?.initialized ||
+      ctx.closed ||
+      !this.controllers.get(ctx.controllerKey)?.agents.has(agentId)
+    )
+      return 0;
+    return this.bridge.agentEventVersion?.(agentId, ctx.controllerKey) ?? 0;
+  }
+  /** A wake hint selects observation detail; it never supplies combat authority. */
+  combatChangeVersion(agentId: string): number {
+    const ctx = agentContext.getStore();
+    if (
+      !ctx?.initialized ||
+      ctx.closed ||
+      !this.controllers.get(ctx.controllerKey)?.agents.has(agentId)
+    )
+      return 0;
+    return (
+      this.bridge.agentCombatEventVersion?.(agentId, ctx.controllerKey) ?? 0
+    );
+  }
+  async waitForChange(
+    agentId: string,
+    after: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    actionId?: string
+  ): Promise<void> {
+    const ctx = agentContext.getStore();
+    const session = ctx && this.controllers.get(ctx.controllerKey);
+    if (!ctx?.initialized || ctx.closed || !session?.agents.has(agentId))
+      return;
+    const abort = signal
+      ? AbortSignal.any([signal, session.closed.signal])
+      : session.closed.signal;
+    if (abort.aborted) return;
+    if (this.bridge.supportsAgentEvents && this.bridge.waitForAgentEvent) {
+      await this.bridge.waitForAgentEvent(
+        agentId,
+        ctx.controllerKey,
+        this.bridge.agentGeneration ?? "",
+        after,
+        timeoutMs,
+        abort,
+        actionId
+      );
+    } else {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          abort.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, Math.max(0, Math.min(timeoutMs, 1000)));
+        abort.addEventListener("abort", done, { once: true });
+        if (abort.aborted) done();
+      });
     }
   }
   async self(

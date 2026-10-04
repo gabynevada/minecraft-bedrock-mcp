@@ -109,6 +109,8 @@ export interface AgentTask {
     | "hunt";
   protection?: ProtectionConfig | null;
   hunt?: HuntConfig | null;
+  /** Internal structured sensing profile; omitted preserves full observation. */
+  observation_profile?: ObservationProfile;
   delegate_owner?: string;
   profile: AgentProfile;
   input: AgentInput;
@@ -272,6 +274,7 @@ export interface ObservedItem {
   capability?: "melee" | "bow" | "healing" | "food";
 }
 /** Bounded, sampled first-person perception. Missing blocks/entities are unknown. */
+export type ObservationProfile = "full" | "combat" | "escort";
 export interface AgentObservation {
   generation: string;
   tick: number;
@@ -314,7 +317,14 @@ export interface AgentObservation {
     left?: boolean;
     right?: boolean;
   };
-  sampling: { rays: number; entity_limit: number; complete: false };
+  sampling: {
+    rays: number;
+    entity_limit: number;
+    complete: false;
+    profile?: ObservationProfile;
+    /** Empty placeholders in these sections mean unknown, never clear/safe. */
+    omitted?: ("blocks" | "visible" | "inventory" | "movement")[];
+  };
 }
 export interface AgentAction {
   action_id: string;

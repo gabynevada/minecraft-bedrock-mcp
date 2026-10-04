@@ -22,7 +22,7 @@ async function request(path: string, token: string, method = "POST") {
 beforeAll(async () => {
   server = new MinecraftPackMCPServer();
   await server.start(
-    9942,
+    0, // This suite never connects a pack; let the OS choose an unused port.
     9943,
     "admin-token",
     undefined,
