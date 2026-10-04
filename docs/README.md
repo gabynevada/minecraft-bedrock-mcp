@@ -14,6 +14,13 @@ Start with the [project overview and quick start](../README.md).
 - [Integration testing](INTEGRATION-TESTING.md): fake-world and real-BDS profiles.
 - [Architecture](architecture.md): runtime, tool, and resource boundaries.
 - [MCP transport](mcp-modern-architecture.md): protocol and client migration.
+- [Gameplay roadmap](gameplay-roadmap.md): outstanding validation and proposed extensions.
+
+## Project maintenance
+
+- [Contributing](../CONTRIBUTING.md): development and submission guidelines.
+- [Security](../SECURITY.md): private reports and deployment boundaries.
+- [Releases](releases.md): artifacts, notices, and publication.
 
 ## Design and evaluation records
 
@@ -25,10 +32,6 @@ measurements and proposed work are not necessarily the current behavior.
 - [Tool performance](tool-performance.md)
 - [Terrain inspection evaluation](terrain-inspection-evaluation.md)
 - [Jev evaluation](jev-evaluation.md)
-- [Protect goal design](protect-goal-plan.md) and [evaluation](protect-goal-evaluation.md)
-- [Hunt goal design](hunt-goal-plan.md)
-- [Guardian navigation design](guardian-navigation-plan.md) and [evaluation](guardian-navigation-evaluation.md)
-
-- [Contributing](../CONTRIBUTING.md): development and submission guidelines.
-- [Security](../SECURITY.md): private reports and deployment boundaries.
-- [Releases](releases.md): artifacts, notices, and publication.
+- [Protection evaluation](protect-goal-evaluation.md)
+- [Guardian navigation evaluation](guardian-navigation-evaluation.md)
+- [Publication review](publication-review.md)

@@ -1,1 +1,0 @@
-{"eval_id":2,"eval_name":"courtyard-wall-batched-remote","prompt":"Make a 25x25 castle courtyard wall, 5 blocks high, near spawn.","assertions":["Closed 25x25 perimeter, 5 high, no gaps","Corners singular (geometry exact)","Built remotely without moving Kai","No unrequested over-build","Mid-build disconnect recovered cleanly","Build cleaned up, confirmed by scan"]}

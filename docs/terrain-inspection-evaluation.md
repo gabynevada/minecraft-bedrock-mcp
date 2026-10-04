@@ -148,12 +148,12 @@ the model needs to choose a nearby building site.
 
 ### 6. Guidance partly reflects the previous implementation
 
-[`docs/scan-tool-spec.md`](scan-tool-spec.md) describes the old command-per-cell,
-palette-search architecture. Current scans use the scripting API and preserve
-states. [`scan-limits.ts`](../src/utils/constants/scan-limits.ts) retains the old
-cost explanation and an unused total-probe constant. The renderer's header
-describes flood-filled rooms, while its current implementation uses bounding-box
-interiors.
+At this evaluation's baseline, the now-retired scan specification described the
+old command-per-cell, palette-search architecture. Scans already used the
+scripting API and preserved states. At that time,
+[`scan-limits.ts`](../src/utils/constants/scan-limits.ts) retained the old cost
+explanation and an unused total-probe constant. The renderer's header described
+flood-filled rooms, while its implementation used bounding-box interiors.
 
 The active build skill recommends a heightmap followed by center/corner height
 queries. That provides a useful basic check, but does not define a bounded

@@ -332,9 +332,9 @@ track and act every tick. Receipts count native strikes, locally observed target
 health loss, released shots, and verified consumption separately; observed damage
 is not proof that this guardian caused it.
 
-See the [protection design](protect-goal-plan.md) and
-[evaluation results](protect-goal-evaluation.md) for the decision tree,
-live acceptance evidence, and remaining limits.
+See the [protection evaluation](protect-goal-evaluation.md) for live acceptance
+evidence and limitations, and the [gameplay roadmap](gameplay-roadmap.md) for
+outstanding protection, hunt, and navigation work.
 
 Behavior settings compose with the primary goal: `allow_block_breaking` defaults
 false (farming requires true); `threat_response` is `ignore` or `retreat`;

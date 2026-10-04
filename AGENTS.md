@@ -11,8 +11,8 @@ pack. The pack polls the bridge over HTTP; there is no `/connect` step.
 - `tests/`: Bun tests and real-Bedrock integration fixtures.
 - `.agents/skills/`: canonical project skills, including their scripts and
   references. `.claude/skills` is a relative symlink to this directory.
-- `.agents/skill-evals/`: archived skill evaluations and snapshots; these are
-  not active skills.
+- Reusable skill evaluation cases live in each skill's `evals/` directory.
+  Keep generated runs and historical skill snapshots outside the checkout.
 
 ## Development
 
