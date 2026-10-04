@@ -975,6 +975,8 @@ test("an armed guardian without healing restocks once, then waits out the cooldo
       fingerprint: "sword",
     },
   ];
+  // Force reassessment recovery instead of waiting for the fake escort to stall.
+  h.hurt();
   try {
     const id = (
       (
@@ -992,6 +994,7 @@ test("an armed guardian without healing restocks once, then waits out the cooldo
       () => h.status(id),
       (s) => (s.protection?.guardian?.recoveries ?? 0) >= 2
     );
+    expect(s.protection?.guardian?.last_reason).toBe("REASSESSMENT_EXHAUSTED");
     expect(s.protection?.guardian?.resupplies).toBe(1);
     expect(s.protection?.guardian?.next_resupply_at).toBeGreaterThan(
       Date.now()
