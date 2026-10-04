@@ -37,6 +37,7 @@ interface StoredBlock {
 
 export interface FakePlayerState {
   name: string;
+  dimension?: string;
   location: Vec3;
   /** Minecraft rotation: y = yaw, x = pitch. */
   rotation: { x: number; y: number };
@@ -579,7 +580,12 @@ export class FakeWorld {
           z: p.location.z,
         });
       case "query":
-        return ok(task.id, { yRot: p.rotation.y, xRot: p.rotation.x });
+        return ok(task.id, {
+          yRot: p.rotation.y,
+          xRot: p.rotation.x,
+          dimension: p.dimension ?? "minecraft:overworld",
+          location: { ...p.location },
+        });
       case "getTags":
         return ok(task.id, [...p.tags]);
       case "getPing":

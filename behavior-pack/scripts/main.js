@@ -115,7 +115,12 @@ async function handlePlayerOp(task) {
                     statusCode: 0,
                     statusMessage: "",
                     // yRot matches socket-be convention (Minecraft yaw)
-                    data: { yRot: rot.y, xRot: rot.x },
+                    data: {
+                        yRot: rot.y,
+                        xRot: rot.x,
+                        dimension: player.dimension.id,
+                        location: { ...player.location },
+                    },
                 };
             }
             case "getTags": {

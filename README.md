@@ -791,12 +791,11 @@ The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `ag
 - `system` - Scoreboard and UI display
 - `minecraft_wiki` - Wiki search
 - `sequence` - Multi-tool chaining execution
-- `scan` - Non-destructive area readback that the model can _see_: heightmap and structure scans return PNG renders (top-down map, 3D isometric, floor-plan cutaways, facade elevations) with real block colors and players/mobs marked, plus column/probe readback with full block states
-  Structure scans default to images plus sample counts, coordinates, and bounds warnings. Add `analysis:true` for heuristic window/door/hole estimates, `ascii:true` for an ASCII cross-section, or `detail:true` for the cross-section and floor plans. `image:false` suppresses structure images without enabling other output; use `image:false,ascii:true` for text maps. Views and `cut_y` cutaways remain available without analysis.
+- `scan` - Three focused actions: `survey` maps terrain and proposes unvalidated sites; `inspect` renders an exact volume or historical snapshot; `validate_site` freshly checks clearance, support, and neighbor exclusions. Candidate IDs label heuristic surface groups, not verified buildings. See [terrain inspection](#terrain-inspection).
 - `look` - First-person view: what a player standing somewhere would see (from a player's eyes or any point; sees through glass, marks visible mobs)
 - `effects` - Apply/query/remove status effects on a player
 - `entities` - Query/filter/remove/tag entities; `op:"spawn"` arranges mobs in a ring, grid or scatter pattern
-- `block_query` - Read the real block type + permutation state at a coordinate, or find a block type in a box
+- `block_query` - `get` reads one block, `find` locates a block type, and `read` returns an exact bounded volume with full permutation states and explicit coverage.
 - `biome` - Locate the nearest biome by name (from the world seed, so unexplored chunks work), read the biome at a point, or list biome ids. Read-only; it never moves players
 - `sounds` - Play a sound to a player or at a world location
 - `persistent_data` - Read/write key-value data that persists in the world save
@@ -804,12 +803,74 @@ The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `ag
 ### Construction and commands
 
 - `build_shape` - Cube, line, sphere, cylinder, ellipsoid, torus, helix, Bezier curve, paraboloid and hyperboloid. Use `action:"describe"` with a `shape` to retrieve its parameter schema, then pass those parameters in `params` to build. Existing geometry, optimization and chunk-loading behavior is retained.
-- `schematic` - Place multi-material structures from regions or compressed voxels, including block states.
+- `schematic` - Place multi-material structures from regions or compressed voxels, including block states. `action:"capture"` exports a bounded volume; pass its `data.result` back with a new `origin` to copy it.
 - `execute_command` - Execute a single raw command, preserving failures and success counts.
 - `batch` - Execute multiple raw commands with native scheduling, loading assistance, and failure summaries.
 - `jobs` - Stream large ordered operation sets with progress, bounded buffers, cancellation, and reconnectable receipts.
 
+### Terrain inspection
+
+Use one survey to identify the reference and choose a candidate lot, then validate
+that lot immediately before building. Inspect only when an extent or obstruction
+is unresolved. All bounds are inclusive integers; the current API supports
+`minecraft:overworld` only.
+
+```json
+{"tool":"scan","arguments":{"action":"survey","bounds":{"min":{"x":-16,"z":-16},"max":{"x":24,"z":24}},"footprint":{"width":9,"depth":9,"height":7}}}
+{"tool":"scan","arguments":{"action":"inspect","snapshot_id":"<survey snapshot_id>","candidate_id":"candidate-1","render":{"views":["iso","top"]}}}
+{"tool":"scan","arguments":{"action":"validate_site","bounds":{"min":{"x":12,"y":64,"z":0},"max":{"x":20,"y":70,"z":8}},"exclude":[{"min":{"x":0,"y":64,"z":0},"max":{"x":8,"y":72,"z":8}}],"setback":3}}
+```
+
+The coordinates above are examples: use the observed ground height and the
+neighbor's confirmed bounds. Survey can also use `target:{x,z}` or
+`target:{player_name}` with `radius` (default 16). There is no implicit player
+fallback. Supply `reference`, `side`, and `setback` to constrain survey proposals.
+Candidate IDs label connected surface groups; paths, touching roofs and natural
+building materials can make grouping ambiguous. Candidates are not guaranteed
+whole-building bounds. Proposed sites remain unvalidated.
+
+`validate_site` checks every cell in the build envelope, an optional `clearance`
+margin around its sides and top, and full-block support immediately beneath its
+footprint. The floor belongs inside the envelope and must currently be air.
+Exclusions use horizontal spacing: `setback:3` requires three empty columns
+between inclusive rectangles (including diagonal separation). Results are
+`clear`, `blocked`, or `unknown`; incomplete required-cell coverage never
+establishes clearance. `readCoverage` separately describes the enclosing read
+box, including unused cells beneath the surrounding clearance margin.
+Conservative support recognition can reject unfamiliar blocks. A clear result
+is an observation, not a reservation or a guarantee against subsequent edits.
+
+`inspect` accepts exact 3D `bounds`, or a `snapshot_id` for another view without
+another world read. Set `render.views` (up to four), `render.cut_y`, and
+`render.format` (`image`, `text`, or `plans`). Survey supports `image` or `text`
+and terrain views. Snapshots are historical, scoped to their caller, limited to
+16 entries / 131,072 cells, and expire after 30 seconds. Candidate inspection
+reads a fresh inferred volume; site validation always reads fresh. Responses
+include capture intervals and coverage. Unread voxels are magenta in images
+and `!` in text plans.
+
+Surveys read at most 4,096 columns; volume reads and site checks read at most
+32,768 cells, at full resolution. Loaded areas need no temporary ticking area
+or loading delay; incomplete reads retry only missing samples. Use
+`block_query op:"read"` for exact cells/states and `schematic action:"capture"`
+for copying. Large exact exports may omit `cells` or `regions`, with truncation
+flags; the compressed voxel representation remains complete, using `skip` for
+unknown or filtered cells and explicit air for known empty cells.
+
 ### Migrating callers
+
+The old scan actions and flat coordinate arguments have been removed:
+
+| Previous call                | Replacement                                        |
+| ---------------------------- | -------------------------------------------------- |
+| `scan heightmap`             | `scan survey` with 2D bounds                       |
+| `scan structure`             | `scan inspect` with 3D bounds and `render` options |
+| `scan probe` / `scan column` | `block_query read` with 3D bounds                  |
+| `scan probe` for copying     | `schematic capture` with 3D bounds                 |
+
+Legacy `coarse`, `analysis`, `ascii`, `detail`, and `image` arguments are rejected.
+Use `render.format` and bounded full-resolution sections. Schematic placement
+still accepts the existing payload without an `action`, or `action:"place"`.
 
 The separate `build_*` tools, `spawn`, `send_message`, and `world` action `run_command` have been removed. Update callers as follows:
 

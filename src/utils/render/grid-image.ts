@@ -39,6 +39,15 @@ export interface GridImageInput {
   xAxis: GridAxis;
   yAxis: GridAxis;
   markers?: GridMarker[];
+  /** Inclusive cell rectangles, used to label observed candidates and proposed lots. */
+  regions?: Array<{
+    col: number;
+    row: number;
+    col2: number;
+    row2: number;
+    label: string;
+    color?: RGB;
+  }>;
   /** Draw a north arrow (top-down maps). */
   northUp?: boolean;
   /** Longest image edge budget for the cell area, in px (default 800). */
@@ -237,6 +246,27 @@ export function renderGridImage(input: GridImageInput): RenderedImage {
   cv.fillRect(left - 1, top + gridH, gridW + 2, 1, [0, 0, 0]);
   cv.fillRect(left - 1, top - 1, 1, gridH + 2, [0, 0, 0]);
   cv.fillRect(left + gridW, top - 1, 1, gridH + 2, [0, 0, 0]);
+
+  // Regions are annotations, not inferred blocks. Clip them to the map.
+  for (const r of input.regions ?? []) {
+    const c0 = Math.max(0, r.col);
+    const r0 = Math.max(0, r.row);
+    const c1 = Math.min(cols, r.col2 + 1);
+    const r1 = Math.min(rows, r.row2 + 1);
+    if (c0 >= c1 || r0 >= r1) continue;
+    const x = left + c0 * cellPx;
+    const y = top + r0 * cellPx;
+    const w = (c1 - c0) * cellPx;
+    const h = (r1 - r0) * cellPx;
+    const color = r.color ?? [255, 220, 80];
+    cv.fillRect(x, y, w, 2, color);
+    cv.fillRect(x, y + h - 2, w, 2, color);
+    cv.fillRect(x, y, 2, h, color);
+    cv.fillRect(x + w - 2, y, 2, h, color);
+    const label = r.label.slice(0, Math.max(0, Math.floor((w - 6) / 6)));
+    cv.fillRect(x + 2, y + 2, Canvas.textWidth(label) + 4, 11, BG);
+    cv.text(x + 4, y + 4, label, color);
+  }
 
   // Markers last so they sit over grid lines.
   const order: MarkerKind[] = ["item", "passive", "hostile", "player", "self"];

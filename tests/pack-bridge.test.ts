@@ -346,6 +346,35 @@ describe("PackBridge HTTP transport", () => {
     const q = await p;
     expect(q.yRot).toBe(90);
     expect(q.xRot).toBe(-10);
+    expect(q.dimension).toBeUndefined();
+    expect(q.location).toBeUndefined();
+  });
+
+  test("PackPlayerAdapter.query forwards same-tick dimension and location", async () => {
+    const localPlayer = bridge.world.localPlayer!;
+    const pending = localPlayer.query();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const { tasks } = await packPoll();
+    const task = tasks.find(
+      (t) => t["type"] === "playerOp" && t["op"] === "query"
+    );
+    expect(task?.["playerName"]).toBe(FAKE_PLAYER.name);
+    expect(tasks.some((t) => t["op"] === "getLocation")).toBe(false);
+    const captured = {
+      yRot: -45,
+      xRot: 12,
+      dimension: "minecraft:nether",
+      location: { x: -123.5, y: 72.25, z: 4.75 },
+    };
+    await packResults([
+      {
+        id: task?.["id"] as string,
+        statusCode: 0,
+        statusMessage: "",
+        data: captured,
+      },
+    ]);
+    expect(await pending).toEqual(captured);
   });
 
   test("PackPlayerAdapter.teleport issues tp command", async () => {

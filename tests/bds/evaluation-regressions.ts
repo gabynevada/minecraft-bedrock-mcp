@@ -139,7 +139,7 @@ try {
     }
   );
   await check(
-    "Scan-to-schematic preserves stairs, logs, slabs, doors and air",
+    "Schematic capture preserves stairs, logs, slabs, doors and air",
     async () => {
       const checkpoint = `eval_copy_${Date.now()}`;
       await call("execute_command", {
@@ -153,16 +153,15 @@ try {
           { name: "door", x: 4, y: -60, z: 6, height: 2, target: 30 },
         ];
         for (const f of fixtures) {
-          const scan = await call("scan", {
-            action: "probe",
-            x: f.x,
-            y: f.y,
-            z: f.z,
-            x2: f.x,
-            y2: f.y + f.height - 1,
-            z2: f.z,
+          const capture = await call("schematic", {
+            action: "capture",
+            bounds: {
+              min: { x: f.x, y: f.y, z: f.z },
+              max: { x: f.x, y: f.y + f.height - 1, z: f.z },
+            },
           });
-          const exported = object(data(scan)["result"]);
+          assert.equal(object(data(capture)["coverage"])["complete"], true);
+          const exported = object(data(capture)["result"]);
           // Exercise both exported forms, including a nonzero source origin.
           const payload: RecordData = {
             ...exported,
@@ -192,21 +191,19 @@ try {
             assert.deepEqual(copy["states"], original["states"], f.name);
           }
         }
-        const airProbe = object(
+        const airCapture = object(
           data(
-            await call("scan", {
-              action: "probe",
-              x: 24,
-              y: -55,
-              z: 20,
-              x2: 24,
-              y2: -55,
-              z2: 20,
+            await call("schematic", {
+              action: "capture",
+              bounds: {
+                min: { x: 24, y: -55, z: 20 },
+                max: { x: 24, y: -55, z: 20 },
+              },
             })
           )["result"]
         );
         await call("schematic", {
-          ...airProbe,
+          ...airCapture,
           origin: { x: 24, y: -60, z: 20 },
         });
         assert.equal(
@@ -226,74 +223,71 @@ try {
     }
   );
   await check(
-    "Structure defaults to factual image output with independent optional modes",
+    "Inspect defaults to factual images and reuses snapshots for text, plans and cutaways",
     async () => {
       const base = {
-        action: "structure",
-        x: 4,
-        y: -57,
-        z: 3,
-        radius: 6,
-        down: 5,
-        up: 6,
+        action: "inspect",
+        bounds: {
+          min: { x: -2, y: -62, z: -3 },
+          max: { x: 10, y: -51, z: 9 },
+        },
       };
-      const plain = await call("scan", { ...base, views: ["iso", "south"] });
+      const plain = await call("scan", {
+        ...base,
+        render: { views: ["iso", "south"] },
+      });
       assert.equal(plain.images.length, 2);
-      assert.match(plain.text, /Samples: \d+ non-air, \d+ air, 0 unknown/);
+      assert.match(plain.text, /Coverage: \d+\/\d+ observed, 0 unknown/);
+      assert.equal(object(data(plain)["coverage"])["complete"], true);
+      assert(Number(data(plain)["nonAir"]) > 0);
       assert(
         !/windows:|doorways:|open holes:|CROSS-SECTION|FLOOR PLANS|SUMMARY/.test(
           plain.text
         )
       );
-      assert.equal(object(data(plain)["result"])["analysis"], undefined);
-      for (const options of [
-        { image: false },
-        { image: false, ascii: true },
-        { image: false, analysis: true },
-        { image: false, detail: true },
-      ]) {
-        const r = await call("scan", { ...base, ...options });
+      assert.equal(data(plain)["analysis"], undefined);
+      const snapshot_id = data(plain)["snapshot_id"];
+      assert.equal(typeof snapshot_id, "string");
+      for (const format of ["text", "plans"]) {
+        const r = await call("scan", {
+          action: "inspect",
+          snapshot_id,
+          render: { format },
+        });
         assert.equal(r.images.length, 0);
-        assert.equal(r.text.includes("windows:"), options.analysis === true);
-        assert.equal(
-          r.text.includes("CROSS-SECTION"),
-          options.ascii === true || options.detail === true
-        );
-        assert.equal(r.text.includes("FLOOR PLANS"), options.detail === true);
+        assert.equal(data(r)["historical"], true);
+        assert.equal(data(r)["readCalls"], 0);
+        assert.equal(r.text.includes("windows:"), false);
+        assert.equal(r.text.includes("CROSS-SECTION"), true);
+        assert.equal(r.text.includes("FLOOR PLANS"), format === "plans");
       }
       const cut = await call("scan", {
-        ...base,
-        views: ["iso", "top"],
-        cut_y: -59,
+        action: "inspect",
+        snapshot_id,
+        render: { views: ["iso", "top"], cut_y: -59 },
       });
       assert.equal(cut.images.length, 2);
-      assert.match(cut.text, /CUT Y<=-59/);
+      assert.match(cut.text, /above the cut removed/);
       assert(!/windows:|CROSS-SECTION|FLOOR PLANS/.test(cut.text));
-      assert.deepEqual(
-        object(data(cut)["result"])["bounds"],
-        object(data(plain)["result"])["bounds"]
-      );
+      assert.equal(data(cut)["readCalls"], 0);
+      assert.deepEqual(data(cut)["bounds"], data(plain)["bounds"]);
     }
   );
   await check(
-    "Optional structure analysis recognizes six inset windows and one doorway",
+    "Inspect stays factual and exact block search confirms twelve glass panes",
     async () => {
       const r = await call("scan", {
-        action: "structure",
-        x: 4,
-        y: -57,
-        z: 3,
-        radius: 6,
-        down: 5,
-        up: 6,
-        views: ["iso", "south"],
-        analysis: true,
+        action: "inspect",
+        bounds: {
+          min: { x: -2, y: -62, z: -3 },
+          max: { x: 10, y: -51, z: 9 },
+        },
+        render: { views: ["iso", "south"] },
       });
-      assert.match(r.text, /windows:.*2×N/);
-      assert.match(r.text, /windows:.*2×S/);
-      assert.match(r.text, /windows:.*1×W/);
-      assert.match(r.text, /windows:.*1×E/);
-      assert.match(r.text, /doorways:.*1×S/);
+      assert.equal(r.images.length, 2);
+      assert.equal(data(r)["analysis"], undefined);
+      assert(!/windows:|doorways:|open holes:/.test(r.text));
+      assert.equal(object(data(r)["coverage"])["complete"], true);
       const short = await call("block_query", {
         op: "find",
         from: { x: 0, y: -60, z: 0 },
@@ -303,37 +297,24 @@ try {
       assert.equal(data(short)["count"], 12);
     }
   );
-  await check(
-    "Recovery suggestion executes and structure uses at most seven scan batches",
-    async () => {
-      const started = performance.now();
-      const r = await call("scan", {
-        action: "structure",
-        x: 4,
-        y: -58,
-        z: 3,
-        radius: 7,
-        views: ["iso", "south", "top"],
-      });
-      console.log(
-        `3150-cell scan: ${Math.round(performance.now() - started)} ms (evaluation baseline: 15808 ms)`
-      );
-      const result = object(data(r)["result"]);
-      assert(Number(object(result["stats"])["scanCalls"]) <= 7);
-      const next = result["nextScan"];
-      if (next)
-        await call("scan", {
-          action: "structure",
-          ...object(next),
-          image: false,
-        });
-      else
-        assert(
-          !r.text.includes("Next: scan"),
-          "no unusable prose-only suggestion"
-        );
-    }
-  );
+  await check("3150-cell inspect uses at most seven scan batches", async () => {
+    const started = performance.now();
+    const r = await call("scan", {
+      action: "inspect",
+      bounds: {
+        min: { x: -3, y: -61, z: -4 },
+        max: { x: 11, y: -48, z: 10 },
+      },
+      render: { views: ["iso", "south", "top"] },
+    });
+    console.log(
+      `3150-cell scan: ${Math.round(performance.now() - started)} ms (evaluation baseline: 15808 ms)`
+    );
+    const result = data(r);
+    assert.equal(object(result["coverage"])["requested"], 3150);
+    assert.equal(object(result["coverage"])["complete"], true);
+    assert(Number(result["readCalls"]) <= 7);
+  });
   await check(
     "Invalid search origins and partial camera coordinates are rejected",
     async () => {

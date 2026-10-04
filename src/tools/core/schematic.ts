@@ -1,5 +1,11 @@
 import { BaseTool } from "../base/tool.js";
-import { ToolCallResult, InputSchema } from "../../types.js";
+import { ToolCallResult, InputSchema, type Property } from "../../types.js";
+import { z } from "zod";
+import { SchemaToZodConverter } from "../../utils/schema-converter.js";
+import type { Bounds3 } from "../../scan/types.js";
+import { readVolume } from "../../scan/reader.js";
+import { exportSchematic, validatePalette } from "../../scan/export.js";
+import { bounds3Schema } from "../../scan/schema.js";
 import {
   optimizeBlocks,
   Position,
@@ -43,6 +49,8 @@ interface SchematicRegion {
 
 /** Accepted input shape for the schematic tool. */
 interface SchematicArgs {
+  action?: "capture" | "place";
+  bounds?: Bounds3;
   origin?: { x?: number; y?: number; z?: number };
   regions?: SchematicRegion[];
   palette?: string[];
@@ -77,7 +85,7 @@ interface SchematicArgs {
 export class SchematicTool extends BaseTool {
   readonly name = "schematic";
   readonly description =
-    "Place a whole multi-block structure in ONE call. Provide `regions` (boxes with block and optional states) or `palette`+`paletteStates`+`size`+`voxels` RLE. Keep paletteStates and air_mode from scan output to copy orientations and known air correctly. Coordinates are relative to optional origin (default 0,0,0). Self-loads chunks and returns placement results. Use this instead of hundreds of fill/setblock calls.";
+    "Capture or place a whole structure. action:capture reads exact inclusive bounds {min,max} (≤32768 cells) and returns origin, palette, paletteStates, size, voxels, regions and air_mode under data.result; unknown cells remain skip. Optional palette filters capture output. action:place (default) accepts regions or palette+paletteStates+size+voxels RLE relative to optional origin. Keep capture paletteStates and air_mode to preserve orientations and known air. Both operations self-load chunks when needed.";
 
   private static readonly MAX_FILL = 32768; // Bedrock /fill cap
   private static readonly MAX_REGIONS = 8000;
@@ -86,6 +94,17 @@ export class SchematicTool extends BaseTool {
   readonly inputSchema: InputSchema = {
     type: "object",
     properties: {
+      action: {
+        type: "string",
+        description:
+          "capture reads a region; place writes a schematic (default).",
+        enum: ["capture", "place"],
+      },
+      bounds: {
+        ...z.toJSONSchema(bounds3Schema),
+        description:
+          "Exact inclusive integer min/max corners (capture). Y -64..319.",
+      } as unknown as Property,
       origin: {
         type: "object",
         description:
@@ -125,7 +144,7 @@ export class SchematicTool extends BaseTool {
       palette: {
         type: "array",
         description:
-          "Block id per index for voxels. Empty string / skip always preserve; air preserves unless air_mode is place.",
+          "Place: block ID per voxel index (empty string/skip preserve, air obeys air_mode). Capture: optional output filter of at most 24 block IDs.",
         items: { type: "string", description: "Block id or skip marker" },
       },
       paletteStates: {
@@ -141,7 +160,7 @@ export class SchematicTool extends BaseTool {
         type: "string",
         enum: ["skip", "place"],
         description:
-          "Voxel air handling: skip (legacy default) preserves existing blocks; place clears known air. Empty string and skip always preserve. Scan exports place for exact copies.",
+          "Voxel air handling: skip (legacy default) preserves existing blocks; place clears known air. Empty string and skip always preserve. Capture exports place for exact copies.",
       },
       size: {
         type: "array",
@@ -162,6 +181,23 @@ export class SchematicTool extends BaseTool {
     required: [],
   };
 
+  override readonly nativeInputSchema = z.union([
+    z
+      .object({
+        action: z.literal("capture"),
+        bounds: bounds3Schema,
+        palette: z
+          .array(z.string().regex(/^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/))
+          .max(24)
+          .optional(),
+      })
+      .strict(),
+    z
+      .object(new SchemaToZodConverter().convert(this.inputSchema))
+      .omit({ bounds: true })
+      .extend({ action: z.literal("place").optional() }),
+  ]);
+
   async execute(args: SchematicArgs): Promise<ToolCallResult> {
     if (!this.world) {
       return {
@@ -169,6 +205,56 @@ export class SchematicTool extends BaseTool {
         message: "World not available. Ensure Minecraft is connected.",
       };
     }
+
+    if (
+      args?.action !== undefined &&
+      args.action !== "capture" &&
+      args.action !== "place"
+    )
+      return this.createErrorResponse("action must be capture or place.");
+    if (args?.action === "capture") {
+      try {
+        const parsed = this.nativeInputSchema.safeParse(args);
+        if (!parsed.success)
+          return this.createErrorResponse(parsed.error.message);
+        if (!args.bounds)
+          return this.createErrorResponse(
+            "capture requires bounds {min:{x,y,z},max:{x,y,z}}"
+          );
+        if (
+          [
+            args.origin,
+            args.regions,
+            args.paletteStates,
+            args.air_mode,
+            args.size,
+            args.voxels,
+          ].some((value) => value !== undefined)
+        )
+          return this.createErrorResponse(
+            "capture accepts only bounds and optional palette; do not mix placement arguments."
+          );
+        validatePalette(args.palette);
+        const observation = await readVolume(this.world, args.bounds);
+        return {
+          success: observation.coverage.complete,
+          message: `Captured ${observation.coverage.observed}/${observation.coverage.requested} cells${observation.coverage.complete ? "." : `; ${observation.coverage.unknown} unknown cells remain skip.`}`,
+          data: {
+            action: "capture",
+            result: exportSchematic(observation, args.palette),
+            coverage: observation.coverage,
+            capture: observation.capture,
+            bounds: observation.bounds,
+          },
+        };
+      } catch (error) {
+        return this.createErrorResponse(
+          `Capture failed: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+    if (args?.bounds !== undefined)
+      return this.createErrorResponse("bounds requires action:capture.");
 
     const origin = args?.origin;
     const ox = Number(origin?.x ?? 0);

@@ -102,11 +102,17 @@ export class SequenceTool extends BaseTool {
         const properties = tool.inputSchema.properties;
         const input = { ...params };
         if (properties["op"]) input["op"] = type;
-        else if (properties["action"]) input["action"] = type;
-        const parsed = z
-          .object(new SchemaToZodConverter().convert(tool.inputSchema))
-          .strict()
-          .safeParse(input);
+        else if (
+          properties["action"] &&
+          (type !== "execute" || tool.inputSchema.required?.includes("action"))
+        )
+          input["action"] = type;
+        const parsed = (
+          tool.nativeInputSchema ??
+          z
+            .object(new SchemaToZodConverter().convert(tool.inputSchema))
+            .strict()
+        ).safeParse(input);
         if (!parsed.success)
           return this.createErrorResponse(
             `Invalid ${step.tool} step: ${parsed.error.message}`

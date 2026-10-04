@@ -117,14 +117,8 @@ describe("consolidated tools", () => {
         { tool: "block_query", type: "get", x: 5, y: 65, z: 5 },
         {
           tool: "scan",
-          type: "probe",
-          x: 5,
-          y: 65,
-          z: 5,
-          x2: 5,
-          y2: 65,
-          z2: 5,
-          image: true,
+          type: "inspect",
+          bounds: { min: { x: 5, y: 65, z: 5 }, max: { x: 5, y: 65, z: 5 } },
         },
       ],
     });
@@ -146,14 +140,8 @@ describe("consolidated tools", () => {
         steps: [
           {
             tool: "scan",
-            type: "probe",
-            x: 5,
-            y: 65,
-            z: 5,
-            x2: 5,
-            y2: 65,
-            z2: 5,
-            image: true,
+            type: "inspect",
+            bounds: { min: { x: 5, y: 65, z: 5 }, max: { x: 5, y: 65, z: 5 } },
           },
           { tool: "execute_command", type: "execute", command: "", on_error },
           { tool: "world", type: "get_players" },
@@ -165,6 +153,66 @@ describe("consolidated tools", () => {
         data: { failed: 1, skipped: on_error === "stop" ? 1 : 0 },
       });
     }
+  });
+  test("sequence keeps default schematic placement and explicit place/capture dispatch", async () => {
+    const bounds = {
+      min: { x: 1600, y: 70, z: 1600 },
+      max: { x: 1601, y: 70, z: 1600 },
+    };
+    const result = await h.client.callTool("sequence", {
+      steps: [
+        {
+          tool: "schematic",
+          type: "execute",
+          regions: [{ x: 1600, y: 70, z: 1600, block: "gold_block" }],
+        },
+        {
+          tool: "schematic",
+          type: "place",
+          regions: [{ x: 1601, y: 70, z: 1600, block: "diamond_block" }],
+        },
+        { tool: "schematic", type: "capture", bounds },
+      ],
+    });
+    expect(result.isError).toBe(false);
+    expect(h.world.getBlockDirect(1600, 70, 1600).block).toBe(
+      "minecraft:gold_block"
+    );
+    expect(h.world.getBlockDirect(1601, 70, 1600).block).toBe(
+      "minecraft:diamond_block"
+    );
+    expect(result.raw.result?.["structuredContent"]).toMatchObject({
+      data: {
+        results: [
+          { success: true },
+          { success: true },
+          {
+            success: true,
+            data: { action: "capture", result: { size: [2, 1, 1] } },
+          },
+        ],
+      },
+    });
+  });
+  test("sequence still rejects execute for scan's required action before writes", async () => {
+    const result = await h.client.callTool("sequence", {
+      steps: [
+        {
+          tool: "execute_command",
+          type: "execute",
+          command: "setblock 1700 70 1700 diamond_block",
+        },
+        {
+          tool: "scan",
+          type: "execute",
+          bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 0, y: 64, z: 0 } },
+        },
+      ],
+    });
+    expect(result.isError).toBe(true);
+    expect(h.world.getBlockDirect(1700, 70, 1700).block).not.toBe(
+      "minecraft:diamond_block"
+    );
   });
   test("malformed sequence calls are rejected before any writes", async () => {
     const result = await h.client.callTool("sequence", {

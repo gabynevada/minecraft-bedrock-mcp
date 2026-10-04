@@ -154,12 +154,9 @@ try {
     admin,
     "scan",
     {
-      action: "structure",
-      x: 25,
-      y: -59,
-      z: 27,
-      radius: 5,
-      views: ["iso", "top"],
+      action: "inspect",
+      bounds: { min: { x: 20, y: -62, z: 22 }, max: { x: 30, y: -49, z: 32 } },
+      render: { views: ["iso", "top"] },
     },
     "06-iso-and-map"
   );
@@ -168,10 +165,36 @@ try {
   const terrain = await call(
     admin,
     "scan",
-    { action: "heightmap", x: 20, z: 24, x2: 30, z2: 30, views: ["iso"] },
+    {
+      action: "survey",
+      bounds: { min: { x: 20, z: 24 }, max: { x: 30, z: 30 } },
+      render: { views: ["iso"] },
+    },
     "07-terrain-models"
   );
   assert.equal(terrain.images.length, 1);
+  const targeted = await call(
+    admin,
+    "scan",
+    {
+      action: "survey",
+      target: { player_name: viewer.player_name },
+      radius: 2,
+      render: { format: "text" },
+    },
+    "08-explicit-player-survey"
+  );
+  assert.equal(
+    data<{ dimension: string }>(targeted).dimension,
+    "minecraft:overworld"
+  );
+  assert.equal(
+    data<{ coverage: { complete: boolean } }>(targeted).coverage.complete,
+    true
+  );
+  pass(
+    "explicit player survey confirms the pack's same-tick location and dimension"
+  );
   pass("terrain isometric view renders live models above the ground");
   writeFileSync(
     `${out}/checks.json`,

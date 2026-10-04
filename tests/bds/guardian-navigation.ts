@@ -127,8 +127,14 @@ try {
   await cmd("tickingarea add 16 -64 16 320 -40 48 guardian_nav true");
   for (let i = 0; ; i++) {
     const scan = await call<{ result: { stats: { unknown: number } } }>(
-      "scan",
-      { action: "column", x: 40, z: 24, y: -61, y2: -60 }
+      "block_query",
+      {
+        op: "read",
+        bounds: {
+          min: { x: 40, y: -61, z: 24 },
+          max: { x: 40, y: -60, z: 24 },
+        },
+      }
     );
     if (scan.result.stats.unknown === 0) break;
     assert(i < 40, "Test terrain did not load");

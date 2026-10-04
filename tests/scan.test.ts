@@ -1,527 +1,367 @@
-import { expect, test, describe } from "bun:test";
-import type { World, BlockQueryOpArgs } from "../src/types/minecraft.js";
+import { describe, expect, test } from "bun:test";
 import { ScanTool } from "../src/tools/core/scan.js";
+import { ScanSnapshots } from "../src/scan/snapshots.js";
+import { agentContext, type AgentContext } from "../src/agent/context.js";
+import type {
+  World,
+  BlockQueryOpArgs,
+  Vector3,
+} from "../src/types/minecraft.js";
+import type { SurfaceObservation } from "../src/scan/types.js";
 
-/** Fake world: records blockQueryOp scans, returns a fixed block per coord. */
-function makeTool(
-  blockAt: (l: { x: number; y: number; z: number }) => {
-    block: string | null;
-    loaded?: boolean;
-    states: Record<string, string | number | boolean>;
-  }
-): { tool: ScanTool; scanCalls: BlockQueryOpArgs[] } {
-  const scanCalls: BlockQueryOpArgs[] = [];
-  const world = {
-    runCommand: async () => ({ statusCode: 0, statusMessage: "" }),
-    blockQueryOp: async (args: BlockQueryOpArgs) => {
-      scanCalls.push(args);
-      return {
-        statusCode: 0,
-        statusMessage: "",
-        data: {
-          blocks: (args.locations ?? []).map((l) => ({
-            x: l.x,
-            y: l.y,
-            z: l.z,
-            ...blockAt(l),
-          })),
-        },
-      };
-    },
-  } as unknown as World;
-  const tool = new ScanTool();
-  tool.setSocketBEInstances(world);
-  return { tool, scanCalls };
-}
-
-describe("ScanTool probe/column rewrite", () => {
-  test("probe uses blockQueryOp scan (no /testforblock) and captures states", async () => {
-    const { tool, scanCalls } = makeTool(() => ({
-      block: "minecraft:oak_stairs",
-      states: { weirdo_direction: 2, upside_down_bit: false },
-    }));
-
-    const res = await tool.execute({
-      action: "probe",
-      x: 0,
-      y: 64,
-      z: 0,
-      x2: 1,
-      y2: 64,
-      z2: 1,
-    });
-
-    expect(res.success).toBe(true);
-    expect(scanCalls.length).toBeGreaterThan(0);
-    expect(scanCalls.every((c) => c.op === "scan")).toBe(true);
-
-    const result = (res.data as Record<string, unknown>)["result"] as Record<
-      string,
-      unknown
-    >;
-    // 4 cells, all oak_stairs → palette has skip + oak_stairs.
-    expect(result["palette"]).toEqual(["", "minecraft:oak_stairs"]);
-    expect(result["paletteStates"]).toEqual([
-      {},
-      { weirdo_direction: 2, upside_down_bit: false },
-    ]);
-    // Cells are grouped by permutation: one entry holding all 4 positions.
-    expect(result["cells"]).toEqual([
-      {
-        block: "minecraft:oak_stairs",
-        states: { weirdo_direction: 2, upside_down_bit: false },
-        positions: [
-          [0, 64, 0],
-          [1, 64, 0],
-          [0, 64, 1],
-          [1, 64, 1],
-        ],
-      },
-    ]);
-  });
-
-  test("probe groups cells per permutation and omits empty states", async () => {
-    const { tool } = makeTool((l) =>
-      l.x === 0
-        ? { block: "minecraft:stone", states: {} }
-        : {
-            block: "minecraft:oak_log",
-            states: { pillar_axis: l.z === 0 ? "x" : "y" },
-          }
-    );
-
-    const res = await tool.execute({
-      action: "probe",
-      x: 0,
-      y: 64,
-      z: 0,
-      x2: 1,
-      y2: 64,
-      z2: 1,
-    });
-
-    const result = (res.data as Record<string, unknown>)["result"] as Record<
-      string,
-      unknown
-    >;
-    const cells = result["cells"] as Array<Record<string, unknown>>;
-    expect(cells).toHaveLength(3);
-    expect(cells).toContainEqual({
-      block: "minecraft:stone",
-      positions: [
-        [0, 64, 0],
-        [0, 64, 1],
-      ],
-    });
-    expect(cells).toContainEqual({
-      block: "minecraft:oak_log",
-      states: { pillar_axis: "x" },
-      positions: [[1, 64, 0]],
-    });
-    expect(cells).toContainEqual({
-      block: "minecraft:oak_log",
-      states: { pillar_axis: "y" },
-      positions: [[1, 64, 1]],
-    });
-  });
-
-  test("probe separates loaded air from unknown and exports explicit air", async () => {
-    const { tool } = makeTool((l) => ({
-      block: l.x === 0 ? "minecraft:stone" : "minecraft:air",
-      states: {},
-    }));
-
-    const res = await tool.execute({
-      action: "probe",
-      x: 0,
-      y: 64,
-      z: 0,
-      x2: 1,
-      y2: 64,
-      z2: 0,
-    });
-
-    expect(res.success).toBe(true);
-    const result = (res.data as Record<string, unknown>)["result"] as Record<
-      string,
-      unknown
-    >;
-    const stats = result["stats"] as Record<string, number>;
-    expect(stats["cells"]).toBe(2);
-    expect(stats["matched"]).toBe(1); // only the stone cell
-    // Known air stays in palette/voxels but is omitted from the cells list.
-    expect(result["cells"]).toEqual([
-      { block: "minecraft:stone", positions: [[0, 64, 0]] },
-    ]);
-    expect(stats["air"]).toBe(1);
-    expect(stats["unknown"]).toBe(0);
-    expect(result["air_mode"]).toBe("place");
-    expect(result["palette"]).toContain("minecraft:air");
-  });
-
-  test("palette acts as an advisory filter (non-palette blocks become skip)", async () => {
-    const { tool } = makeTool(() => ({
-      block: "minecraft:dirt",
-      states: {},
-    }));
-
-    const res = await tool.execute({
-      action: "probe",
-      x: 0,
-      y: 64,
-      z: 0,
-      x2: 0,
-      y2: 64,
-      z2: 0,
-      palette: ["minecraft:stone"],
-    });
-
-    const result = (res.data as Record<string, unknown>)["result"] as Record<
-      string,
-      unknown
-    >;
-    const stats = result["stats"] as Record<string, number>;
-    expect(stats["matched"]).toBe(0); // dirt not in palette → skip
-    expect(stats["filtered"]).toBe(1);
-    expect(stats["unknown"]).toBe(0);
-  });
-
-  test("unloaded cells preserve destination blocks and are not known air", async () => {
-    const { tool } = makeTool((l) => ({
-      block: l.x ? "minecraft:air" : null,
-      loaded: l.x !== 0,
-      states: {},
-    }));
-    const res = await tool.execute({
-      action: "probe",
-      x: 0,
-      y: 64,
-      z: 0,
-      x2: 1,
-      y2: 64,
-      z2: 0,
-    });
-    const result = (res.data as { result: Record<string, unknown> }).result;
-    expect(result.stats).toMatchObject({
-      cells: 2,
-      matched: 0,
-      air: 1,
-      filtered: 0,
-      unknown: 1,
-    });
-    expect(result.voxels).toEqual([
-      [1, 0],
-      [1, 1],
-    ]);
-    expect(result.palette).toEqual(["", "minecraft:air"]);
-  });
-
-  test("scan uses bounded 512-cell batches", async () => {
-    const { tool, scanCalls } = makeTool(() => ({
-      block: "minecraft:stone",
-      states: {},
-    }));
-    const res = await tool.execute({
-      action: "probe",
-      x: 0,
-      y: 64,
-      z: 0,
-      x2: 29,
-      y2: 64,
-      z2: 19,
-    });
-    expect(res.success).toBe(true);
-    expect(scanCalls.map((c) => c.locations?.length)).toEqual([512, 88]);
-    expect(
-      (res.data as { result: { stats: { scanCalls: number } } }).result.stats
-        .scanCalls
-    ).toBe(2);
-  });
-  test("column returns per-Y cells with states and needs no palette", async () => {
-    const { tool } = makeTool(() => ({
-      block: "minecraft:oak_log",
-      states: { pillar_axis: "y" },
-    }));
-
-    const res = await tool.execute({
-      action: "column",
-      x: 5,
-      y: 64,
-      z: 5,
-      y2: 66,
-    });
-
-    expect(res.success).toBe(true);
-    const result = (res.data as Record<string, unknown>)["result"] as Record<
-      string,
-      unknown
-    >;
-    const cells = result["cells"] as Array<Record<string, unknown>>;
-    expect(cells).toHaveLength(3);
-    expect(
-      (cells[0]!["states"] as Record<string, unknown>)["pillar_axis"]
-    ).toBe("y");
-  });
-});
-
-/** Fake world with a player, entities, heightmap + scan ops. */
-function makeSceneTool(): ScanTool {
-  const player = {
-    name: "Gaby",
-    getLocation: async () => ({ x: 2.5, y: 65, z: 2.5 }),
-    query: async () => ({ yRot: 180, xRot: 0 }),
-  };
-  const blockAt = (l: { x: number; y: number; z: number }) => {
-    if (l.y === 64) return "minecraft:grass_block";
-    if (
-      l.y >= 65 &&
-      l.y <= 67 &&
-      (l.x === 0 || l.x === 4) &&
-      l.z >= 0 &&
-      l.z <= 4
-    )
-      return "minecraft:oak_planks";
-    return "minecraft:air";
+const bounds = { min: { x: 8, y: 65, z: 8 }, max: { x: 9, y: 67, z: 9 } };
+function fixture() {
+  const calls: BlockQueryOpArgs[] = [];
+  const changes = new Map<string, string | null>();
+  let playerQuery: {
+    yRot: number;
+    xRot: number;
+    dimension?: string;
+    location?: Vector3;
+  } = {
+    yRot: 0,
+    xRot: 0,
+    dimension: "minecraft:overworld",
+    location: { x: -0.5, y: 65, z: 2.5 },
   };
   const world = {
-    localPlayer: player,
-    getPlayers: async () => [player],
-    runCommand: async () => ({ statusCode: 0, statusMessage: "" }),
-    entityOp: async () => ({
-      statusCode: 0,
-      statusMessage: "",
-      data: {
-        entities: [
-          { typeId: "minecraft:zombie", location: { x: 1.5, y: 65, z: 1.5 } },
-          {
-            typeId: "minecraft:player",
-            location: { x: 2.5, y: 65, z: 2.5 },
-            nameTag: "Gaby",
-          },
-          { typeId: "minecraft:cow", location: { x: 900, y: 65, z: 900 } },
-        ],
-        truncated: false,
-      },
+    runCommand: async () => ({
+      statusCode: -1,
+      statusMessage: "No lease in fake",
     }),
-    blockQueryOp: async (args: BlockQueryOpArgs) => {
-      if (args.op === "heightmap") {
+    getPlayers: async () => [{ name: "Alice", query: async () => playerQuery }],
+    blockQueryOp: async (a: BlockQueryOpArgs) => {
+      calls.push(a);
+      if (a.op === "heightmap")
         return {
           statusCode: 0,
           statusMessage: "",
           data: {
-            columns: (args.columns ?? []).map((c) =>
-              c.x < 2
-                ? {
-                    x: c.x,
-                    z: c.z,
-                    y: 64,
-                    blockName: "minecraft:water",
-                    groundY: 62,
-                    groundBlock: "minecraft:sand",
-                  }
-                : {
-                    x: c.x,
-                    z: c.z,
-                    y: 64,
-                    blockName: "minecraft:grass_block",
-                  }
-            ),
+            columns: (a.columns ?? []).map((c) => {
+              const roof = c.x >= 0 && c.x <= 2 && c.z >= 0 && c.z <= 2;
+              return {
+                ...c,
+                y: roof ? 70 : 64,
+                blockName: roof
+                  ? "minecraft:oak_planks"
+                  : "minecraft:grass_block",
+              };
+            }),
           },
         };
-      }
       return {
         statusCode: 0,
         statusMessage: "",
         data: {
-          blocks: (args.locations ?? []).map((l) => ({
-            ...l,
-            block: blockAt(l),
-            states: {},
-          })),
+          blocks: (a.locations ?? []).map((p) => {
+            const key = `${p.x},${p.y},${p.z}`;
+            const block = changes.has(key)
+              ? changes.get(key)!
+              : p.y <= 64
+                ? "minecraft:stone"
+                : "minecraft:air";
+            return { ...p, block, loaded: block !== null, states: {} };
+          }),
         },
       };
     },
   } as unknown as World;
   const tool = new ScanTool();
   tool.setSocketBEInstances(world);
-  return tool;
+  return {
+    tool,
+    world,
+    calls,
+    changes,
+    setPlayer: (q: typeof playerQuery) => {
+      playerQuery = q;
+    },
+  };
 }
+function data(result: { data?: unknown }): Record<string, unknown> {
+  return result.data as Record<string, unknown>;
+}
+const context = (principal: string, controllerKey: string): AgentContext => ({
+  access: { role: "admin", principal },
+  controllerKey,
+  agentId: "",
+  initialized: true,
+  closed: false,
+});
 
-describe("ScanTool images", () => {
-  test("heightmap attaches a PNG and summarizes instead of ASCII maps", async () => {
-    const res = await makeSceneTool().execute({
-      action: "heightmap",
-      x: 0,
-      z: 0,
-      x2: 5,
-      z2: 5,
+describe("scan task contract", () => {
+  test("survey exposes compact candidates/sites and annotated images", async () => {
+    const f = fixture();
+    const r = await f.tool.execute({
+      action: "survey",
+      bounds: { min: { x: -2, z: -2 }, max: { x: 12, z: 12 } },
+      footprint: { width: 3, depth: 3, height: 4 },
     });
-    expect(res.success).toBe(true);
-    expect(res.images).toHaveLength(1);
-    expect(res.images![0]!.mimeType).toBe("image/png");
+    expect(r.success).toBe(true);
+    expect(r.images).toHaveLength(1);
+    expect(r.message).toContain("heuristic");
+    expect(r.message).toContain("unvalidated");
+    expect(r.message).toContain("minecraft:oak_planks");
+    expect(r.message).toContain("Coverage:");
+    expect(data(r).coverage).toMatchObject({
+      complete: true,
+      requested: 225,
+      unknown: 0,
+    });
+    expect(data(r).columns).toBeUndefined();
+  });
+  test("explicit player uses exact identity and same-tick dimension/location", async () => {
+    const f = fixture();
+    const r = await f.tool.execute({
+      action: "survey",
+      target: { player_name: "Alice" },
+      radius: 1,
+      render: { format: "text" },
+    });
+    expect(r.success).toBe(true);
+    expect(data(r).bounds).toEqual({
+      min: { x: -2, z: 1 },
+      max: { x: 0, z: 3 },
+    });
+    expect(r.images).toBeUndefined();
+    expect(r.message).toContain("RELIEF");
     expect(
-      Buffer.from(res.images![0]!.data, "base64").subarray(1, 4).toString()
-    ).toBe("PNG");
-    expect(res.message).toContain(
-      "Surface: grass_block 67%, water 33% (water up to 2 deep)"
-    );
-    expect(res.message).toContain("facing N");
-    // The zombie is in bounds; the far cow and the player's own entity aren't listed.
-    expect(res.message).toContain("Entities: 1 zombie(hostile)\n");
-    expect(res.message).not.toContain("cow");
-    expect(res.message).not.toContain("RELIEF");
-    const result = (res.data as Record<string, unknown>)["result"] as Record<
-      string,
-      unknown
-    >;
-    expect(result["relief"]).toBeUndefined();
+      (
+        await f.tool.execute({
+          action: "survey",
+          target: { player_name: "Unknown" },
+        })
+      ).success
+    ).toBe(false);
   });
-
-  test("heightmap image:false keeps the ASCII maps and skips images", async () => {
-    const res = await makeSceneTool().execute({
-      action: "heightmap",
-      x: 0,
-      z: 0,
-      x2: 5,
-      z2: 5,
-      image: false,
-    });
-    expect(res.images).toBeUndefined();
-    expect(res.message).toContain("RELIEF");
-    expect(res.message).toContain("MATERIAL");
-  });
-
-  test("structure defaults to images and factual counts without heuristic or ASCII text", async () => {
-    const res = await makeSceneTool().execute({
-      action: "structure",
-      radius: 4,
-      up: 4,
-      down: 2,
-      views: ["iso", "top", "north", "bogus"],
-    });
-    expect(res.success).toBe(true);
-    expect(res.images).toHaveLength(3);
-    expect(res.message).toContain("Samples:");
-    expect(res.message).not.toContain("CROSS-SECTION");
-    expect(res.message).not.toContain("windows:");
-    expect(res.message).not.toContain("SUMMARY");
-    expect(res.message).not.toContain("FLOOR PLANS");
-    expect(res.message).toContain("Ignored unknown views: bogus");
-    const result = (res.data as Record<string, unknown>)["result"] as Record<
-      string,
-      unknown
-    >;
-    expect(result["analysis"]).toBeUndefined();
-    expect(result["bounds"]).toBeDefined();
-    expect(result["section"]).toBeUndefined();
-    expect(result["summary"]).toBeUndefined();
-    expect(result["bbox"]).toBeDefined();
-  });
-
-  test("structure options independently enable analysis, ASCII, and detailed plans", async () => {
-    for (const options of [
-      { analysis: true },
-      { ascii: true },
-      { detail: true },
-      { analysis: true, ascii: true, detail: true },
-      {},
-    ]) {
-      const res = await makeSceneTool().execute({
-        action: "structure",
-        radius: 4,
-        up: 4,
-        down: 2,
-        image: false,
-        ...options,
+  test("unconfirmed/non-Overworld player cannot trigger terrain reads", async () => {
+    for (const dimension of [undefined, "minecraft:nether"]) {
+      const f = fixture();
+      f.setPlayer({
+        yRot: 0,
+        xRot: 0,
+        ...(dimension ? { dimension } : {}),
+        location: { x: 0, y: 65, z: 0 },
       });
-      expect(res.success).toBe(true);
-      expect(res.images).toBeUndefined();
-      expect(res.message?.includes("windows:")).toBe(options.analysis === true);
-      expect(res.message?.includes("Architectural analysis (heuristic")).toBe(
-        options.analysis === true
-      );
-      expect(res.message?.includes("CROSS-SECTION")).toBe(
-        options.ascii === true || options.detail === true
-      );
-      expect(res.message?.includes("FLOOR PLANS")).toBe(
-        options.detail === true
-      );
-      const result = (res.data as Record<string, unknown>)["result"] as Record<
-        string,
-        unknown
-      >;
-      expect(result["analysis"] !== undefined).toBe(options.analysis === true);
-      expect(result["section"]).toBeUndefined();
+      const r = await f.tool.execute({
+        action: "survey",
+        target: { player_name: "Alice" },
+      });
+      expect(r.success).toBe(false);
+      expect(f.calls).toHaveLength(0);
     }
   });
-
-  test("structure cutaways retain image output without enabling analysis", async () => {
-    const res = await makeSceneTool().execute({
-      action: "structure",
-      radius: 4,
-      up: 4,
-      down: 2,
-      cut_y: 65,
-      views: ["iso", "top"],
-    });
-    expect(res.images).toHaveLength(2);
-    expect(res.message).toContain("CUT Y<=65");
-    expect(res.message).not.toContain("windows:");
-    expect(res.message).not.toContain("CROSS-SECTION");
+  test("historical surface and volume re-renders do not reread the world", async () => {
+    const f = fixture();
+    for (const initial of [
+      { action: "survey", target: { x: 0, z: 0 }, radius: 2 },
+      { action: "inspect", bounds },
+    ]) {
+      const first = await f.tool.execute(initial);
+      const before = f.calls.length;
+      const second = await f.tool.execute({
+        action: "inspect",
+        snapshot_id: data(first).snapshot_id,
+        render: { views: ["top", "iso"] },
+      });
+      expect(second.success).toBe(true);
+      expect(second.images).toHaveLength(2);
+      expect(f.calls).toHaveLength(before);
+      expect(data(second).historical).toBe(true);
+      expect(data(second).readCalls).toBe(0);
+      expect(second.message).toContain("Historical snapshot");
+    }
   });
-
-  test("scan sequences forward explicit structure output options", async () => {
-    const res = await makeSceneTool().execute({
-      action: "sequence",
-      steps: [
-        {
-          type: "structure",
-          radius: 4,
-          up: 4,
-          down: 2,
-          image: false,
-          analysis: true,
-          ascii: true,
+  test("candidate inspection makes a fresh volume read below the roof", async () => {
+    const f = fixture();
+    const survey = await f.tool.execute({
+      action: "survey",
+      target: { x: 1, z: 1 },
+      radius: 5,
+    });
+    const candidates = data(survey).candidates as Array<{
+      id: string;
+      kind: string;
+    }>;
+    const candidate = candidates.find((c) => c.kind === "construction")!;
+    const before = f.calls.length;
+    const inspected = await f.tool.execute({
+      action: "inspect",
+      snapshot_id: data(survey).snapshot_id,
+      candidate_id: candidate.id,
+      render: { format: "text" },
+    });
+    expect(inspected.success).toBe(true);
+    expect(f.calls.length).toBeGreaterThan(before);
+    expect(data(inspected).historical).toBe(false);
+    expect((data(inspected).bounds as typeof bounds).min.y).toBeLessThan(64);
+    expect(inspected.message).toContain("inferred");
+  });
+  test("site validation ignores historical snapshots and observes later obstruction", async () => {
+    const f = fixture();
+    const first = await f.tool.execute({ action: "validate_site", bounds });
+    expect(first.success).toBe(true);
+    expect(data(first).status).toBe("clear");
+    f.changes.set("8,66,8", "minecraft:oak_planks");
+    const second = await f.tool.execute({ action: "validate_site", bounds });
+    expect(second.success).toBe(true);
+    expect(data(second).status).toBe("blocked");
+    expect(second.message).toContain("Site status: blocked");
+  });
+  test("large logical exclusions are allowed and survey constraints fail before reads", async () => {
+    const f = fixture();
+    const excluded = {
+      min: { x: 100, y: -64, z: 100 },
+      max: { x: 1000, y: 319, z: 1000 },
+    };
+    const result = await f.tool.execute({
+      action: "validate_site",
+      bounds,
+      exclude: [excluded],
+      setback: 2,
+    });
+    expect(data(result).status).toBe("clear");
+    const before = f.calls.length;
+    const invalid = await f.tool.execute({
+      action: "survey",
+      target: { x: 0, z: 0 },
+      side: "east",
+    });
+    expect(invalid.success).toBe(false);
+    expect(f.calls).toHaveLength(before);
+  });
+  test("validation distinguishes enclosing read coverage from required-cell coverage", async () => {
+    const f = fixture();
+    // This unread block is below the surrounding margin, outside the foundation.
+    f.changes.set("7,64,7", null);
+    const result = await f.tool.execute({
+      action: "validate_site",
+      bounds,
+      clearance: 1,
+    });
+    expect(result.success).toBe(true);
+    expect(data(result)).toMatchObject({
+      status: "clear",
+      readCoverage: {
+        requested: 80,
+        observed: 79,
+        unknown: 1,
+        complete: false,
+      },
+      coverage: { requested: 68, observed: 68, unknown: 0, complete: true },
+    });
+    expect(result.message).toContain("Enclosing read-box coverage: 79/80");
+    expect(result.message).toContain("Required-cell coverage: 68/68");
+  });
+  test("entities are captured once and preserved in historical renders", async () => {
+    const f = fixture();
+    let entityCalls = 0;
+    f.world.entityOp = async () => {
+      entityCalls++;
+      return {
+        statusCode: 0,
+        statusMessage: "",
+        data: {
+          entities: [
+            {
+              typeId: "minecraft:cow",
+              location: { x: 8.5, y: 65, z: 8.5 },
+              visual: { yaw: 90 },
+            },
+            { typeId: "minecraft:pig", location: { x: 100, y: 65, z: 100 } },
+          ],
         },
-      ],
+      };
+    };
+    const first = await f.tool.execute({ action: "inspect", bounds });
+    expect(data(first).entities).toEqual([
+      { typeId: "minecraft:cow", x: 8.5, y: 65, z: 8.5, visual: { yaw: 90 } },
+    ]);
+    const second = await f.tool.execute({
+      action: "inspect",
+      snapshot_id: data(first).snapshot_id,
+      render: { views: ["iso", "top"] },
     });
-    expect(res.success).toBe(true);
-    expect(res.message).toContain("Architectural analysis (heuristic");
-    expect(res.message).toContain("CROSS-SECTION");
-    expect(res.message).not.toContain("FLOOR PLANS");
+    expect(second.success).toBe(true);
+    expect(data(second).entities).toEqual(data(first).entities);
+    expect(entityCalls).toBe(1);
+    expect(first.message).toContain(
+      "Entities captured after blocks: 1 minecraft:cow"
+    );
+    expect(first.message).not.toContain('"visual"');
   });
+  test("unknown envelope cannot be clear and stays visibly unknown in inspect", async () => {
+    const f = fixture();
+    f.changes.set("8,66,8", null);
+    const validated = await f.tool.execute({ action: "validate_site", bounds });
+    expect(data(validated).status).toBe("unknown");
+    const inspected = await f.tool.execute({
+      action: "inspect",
+      bounds,
+      render: { format: "plans" },
+    });
+    expect(inspected.success).toBe(true);
+    expect(data(inspected).coverage).toMatchObject({
+      unknown: 1,
+      complete: false,
+    });
+    expect(inspected.message).toContain("unknown");
+    expect(inspected.message).toContain("!");
+  });
+  test("snapshot handles reject another principal/controller and reconnect", async () => {
+    const f = fixture();
+    const first = await agentContext.run(context("a", "1"), () =>
+      f.tool.execute({ action: "inspect", bounds })
+    );
+    const args = { action: "inspect", snapshot_id: data(first).snapshot_id };
+    for (const c of [context("b", "1"), context("a", "2")])
+      expect(
+        (await agentContext.run(c, () => f.tool.execute(args))).success
+      ).toBe(false);
+    f.tool.setSocketBEInstances(f.world);
+    expect(
+      (await agentContext.run(context("a", "1"), () => f.tool.execute(args)))
+        .success
+    ).toBe(false);
+  });
+  test("in-flight capture is rejected across reconnect", async () => {
+    const f = fixture();
+    const original = f.world.blockQueryOp.bind(f.world);
+    f.world.blockQueryOp = async (a) => {
+      const r = await original(a);
+      f.tool.setSocketBEInstances(f.world);
+      return r;
+    };
+    const r = await f.tool.execute({ action: "inspect", bounds });
+    expect(r.success).toBe(false);
+    expect(r.message).toContain("connection changed");
+  });
+});
 
-  test("structure with no coordinates centers on the player's feet block", async () => {
-    // Player feet at y=65 (standing on the y=64 floor); walls run 65..67.
-    const res = await makeSceneTool().execute({
-      action: "structure",
-      radius: 4,
-      up: 4,
-      down: 2,
-      image: false,
-    });
-    const result = (res.data as Record<string, unknown>)["result"] as Record<
-      string,
-      unknown
-    >;
-    expect(result["bbox"]).toEqual({
-      x0: 0,
-      y0: 65,
-      z0: 0,
-      x1: 4,
-      y1: 67,
-      z1: 4,
-    });
-    // Box is feet-2..feet+4 = 63..69, so the walls fit with room above.
-    expect(res.message).not.toContain("EXCEEDS PROBE BOX");
+test("snapshot cache expires and bounds entry count and aggregate cells", () => {
+  let now = 0;
+  const cache = new ScanSnapshots(() => now, 2, 3, 30);
+  const observation: SurfaceObservation = {
+    kind: "surface",
+    dimension: "minecraft:overworld",
+    bounds: { min: { x: 0, z: 0 }, max: { x: 0, z: 0 } },
+    resolution: 1,
+    coverage: { requested: 1, observed: 1, unknown: 0, complete: true },
+    capture: { startedAt: 0, completedAt: 0 },
+    readCalls: 1,
+    columns: [],
+  };
+  const a = cache.put("owner", observation);
+  const b = cache.put("owner", observation);
+  cache.put("owner", observation);
+  expect(() => cache.get("owner", a.id)).toThrow();
+  expect(cache.get("owner", b.id)).toBe(b);
+  cache.put("owner", {
+    ...observation,
+    coverage: { ...observation.coverage, requested: 3 },
   });
-
-  test("probe only renders when image:true", async () => {
-    const tool = makeSceneTool();
-    const box = { action: "probe", x: 0, y: 64, z: 0, x2: 4, y2: 67, z2: 4 };
-    expect((await tool.execute(box)).images).toBeUndefined();
-    const withImage = await tool.execute({ ...box, image: true, cut_y: 65 });
-    expect(withImage.images).toHaveLength(1);
-    expect(withImage.message).toContain("ISO FROM SE  CUT Y<=65");
-  });
+  expect(() => cache.get("owner", b.id)).toThrow();
+  const c = cache.put("owner", observation);
+  now = 30;
+  expect(() => cache.get("owner", c.id)).toThrow();
 });

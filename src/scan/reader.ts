@@ -1,0 +1,405 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { agentContext } from "../agent/context.js";
+import type { World } from "../types/minecraft.js";
+import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
+import { activeTickingAreas } from "../utils/integration/ensure-loaded.js";
+import type { HeightmapColumn } from "../utils/render/heightmap-ascii.js";
+import type {
+  BlockSample,
+  Bounds2,
+  Bounds3,
+  Coverage,
+  SurfaceObservation,
+  VolumeObservation,
+} from "./types.js";
+
+const MIN_Y = -64;
+const MAX_Y = 319;
+const AIR_IDS = new Set([
+  "minecraft:air",
+  "minecraft:cave_air",
+  "minecraft:void_air",
+]);
+let areaSequence = 0;
+
+function integer(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value))
+    throw new Error(`${label} must be a safe integer.`);
+  return value;
+}
+
+function height(value: unknown, label: string): number {
+  const result = integer(value, label);
+  if (result < MIN_Y || result > MAX_Y)
+    throw new Error(`${label} must be between ${MIN_Y} and ${MAX_Y}.`);
+  return result;
+}
+
+function horizontal(value: unknown, label: string): number {
+  const result = integer(value, label);
+  if (Math.abs(result) > 30000000)
+    throw new Error(`${label} must be between -30000000 and 30000000.`);
+  return result;
+}
+
+/** Validate exact inclusive corners, normalize their order, and enforce caps. */
+export function validateBounds2(bounds: Bounds2): Bounds2 {
+  const x = horizontal(bounds?.min?.x, "bounds.min.x");
+  const z = horizontal(bounds?.min?.z, "bounds.min.z");
+  const x2 = horizontal(bounds?.max?.x, "bounds.max.x");
+  const z2 = horizontal(bounds?.max?.z, "bounds.max.z");
+  const result = {
+    min: { x: Math.min(x, x2), z: Math.min(z, z2) },
+    max: { x: Math.max(x, x2), z: Math.max(z, z2) },
+  };
+  const count =
+    (result.max.x - result.min.x + 1) * (result.max.z - result.min.z + 1);
+  if (!Number.isSafeInteger(count) || count > SCAN_LIMITS.MAX_HEIGHTMAP_COLUMNS)
+    throw new Error(
+      `Surface bounds exceed ${SCAN_LIMITS.MAX_HEIGHTMAP_COLUMNS} columns.`
+    );
+  return result;
+}
+
+export function volumeSize(bounds: Bounds3): number {
+  return (
+    (Math.abs(bounds.max.x - bounds.min.x) + 1) *
+    (Math.abs(bounds.max.y - bounds.min.y) + 1) *
+    (Math.abs(bounds.max.z - bounds.min.z) + 1)
+  );
+}
+
+export function validateBounds3(bounds: Bounds3): Bounds3 {
+  const min = {
+    x: horizontal(bounds?.min?.x, "bounds.min.x"),
+    y: height(bounds?.min?.y, "bounds.min.y"),
+    z: horizontal(bounds?.min?.z, "bounds.min.z"),
+  };
+  const max = {
+    x: horizontal(bounds?.max?.x, "bounds.max.x"),
+    y: height(bounds?.max?.y, "bounds.max.y"),
+    z: horizontal(bounds?.max?.z, "bounds.max.z"),
+  };
+  const count = volumeSize({ min, max });
+  if (!Number.isSafeInteger(count) || count > SCAN_LIMITS.MAX_VOLUME_CELLS)
+    throw new Error(
+      `Volume bounds exceed ${SCAN_LIMITS.MAX_VOLUME_CELLS} cells.`
+    );
+  return {
+    min: {
+      x: Math.min(min.x, max.x),
+      y: Math.min(min.y, max.y),
+      z: Math.min(min.z, max.z),
+    },
+    max: {
+      x: Math.max(min.x, max.x),
+      y: Math.max(min.y, max.y),
+      z: Math.max(min.z, max.z),
+    },
+  };
+}
+
+function checkCancellation(): void {
+  agentContext.getStore()?.signal?.throwIfAborted();
+}
+
+/** Read leases retry only missing data; write-guard replay semantics are unsuitable. */
+async function retryLoaded(
+  world: World,
+  bounds: Bounds3,
+  readMissing: () => Promise<void>,
+  complete: () => boolean
+): Promise<void> {
+  if (complete()) return;
+  checkCancellation();
+  const name = `mcprd_${Date.now().toString(36)}_${(areaSequence++).toString(36)}`;
+  let added = false;
+  try {
+    try {
+      const { min, max } = bounds;
+      const response = await world.runCommand(
+        `tickingarea add ${min.x} ${min.y} ${min.z} ${max.x} ${max.y} ${max.z} ${name}`
+      );
+      added = response.statusCode >= 0;
+      if (added) activeTickingAreas.add(name);
+    } catch {
+      checkCancellation();
+    }
+    // Even a failed acquisition can recover a transient failed pack request.
+    for (let attempt = 0; attempt < (added ? 2 : 1); attempt++) {
+      checkCancellation();
+      if (added) {
+        await delay(800, undefined, {
+          signal: agentContext.getStore()?.signal,
+        });
+      }
+      checkCancellation();
+      await readMissing();
+      if (complete()) break;
+    }
+  } finally {
+    if (added) {
+      try {
+        const context = agentContext.getStore();
+        const remove = () => world.runCommand(`tickingarea remove ${name}`);
+        const response = context
+          ? await agentContext.run({ ...context, signal: undefined }, remove)
+          : await remove();
+        if (response.statusCode >= 0) activeTickingAreas.delete(name);
+      } catch {
+        // Keep the lease tracked so shutdown can retry cleanup.
+      }
+    }
+  }
+}
+
+function object(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function blockId(value: unknown): value is string {
+  return (
+    typeof value === "string" && /^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(value)
+  );
+}
+
+function states(value: unknown): BlockSample["states"] | null {
+  const record = object(value);
+  if (!record) return null;
+  if (
+    Object.values(record).some(
+      (v) =>
+        typeof v !== "string" &&
+        typeof v !== "boolean" &&
+        !(typeof v === "number" && Number.isFinite(v))
+    )
+  )
+    return null;
+  return Object.fromEntries(
+    Object.entries(record).sort(([a], [b]) => a.localeCompare(b))
+  ) as BlockSample["states"];
+}
+
+function coverage(requested: number, observed: number): Coverage {
+  return {
+    requested,
+    observed,
+    unknown: requested - observed,
+    complete: requested === observed,
+  };
+}
+
+/** Match only requested coordinates; conflicting duplicate responses are unknown. */
+function normalizeBatch<T>(
+  raw: unknown,
+  requested: Map<string, T>,
+  key: (record: Record<string, unknown>) => string | null,
+  normalize: (record: Record<string, unknown>) => T | null
+): Map<string, T> {
+  const accepted = new Map<string, T>();
+  const seen = new Map<string, string>();
+  const invalid = new Set<string>();
+  for (const value of Array.isArray(raw) ? raw : []) {
+    const record = object(value);
+    if (!record) continue;
+    const location = key(record);
+    if (!location || !requested.has(location) || invalid.has(location))
+      continue;
+    const normalized = normalize(record);
+    const signature = JSON.stringify(normalized);
+    if (
+      !normalized ||
+      (seen.has(location) && seen.get(location) !== signature)
+    ) {
+      invalid.add(location);
+      accepted.delete(location);
+      continue;
+    }
+    seen.set(location, signature);
+    accepted.set(location, normalized);
+  }
+  return accepted;
+}
+
+export async function readVolume(
+  world: World,
+  input: Bounds3
+): Promise<VolumeObservation> {
+  const bounds = validateBounds3(input);
+  const startedAt = Date.now();
+  const points: BlockSample[] = [];
+  for (let y = bounds.min.y; y <= bounds.max.y; y++)
+    for (let z = bounds.min.z; z <= bounds.max.z; z++)
+      for (let x = bounds.min.x; x <= bounds.max.x; x++)
+        points.push({ x, y, z, block: null, loaded: false, states: {} });
+  const key = (p: { x: number; y: number; z: number }) =>
+    `${p.x},${p.y},${p.z}`;
+  let readCalls = 0;
+  const sweep = async () => {
+    const pending = points.filter((p) => !p.loaded);
+    for (let i = 0; i < pending.length; i += SCAN_LIMITS.VOLUME_BATCH) {
+      checkCancellation();
+      const batch = pending.slice(i, i + SCAN_LIMITS.VOLUME_BATCH);
+      readCalls++;
+      try {
+        const response = await world.blockQueryOp({
+          op: "scan",
+          locations: batch.map(({ x, y, z }) => ({ x, y, z })),
+        });
+        checkCancellation();
+        if (response.statusCode < 0) break;
+        const requested = new Map(batch.map((p) => [key(p), p]));
+        const accepted = normalizeBatch(
+          object(response.data)?.blocks,
+          requested,
+          (p) =>
+            Number.isSafeInteger(p.x) &&
+            Number.isSafeInteger(p.y) &&
+            Number.isSafeInteger(p.z)
+              ? `${String(p.x)},${String(p.y)},${String(p.z)}`
+              : null,
+          (p) => {
+            const stateMap = states(
+              p.states === undefined &&
+                typeof p.block === "string" &&
+                AIR_IDS.has(p.block)
+                ? {}
+                : p.states
+            );
+            if (
+              (p.loaded !== undefined && p.loaded !== true) ||
+              (p.unloaded !== undefined && p.unloaded !== false) ||
+              !blockId(p.block) ||
+              !stateMap
+            )
+              return null;
+            return {
+              x: p.x as number,
+              y: p.y as number,
+              z: p.z as number,
+              block: p.block,
+              states: stateMap,
+              loaded: true,
+            };
+          }
+        );
+        for (const [location, sample] of accepted)
+          Object.assign(requested.get(location)!, sample);
+      } catch {
+        checkCancellation();
+        // A failed batch remains unknown and is eligible for the bounded retry.
+        // Do not send every remaining batch against a failing bridge.
+        break;
+      }
+    }
+  };
+  await sweep();
+  await retryLoaded(world, bounds, sweep, () => points.every((p) => p.loaded));
+  checkCancellation();
+  return {
+    kind: "volume",
+    dimension: "minecraft:overworld",
+    bounds,
+    resolution: 1,
+    capture: { startedAt, completedAt: Date.now() },
+    readCalls,
+    points,
+    coverage: coverage(points.length, points.filter((p) => p.loaded).length),
+  };
+}
+
+export async function readSurface(
+  world: World,
+  input: Bounds2,
+  yMax = MAX_Y
+): Promise<SurfaceObservation> {
+  const bounds = validateBounds2(input);
+  height(yMax, "yMax");
+  const startedAt = Date.now();
+  const columns: HeightmapColumn[] = [];
+  for (let z = bounds.min.z; z <= bounds.max.z; z++)
+    for (let x = bounds.min.x; x <= bounds.max.x; x++)
+      columns.push({ x, z, y: null, blockName: null });
+  let readCalls = 0;
+  const sweep = async () => {
+    const pending = columns.filter((p) => p.y === null);
+    for (let i = 0; i < pending.length; i += SCAN_LIMITS.SURFACE_BATCH) {
+      checkCancellation();
+      const batch = pending.slice(i, i + SCAN_LIMITS.SURFACE_BATCH);
+      readCalls++;
+      try {
+        const response = await world.blockQueryOp({
+          op: "heightmap",
+          columns: batch.map(({ x, z }) => ({ x, z })),
+          yMax,
+        });
+        checkCancellation();
+        if (response.statusCode < 0) break;
+        const requested = new Map(batch.map((p) => [`${p.x},${p.z}`, p]));
+        const accepted = normalizeBatch(
+          object(response.data)?.columns,
+          requested,
+          (p) =>
+            Number.isSafeInteger(p.x) && Number.isSafeInteger(p.z)
+              ? `${String(p.x)},${String(p.z)}`
+              : null,
+          (p) => {
+            if (
+              (p.loaded !== undefined && p.loaded !== true) ||
+              (p.unloaded !== undefined && p.unloaded !== false) ||
+              !Number.isSafeInteger(p.y) ||
+              (p.y as number) < MIN_Y ||
+              (p.y as number) > yMax ||
+              !blockId(p.blockName)
+            )
+              return null;
+            const column: HeightmapColumn = {
+              x: p.x as number,
+              z: p.z as number,
+              y: p.y as number,
+              blockName: p.blockName,
+            };
+            if (
+              Number.isSafeInteger(p.groundY) &&
+              (p.groundY as number) >= MIN_Y &&
+              (p.groundY as number) <= (p.y as number) &&
+              blockId(p.groundBlock)
+            ) {
+              column.groundY = p.groundY as number;
+              column.groundBlock = p.groundBlock;
+            }
+            return column;
+          }
+        );
+        for (const [location, column] of accepted)
+          Object.assign(requested.get(location)!, column);
+      } catch {
+        checkCancellation();
+        break;
+      }
+    }
+  };
+  await sweep();
+  await retryLoaded(
+    world,
+    { min: { ...bounds.min, y: MIN_Y }, max: { ...bounds.max, y: yMax } },
+    sweep,
+    () => columns.every((p) => p.y !== null)
+  );
+  checkCancellation();
+  return {
+    kind: "surface",
+    dimension: "minecraft:overworld",
+    bounds,
+    resolution: 1,
+    capture: { startedAt, completedAt: Date.now() },
+    readCalls,
+    columns,
+    coverage: coverage(
+      columns.length,
+      columns.filter((p) => p.y !== null).length
+    ),
+  };
+}

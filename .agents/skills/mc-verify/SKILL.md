@@ -35,29 +35,29 @@ fill <x> <y> <z> <x> <y> <z> air replace <block_id>
 
 ## See the build (visual check)
 
-`scan structure` returns PNG renders by default — use them to judge shape, symmetry and "does it look right", which no block count can:
+`scan` with `action:"inspect"` and inclusive 3D `bounds:{min:{x,y,z},max:{x,y,z}}` returns PNG renders by default:
 
-- `views` (up to 4, all from one probe — no re-scan): `iso` (3D, camera SE) / `iso_sw|iso_ne|iso_nw`, `top` (roof), `north|south|east|west` (orthographic facade; darker = set further back, glass shows what's behind it).
-- `cut_y: <floor-block Y + 2>` removes everything above that level: the `iso` becomes a cutaway and `top` a floor plan (rooms, doorways, furniture).
+- `render.views` (up to 4, all from one read): `iso` (3D, camera SE) / `iso_sw|iso_ne|iso_nw`, `top` (roof), `north|south|east|west` (orthographic facade).
+- `render.cut_y: <floor-block Y + 2>` removes everything above that level. Use `render.format:"text"` for compact facts or `"plans"` for ASCII plans. Unread cells are magenta in images and `!` in plans; never infer an opening from them.
 - Axis labels on `top`/elevations are world coordinates — read a defect's position straight off the image, then confirm the exact block with `testforblock`.
-- Large builds: `coarse: 2` for the whole thing first, then re-scan a wing at full resolution.
-- `scan heightmap` gives the same kind of top-down map for terrain (plus `views:["iso"]` for 3D).
+- Reuse `snapshot_id` with a different `render` to obtain another view without reading again. Snapshots expire quickly and describe the capture interval, not the current world. For builds over 32,768 cells, inspect bounded sections; sampling stride is always one.
+- `scan action:"survey"` with 2D bounds gives a surface map (up to 4,096 columns), candidate IDs and optional footprint suggestions. Candidate bounds are heuristic surface extents, not verified building boundaries. Use fresh `validate_site` for build clearance and support.
 - **`look`** is the first-person counterpart: stand the camera where a player will be (`x y z` = eye position, floor Y + 2.62) and aim with `yaw`/`pitch` or `look_at_*`. Use it to check a room from inside, what's visible through a window (rays pass through glass), or whether a doorway/stair is visually obvious. The text names the block under the crosshair with its coordinates, and lists mobs in view and those hidden behind blocks.
 
 ## Verify a staircase is walkable (geometry)
 
 Facing-correct ≠ climbable. Check the geometry, not just the state:
 
-- Read back every step position with `scan probe`; its `cells` group non-air blocks by block + full states with their `positions`, and `paletteStates` preserves them in schematic exports. Check both positions and stair orientation.
+- Read back every step position with `block_query op:"read"` and exact 3D bounds; `data.result.cells` groups non-air blocks by full states and positions. Check both positions and stair orientation.
 - Assert each consecutive pair: `ΔY == +1` and horizontally **orthogonally adjacent** (Manhattan distance 1, not diagonal). Any `ΔY == 2` is a jump → fail.
-- Confirm the cell **two blocks above each step is loaded air** (step + head room) so the player isn't blocked climbing. Probe `cells` omit air, so a position missing from `cells` is air only when the probe had no `palette` filter and `stats.unknown` is 0; otherwise read it with `scan column`. Unloaded cells (`loaded:false`, `block:null`) are unknown, not empty.
+- Confirm the cell **two blocks above each step is loaded air** so the player isn't blocked climbing. Exported `cells` omit air: an absent position is air only inside the requested bounds, with no `palette` filter and complete coverage. Otherwise use `block_query op:"get"` at that position. Unloaded cells (`loaded:false`, `block:null`) are unknown, not empty.
 - Top step must land flush with the exit (landing/trapdoor at +1 Y, adjacent) — no final 2-block scramble.
 
 A staircase that passes `testforblock` for facing but fails any of these is still a fail.
 
 ## Find the build ceiling
 
-Binary-search with `blocks set_block` (returns real errors) at descending Y until one succeeds. The highest success is the ceiling. One observed world capped at y=86. Do this before any tall build.
+The scan API currently supports the Overworld (-64..319). Check the target dimension and planned bounds before a tall build; do not place test blocks merely to discover this limit.
 
 ## Confirm a fill/carve worked
 
@@ -65,7 +65,7 @@ Binary-search with `blocks set_block` (returns real errors) at descending Y unti
 
 ## Terrain / surface height
 
-`blocks get_top_solid_block <x> <z>` → highest solid block + name. Reliable and cheap. Returns "no solid blocks" if the chunk is unloaded — load it first.
+Use `survey` for an area and `validate_site` for an exact proposed envelope. `blocks get_top_solid_block <x> <z>` is a narrow follow-up when a single surface height is unresolved; an unloaded result is not proof of empty terrain.
 
 ## Reliable signals summary
 

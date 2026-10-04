@@ -101,43 +101,35 @@ describe("query tools", () => {
     expect(got.text.toLowerCase()).toContain("glass");
   });
 
-  test("scan probe reads back a non-air box", async () => {
+  test("block_query read reads back a non-air box", async () => {
     h.pack.clearLog();
     await h.client.callTool("execute_command", {
       command: "fill 50 64 50 52 66 52 minecraft:bricks",
     });
     await h.pack.drain();
-    const probe = await h.client.callTool("scan", {
-      action: "probe",
-      x: 50,
-      y: 64,
-      z: 50,
-      x2: 52,
-      y2: 66,
-      z2: 52,
+    const probe = await h.client.callTool("block_query", {
+      op: "read",
+      bounds: { min: { x: 50, y: 64, z: 50 }, max: { x: 52, y: 66, z: 52 } },
     });
     expect(probe.isError).toBe(false);
     expect(probe.text.toLowerCase()).toContain("brick");
   });
 
-  test("scan heightmap finds the surface placed via command", async () => {
+  test("scan survey finds the surface placed via command", async () => {
     h.pack.clearLog();
     await h.client.callTool("execute_command", {
       command: "setblock 300 72 300 minecraft:gold_block",
     });
     await h.pack.drain();
     const hm = await h.client.callTool("scan", {
-      action: "heightmap",
-      x: 300,
-      z: 300,
-      x2: 300,
-      z2: 300,
+      action: "survey",
+      bounds: { min: { x: 300, z: 300 }, max: { x: 300, z: 300 } },
     });
     expect(hm.isError).toBe(false);
     expect(hm.text).toContain("gold_block");
   });
 
-  test("scan heightmap sees water as the surface and reports its depth", async () => {
+  test("scan survey sees water as an obstruction", async () => {
     h.pack.clearLog();
     await h.client.callTool("execute_command", {
       command: "fill 500 60 500 501 60 501 minecraft:sand",
@@ -147,32 +139,27 @@ describe("query tools", () => {
     });
     await h.pack.drain();
     const hm = await h.client.callTool("scan", {
-      action: "heightmap",
-      x: 500,
-      z: 500,
-      x2: 501,
-      z2: 501,
+      action: "survey",
+      bounds: { min: { x: 500, z: 500 }, max: { x: 501, z: 501 } },
     });
     expect(hm.isError).toBe(false);
-    expect(hm.text).toContain("Surface: water 100% (water up to 3 deep)");
+    expect(hm.text).toContain("water");
     expect(hm.images).toHaveLength(1);
   });
 
-  test("scan structure returns PNG image content blocks over MCP", async () => {
+  test("scan inspect returns PNG image content blocks over MCP", async () => {
     h.pack.clearLog();
     await h.client.callTool("execute_command", {
       command: "fill 400 64 400 404 67 404 minecraft:stone_bricks hollow",
     });
     await h.pack.drain();
     const out = await h.client.callTool("scan", {
-      action: "structure",
-      x: 402,
-      y: 65,
-      z: 402,
-      radius: 4,
-      up: 4,
-      down: 2,
-      views: ["iso", "north"],
+      action: "inspect",
+      bounds: {
+        min: { x: 398, y: 63, z: 398 },
+        max: { x: 406, y: 69, z: 406 },
+      },
+      render: { views: ["iso", "north"] },
     });
     expect(out.isError).toBe(false);
     expect(out.images).toHaveLength(2);
@@ -181,7 +168,7 @@ describe("query tools", () => {
       const bytes = Buffer.from(img.data, "base64");
       expect(bytes.subarray(1, 4).toString()).toBe("PNG");
     }
-    expect(out.text).toContain("Samples:");
+    expect(out.text.toLowerCase()).toContain("coverage");
     expect(out.text).not.toContain("CROSS-SECTION");
     expect(out.text).not.toContain("windows:");
     expect(out.text).not.toContain('"section"');

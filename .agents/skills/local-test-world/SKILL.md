@@ -45,8 +45,8 @@ prefix each command with `cd <repo> &&` when in doubt.
 .agents/skills/local-test-world/scripts/bds.sh up --scene
 
 # 3. Call tools. Images land in /tmp/mc-local/<label>-<n>.png
-bun .agents/skills/local-test-world/scripts/call.ts scan '{"action":"heightmap","x":11,"z":-1,"x2":22,"z2":10}' --label pond
-bun .agents/skills/local-test-world/scripts/call.ts scan '{"action":"structure","x":4,"y":-58,"z":3,"radius":7}' --label house
+bun .agents/skills/local-test-world/scripts/call.ts scan '{"action":"survey","bounds":{"min":{"x":11,"z":-1},"max":{"x":22,"z":10}}}' --label pond
+bun .agents/skills/local-test-world/scripts/call.ts scan '{"action":"inspect","bounds":{"min":{"x":-3,"y":-61,"z":-4},"max":{"x":11,"y":-48,"z":10}}}' --label house
 bun .agents/skills/local-test-world/scripts/call.ts look '{"x":15.5,"y":-58.4,"z":15.5,"look_at_x":4,"look_at_y":-58,"look_at_z":3}' --label yard
 ```
 
@@ -102,12 +102,13 @@ bun .agents/skills/local-test-world/scripts/call.ts <tool> '<json args>' [--labe
 
 - Exit codes: `0` ok, `1` tool error or timeout, `2` bridge unreachable.
 - Argument names come from the tool's `inputSchema` in
-  `src/tools/core/<tool>.ts`. Check there rather than guessing. For example,
-  `scan` heightmap takes a box (`x`,`z`,`x2`,`z2`) while structure takes a
-  center and `radius`, and `entities` takes `x`/`y`/`z`, not `location`.
+  `src/tools/core/<tool>.ts` (scan uses `src/scan/schema.ts`). Check there rather than guessing.
+  `scan survey` takes 2D `bounds:{min:{x,z},max:{x,z}}`; `inspect` and
+  `validate_site` take 3D bounds. `entities` takes `x`/`y`/`z`, not `location`.
 - Raw game commands go through `execute_command` with `{"command":"…"}`.
-- For ground truth on one spot, use `scan` with `action: "column"` (`x`, `z`,
-  `y`, `y2`) or `block_query` with `op: "get"`.
+- For ground truth, use `block_query op:"get"` at one spot or `op:"read"`
+  with 3D bounds for a column/volume. `schematic action:"capture"` exports full states.
+  `scan validate_site` always reads fresh; `inspect snapshot_id` renders historical data.
 - **Built-in MCP tools:** the project `.mcp.json` points at
   `localhost:8060/mcp` with `Bearer ${MCP_BRIDGE_TOKEN}`. If Claude Code is
   started with `MCP_BRIDGE_TOKEN=e2e-token`, its own `minecraft-bedrock` tools

@@ -18,12 +18,12 @@ Reliable building on the `minecraft-bedrock` MCP server. Built from hard-won ses
 ## Procedure
 
 1. **Resolve a player.** `execute_command list` (or `player list_all_players`) for online names. Pass `player_name` explicitly when more than one may be online — see `mc-player`. You usually don't act _on_ the player; you just need to know who's there and stay away from them.
-2. **Load and probe the site — not just the ceiling.** The chunk is unloaded until you load it, so this order matters:
-   - `execute_command tickingarea add …` over the build box (a uniquely-named area).
-   - `scan heightmap` across the footprint — this forces the chunks to load. (`get_top_solid_block` before this returns "No solid blocks under specified position", which is the unloaded-chunk lie, not real terrain.) It returns a top-down color map of the site (water shaded by depth, cliffs, tree canopies, existing builds, you and nearby mobs marked) and the text reports how deep any water is — look at it before choosing the base Y. Surface Ys there include water and leaves; for the solid ground under them use `get_top_solid_block`.
-   - `get_top_solid_block` at the center and all corners. Now you have real surface Ys.
-   - **Assess suitability.** If the surface is water/lava, a steep cliff, or wildly uneven, the requested structure will end up submerged or floating. Pick a clean base Y (and grade/bridge uneven ground — see step 4) or shift the site to solid dry land. A submerged build counts as a failure even if every block placed.
-   - For tall builds, also probe the ceiling: test-place a block at the intended max Y and design under whatever succeeds.
+2. **Survey once, then validate the chosen site.** `scan` loads missing chunks automatically; do not move a player to scan.
+   - Call `scan` with `action:"survey"`, explicit 2D `bounds:{min:{x,z},max:{x,z}}` (or `target:{x,z}` / `target:{player_name}` and `radius`), and `footprint:{width,depth,height}`. It returns a surface map, heuristic candidate IDs, and up to five unvalidated sites. All bounds are inclusive; a floor at Y=64 belongs inside the proposed construction envelope.
+   - For a build beside an existing house, identify its candidate on the map. If its full extent is uncertain, call `inspect` with the survey's `snapshot_id` and `candidate_id`; otherwise use exact known bounds. Candidates describe observed surfaces and can merge connected objects, so preserve uncertain neighboring areas conservatively. Use `reference`, `side`, and `setback` on the survey to constrain site suggestions.
+   - Call `scan` with `action:"validate_site"`, the proposed 3D `bounds`, optional `clearance`, and the neighbor bounds in `exclude` plus `setback`. It freshly checks every required air cell and support cell. Only `status:"clear"` authorizes treating that site as empty and supported. `blocked` means change the plan; `unknown` means resolve the unread cells. A clear result is not a reservation: revalidate after relevant edits or delays.
+   - **Stop scanning when the reference and site are resolved.** No routine center/corner probes or repeated views are needed. Reuse `inspect` snapshots for other views; they are historical and never validate a site. If no flat dry site fits, narrow the question to the obstruction or choose another location. Plan any grading explicitly and validate the resulting envelope afterward.
+   - Keep the construction envelope within the Overworld build range (-64..319). Add a uniquely named ticking area only when subsequent raw build commands need it.
 3. **Build coarse-to-fine:**
    - Floor: one `/fill … <material>`.
    - Solid mass: one `/fill … <material>` for the full volume (Bedrock `/fill` cap ~32768 blocks; split larger volumes).
@@ -38,8 +38,8 @@ Reliable building on the `minecraft-bedrock` MCP server. Built from hard-won ses
 
 Confirm state with cheap, deterministic reads:
 
-- **Look at it.** `scan structure x y z radius up down views:["iso","north","top"]` renders the finished build as images from one probe: a 3D view, a facade elevation, and a roof view. Holes, a missing roof ridge, a wall one block short, a door on the wrong side, or a lopsided gable are obvious in the picture and invisible in counts. Add `cut_y` (a storey's floor-block Y + 2) to see the floor plan and interior. For "what does it look like standing here", use `look` (first-person, sees through windows).
-- `scan probe` over a slice/volume against the expected block palette: gives matched/unknown counts so you see gaps and continuity in one call.
+- **Look at it.** `scan` with `action:"inspect"`, exact 3D `bounds`, and `render:{views:["iso","north","top"]}` renders the build from one read. Add `render.cut_y` (a storey's floor-block Y + 2) to see the interior. Reuse the returned `snapshot_id` for another view without rereading the world. For a first-person view, use `look`.
+- `block_query` with `op:"read"` and exact 3D `bounds` reads a slice or volume with full block states. Check coverage before interpreting gaps; unread cells are not air.
 - `testforblock` at a few decisive points (wall height, interior air for hollow, doorway gap).
 - Include one **discrimination control**: test a known-air cell _for_ the solid block and confirm it correctly fails — proves your probe distinguishes air from solid rather than rubber-stamping. (See `mc-verify` for more.)
 
@@ -49,7 +49,7 @@ There is no copy/rotate tool — use Bedrock's own commands through `execute_com
 
 - **Copy:** `clone <x1> <y1> <z1> <x2> <y2> <z2> <dx> <dy> <dz>`.
 - **Rotate / mirror:** `structure save <name> <x1> <y1> <z1> <x2> <y2> <z2> false memory` (`false` = leave mobs/items behind; omit it to copy them too), then `structure load <name> <dx> <dy> <dz> <0_degrees|90_degrees|180_degrees|270_degrees> <none|x|z|xz>`.
-- Load the destination with a `tickingarea` first, then `scan structure` the result to check it landed where and how you meant.
+- Load the destination with a `tickingarea` first, then `scan inspect` with exact destination bounds to check the result. For portable state-preserving copies, use `schematic action:"capture"` and pass `data.result` to `schematic` with the new `origin`.
 
 ## Parallelize with a team of agents
 

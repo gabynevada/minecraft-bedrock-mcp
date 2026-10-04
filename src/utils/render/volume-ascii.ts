@@ -37,8 +37,9 @@ export interface VolumeRenderInput {
   origin: { x: number; y: number; z: number };
   /** [sx, sy, sz] box size in blocks. */
   size: [number, number, number];
-  /** Non-air cells (probe output). Anything in-box but absent = air. */
+  /** Known non-air cells. Absence means air only outside the unknown mask. */
   cells: VoxelCell[];
+  unknown?: Array<{ x: number; y: number; z: number }>;
   /** Optional player position, marked `&` and used to pick the section. */
   player?: { x: number; y: number; z: number };
   /** Hard cap on rendered plan edge; larger structures downsample. */
@@ -58,6 +59,7 @@ export interface VolumeRenderInput {
 }
 
 type Class =
+  | "unknown"
   | "open"
   | "room"
   | "solid"
@@ -69,6 +71,7 @@ type Class =
   | "other";
 
 const GLYPH: Record<Class, string> = {
+  unknown: "!",
   open: " ",
   room: "·",
   solid: "#",
@@ -82,7 +85,7 @@ const GLYPH: Record<Class, string> = {
 
 const LEGEND =
   "#=wall/solid  ·=room(enclosed air)  (blank)=open air  G=glass/window  " +
-  "D=door  ==panel(slab/stair/trapdoor)  *=light  :=ground  ?=other  &=player";
+  "D=door  ==panel(slab/stair/trapdoor)  *=light  :=ground  ?=other  !=unread  &=player";
 
 /** Classes that count as "the structure" for bounding-box purposes. */
 const STRUCTURAL = new Set<Class>(["solid", "glass", "door", "panel", "light"]);
@@ -169,7 +172,9 @@ export interface VolumeRenderOutput {
 
 export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   const { origin, size } = input;
-  const includeAnalysis = input.includeAnalysis !== false;
+  // Incomplete observations cannot establish rooms, openings or their absence.
+  const includeAnalysis =
+    input.includeAnalysis !== false && !input.unknown?.length;
   const includeSection = input.includeSection !== false;
   const [sx, sy, sz] = size;
   const idx = (xi: number, yi: number, zi: number) => xi + sx * (zi + sz * yi);
@@ -187,6 +192,13 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
     if (xi < 0 || yi < 0 || zi < 0 || xi >= sx || yi >= sy || zi >= sz)
       continue;
     cls[idx(xi, yi, zi)] = classifyBlock(c.block);
+  }
+  for (const c of input.unknown ?? []) {
+    const xi = Math.round((c.x - origin.x) / SC);
+    const yi = Math.round((c.y - origin.y) / SC);
+    const zi = Math.round((c.z - origin.z) / SC);
+    if (xi >= 0 && yi >= 0 && zi >= 0 && xi < sx && yi < sy && zi < sz)
+      cls[idx(xi, yi, zi)] = "unknown";
   }
 
   // Track each level independently so an overhanging roof does not move
@@ -222,7 +234,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   // Bbox-interior (not flood-fill) so a single unglazed hole can't "leak"
   // and reclassify a whole storey as outside. Air outside bbox = open.
   let roomCount = 0;
-  if (bb && (includeAnalysis || includeSection || input.includePlans)) {
+  if (bb && includeAnalysis) {
     for (let yi = bb.y0 + 1; yi < bb.y1; yi++)
       for (let zi = bb.z0 + 1; zi < bb.z1; zi++)
         for (let xi = bb.x0 + 1; xi < bb.x1; xi++) {
@@ -260,13 +272,15 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   const glyphAt = (xi: number, yi: number, zi: number) =>
     isPlayer(xi, yi, zi) ? "&" : GLYPH[cls[idx(xi, yi, zi)] ?? "open"];
 
-  // Crop window: structure bbox + 1, clamped to the probe box.
-  const cx0 = bb ? Math.max(0, bb.x0 - 1) : 0;
-  const cx1 = bb ? Math.min(sx - 1, bb.x1 + 1) : sx - 1;
-  const cy0 = bb ? Math.max(0, bb.y0 - 1) : 0;
-  const cy1 = bb ? Math.min(sy - 1, bb.y1 + 1) : sy - 1;
-  const cz0 = bb ? Math.max(0, bb.z0 - 1) : 0;
-  const cz1 = bb ? Math.min(sz - 1, bb.z1 + 1) : sz - 1;
+  // Factual views retain the requested bounds, including unknown cells beyond
+  // a known object's extent. Only optional architectural analysis crops.
+  const crop = includeAnalysis ? bb : null;
+  const cx0 = crop ? Math.max(0, crop.x0 - 1) : 0;
+  const cx1 = crop ? Math.min(sx - 1, crop.x1 + 1) : sx - 1;
+  const cy0 = crop ? Math.max(0, crop.y0 - 1) : 0;
+  const cy1 = crop ? Math.min(sy - 1, crop.y1 + 1) : sy - 1;
+  const cz0 = crop ? Math.max(0, crop.z0 - 1) : 0;
+  const cz1 = crop ? Math.min(sz - 1, crop.z1 + 1) : sz - 1;
 
   const cropW = cx1 - cx0 + 1;
   const cropD = cz1 - cz0 + 1;
@@ -278,6 +292,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
     // Highest-priority glyph in the step×step cell so a thin wall/window
     // survives decimation (priority: player>door>glass>solid>panel>...).
     const order: Record<string, number> = {
+      "!": 10,
       "&": 9,
       D: 8,
       G: 7,
@@ -704,7 +719,11 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   return {
     plans,
     section,
-    summary: includeAnalysis ? summary : "",
+    summary: input.unknown?.length
+      ? "Architectural analysis unavailable: observation contains unread cells (!)."
+      : includeAnalysis
+        ? summary
+        : "",
     boundsWarning,
     bbox: bboxWorld,
     openings: openings.map((o) => ({
