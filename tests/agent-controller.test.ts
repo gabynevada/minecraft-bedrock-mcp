@@ -123,29 +123,28 @@ const dimension = {
     permutation: { getAllStates: () => ({}) },
   }),
 };
-await mock.module("@minecraft/server", () => ({
-  world: {
-    afterEvents: {
-      entityHurt: {
-        subscribe: (fn: (event: Hurt) => void) => hurtCallbacks.push(fn),
-      },
-      playerSpawn: {
-        subscribe: (fn: (event: Spawn) => void) => spawnCallbacks.push(fn),
-      },
-      entityDie: {
-        subscribe: (fn: (event: Die) => void) => dieCallbacks.push(fn),
-      },
+const fakeWorld = {
+  afterEvents: {
+    entityHurt: {
+      subscribe: (fn: (event: Hurt) => void) => hurtCallbacks.push(fn),
     },
-    getEntity: (id: string) => players.find((p) => p.id === id && p.isValid),
-    getDynamicPropertyIds: () => [...properties.keys()],
-    getDynamicProperty: (k: string) => properties.get(k),
-    setDynamicProperty: (
-      k: string,
-      v: string | number | boolean | undefined
-    ) => (v === undefined ? properties.delete(k) : properties.set(k, v)),
-    getAllPlayers: () => players.filter((p) => p.isValid),
-    getDimension: () => dimension,
+    playerSpawn: {
+      subscribe: (fn: (event: Spawn) => void) => spawnCallbacks.push(fn),
+    },
+    entityDie: {
+      subscribe: (fn: (event: Die) => void) => dieCallbacks.push(fn),
+    },
   },
+  getEntity: (id: string) => players.find((p) => p.id === id && p.isValid),
+  getDynamicPropertyIds: () => [...properties.keys()],
+  getDynamicProperty: (k: string) => properties.get(k),
+  setDynamicProperty: (k: string, v: string | number | boolean | undefined) =>
+    v === undefined ? properties.delete(k) : properties.set(k, v),
+  getAllPlayers: () => players.filter((p) => p.isValid),
+  getDimension: () => dimension,
+};
+await mock.module("@minecraft/server", () => ({
+  world: fakeWorld,
   system: {
     get currentTick() {
       return tick;
@@ -3930,10 +3929,9 @@ test("perception frame reuses stable sightings but invalidates changed poses and
 test("hunt name lookup is shared only within a synchronous frame", async () => {
   const { playersNamed, withPerceptionFrame } =
     await import("../behavior-pack/src/agent-perception.js");
-  const { world } = await import("@minecraft/server");
   const quarry = new FakePlayer("Quarry");
   players.push(quarry);
-  const reads = spyOn(world, "getAllPlayers");
+  const reads = spyOn(fakeWorld, "getAllPlayers");
   try {
     withPerceptionFrame(() => {
       for (let i = 0; i < 16; i++)
