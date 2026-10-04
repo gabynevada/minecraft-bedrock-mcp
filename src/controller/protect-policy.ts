@@ -63,6 +63,12 @@ export const protectGoalSchema = z
       .describe(
         "Keep guarding until the goal limit: rejoin, respawn, resupply and return beside the ward instead of escalating."
       ),
+    navigation: z
+      .object({
+        recovery: z.enum(["walk_then_teleport", "never"]),
+      })
+      .strict()
+      .optional(),
     resupply: z
       .object({ x: z.number().int(), y: z.number().int(), z: z.number().int() })
       .strict()
@@ -83,6 +89,10 @@ export const protectGoalSchema = z
   .refine(
     (g) => !g.resupply || g.persistent,
     "resupply requires persistent protection"
+  )
+  .refine(
+    (g) => g.navigation?.recovery !== "walk_then_teleport" || g.persistent,
+    "teleport recovery requires persistent protection"
   );
 export type ProtectGoal = z.infer<typeof protectGoalSchema>;
 export interface ProtectOption {

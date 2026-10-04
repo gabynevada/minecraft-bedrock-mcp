@@ -480,6 +480,7 @@ export function startAssignedBehavior(
         }
         const distance = Math.hypot(
           p.location.x - ward.position.x,
+          p.location.y - ward.position.y,
           p.location.z - ward.position.z
         );
         ev["remaining_distance"] = distance;
@@ -530,6 +531,7 @@ export function startAssignedBehavior(
         const goal = input.position ?? a.lastSeen(b.registration).position;
         const distance = Math.hypot(
           p.location.x - goal.x,
+          p.location.y - goal.y,
           p.location.z - goal.z
         );
         ev["remaining_distance"] = distance;
@@ -570,6 +572,7 @@ export function startAssignedBehavior(
         }
         const distance = Math.hypot(
           p.location.x - goal.x,
+          p.location.y - goal.y,
           p.location.z - goal.z
         );
         ev["remaining_distance"] = distance;

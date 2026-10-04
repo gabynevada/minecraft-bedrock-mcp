@@ -1,3 +1,4 @@
+import { startEscort } from "./agent-escort.js";
 import { startAssignedBehavior } from "./agent-behavior.js";
 import { startResupply } from "./agent-resupply.js";
 import {
@@ -64,6 +65,8 @@ interface Running {
   cancelUse?: () => void;
 }
 interface Managed {
+  escort?: ReturnType<typeof startEscort>;
+  lastNavigation?: import("./agent-protocol.js").NavigationView;
   identity: string;
   owner: string;
   principal?: string;
@@ -255,6 +258,12 @@ const sameBlock = (a: Vector3, b: Vector3): boolean =>
 const error = (reason: string): never => {
   throw new Error(reason);
 };
+function stopEscort(m: Managed, reason: string) {
+  if (!m.escort) return;
+  m.escort.cancel(reason);
+  m.lastNavigation = { ...m.escort.view };
+  m.escort = undefined;
+}
 function stopNative(p?: SimulatedPlayer): void {
   if (!p?.isValid) return;
   for (const stop of [
@@ -306,6 +315,11 @@ function snapshot(
 ): AgentSnapshot {
   const p = m.player;
   const record = {
+    ...((m.escort?.view ?? m.lastNavigation)
+      ? {
+          navigation: { ...(m.escort?.view ?? m.lastNavigation)! },
+        }
+      : {}),
     agent_id: m.identity,
     name: m.name,
     appearance: m.appearance,
@@ -535,6 +549,36 @@ function start(
   };
   try {
     if (input.guard) checkGuard(player(m), snapshot(m), input.guard);
+    if (input.behavior?.continuous) {
+      if (
+        input.action !== "behavior" ||
+        input.behavior.kind !== "escort" ||
+        !input.guard
+      )
+        error("INVALID_ESCORT_INTENT");
+      if (m.escort?.view.registration !== input.behavior.registration) {
+        stopEscort(m, "INTENT_REPLACED");
+        m.escort = startEscort(player(m), m.identity, m.owner, input.behavior);
+        if (m.lastNavigation) {
+          for (const key of [
+            "replans",
+            "failed_plans",
+            "useful_distance",
+            "teleports",
+          ] as const)
+            m.escort.view[key] = m.lastNavigation[key];
+          if (m.lastNavigation.last_teleport)
+            m.escort.view.last_teleport = { ...m.lastNavigation.last_teleport };
+        }
+      } else m.escort.renew();
+      result.state = "completed";
+      result.evidence["outcome"] = "escort_intent_accepted";
+      result.evidence["expires_tick"] = m.escort.view.expires_tick;
+      m.current = undefined;
+      m.last = result;
+      return result;
+    }
+    stopEscort(m, "ACTION_PREEMPTED");
     if (input.action === "batch") {
       m.current = undefined;
       m.batch = { result, steps: input.steps!, index: 0, results: [] };
@@ -1344,6 +1388,8 @@ export function handleAgent(
         "AGENT_RECOVERY_REQUIRED: ask an administrator to recover this absent character"
       );
     if (task.op === "hunt") {
+      if (managed.owner === task.owner)
+        stopEscort(managed, "ASSIGNMENT_CHANGED");
       if (managed.owner !== task.owner) error("CONTROL_IN_USE");
       if (!task.hunt) {
         clearHunt(managed.identity, task.owner);
@@ -1377,6 +1423,8 @@ export function handleAgent(
       };
     }
     if (task.op === "protect") {
+      if (managed.owner === task.owner)
+        stopEscort(managed, "ASSIGNMENT_CHANGED");
       if (managed.owner !== task.owner) error("CONTROL_IN_USE");
       if (!task.protection) {
         clearProtection(managed.identity, task.owner);
@@ -1481,6 +1529,8 @@ export function handleAgent(
       if (managed.owner !== task.owner) error("CONTROL_IN_USE");
       const id = input.action_id;
       if (!id) error("ACTION_ID_REQUIRED");
+      if (managed.escort && managed.last?.action_id === id)
+        stopEscort(managed, "REQUEST_CANCELLED");
       const batch = managed.batch;
       if (batch && batch.result.action_id === id) {
         finish(managed, "cancelled", "REQUEST_CANCELLED");
@@ -1517,6 +1567,7 @@ export function handleAgent(
         error("CONTROL_BUSY");
       if (!managed.player?.isValid || snapshot(managed).lifecycle !== "alive")
         error("NOT_JOINED");
+      stopEscort(managed, "CONTROL_DELEGATED");
       clearAssignment(managed.identity);
       managed.owner = task.delegate_owner!;
       managed.renewed = Date.now();
@@ -1530,6 +1581,7 @@ export function handleAgent(
     }
     if (task.op === "release") {
       if (managed.owner === task.owner) {
+        stopEscort(managed, "SESSION_CLOSED");
         clearAssignment(managed.identity, task.owner);
         finish(managed, "cancelled", "SESSION_CLOSED");
         cancelQueue(managed, "SESSION_CLOSED");
@@ -1568,6 +1620,7 @@ export function handleAgent(
       )
         error("CONTROL_IN_USE");
       if (managed.owner && managed.owner !== task.owner) {
+        stopEscort(managed, "OWNER_CHANGED");
         finish(managed, "cancelled", "OWNER_CHANGED");
         cancelQueue(managed, "OWNER_CHANGED");
       }
@@ -1601,6 +1654,7 @@ system.runInterval(() => {
   for (const m of agents.values()) {
     const now = Date.now();
     if (m.released === null && now - m.renewed > 15000) {
+      stopEscort(m, "LEASE_EXPIRED");
       finish(m, "cancelled", "LEASE_EXPIRED");
       stopNative(m.player);
       m.released = now;
@@ -1681,11 +1735,26 @@ system.runInterval(() => {
       trackAssignment(
         m.identity,
         m.owner,
-        !m.current && !m.batch && !m.queue.length
+        !m.current &&
+          !m.batch &&
+          !m.queue.length &&
+          (!m.escort ||
+            ["holding", "searching", "blocked"].includes(m.escort.view.state))
       );
     } catch {
       // Entity invalidation during a tick must not stop other characters.
       // The next observation/authorization check reports lost protection.
+    }
+    if (m.escort) {
+      try {
+        player(m);
+        if (m.escort.check()) {
+          m.lastNavigation = { ...m.escort.view };
+          m.escort = undefined;
+        }
+      } catch (e) {
+        stopEscort(m, e instanceof Error ? e.message : String(e));
+      }
     }
     if (!m.current) continue;
     try {

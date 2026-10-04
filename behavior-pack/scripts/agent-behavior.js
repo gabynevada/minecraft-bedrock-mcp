@@ -433,7 +433,7 @@ export function startAssignedBehavior(p, agent, owner, input, result) {
                         throw e;
                     ward = known;
                 }
-                const distance = Math.hypot(p.location.x - ward.position.x, p.location.z - ward.position.z);
+                const distance = Math.hypot(p.location.x - ward.position.x, p.location.y - ward.position.y, p.location.z - ward.position.z);
                 ev["remaining_distance"] = distance;
                 if (distance <= Math.min(8, Math.max(2, b.follow_distance ?? 3)))
                     return complete(`${b.kind}_distance_reached`);
@@ -476,7 +476,7 @@ export function startAssignedBehavior(p, agent, owner, input, result) {
                 // A guardian walks to where its ward was last seen; a hunter to
                 // its chosen waypoint.
                 const goal = input.position ?? a.lastSeen(b.registration).position;
-                const distance = Math.hypot(p.location.x - goal.x, p.location.z - goal.z);
+                const distance = Math.hypot(p.location.x - goal.x, p.location.y - goal.y, p.location.z - goal.z);
                 ev["remaining_distance"] = distance;
                 if (distance <= Math.max(2, b.follow_distance ?? 3))
                     return complete("search_point_reached");
@@ -519,7 +519,7 @@ export function startAssignedBehavior(p, agent, owner, input, result) {
                         return complete("arena_edge");
                     throw e;
                 }
-                const distance = Math.hypot(p.location.x - goal.x, p.location.z - goal.z);
+                const distance = Math.hypot(p.location.x - goal.x, p.location.y - goal.y, p.location.z - goal.z);
                 ev["remaining_distance"] = distance;
                 if (head && distance <= MELEE_REACH)
                     return complete("quarry_in_reach");

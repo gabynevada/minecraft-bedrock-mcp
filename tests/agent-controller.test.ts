@@ -171,6 +171,7 @@ await mock.module("@minecraft/server", () => ({
   EnchantmentTypes: { get: () => undefined },
 }));
 await mock.module("@minecraft/server-gametest", () => ({
+  LookDuration: { Continuous: "Continuous" },
   spawnSimulatedPlayer: (_pos: unknown, name: string) => {
     const p = new FakePlayer(name);
     players.push(p);
@@ -2574,7 +2575,7 @@ test("engage_hostiles records witnessed hostile mobs near the ward once, never n
   }
 });
 
-test("rejoin teleports beside an unseen online ward, facing it; offline and plain registrations fail", async () => {
+test("persistent registration never teleports an unseen ward; offline and plain registrations fail", async () => {
   const { registerProtection, clearProtection } =
     await import("../behavior-pack/src/agent-protection.js");
   const guard = new FakePlayer("RejoinGuard"),
@@ -2610,11 +2611,8 @@ test("rejoin teleports beside an unseen online ward, facing it; offline and plai
     () => true
   );
   expect(view.player_entity_id).toBe(ward.id);
-  expect(Math.hypot(guard.location.x - 60, guard.location.z - 60)).toBeLessThan(
-    3.5
-  );
-  // Behind the ward, which faces south (+z).
-  expect(guard.location.z).toBeLessThan(60);
+  expect(guard.location).toEqual({ x: 24, y: -60, z: 20 });
+  expect(view.tracking).toBeUndefined();
   clearProtection("rejoin");
 });
 
@@ -3049,7 +3047,7 @@ test("a search ends as soon as either actor is hit", async () => {
   }
 });
 
-test("rejoin waits for a just-joined ward's chunks and turns toward a close visible ward instead of teleporting", async () => {
+test("registration waits for explicit recovery and turns toward a close visible ward without teleporting", async () => {
   const { registerProtection, clearProtection } =
     await import("../behavior-pack/src/agent-protection.js");
   const guard = new FakePlayer("SettleGuard"),
@@ -3077,9 +3075,7 @@ test("rejoin waits for a just-joined ward's chunks and turns toward a close visi
     )
   ).toThrow("PROTECTED_PLAYER_OFFLINE");
   spawnCallbacks.forEach((fn) => fn({ player: ward, initialSpawn: true }));
-  expect(() =>
-    registerProtection("settle", "owner", native, config, () => true)
-  ).toThrow("REJOIN_PENDING");
+  registerProtection("settle", "owner", native, config, () => true);
   expect(guard.location).toEqual({ x: 24, y: -60, z: 20 });
   const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 5001);
   try {
@@ -3090,9 +3086,7 @@ test("rejoin waits for a just-joined ward's chunks and turns toward a close visi
       { ...config, expires_at: Date.now() + 10000 },
       () => true
     );
-    expect(
-      Math.hypot(guard.location.x - 80, guard.location.z - 80)
-    ).toBeLessThan(3.5);
+    expect(guard.location).toEqual({ x: 24, y: -60, z: 20 });
   } finally {
     clock.mockRestore();
   }
@@ -3509,4 +3503,309 @@ test("native engagement strikes a hunted quarry and rechecks the hunt every tick
   expect(
     data(call({ action: "status", agent_id: f.agent })).action
   ).toMatchObject({ state: "failed", reason: "HUNT_NOT_AUTHORIZED" });
+});
+
+test("continuous escort receipts renew one movement owner without stopping or resetting progress", async () => {
+  const f = await behaviorFixture();
+  escortInput(f);
+  f.input.behavior!.continuous = true;
+  f.ward.location.z = 30;
+  const stops = spyOn(f.guard, "stopMoving");
+  const moves = spyOn(f.guard, "moveRelative");
+  try {
+    const accepted = data(call(f.input));
+    expect(accepted.action?.state).toBe("completed");
+    expect(accepted.action?.evidence["outcome"]).toBe("escort_intent_accepted");
+    advance(10);
+    const first = f.status().navigation!;
+    expect(first.state).toBe("walking");
+    expect(moves).toHaveBeenCalled();
+    const stopped = stops.mock.calls.length;
+    f.input.request_id = "renew";
+    f.input.guard!.tick = tick;
+    call(f.input);
+    expect(stops.mock.calls.length).toBe(stopped);
+    expect(f.status().navigation!.expires_tick).toBe(tick + 80);
+    expect(f.status().navigation!.stalled_ticks).toBe(first.stalled_ticks);
+    const deadline = f.status().navigation!.expires_tick;
+    advance(5);
+    call(f.input); // An identical retry cannot extend the intent's lifetime.
+    expect(f.status().navigation!.expires_tick).toBe(deadline);
+    expect(
+      call({ ...f.input, request_id: "other-owner" }, "other").statusCode
+    ).toBe(-1);
+    advance(76);
+    expect(f.status().navigation!.state).toBe("expired");
+    const moved = moves.mock.calls.length;
+    advance(5);
+    expect(moves.mock.calls.length).toBe(moved);
+  } finally {
+    moves.mockRestore();
+    stops.mockRestore();
+  }
+});
+
+for (const reason of [
+  "stop",
+  "cancel",
+  "hit",
+  "revoke",
+  "expiry",
+  "invalid",
+] as const)
+  test(`continuous escort stops for ${reason} and never resumes itself`, async () => {
+    const f = await behaviorFixture();
+    escortInput(f);
+    f.input.behavior!.continuous = true;
+    f.ward.location.z = 30;
+    const moves = spyOn(f.guard, "moveRelative");
+    try {
+      call(f.input);
+      advance(3);
+      if (reason === "stop")
+        call({
+          action: "stop",
+          agent_id: f.input.agent_id!,
+          request_id: "stop-escort",
+        });
+      if (reason === "cancel")
+        call(
+          {
+            action: "status",
+            agent_id: f.input.agent_id!,
+            action_id: f.input.request_id!,
+          },
+          "owner",
+          "cancel"
+        );
+      if (reason === "invalid") f.guard.isValid = false;
+      if (reason === "hit")
+        hurtCallbacks.forEach((fn) =>
+          fn({
+            hurtEntity: f.guard,
+            damage: 1,
+            damageSource: { cause: "fall" },
+          })
+        );
+      if (reason === "revoke")
+        (
+          await import("../behavior-pack/src/agent-protection.js")
+        ).clearProtection(f.input.agent_id!, "owner");
+      if (reason === "expiry") f.config.expires_at = Date.now() - 1;
+      advance(1);
+      expect(f.status().navigation?.state).toBe("interrupted");
+      const count = moves.mock.calls.length;
+      advance(10);
+      expect(moves.mock.calls.length).toBe(count);
+    } finally {
+      moves.mockRestore();
+    }
+  });
+
+test("escort cannot arrive directly below a player on another floor", async () => {
+  const f = await behaviorFixture();
+  escortInput(f);
+  f.ward.location = { ...f.guard.location, y: f.guard.location.y + 5 };
+  f.guard.lookAtLocation(f.ward.getHeadLocation());
+  call(f.input);
+  advance(2);
+  expect(f.status().action?.evidence["outcome"]).not.toBe(
+    "escort_distance_reached"
+  );
+  call({
+    action: "stop",
+    agent_id: f.input.agent_id!,
+    request_id: "stop-height",
+  });
+  f.input.request_id = "continuous-height";
+  f.input.guard!.tick = tick;
+  f.input.behavior!.continuous = true;
+  call(f.input);
+  advance(2);
+  expect(f.status().navigation?.state).not.toBe("holding");
+});
+
+test("persistent recovery requires confirmed failure or sustained extreme separation and preserves cooldown", async () => {
+  const { registerProtection, recoverEscort } =
+    await import("../behavior-pack/src/agent-protection.js");
+  const f = await behaviorFixture();
+  const agent = f.input.agent_id!;
+  const config = {
+    ...f.config,
+    rejoin: true,
+    navigation_recovery: "walk_then_teleport" as const,
+  };
+  registerProtection(agent, "owner", f.guard as never, config, () => true);
+  const view: import("../src/agent/protocol.js").NavigationView = {
+    state: "searching",
+    replans: 0,
+    failed_plans: 0,
+    stalled_ticks: 0,
+    useful_distance: 0,
+    recovery_attempts: 0,
+    teleports: 0,
+  };
+  f.ward.location.z = 28;
+  const blocked = spyOn(dimension, "getBlockFromRay").mockReturnValue(
+    {} as never
+  );
+  try {
+    advance(180);
+    expect(recoverEscort(agent, "owner", config.registration, view)).toBe(
+      false
+    );
+    expect(view.teleports).toBe(0);
+    // The recovery lookup may see hidden coordinates only to decide separation.
+    f.ward.location.z = 100;
+    blocked.mockRestore();
+    expect(recoverEscort(agent, "owner", config.registration, view)).toBe(
+      false
+    );
+    advance(59);
+    expect(recoverEscort(agent, "owner", config.registration, view)).toBe(
+      false
+    );
+    advance(1);
+    expect(recoverEscort(agent, "owner", config.registration, view)).toBe(true);
+    expect(view.last_teleport?.reason).toBe("EXTREME_SEPARATION");
+    expect(
+      Math.hypot(
+        f.guard.location.x - f.ward.location.x,
+        f.guard.location.z - f.ward.location.z
+      )
+    ).toBeLessThan(4);
+    // A new registration cannot erase the cooldown or bypass the never policy.
+    config.registration = "retry-registration";
+    registerProtection(agent, "owner", f.guard as never, config, () => true);
+    view.stalled_ticks = 120;
+    view.recovery_attempts = 2;
+    expect(recoverEscort(agent, "owner", config.registration, view)).toBe(
+      false
+    );
+    advance(300);
+    registerProtection(
+      agent,
+      "owner",
+      f.guard as never,
+      { ...config, navigation_recovery: "never" },
+      () => true
+    );
+    expect(recoverEscort(agent, "owner", config.registration, view)).toBe(
+      false
+    );
+    registerProtection(agent, "owner", f.guard as never, config, () => true);
+    expect(recoverEscort(agent, "owner", config.registration, view)).toBe(true);
+    expect(view.last_teleport?.reason).toBe("NAVIGATION_FAILED");
+  } finally {
+    blocked.mockRestore();
+  }
+});
+
+test("navigation does not count repeated side-to-side shuffling as useful progress", async () => {
+  const { GroundNavigator } =
+    await import("../behavior-pack/src/agent-navigation.js");
+  const p = new FakePlayer("Shuffle");
+  const nav = new GroundNavigator(p as never);
+  for (let i = 0; i <= 150; i++) {
+    p.location.x = 24 + (i % 2 ? 0.2 : 0);
+    nav.move({ x: 24, y: -60, z: 30 }, i, { distance: 3 });
+  }
+  expect(nav.view.stalled_ticks).toBeGreaterThanOrEqual(120);
+  expect(nav.view.state).toBe("blocked");
+  expect(nav.view.reason).toBe("NAVIGATION_STUCK");
+});
+
+test("an occluded stair waypoint is retained until its elevation is reached", async () => {
+  const { trackProtection, escortDestination } =
+    await import("../behavior-pack/src/agent-protection.js");
+  const f = await behaviorFixture();
+  const agent = f.input.agent_id!;
+  f.ward.location = { x: 24, y: -58.5, z: 24 };
+  f.guard.lookAtLocation(f.ward.getHeadLocation());
+  trackProtection(agent, "owner", false);
+  const blocked = spyOn(dimension, "getBlockFromRay").mockReturnValue(
+    {} as never
+  );
+  try {
+    f.guard.location = { x: 24, y: -59.5, z: 23.5 };
+    expect(escortDestination(agent, "owner", f.config.registration)).toEqual({
+      x: 24,
+      y: -58.5,
+      z: 24,
+    });
+    // A hidden player's later location is never substituted for the sighting.
+    f.ward.location = { x: 24, y: -54, z: 30 };
+    expect(escortDestination(agent, "owner", f.config.registration)).toEqual({
+      x: 24,
+      y: -58.5,
+      z: 24,
+    });
+    f.guard.location = { x: 24, y: -58.5, z: 24 };
+    expect(
+      escortDestination(agent, "owner", f.config.registration)
+    ).toBeUndefined();
+  } finally {
+    blocked.mockRestore();
+  }
+});
+
+test("following a ward back through visited terrain remains useful progress", async () => {
+  const { GroundNavigator } =
+    await import("../behavior-pack/src/agent-navigation.js");
+  const p = new FakePlayer("ReturnWalk");
+  const nav = new GroundNavigator(p as never);
+  for (let i = 0; i < 400; i++) {
+    p.location.x = i < 200 ? 24 + i / 5 : 64 - (i - 200) / 5;
+    nav.move({ ...p.location, x: p.location.x + (i < 200 ? 5 : -5) }, i, {
+      distance: 3,
+    });
+  }
+  expect(nav.view.useful_distance).toBeGreaterThan(65);
+  expect(nav.view.stalled_ticks).toBeLessThan(10);
+  expect(nav.view.state).not.toBe("blocked");
+});
+
+test("recovery reports an unsafe landing without teleporting and retries when safe", async () => {
+  const { startEscort } = await import("../behavior-pack/src/agent-escort.js");
+  const { registerProtection } =
+    await import("../behavior-pack/src/agent-protection.js");
+  const f = await behaviorFixture();
+  const agent = f.input.agent_id!;
+  registerProtection(
+    agent,
+    "owner",
+    f.guard as never,
+    {
+      ...f.config,
+      rejoin: true,
+      navigation_recovery: "walk_then_teleport",
+    },
+    () => true
+  );
+  const escort = startEscort(f.guard as never, agent, "owner", {
+    kind: "escort",
+    registration: f.config.registration,
+    continuous: true,
+  });
+  f.ward.location.z = 100;
+  escort.check();
+  advance(60);
+  escort.renew();
+  const original = dimension.getBlock;
+  const hazard = spyOn(dimension, "getBlock").mockImplementation((at) => ({
+    ...original(at),
+    typeId: at.y < -60 ? "minecraft:magma" : "minecraft:air",
+  }));
+  try {
+    escort.check();
+    expect(escort.view.teleports).toBe(0);
+    expect(escort.view.reason).toBe("REJOIN_NO_SAFE_SPOT");
+    hazard.mockRestore();
+    escort.check();
+    expect(escort.view.teleports).toBe(1);
+    expect(escort.view.reason).toBeUndefined();
+  } finally {
+    hazard.mockRestore();
+    escort.cancel("TEST_COMPLETE");
+  }
 });

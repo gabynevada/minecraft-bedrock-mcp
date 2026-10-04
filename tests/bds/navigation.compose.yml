@@ -1,0 +1,17 @@
+# Use only with docker-compose.bds-e2e.yml. Restoring the normal bridge removes
+# this fixture's placeholder credential and paid-provider network interception.
+services:
+  bridge:
+    environment:
+      MCP_AGENT_MODE: manual
+      MCP_BRIDGE_TOKEN: e2e-token
+      TYPESAFE_API_KEY: navigation-fixture-no-provider
+    volumes:
+      - ./tests/bds/navigation-provider.ts:/app/fixtures/navigation-provider.ts:ro
+    command:
+      - bun
+      - --preload
+      - ./fixtures/navigation-provider.ts
+      - src/server-pack.ts
+      - --port=8059
+      - --mcp-port=8060
