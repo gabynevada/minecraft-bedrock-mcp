@@ -399,24 +399,26 @@ test("loaded-region cleanup runs after request cancellation", async () => {
       return { statusCode: 0 };
     },
   } as unknown as import("../src/types/minecraft.js").World;
-  await agentContext.run(
-    {
-      controllerKey: "cleanup",
-      agentId: "cleanup",
-      initialized: true,
-      closed: false,
-      signal: abort.signal,
-    },
-    () =>
-      withLoadedRegion(
-        world,
-        { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 },
-        async () => {
-          abort.abort();
-        },
-        0
-      )
-  );
+  await expect(
+    agentContext.run(
+      {
+        controllerKey: "cleanup",
+        agentId: "cleanup",
+        initialized: true,
+        closed: false,
+        signal: abort.signal,
+      },
+      () =>
+        withLoadedRegion(
+          world,
+          { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1 },
+          async () => {
+            abort.abort();
+          },
+          0
+        )
+    )
+  ).rejects.toThrow();
   expect(removed).toBe(true);
 });
 

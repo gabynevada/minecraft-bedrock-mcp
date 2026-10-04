@@ -341,7 +341,7 @@ describe("rich-op tools", () => {
 });
 
 describe("build tools", () => {
-  test("build_cube places blocks via blockWriteOp (round-trip)", async () => {
+  test("build_cube places blocks via an ordered bulk write (round-trip)", async () => {
     h.pack.clearLog();
     const out = await h.client.callTool("build_shape", {
       shape: "cube",
@@ -361,8 +361,8 @@ describe("build tools", () => {
     expect(h.world.getBlockDirect(200, 64, 200).block).toBe("minecraft:stone");
     expect(h.world.getBlockDirect(201, 65, 201).block).toBe("minecraft:stone");
     expect(h.world.getBlockDirect(202, 66, 202).block).toBe("minecraft:stone");
-    // It must travel as blockWriteOp tasks, not raw setblock/fill commands.
-    expect(h.pack.tasksOfType("blockWriteOp").length).toBeGreaterThan(0);
+    expect(h.pack.tasksOfType("blockWriteBatchOp")).toHaveLength(1);
+    expect(h.pack.tasksOfType("blockWriteOp")).toHaveLength(0);
 
     const find = await h.client.callTool("block_query", {
       op: "find",

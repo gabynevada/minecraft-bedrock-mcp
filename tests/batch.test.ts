@@ -191,10 +191,14 @@ describe("BatchTool.execute", () => {
       expect(asData(result).chunkLoaded).toBe(false);
       expect(asData(result).succeeded).toBe(2);
       expect(executed).toEqual(commands);
-      expect(calls.filter((c) => c.startsWith("tickingarea add"))).toHaveLength(
-        1
+      const additions = calls.filter((c) => c.startsWith("tickingarea add"));
+      expect(additions).toHaveLength(1);
+      const name = additions[0]!.split(" ").pop()!;
+      // A thrown add has an unknown outcome, so clean up its owned name.
+      // An explicit refusal confirms that no lease was acquired.
+      expect(calls.filter((c) => c.startsWith("tickingarea remove"))).toEqual(
+        tickingArea === "throws" ? [`tickingarea remove ${name}`] : []
       );
-      expect(calls.some((c) => c.startsWith("tickingarea remove"))).toBe(false);
     }
   );
 

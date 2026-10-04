@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { agentContext } from "../agent/context.js";
 import type { World } from "../types/minecraft.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
+import { readBatches } from "../utils/bounded-reads.js";
 import { activeTickingAreas } from "../utils/integration/ensure-loaded.js";
 import type { HeightmapColumn } from "../utils/render/heightmap-ascii.js";
 import type {
@@ -239,9 +240,8 @@ export async function readVolume(
   let readCalls = 0;
   const sweep = async () => {
     const pending = points.filter((p) => !p.loaded);
-    for (let i = 0; i < pending.length; i += SCAN_LIMITS.VOLUME_BATCH) {
+    await readBatches(pending, SCAN_LIMITS.VOLUME_BATCH, async (batch) => {
       checkCancellation();
-      const batch = pending.slice(i, i + SCAN_LIMITS.VOLUME_BATCH);
       readCalls++;
       try {
         const response = await world.blockQueryOp({
@@ -249,7 +249,7 @@ export async function readVolume(
           locations: batch.map(({ x, y, z }) => ({ x, y, z })),
         });
         checkCancellation();
-        if (response.statusCode < 0) break;
+        if (response.statusCode < 0) return false;
         const requested = new Map(batch.map((p) => [key(p), p]));
         const accepted = normalizeBatch(
           object(response.data)?.blocks,
@@ -287,13 +287,14 @@ export async function readVolume(
         );
         for (const [location, sample] of accepted)
           Object.assign(requested.get(location)!, sample);
+        return true;
       } catch {
         checkCancellation();
         // A failed batch remains unknown and is eligible for the bounded retry.
-        // Do not send every remaining batch against a failing bridge.
-        break;
+        // Drain this window, but do not queue any later windows on failure.
+        return false;
       }
-    }
+    });
   };
   await sweep();
   await retryLoaded(world, bounds, sweep, () => points.every((p) => p.loaded));
@@ -325,9 +326,8 @@ export async function readSurface(
   let readCalls = 0;
   const sweep = async () => {
     const pending = columns.filter((p) => p.y === null);
-    for (let i = 0; i < pending.length; i += SCAN_LIMITS.SURFACE_BATCH) {
+    await readBatches(pending, SCAN_LIMITS.SURFACE_BATCH, async (batch) => {
       checkCancellation();
-      const batch = pending.slice(i, i + SCAN_LIMITS.SURFACE_BATCH);
       readCalls++;
       try {
         const response = await world.blockQueryOp({
@@ -336,7 +336,7 @@ export async function readSurface(
           yMax,
         });
         checkCancellation();
-        if (response.statusCode < 0) break;
+        if (response.statusCode < 0) return false;
         const requested = new Map(batch.map((p) => [`${p.x},${p.z}`, p]));
         const accepted = normalizeBatch(
           object(response.data)?.columns,
@@ -375,11 +375,12 @@ export async function readSurface(
         );
         for (const [location, column] of accepted)
           Object.assign(requested.get(location)!, column);
+        return true;
       } catch {
         checkCancellation();
-        break;
+        return false;
       }
-    }
+    });
   };
   await sweep();
   await retryLoaded(

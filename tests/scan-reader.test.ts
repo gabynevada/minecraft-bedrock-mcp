@@ -201,14 +201,15 @@ describe("bounded scan reader", () => {
       throw new Error("bridge timed out");
     });
     const volume = await readVolume(f.world, box(32768));
-    expect(f.calls).toHaveLength(2);
+    // Only the initial four-request window and its bounded retry are sent.
+    expect(f.calls).toHaveLength(8);
     expect(volume.coverage.unknown).toBe(32768);
     f.calls.length = 0;
     const surface = await readSurface(f.world, {
       min: { x: 0, z: 0 },
       max: { x: 63, z: 63 },
     });
-    expect(f.calls).toHaveLength(2);
+    expect(f.calls).toHaveLength(8);
     expect(surface.coverage.unknown).toBe(4096);
   });
 

@@ -14,8 +14,12 @@ import {
 import {
   withLoadedRegion,
   boundsOfRectangles,
-  isBenignZeroFill,
 } from "../../utils/integration/ensure-loaded.js";
+import {
+  writeBlockBatches,
+  writeVolume,
+} from "../../utils/integration/bulk-writes.js";
+import { UncertainBlockWriteError } from "../../utils/integration/write-errors.js";
 
 type BlockStates = Record<string, string | number | boolean>;
 interface BlockSpec {
@@ -410,48 +414,51 @@ export class SchematicTool extends BaseTool {
     // ---- Place everything inside ONE ticking area ----
     const placed = new Map<string, number>();
     const failures: Array<{ block: string; at: string; error: string }> = [];
+    let placementUncertain = false;
+    const operations = jobs.map(({ rect, spec }) => ({
+      ...rect,
+      blockId: spec.block,
+      states: spec.states,
+    }));
 
     const placeAll = async () => {
-      for (const {
-        key,
-        spec: { block, states },
-        rect,
-      } of jobs) {
-        try {
-          const single =
-            rect.from.x === rect.to.x &&
-            rect.from.y === rect.to.y &&
-            rect.from.z === rect.to.z;
-          if (single) {
-            await this.world!.setBlock(rect.from, block, { states });
-            placed.set(key, (placed.get(key) ?? 0) + 1);
-          } else {
-            const n = await this.world!.fillBlocks(rect.from, rect.to, block, {
-              states,
-            });
-            const vol =
-              (Math.abs(rect.to.x - rect.from.x) + 1) *
-              (Math.abs(rect.to.y - rect.from.y) + 1) *
-              (Math.abs(rect.to.z - rect.from.z) + 1);
-            placed.set(
-              key,
-              (placed.get(key) ?? 0) + (typeof n === "number" ? n : vol)
-            );
-          }
-        } catch (err) {
-          // "0 blocks filled" = blocks already correct: benign no-op,
-          // not a failure (count 0 placed, keep going).
-          if (isBenignZeroFill(err)) {
-            continue;
-          }
-          if (failures.length < 50) {
-            failures.push({
-              block,
-              at: `${rect.from.x},${rect.from.y},${rect.from.z}`,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
+      // Re-measure any retry rather than accumulating prior partial counts.
+      placed.clear();
+      failures.length = 0;
+      let acknowledged = 0;
+      try {
+        await writeBlockBatches(
+          this.world!,
+          operations,
+          (receipt, index) => {
+            acknowledged = index + 1;
+            const { key, spec, rect } = jobs[index]!;
+            if (receipt.success) {
+              placed.set(
+                key,
+                (placed.get(key) ?? 0) +
+                  (receipt.placed ?? writeVolume(operations[index]!))
+              );
+            } else if (failures.length < 50) {
+              failures.push({
+                block: spec.block,
+                at: `${rect.from.x},${rect.from.y},${rect.from.z}`,
+                error: receipt.error ?? "Block placement failed",
+              });
+            }
+          },
+          false
+        );
+      } catch (error) {
+        if (!(error instanceof UncertainBlockWriteError)) throw error;
+        placementUncertain = true;
+        const { rect, spec } = jobs[acknowledged]!;
+        failures.push({
+          block: spec.block,
+          at: `${rect.from.x},${rect.from.y},${rect.from.z}`,
+          error: error.message,
+        });
+        // Return acknowledged counts without replaying an unconfirmed batch.
       }
     };
 
@@ -470,6 +477,10 @@ export class SchematicTool extends BaseTool {
       message += ` ${failures.length} fill op(s) failed.`;
     } else if (missing > 0) {
       message += ` ${missing} fewer than requested (pre-existing matching blocks or build-height limits).`;
+    }
+    if (placementUncertain) {
+      message +=
+        " A write batch was not acknowledged; additional blocks may have been placed.";
     }
 
     return {
@@ -490,6 +501,7 @@ export class SchematicTool extends BaseTool {
           fillOps: b.fillOps,
         })),
         failures,
+        ...(placementUncertain ? { placementUncertain: true } : {}),
       },
     };
   }

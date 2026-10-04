@@ -54,6 +54,7 @@ async function packResults(
     statusCode: number;
     statusMessage: string;
     data?: unknown;
+    executionMs?: number;
   }>
 ): Promise<Response> {
   return fetch(`${BASE}/api/results`, {
@@ -152,6 +153,54 @@ describe("PackBridge HTTP transport", () => {
     expect(result.statusMessage).toBe("Time set");
   });
 
+  test("partial results release only completed tasks and status reports bounded metrics", async () => {
+    const first = bridge.blockQueryOp({ op: "get", x: 0, y: 0, z: 0 });
+    let secondFinished = false;
+    const second = bridge
+      .blockQueryOp({ op: "get", x: 1, y: 0, z: 0 })
+      .then((result) => {
+        secondFinished = true;
+        return result;
+      });
+    const { tasks } = await packPoll();
+    await packResults([
+      {
+        id: tasks[0]!["id"] as string,
+        statusCode: 0,
+        statusMessage: "ok",
+        executionMs: 7,
+      },
+    ]);
+    await first;
+    expect(secondFinished).toBe(false);
+    const status = (await (await fetch(`${BASE}/api/status`)).json()) as {
+      pendingCount: number;
+      pendingBytes: number;
+      performance: {
+        tasks: Record<
+          string,
+          { completed: number; executionMs: { mean: number } }
+        >;
+      };
+    };
+    expect(status.pendingCount).toBe(1);
+    expect(status.pendingBytes).toBeGreaterThan(0);
+    expect(status.performance.tasks["blockQueryOp.get"]?.completed).toBe(1);
+    expect(status.performance.tasks["blockQueryOp.get"]?.executionMs.mean).toBe(
+      7
+    );
+    await packResults([
+      { id: tasks[1]!["id"] as string, statusCode: 0, statusMessage: "ok" },
+    ]);
+    await second;
+    const empty = (await (await fetch(`${BASE}/api/status`)).json()) as {
+      pendingCount: number;
+      pendingBytes: number;
+    };
+    expect(empty.pendingCount).toBe(0);
+    expect(empty.pendingBytes).toBe(0);
+  });
+
   test("failed command returns negative statusCode", async () => {
     const cmdPromise = bridge.runCommand("setblock 0 0 0 invalid_block");
     await new Promise((r) => setTimeout(r, 10));
@@ -162,6 +211,57 @@ describe("PackBridge HTTP transport", () => {
     ]);
     const result = await cmdPromise;
     expect(result.statusCode).toBe(-2);
+  });
+
+  test("duplicate task ids cannot leak pending byte accounting", async () => {
+    const task = {
+      type: "cmd" as const,
+      id: "duplicate-test",
+      cmd: "time query daytime",
+    };
+    const pending = bridge.enqueueTask(task);
+    await expect(bridge.enqueueTask(task)).rejects.toThrow("DUPLICATE_TASK_ID");
+    expect((await packPoll()).tasks).toHaveLength(1);
+    await packResults([{ id: task.id, statusCode: 0, statusMessage: "ok" }]);
+    await pending;
+    const status = (await (await fetch(`${BASE}/api/status`)).json()) as {
+      pendingBytes: number;
+    };
+    expect(status.pendingBytes).toBe(0);
+  });
+
+  test("bulk receipt failures count as failed tasks despite a delivered envelope", async () => {
+    const pending = bridge.enqueueTask({
+      type: "blockWriteBatchOp",
+      id: "partial-metrics",
+      operations: [
+        {
+          from: { x: 0, y: 0, z: 0 },
+          to: { x: 0, y: 0, z: 0 },
+          blockId: "stone",
+        },
+      ],
+      stopOnError: true,
+    });
+    await packPoll();
+    await packResults([
+      {
+        id: "partial-metrics",
+        statusCode: 0,
+        statusMessage: "ok",
+        data: { receipts: [{ success: false, error: "unloaded" }] },
+      },
+    ]);
+    await pending;
+    const status = (await (await fetch(`${BASE}/api/status`)).json()) as {
+      performance: {
+        tasks: Record<string, { failed: number; completed: number }>;
+      };
+    };
+    expect(status.performance.tasks["blockWriteBatchOp"]).toMatchObject({
+      failed: 1,
+      completed: 0,
+    });
   });
 
   test("PackWorldAdapter.runCommand wraps result in statusCode/statusMessage", async () => {

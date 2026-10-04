@@ -132,10 +132,17 @@ describe("LookTool", () => {
       getPlayers: async () => [],
       runCommand: async () => ({ statusCode: 0, statusMessage: "" }),
       blockQueryOp: async (a: {
+        op?: string;
         rowStart?: number;
         rowEnd?: number;
         width?: number;
       }) => {
+        if (a.op === "loaded")
+          return {
+            statusCode: 0,
+            statusMessage: "",
+            data: { loaded: true, checked: 1 },
+          };
         calls.push(a);
         const n = (a.width ?? 0) * ((a.rowEnd ?? 0) - (a.rowStart ?? 0));
         return {
