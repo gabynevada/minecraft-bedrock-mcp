@@ -33,6 +33,25 @@ test("goal policies and runtime metadata remain available without extra tools", 
   expect(missing.error).toBeDefined();
 });
 
+test("native operation receipts are available through authenticated MCP resources", async () => {
+  const response = await h.client.callTool("execute_command", {
+    command: "say receipt fixture",
+  });
+  const envelope = response.raw.result!["structuredContent"] as {
+    data: { id: string };
+  };
+  const resource = await h.client.readResource(
+    `minecraft://operations/${envelope.data.id}`
+  );
+  expect(resource.error).toBeUndefined();
+  expect(JSON.stringify(resource.result)).toContain(
+    '\\"outcome\\":\\"completed\\"'
+  );
+  expect(JSON.stringify(resource.result)).toContain("receipt fixture");
+  const missing = await h.client.readResource("minecraft://operations/missing");
+  expect(missing.error).toBeDefined();
+});
+
 test("oversized MCP result is retrievable as bounded resources and measured", async () => {
   const value = "exact".repeat(12000);
   const stub = spyOn(BlockQueryTool.prototype, "execute").mockResolvedValueOnce(

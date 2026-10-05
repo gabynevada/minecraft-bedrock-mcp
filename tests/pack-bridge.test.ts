@@ -296,7 +296,7 @@ describe("PackBridge HTTP transport", () => {
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
     const task = tasks.find((t) =>
-      (t["cmd"] as string | undefined)?.startsWith("tell Kai ")
+      (t["cmd"] as string | undefined)?.startsWith('tell "Kai" ')
     );
     expect(task).toBeDefined();
     await packResults(
@@ -483,7 +483,7 @@ describe("PackBridge HTTP transport", () => {
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
     const task = tasks.find((t) =>
-      (t["cmd"] as string | undefined)?.startsWith("tp Gaby 10 64 -5")
+      (t["cmd"] as string | undefined)?.startsWith('tp "Gaby" 10 64 -5')
     );
     expect(task).toBeDefined();
     await packResults(
@@ -502,7 +502,7 @@ describe("PackBridge HTTP transport", () => {
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
     const task = tasks.find((t) =>
-      (t["cmd"] as string | undefined)?.includes("tp Gaby 100 70 200 -90 0")
+      (t["cmd"] as string | undefined)?.includes('tp "Gaby" 100 70 200 -90 0')
     );
     expect(task).toBeDefined();
     await packResults(
@@ -521,7 +521,7 @@ describe("PackBridge HTTP transport", () => {
     await new Promise((r) => setTimeout(r, 10));
     const { tasks } = await packPoll();
     const task = tasks.find((t) =>
-      (t["cmd"] as string | undefined)?.includes("tp Gaby ~ ~ ~ 180 0")
+      (t["cmd"] as string | undefined)?.includes('tp "Gaby" ~ ~ ~ 180 0')
     );
     expect(task).toBeDefined();
     await packResults(

@@ -1,7 +1,8 @@
 /** Large-workload, recovery and permission tests against the disposable BDS stack. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { MinecraftClient } from "../../src/client/minecraft-client.js";
 import type { JobOperation, MinecraftJob } from "../../src/client/jobs.js";
 const base = process.env["MCP_URL"] ?? "http://localhost:8060";
@@ -18,6 +19,8 @@ const other = new MinecraftClient({
   token: "access-other-token",
 });
 const reports: unknown[] = [];
+const output = process.env["MCP_TEST_OUTPUT"] ?? "/tmp";
+mkdirSync(output, { recursive: true });
 const createdCharacters = new Set<string>();
 const characterJobs: MinecraftJob[] = [];
 async function call(
@@ -41,7 +44,7 @@ function pass(name: string, data: unknown = {}) {
   console.log(`PASS ${name} ${JSON.stringify(data)}`);
   reports.push({ name, data });
   writeFileSync(
-    "/tmp/jobs-live-results.json",
+    join(output, "jobs-live-results.json"),
     JSON.stringify(reports, null, 2)
   );
 }

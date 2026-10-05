@@ -1,0 +1,212 @@
+import { afterEach, expect, test } from "bun:test";
+import { ResultOutbox } from "../behavior-pack/src/result-outbox.js";
+import { runTaskBatch } from "../behavior-pack/src/task-results.js";
+import {
+  OperationReceipts,
+  receiptOwner,
+} from "../src/transport/operation-receipts.js";
+import {
+  PackBridge,
+  PackTaskError,
+  type TaskResult,
+} from "../src/transport/pack-bridge.js";
+import { agentContext, type AgentContext } from "../src/agent/context.js";
+
+let bridge: PackBridge | undefined;
+afterEach(() => bridge?.stop());
+const owner = receiptOwner({ role: "agent", principal: "alice" });
+const context: AgentContext = {
+  controllerKey: "test",
+  agentId: "test",
+  initialized: true,
+  closed: false,
+  access: { role: "agent", principal: "alice" },
+};
+
+test("receipt cache isolates principals, bounds memory, and expires without claiming nonexecution", () => {
+  let now = 0;
+  const cache = new OperationReceipts(() => now, {
+    entries: 2,
+    bytes: 4096,
+    ttlMs: 100,
+  });
+  cache.start("one", owner, "world-1");
+  cache.settle("one", "unknown");
+  expect(cache.read("one", "bob")).toBeUndefined();
+  cache.complete({ id: "one", statusCode: 0, statusMessage: "ok" }, "world-2");
+  expect(cache.read("one", owner)?.outcome).toBe("unknown");
+  cache.complete({ id: "one", statusCode: 0, statusMessage: "ok" }, "world-1");
+  expect(cache.read("one", owner)?.outcome).toBe("completed");
+  cache.start("two", owner, "world-1");
+  cache.start("three", owner, "world-1");
+  expect(cache.read("one", owner)).toBeUndefined();
+  now = 101;
+  expect(cache.read("three", owner)).toBeUndefined();
+});
+
+test("outbox retains every completed prefix, retries delivery and never reexecutes tasks", async () => {
+  const outbox = new ResultOutbox<TaskResult>();
+  const executed: string[] = [];
+  const delivered: string[] = [];
+  await expect(
+    runTaskBatch(
+      ["one", "two", "three"],
+      async (id) => {
+        executed.push(id);
+        return { id, statusCode: 0, statusMessage: "ok" };
+      },
+      () =>
+        outbox.flush(async () => {
+          throw new Error("connection lost");
+        }),
+      () => 0,
+      () => true,
+      (result) => outbox.retain(result)
+    )
+  ).rejects.toThrow("connection lost");
+  await outbox.flush(async (results) => {
+    delivered.push(...results.map((r) => r.id));
+  });
+  expect(delivered).toEqual(executed);
+  expect(new Set(executed).size).toBe(executed.length);
+});
+
+test("outbox bounds retained receipts and expires old results", async () => {
+  let now = 0;
+  const outbox = new ResultOutbox<{ id: string }>(() => now, {
+    entries: 2,
+    bytes: 1024,
+    ttlMs: 100,
+  });
+  for (const id of ["one", "two", "three"]) outbox.retain({ id });
+  const delivered: string[] = [];
+  await outbox.flush(async (rows) => {
+    delivered.push(...rows.map((r) => r.id));
+  });
+  expect(delivered).toEqual(["two", "three"]);
+  outbox.retain({ id: "expired" });
+  now = 101;
+  await outbox.flush(async () => {
+    throw new Error("must not send expired receipts");
+  });
+});
+
+test("oversized native details retain a compact receipt instead of losing completion evidence", async () => {
+  const outbox = new ResultOutbox<TaskResult>(
+    Date.now,
+    { entries: 2, bytes: 1024, ttlMs: 100 },
+    (result) => ({
+      id: result.id,
+      statusCode: result.statusCode,
+      statusMessage: "native response retained without details",
+      detailUnavailable: true,
+    })
+  );
+  outbox.retain({
+    id: "large",
+    statusCode: 0,
+    statusMessage: "ok",
+    data: "x".repeat(1024),
+  });
+  const received: TaskResult[] = [];
+  await outbox.flush(async (results) => {
+    received.push(...results);
+  });
+  expect(received).toHaveLength(1);
+  expect(received[0]).toMatchObject({
+    id: "large",
+    statusCode: 0,
+    detailUnavailable: true,
+  });
+  expect(received[0]?.data).toBeUndefined();
+});
+
+test("late native results reconcile unknown operations and duplicate acknowledgements do not replay writes", async () => {
+  const port = 19937;
+  bridge = new PackBridge(port, 100);
+  bridge.start();
+  const base = `http://127.0.0.1:${port}`;
+  const post = (path: string, body: unknown) =>
+    fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  await post("/api/hello", {
+    agentGeneration: "world-1",
+    capabilities: { simulatedPlayer: true, resultReceipts: true },
+    players: [],
+  });
+  const pending = agentContext.run(context, () =>
+    bridge!.runCommand("give Alice stone")
+  );
+  const failure = pending.catch((error: unknown) => error);
+  const poll = (await (await fetch(`${base}/api/poll`)).json()) as {
+    tasks: { id: string }[];
+  };
+  const id = poll.tasks[0]!.id;
+  const error = await failure;
+  expect(error).toBeInstanceOf(PackTaskError);
+  expect((error as PackTaskError).message).toContain(
+    `minecraft://operations/${id}`
+  );
+  expect(bridge.operationReceipts.read(id, owner)?.outcome).toBe("unknown");
+  const result = { id, statusCode: 0, statusMessage: "item given" };
+  expect(
+    (await post("/api/results", { generation: "old-world", results: [result] }))
+      .status
+  ).toBe(409);
+  expect(bridge.operationReceipts.read(id, owner)?.outcome).toBe("unknown");
+  const outbox = new ResultOutbox<TaskResult>();
+  outbox.retain(result);
+  let first = true;
+  const deliver = async (results: TaskResult[]) => {
+    const response = await post("/api/results", {
+      generation: "world-1",
+      results,
+    });
+    expect(response.status).toBe(200);
+    if (first) {
+      first = false;
+      throw new Error("response lost after server accepted receipt");
+    }
+  };
+  await expect(outbox.flush(deliver)).rejects.toThrow("response lost");
+  await outbox.flush(deliver);
+  expect(bridge.operationReceipts.read(id, owner)?.result).toEqual(result);
+  expect(
+    bridge.operationReceipts.read(
+      id,
+      receiptOwner({ role: "agent", principal: "bob" })
+    )
+  ).toBeUndefined();
+  expect(
+    ((await (await fetch(`${base}/api/poll`)).json()) as { tasks: unknown[] })
+      .tasks
+  ).toEqual([]);
+
+  const largeResult = agentContext.run(context, () =>
+    bridge!.runCommand("testfor @e")
+  );
+  const compactFailure = largeResult.catch((error: unknown) => error);
+  const next = (await (await fetch(`${base}/api/poll`)).json()) as {
+    tasks: { id: string }[];
+  };
+  const largeId = next.tasks[0]!.id;
+  await post("/api/results", {
+    generation: "world-1",
+    results: [
+      {
+        id: largeId,
+        statusCode: 0,
+        statusMessage: "ok",
+        detailUnavailable: true,
+      },
+    ],
+  });
+  expect(await compactFailure).toBeInstanceOf(PackTaskError);
+  expect(bridge.operationReceipts.read(largeId, owner)).toMatchObject({
+    outcome: "completed",
+    detailUnavailable: true,
+  });
+});

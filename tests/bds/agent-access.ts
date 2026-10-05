@@ -219,9 +219,30 @@ try {
       assert.equal(result.images.length, 1);
       assert(!result.text.includes("Behind blocks"));
       const observation = data<{
+        generation: string;
+        tick: number;
+        self: AgentSnapshot;
+        inventory: { slots: unknown[] };
+        movement: { forward: boolean };
+        render: {
+          status: string;
+          started_at: number;
+          completed_at: number;
+          atomic: boolean;
+          snapshot_captured_after_render: boolean;
+        };
         camera: { eye: { x: number; y: number; z: number } };
         visible: { entity_id: string }[];
       }>(result);
+      assert.equal(observation.generation, first.generation);
+      assert(Number.isInteger(observation.tick));
+      assert.equal(observation.self.agent_id, first.agent_id);
+      assert(Array.isArray(observation.inventory.slots));
+      assert.equal(typeof observation.movement.forward, "boolean");
+      assert.equal(observation.render.status, "available");
+      assert.equal(observation.render.atomic, false);
+      assert.equal(observation.render.snapshot_captured_after_render, true);
+      assert(observation.render.completed_at >= observation.render.started_at);
       assert(
         observation.visible.some((e) => e.entity_id === visible.entity_id),
         JSON.stringify(observation.visible)
@@ -234,6 +255,11 @@ try {
       const text = await call(a, "observe", { agent: names[0], image: false });
       assert.equal(text.images.length, 0);
       assert(!text.text.includes("Image (attached below)"));
+      const snapshot = data<typeof observation>(text);
+      assert.equal(snapshot.generation, observation.generation);
+      assert(snapshot.tick >= observation.tick);
+      assert.deepEqual(snapshot.inventory, observation.inventory);
+      assert.equal(snapshot.self.agent_id, observation.self.agent_id);
     }
   );
   await check(

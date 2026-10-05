@@ -1,5 +1,6 @@
 import { BlockPermutation, BlockVolume, } from "@minecraft/server";
 import { describeBlock, searchBlocks } from "./block-catalog.js";
+import { resolveBlockPermutation } from "./block-permutation.js";
 import { probeLoadedRegion } from "./region-readiness.js";
 import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 // A bounded block-read batch; the bridge awaits each batch before sending more.
@@ -361,16 +362,7 @@ export async function handleBlockWriteOp(task) {
         };
         if ((hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1) > 32768)
             return fail(task.id, "Block fill exceeds 32768 cells");
-        const permutation = BlockPermutation.resolve(task.blockId, task.blockStates);
-        // resolve() can silently ignore a state not belonging to this block.
-        // Verify every requested name/value against the resolved permutation
-        // before touching the world, including batches and destroy commands.
-        const resolvedStates = permutation.getAllStates();
-        for (const [name, value] of Object.entries(task.blockStates ?? {})) {
-            if (!Object.prototype.hasOwnProperty.call(resolvedStates, name) ||
-                resolvedStates[name] !== value)
-                return fail(task.id, `Invalid state ${name}=${JSON.stringify(value)} for ${permutation.type.id}`);
-        }
+        const permutation = resolveBlockPermutation(task.blockId, task.blockStates);
         const dimension = getOverworld();
         // Destruction must go through the engine command to preserve drops,
         // containers, block-breaking events and game-rule behavior. Serialize the

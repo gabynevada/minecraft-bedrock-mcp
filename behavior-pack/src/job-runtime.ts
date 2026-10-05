@@ -1,10 +1,6 @@
 import { gameplayPolicyError } from "./agent-protocol.js";
-import {
-  world,
-  system,
-  BlockVolume,
-  BlockPermutation,
-} from "@minecraft/server";
+import { resolveBlockPermutation } from "./block-permutation.js";
+import { world, system, BlockVolume } from "@minecraft/server";
 import {
   acquireAgentJob,
   handleAgent,
@@ -214,7 +210,7 @@ const runtime: JobRuntime = {
                   : "Command reported zero successful results",
             };
           } else {
-            const permutation = BlockPermutation.resolve(op.block, op.states);
+            const permutation = resolveBlockPermutation(op.block, op.states);
             if (op.type === "set")
               dimension().setBlockPermutation(op.position, permutation);
             else

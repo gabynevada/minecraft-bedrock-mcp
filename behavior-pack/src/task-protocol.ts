@@ -57,7 +57,19 @@ export interface TaskEffectOp {
 export interface TaskEntityOp {
   type: "entityOp";
   id: string;
-  op: "query" | "count" | "remove" | "tag_add" | "tag_remove";
+  op:
+    | "query"
+    | "count"
+    | "remove"
+    | "tag_add"
+    | "tag_remove"
+    | "spawn_owned"
+    | "group_query"
+    | "group_remove";
+  /** Server-derived authenticated principal; never a public tool argument. */
+  owner?: string;
+  groupId?: string;
+  positions?: Array<{ x: number; y: number; z: number }>;
   entityType?: string;
   location?: Vec3;
   maxDistance?: number;
@@ -180,4 +192,5 @@ export interface TaskResult {
   statusCode: number;
   statusMessage: string;
   data?: unknown;
+  detailUnavailable?: boolean;
 }

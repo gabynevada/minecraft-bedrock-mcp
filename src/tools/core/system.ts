@@ -214,10 +214,10 @@ export class SystemTool extends BaseTool {
           };
       }
     } catch (error) {
-      return {
-        success: false,
-        message: `System operation error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `System operation error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 

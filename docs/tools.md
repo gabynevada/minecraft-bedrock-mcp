@@ -32,6 +32,102 @@ The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `ag
 - `batch` - Execute multiple raw commands with native scheduling, loading assistance, and failure summaries.
 - `jobs` - Stream large ordered operation sets with progress, bounded buffers, cancellation, and reconnectable receipts.
 
+### Schematic plans, transforms and checkpoints
+
+`schematic` placement validates the complete payload before any block write.
+Use exactly one ordinary representation: ordered `regions`, or
+`palette` + `size` + `voxels`, with optional `paletteStates`. Later regions win
+overlaps before material grouping. Coordinates and RLE values must be integers;
+RLE counts must sum exactly to the three-dimensional size, every palette index
+must exist, and `paletteStates`, when supplied, must match the palette length.
+The total expanded region work or voxel volume is limited to 2,000,000 cells;
+regions are limited to 8,000. Origin-adjusted Y must stay within −64..319.
+
+Capture exports are an explicit exception to the one-representation rule:
+pass the complete `data.result` back with a new origin. Its RLE is authoritative;
+exported regions, cells and statistics are advisory. This preserves the full
+copy even when the advisory regions are truncated. Explicit air regions clear
+blocks; voxel air defaults to skip unless `air_mode:"place"` is supplied.
+
+Use `action:"plan"` with the same placement payload to obtain bounds, expanded
+work, overlap count, unique final cells, fill operations, materials and a textual
+top preview. The preview shows the highest planned cell in each column, with a
+32×32 maximum and a bounded legend. Planning does not write blocks, reserve space
+or validate that the world still matches a previous observation.
+
+```json
+{
+  "action": "plan",
+  "origin": { "x": 100, "y": 64, "z": 100 },
+  "regions": [
+    { "x": 0, "y": 0, "z": 0, "x2": 4, "z2": 4, "block": "stone" },
+    { "x": 2, "y": 0, "z": 2, "block": "gold_block" }
+  ]
+}
+```
+
+`transform` accepts `mirror:"x"` or `"z"` and
+`rotation:0|90|180|270`. It mirrors the indicated coordinate axis first, then
+rotates clockwise viewed from above, keeping the input footprint minimum as
+the destination anchor. Voxel transforms use the complete declared footprint,
+including skipped cells. Runtime block defaults are resolved before transforming
+partial/omitted state maps. Supported orientation families include cardinal and
+facing directions, log/pillar axes, stairs (including mirrored inner/outer
+corners), and two-high door directions/hinges.
+When the runtime exposes numeric/cardinal door aliases, either explicitly
+supplied alias updates its default counterpart before transformation;
+contradictory explicitly supplied pairs are rejected before writes.
+Unknown state semantics and custom blocks are rejected before writes; for
+example, rail direction transforms are currently unsupported. Transformed or
+checkpoint-tracked placements support at most 256 input block permutations.
+
+```json
+{
+  "action": "place",
+  "origin": { "x": 100, "y": 64, "z": 100 },
+  "transform": { "mirror": "x", "rotation": 90 },
+  "regions": [
+    { "x": 0, "y": 0, "z": 0, "block": "oak_stairs" },
+    {
+      "x": 1,
+      "y": 0,
+      "z": 0,
+      "block": "oak_log",
+      "states": { "pillar_axis": "x" }
+    }
+  ]
+}
+```
+
+`action:"checkpoint"` captures complete block permutations within inclusive
+bounds, at most 32,768 cells, returning a `checkpoint_id`. Handles belong to the
+authenticated role/principal and expire after `ttl_seconds` (default 300,
+range 30–900). The bridge retains at most eight handles and 262,144 cells across
+original/expected snapshots; each checkpoint reserves twice its captured cell
+count. Capacity exhaustion rejects the new checkpoint. Disconnect/rebind clears
+handles; `discard_checkpoint` releases one explicitly. Checkpoints are ephemeral
+and cover block permutations only: inventories, block NBT and entities are not
+captured or restored.
+
+Pass `checkpoint_id` on a placement inside those bounds to track its expected
+post-edit state. Readback must match the intended full permutations, including
+unchanged cells; a partial, unacknowledged or mismatching write leaves the
+baseline uncertain. Untracked edits are treated as conflicts.
+
+`restore` requires an explicit `conflict_policy`. `abort` reads the current
+volume and refuses every write if any permutation differs from the tracked
+baseline, or if that baseline is uncertain. `overwrite` deliberately restores
+all captured permutations despite conflicts. Both verify restoration afterward.
+The read/check/write cycle is **not atomic** against player actions or other
+builders, and native block updates can affect neighboring cells.
+
+```json
+{"action":"checkpoint","bounds":{"min":{"x":100,"y":64,"z":100},"max":{"x":104,"y":66,"z":104}},"ttl_seconds":300}
+{"action":"place","checkpoint_id":"<returned UUID>","regions":[{"x":100,"y":64,"z":100,"block":"gold_block"}]}
+{"action":"restore","checkpoint_id":"<returned UUID>","conflict_policy":"abort"}
+{"action":"discard_checkpoint","checkpoint_id":"<returned UUID>"}
+```
+
 ### Terrain inspection
 
 Use one survey to identify the reference and choose a candidate lot, then validate
@@ -109,6 +205,34 @@ For targeted chat, use `player` action `send_message` or `world` action
 `send_message` with `target`. New sequences should use `{tool,arguments}`;
 legacy `{tool,type,...parameters}` calls remain supported. See the input and
 result contracts below before migrating automation.
+
+### Owned entity groups
+
+Use `entities` with `op:"spawn", owned:true` to create entities through the native
+API and receive `group_id` plus exact `entity_ids`. Ownership comes from the
+authenticated administrator credentials; the handle is generated by the server.
+Ordinary spawning remains compatible and does not create an owned group unless
+requested. An optional unsigned 32-bit `seed` makes scatter positions repeatable.
+
+```json
+{"op":"spawn","entityType":"minecraft:cow","count":3,"x":0,"y":64,"z":0,"pattern":"scatter","radius":4,"seed":42,"owned":true}
+{"op":"group_query","group_id":"<handle from spawn>"}
+{"op":"group_remove","group_id":"<handle from spawn>"}
+```
+
+Group operations require the same credentials that spawned the group. Cleanup
+uses registered entity IDs, so nearby entities of the same type and entities with
+copied group tags are unaffected. Partial spawn and lost-acknowledgement errors
+retain the group handle. Inspect that handle or the operation receipt instead of
+repeating the spawn. Group removal is safe to retry and reports `complete:false`
+when IDs are unavailable or removal fails.
+
+The registry survives bridge reconnects, but not a world/pack restart. It holds
+at most 128 groups with up to 200 entities each. Live groups are never evicted.
+Confirmed deaths release their IDs; a missing entity could be unloaded, so its ID
+is conservatively retained. Empty group receipts expire after ten minutes.
+Generic despawn/unload events do not relinquish ownership. An old pack rejects
+owned operations explicitly until rebuilt and redeployed.
 
 ### Input and execution contracts
 
@@ -214,6 +338,18 @@ completed results. Nested cross-tool and tool-local sequences are rejected;
 Inspect status or read the world to reconcile what happened. Cancellation cannot
 undo an already executed mutation. An absent retry flag does not establish that
 repeating a mutation is safe; preserve documented agent/job retry identifiers.
+
+An uncertain native operation now includes a `minecraft://operations/{id}`
+receipt URI in its error message. Read it with `resources/read` using the same
+authenticated principal. A `completed` receipt means a native response arrived;
+inspect `result.statusCode` and its data to determine success. `pending`,
+`unknown`, and unavailable/expired receipts do not prove that a mutation failed.
+Receipts are retained in bridge memory for at most five minutes, bounded to
+512 entries / 16 MiB across callers. Oversized result details can be unavailable,
+and bridge restarts clear receipts. The pack keeps a generation-scoped bounded
+outbox and retries result delivery across transient disconnects without
+re-executing the associated operations. This is reconciliation, not durable undo
+or a guarantee of delivery across process/world restarts.
 
 ### Results and resources
 

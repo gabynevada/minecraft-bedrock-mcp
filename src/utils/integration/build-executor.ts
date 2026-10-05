@@ -176,6 +176,9 @@ export async function executeBuildWithOptimization(
       const { rect, errorMsg } = failure;
       return {
         success: false,
+        ...(outcome.placementUncertain
+          ? { outcome: "unknown" as const, retryable: false }
+          : {}),
         message: `Failed to place blocks at position {x:${rect.from.x}, y:${rect.from.y}, z:${rect.from.z}} to {x:${rect.to.x}, y:${rect.to.y}, z:${rect.to.z}}. Error: ${errorMsg}. Placed ${actualBlocksPlaced} of ${optimization.originalBlockCount} requested blocks (${placedRectangles}/${optimization.rectangles.length} fill operations) before failure.`,
         data: {
           blocksPlaced: actualBlocksPlaced,

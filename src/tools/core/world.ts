@@ -244,10 +244,10 @@ export class WorldTool extends BaseTool {
         },
       };
     } catch (error) {
-      return {
-        success: false,
-        message: `World management error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `World management error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 

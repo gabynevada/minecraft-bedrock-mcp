@@ -244,8 +244,228 @@ try {
     true
   );
   await blockIs(40, -58, 40, "gold_block");
+  // Streaming jobs must enforce the same state contract as direct block edits.
+  // Unknown keys can fail natively; registered keys for another block can be
+  // silently ignored by BlockPermutation.resolve and need our exact check.
+  await set(43, -58, 43, "gold_block");
+  await set(44, -58, 43, "gold_block");
+  await set(45, -58, 43, "gold_block");
+  await call(
+    "blocks",
+    {
+      action: "set_block",
+      x: 43,
+      y: -58,
+      z: 43,
+      block_id: "oak_stairs",
+      states: { pillar_axis: "x" },
+    },
+    true
+  );
+  await call(
+    "blocks",
+    {
+      action: "fill_area",
+      x: 44,
+      y: -58,
+      z: 43,
+      x2: 45,
+      y2: -58,
+      z2: 43,
+      block_id: "oak_log",
+      states: { upside_down_bit: true },
+    },
+    true
+  );
+  for (const x of [43, 44, 45]) await blockIs(x, -58, 43, "gold_block");
+  const caps = await call("jobs", { action: "capabilities" });
+  const job = {
+    job_id: `${String(caps["server_time"])}_${crypto.randomUUID()}`,
+    generation: caps["generation"],
+  };
+  await call("jobs", {
+    action: "create",
+    ...job,
+    kind: "commands",
+    on_error: "continue",
+  });
+  try {
+    await call("jobs", {
+      action: "append",
+      ...job,
+      sequence: 0,
+      operations: [
+        {
+          type: "set",
+          position: { x: 43, y: -58, z: 43 },
+          block: "minecraft:oak_stairs",
+          states: { nonexistent_state: "bad" },
+        },
+        {
+          type: "fill",
+          from: { x: 44, y: -58, z: 43 },
+          to: { x: 45, y: -58, z: 43 },
+          block: "minecraft:oak_log",
+          states: { nonexistent_state: "bad" },
+        },
+        {
+          type: "set",
+          position: { x: 43, y: -58, z: 43 },
+          block: "minecraft:oak_stairs",
+          states: { pillar_axis: "x" },
+        },
+        {
+          type: "fill",
+          from: { x: 44, y: -58, z: 43 },
+          to: { x: 45, y: -58, z: 43 },
+          block: "minecraft:oak_log",
+          states: { upside_down_bit: true },
+        },
+        {
+          type: "set",
+          position: { x: 43, y: -58, z: 44 },
+          block: "minecraft:oak_stairs",
+          states: { weirdo_direction: 2, upside_down_bit: true },
+        },
+        {
+          type: "fill",
+          from: { x: 44, y: -58, z: 44 },
+          to: { x: 45, y: -58, z: 44 },
+          block: "minecraft:oak_log",
+          states: { pillar_axis: "x" },
+        },
+      ],
+    });
+    let status = await call("jobs", { action: "seal", ...job });
+    const deadline = Date.now() + 15_000;
+    while (
+      !["completed", "failed", "cancelled"].includes(String(status["state"]))
+    ) {
+      assert(Date.now() < deadline, "State parity job timed out");
+      await Bun.sleep(50);
+      status = await call("jobs", { action: "status", ...job });
+    }
+    assert.equal(status["state"], "failed");
+    assert.equal(status["completed"], 6);
+    assert.equal(status["failed"], 4);
+    assert.equal(status["succeeded"], 2);
+    const receipts = await call("jobs", { action: "results", ...job });
+    const results = receipts["results"] as Array<Record<string, unknown>>;
+    for (const [index, key] of [
+      "nonexistent_state",
+      "nonexistent_state",
+      "pillar_axis",
+      "upside_down_bit",
+    ].entries()) {
+      assert.equal(results[index]?.["success"], false);
+      const message = String(results[index]?.["message"]);
+      assert.match(message, /Invalid state|Failed to resolve block/);
+      assert(
+        message.includes(key),
+        `State failure must identify ${key}: ${message}`
+      );
+    }
+    for (const x of [43, 44, 45]) await blockIs(x, -58, 43, "gold_block");
+    const stairs = object((await block(43, -58, 44))["states"]);
+    assert.equal(stairs["weirdo_direction"], 2);
+    assert.equal(stairs["upside_down_bit"], true);
+    for (const x of [44, 45])
+      assert.equal(
+        object((await block(x, -58, 44))["states"])["pillar_axis"],
+        "x"
+      );
+  } finally {
+    await call("jobs", { action: "cancel", ...job });
+  }
+  const groups: string[] = [];
+  try {
+    const spawnArgs = {
+      op: "spawn",
+      entityType: "minecraft:armor_stand",
+      count: 2,
+      x: 46,
+      y: -55,
+      z: 42,
+      radius: 0,
+      owned: true,
+    };
+    const wave = await call("entities", spawnArgs);
+    const waveId = String(wave["group_id"]);
+    groups.push(waveId);
+    const unrelated = await call("entities", { ...spawnArgs, count: 1 });
+    const unrelatedId = String(unrelated["group_id"]);
+    groups.push(unrelatedId);
+    assert.equal((wave["entity_ids"] as string[]).length, 2);
+    assert.equal((unrelated["entity_ids"] as string[]).length, 1);
+    // Even copying an owned tag onto a neighboring entity cannot grant ownership.
+    await command(
+      `tag @e[type=armor_stand,x=46,y=-55,z=42,r=5] add mcp_group_${waveId}`
+    );
+    const removed = await call("entities", {
+      op: "group_remove",
+      group_id: waveId,
+    });
+    assert.equal(removed["removed"], 2);
+    assert.equal(removed["complete"], true);
+    assert.equal(
+      (await call("entities", { op: "group_query", group_id: unrelatedId }))[
+        "count"
+      ],
+      1
+    );
+    assert.equal(
+      (await call("entities", { op: "group_remove", group_id: waveId }))[
+        "removed"
+      ],
+      0
+    );
+    assert.equal(
+      (await call("entities", { op: "group_remove", group_id: unrelatedId }))[
+        "removed"
+      ],
+      1
+    );
+    const deathWave = await call("entities", {
+      ...spawnArgs,
+      entityType: "minecraft:cow",
+      count: 1,
+    });
+    const deathGroupId = String(deathWave["group_id"]);
+    groups.push(deathGroupId);
+    assert.equal((deathWave["entity_ids"] as string[]).length, 1);
+    // This fresh, server-generated tag belongs only to the cow just spawned.
+    // /kill exercises the native death event; group_remove uses Entity.remove.
+    await command(`kill @e[type=cow,tag=mcp_group_${deathGroupId}]`);
+    const deathDeadline = Date.now() + 5000;
+    let deadGroup = await call("entities", {
+      op: "group_query",
+      group_id: deathGroupId,
+    });
+    while ((deadGroup["entity_ids"] as string[]).length > 0) {
+      assert(
+        Date.now() < deathDeadline,
+        "Native death event did not release the owned entity ID"
+      );
+      await Bun.sleep(50);
+      deadGroup = await call("entities", {
+        op: "group_query",
+        group_id: deathGroupId,
+      });
+    }
+    assert.equal(deadGroup["count"], 0);
+    assert.deepEqual(deadGroup["unavailable_ids"], []);
+    const deadCleanup = await call("entities", {
+      op: "group_remove",
+      group_id: deathGroupId,
+    });
+    assert.equal(deadCleanup["complete"], true);
+    assert.equal(deadCleanup["removed"], 0);
+  } finally {
+    for (const group_id of groups)
+      await call("entities", { op: "group_remove", group_id });
+  }
   console.log(
-    `PASS native block modes, states, reversed bounds, drops and validation (${index} calls)`
+    `PASS native block modes, states, job parity, owned entity cleanup, reversed bounds, drops and validation (${index} calls)`
   );
 } finally {
   try {

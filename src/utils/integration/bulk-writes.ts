@@ -7,6 +7,7 @@ import {
 } from "../../types/block-writes.js";
 import { isBenignZeroFill } from "./ensure-loaded.js";
 import { UncertainBlockWriteError } from "./write-errors.js";
+import { PackTaskError } from "../../transport/pack-errors.js";
 
 // Bound ordinary batches by work as well as operation count. A single larger
 // fill keeps its existing semantics and travels alone.
@@ -23,11 +24,13 @@ export function writeVolume(operation: BlockWriteOperation): number {
 async function writeIndividually(
   world: World,
   operations: BlockWriteOperation[],
-  stopOnError: boolean
+  stopOnError: boolean,
+  assertActive?: () => void
 ): Promise<BlockWriteReceipt[]> {
   const receipts: BlockWriteReceipt[] = [];
   for (const operation of operations) {
     try {
+      assertActive?.();
       const options = operation.states
         ? { states: operation.states }
         : undefined;
@@ -44,6 +47,17 @@ async function writeIndividually(
         receipts.push({ success: true, placed });
       }
     } catch (error) {
+      if (
+        error instanceof UncertainBlockWriteError ||
+        (error instanceof PackTaskError && error.outcome === "unknown")
+      ) {
+        throw new UncertainBlockWriteError(error.message, [
+          ...receipts,
+          ...(error instanceof UncertainBlockWriteError
+            ? error.acknowledgedReceipts
+            : []),
+        ]);
+      }
       if (isBenignZeroFill(error)) {
         receipts.push({ success: true, placed: 0 });
         continue;
@@ -68,10 +82,14 @@ export async function writeBlockBatches(
   world: World,
   operations: readonly BlockWriteOperation[],
   onReceipt: (receipt: BlockWriteReceipt, index: number) => void,
-  stopOnError = true
+  stopOnError = true,
+  assertActive?: () => void
 ): Promise<void> {
   const context = agentContext.getStore();
-  const check = () => context?.signal?.throwIfAborted();
+  const check = () => {
+    context?.signal?.throwIfAborted();
+    assertActive?.();
+  };
   for (let start = 0; start < operations.length;) {
     check();
     let end = start;
@@ -86,7 +104,7 @@ export async function writeBlockBatches(
     const send = () =>
       world.writeBlocks
         ? world.writeBlocks(batch, { stopOnError })
-        : writeIndividually(world, batch, stopOnError);
+        : writeIndividually(world, batch, stopOnError, assertActive);
     let receipts: BlockWriteReceipt[];
     try {
       receipts = context

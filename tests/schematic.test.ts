@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { World } from "../src/types/minecraft.js";
 import { SchematicTool } from "../src/tools/core/schematic.js";
+import { BuildShapeTool } from "../src/tools/advanced/building/build-shape.js";
+import { SequenceTool } from "../src/tools/core/sequence.js";
+import { agentContext } from "../src/agent/context.js";
+import { SchematicCheckpoints } from "../src/tools/core/schematic-checkpoints.js";
+import type { VolumeObservation } from "../src/scan/types.js";
+import { PackTaskError } from "../src/transport/pack-errors.js";
+import { transformStates } from "../src/tools/core/schematic-transform.js";
 import type {
   BlockWriteOperation,
   BlockWriteReceipt,
@@ -15,6 +22,18 @@ function fixture(batched = false) {
   const blocks = new Map<string, Block>();
   const unknown = new Set<string>();
   const writes: Array<Pos & Block> = [];
+  const defaults: Record<string, States> = {
+    "minecraft:oak_log": { pillar_axis: "y" },
+    "minecraft:oak_stairs": { weirdo_direction: 0, upside_down_bit: false },
+    "minecraft:chest": { "minecraft:cardinal_direction": "north" },
+    "minecraft:wooden_door": {
+      direction: 0,
+      door_hinge_bit: false,
+      upper_block_bit: false,
+      open_bit: false,
+    },
+    "minecraft:rail": { rail_direction: 0 },
+  };
   const setBlock = async (
     p: Pos,
     block: string,
@@ -35,24 +54,31 @@ function fixture(batched = false) {
       statusCode: -1,
       statusMessage: "test does not need chunks",
     }),
-    blockQueryOp: async (args) => ({
-      statusCode: 0,
-      statusMessage: "",
-      data: {
-        blocks: (args.locations ?? []).map((p) => ({
-          ...p,
-          ...(unknown.has(key(p))
-            ? { block: null, loaded: false, states: {} }
-            : {
-                ...(blocks.get(key(p)) ?? {
-                  block: "minecraft:air",
-                  states: {},
-                }),
-                loaded: true,
-              }),
-        })),
-      },
-    }),
+    blockQueryOp: async (args) =>
+      args.op === "describe"
+        ? {
+            statusCode: 0,
+            statusMessage: "",
+            data: { example: { states: defaults[args.blockType!] ?? {} } },
+          }
+        : {
+            statusCode: 0,
+            statusMessage: "",
+            data: {
+              blocks: (args.locations ?? []).map((p) => ({
+                ...p,
+                ...(unknown.has(key(p))
+                  ? { block: null, loaded: false, states: {} }
+                  : {
+                      ...(blocks.get(key(p)) ?? {
+                        block: "minecraft:air",
+                        states: {},
+                      }),
+                      loaded: true,
+                    }),
+              })),
+            },
+          },
     setBlock,
     fillBlocks: async (from, to, block, options) => {
       let count = 0;
@@ -89,10 +115,693 @@ function fixture(batched = false) {
   }
   const schematic = new SchematicTool();
   schematic.setWorld(world);
-  return { blocks, writes, unknown, schematic, batches, world };
+  return { blocks, writes, unknown, schematic, batches, world, defaults };
 }
 
 describe("stateful schematic capture and placement", () => {
+  test.each([
+    ["none", "none"],
+    ["inner_left", "inner_right"],
+    ["inner_right", "inner_left"],
+    ["outer_left", "outer_right"],
+    ["outer_right", "outer_left"],
+  ])(
+    "stair corner %s rotates relative to facing and mirrors to %s",
+    (corner, mirrored) => {
+      for (const rotation of [0, 90, 180, 270] as const) {
+        expect(
+          transformStates(
+            "minecraft:oak_stairs",
+            { "minecraft:corner": corner },
+            { rotation }
+          )["minecraft:corner"]
+        ).toBe(corner);
+        for (const mirror of ["x", "z"] as const)
+          expect(
+            transformStates(
+              "minecraft:oak_stairs",
+              { "minecraft:corner": corner },
+              { rotation, mirror }
+            )["minecraft:corner"]
+          ).toBe(mirrored);
+      }
+    }
+  );
+  test("plan previews the final overlay and bounded work without any writes", async () => {
+    const f = fixture();
+    const result = await f.schematic.execute({
+      action: "plan",
+      regions: [
+        { x: 0, y: 64, z: 0, x2: 1, block: "stone" },
+        { x: 0, y: 64, z: 0, block: "dirt" },
+      ],
+    });
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({
+      expandedCells: 3,
+      overlapCells: 1,
+      uniqueCells: 2,
+      fillOps: 2,
+      preview: { rows: ["01"] },
+      worldValidated: false,
+    });
+    expect(f.writes).toHaveLength(0);
+  });
+
+  test("clockwise transforms rotate coordinates, defaults, axes and cardinals together", async () => {
+    const f = fixture();
+    const result = await f.schematic.execute({
+      origin: { x: 10, y: 64, z: 20 },
+      transform: { rotation: 90 },
+      regions: [
+        {
+          x: 0,
+          y: 0,
+          z: 0,
+          block: "oak_stairs",
+          states: { upside_down_bit: true },
+        },
+        { x: 1, y: 0, z: 0, block: "oak_log", states: { pillar_axis: "x" } },
+        { x: 0, y: 0, z: 1, block: "chest" },
+      ],
+    });
+    expect(result.success).toBe(true);
+    expect(f.blocks.get("11,64,20")).toEqual({
+      block: "minecraft:oak_stairs",
+      states: { weirdo_direction: 2, upside_down_bit: true },
+    });
+    expect(f.blocks.get("11,64,21")).toEqual({
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "z" },
+    });
+    expect(f.blocks.get("10,64,20")).toEqual({
+      block: "minecraft:chest",
+      states: { "minecraft:cardinal_direction": "east" },
+    });
+  });
+
+  test("mirrored doors flip hinge and rotate both halves while preserving support order", async () => {
+    const f = fixture(true);
+    const result = await f.schematic.execute({
+      transform: { mirror: "x", rotation: 90 },
+      regions: [
+        {
+          x: 0,
+          y: 65,
+          z: 0,
+          block: "wooden_door",
+          states: { upper_block_bit: true },
+        },
+        { x: 0, y: 64, z: 0, block: "wooden_door" },
+      ],
+    });
+    expect(result.success).toBe(true);
+    for (const y of [64, 65])
+      expect(f.blocks.get(`0,${y},0`)?.states).toEqual({
+        direction: 3,
+        door_hinge_bit: true,
+        open_bit: false,
+        upper_block_bit: y === 65,
+      });
+    expect(f.writes.map((point) => point.y)).toEqual([64, 65]);
+  });
+  test.each([
+    [{ direction: 1 }, 0, "south"],
+    [{ "minecraft:cardinal_direction": "north" }, 3, "east"],
+  ] as const)(
+    "modern door aliases resolve partial overrides before transforming %j",
+    async (states, direction, cardinal) => {
+      const f = fixture();
+      f.defaults["minecraft:wooden_door"]!["minecraft:cardinal_direction"] =
+        "south";
+      const result = await f.schematic.execute({
+        transform: { mirror: "x", rotation: 90 },
+        regions: [{ x: 0, y: 64, z: 0, block: "wooden_door", states }],
+      });
+      expect(result.success).toBe(true);
+      expect(f.blocks.get("0,64,0")?.states).toMatchObject({
+        direction,
+        "minecraft:cardinal_direction": cardinal,
+        door_hinge_bit: true,
+      });
+    }
+  );
+  test("conflicting explicit door aliases reject the whole plan before earlier material writes", async () => {
+    const f = fixture();
+    f.defaults["minecraft:wooden_door"]!["minecraft:cardinal_direction"] =
+      "south";
+    const result = await f.schematic.execute({
+      transform: { rotation: 90 },
+      regions: [
+        { x: 0, y: 64, z: 0, block: "stone" },
+        {
+          x: 1,
+          y: 64,
+          z: 0,
+          block: "wooden_door",
+          states: { direction: 0, "minecraft:cardinal_direction": "east" },
+        },
+      ],
+    });
+    expect(result.success).toBe(false);
+    expect(result.message).toContain("Conflicting direction");
+    expect(f.writes).toHaveLength(0);
+  });
+
+  test("unsupported default orientation is rejected before any earlier material is placed", async () => {
+    const f = fixture();
+    const result = await f.schematic.execute({
+      transform: { rotation: 90 },
+      regions: [
+        { x: 0, y: 64, z: 0, block: "stone" },
+        { x: 1, y: 64, z: 0, block: "rail" },
+      ],
+    });
+    expect(result.success).toBe(false);
+    expect(result.message).toContain("rail_direction");
+    expect(f.writes).toHaveLength(0);
+  });
+  test("default-equivalent state groups merge without losing either cell", async () => {
+    const f = fixture();
+    const result = await f.schematic.execute({
+      transform: { rotation: 90 },
+      regions: [
+        { x: 0, y: 64, z: 0, block: "oak_log" },
+        { x: 1, y: 64, z: 0, block: "oak_log", states: { pillar_axis: "y" } },
+      ],
+    });
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({ requestedTotal: 2 });
+    expect(f.blocks.get("0,64,0")).toEqual({
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "y" },
+    });
+    expect(f.blocks.get("0,64,1")).toEqual(f.blocks.get("0,64,0"));
+  });
+  test("cancellation after an acknowledged batch retains counts and never reports not_started", async () => {
+    const f = fixture();
+    const controller = new AbortController();
+    let dispatches = 0;
+    f.world.writeBlocks = async (operations) => {
+      dispatches++;
+      controller.abort();
+      return operations.map(() => ({ success: true, placed: 1 }));
+    };
+    const result = await agentContext.run(
+      {
+        controllerKey: "cancel",
+        agentId: "",
+        initialized: true,
+        closed: false,
+        signal: controller.signal,
+      },
+      () =>
+        f.schematic.execute({
+          regions: Array.from({ length: 65 }, (_, i) => ({
+            x: i * 2,
+            y: 64,
+            z: 0,
+            block: "stone",
+          })),
+        })
+    );
+    expect(dispatches).toBe(1);
+    expect(result).toMatchObject({
+      success: false,
+      outcome: "cancelled",
+      retryable: false,
+    });
+    expect(result.data).toMatchObject({ placedTotal: 64, requestedTotal: 65 });
+  });
+  test("legacy individual writes preserve acknowledged prefix and operation receipt on uncertain transport", async () => {
+    const f = fixture();
+    let dispatches = 0;
+    f.world.setBlock = async () => {
+      dispatches++;
+      if (dispatches === 2)
+        throw new PackTaskError(
+          "Lost acknowledgment",
+          "unknown",
+          "TIMEOUT",
+          "receipt-123"
+        );
+    };
+    const sequence = new SequenceTool();
+    sequence.setToolRegistry(new Map([["schematic", f.schematic]]));
+    const result = await sequence.execute({
+      steps: [
+        {
+          tool: "schematic",
+          arguments: {
+            regions: [0, 2, 4].map((x) => ({ x, y: 64, z: 0, block: "stone" })),
+          },
+          on_error: "retry",
+          retry_count: 2,
+        },
+      ],
+    });
+    expect(dispatches).toBe(2);
+    expect(result).toMatchObject({
+      success: false,
+      outcome: "unknown",
+      retryable: false,
+    });
+    expect(result.data).toMatchObject({
+      results: [{ data: { placedTotal: 1, requestedTotal: 3 } }],
+    });
+    expect(result.data).toMatchObject({
+      results: [
+        {
+          data: {
+            failures: [
+              {
+                error: expect.stringContaining(
+                  "minecraft://operations/receipt-123"
+                ),
+              },
+            ],
+          },
+        },
+      ],
+    });
+  });
+
+  const checkpointBounds = {
+    min: { x: 0, y: 64, z: 0 },
+    max: { x: 1, y: 64, z: 0 },
+  };
+  async function checkpoint(f: ReturnType<typeof fixture>): Promise<string> {
+    const result = await f.schematic.execute({
+      action: "checkpoint",
+      bounds: checkpointBounds,
+    });
+    expect(result.success).toBe(true);
+    return (result.data as { checkpoint_id: string }).checkpoint_id;
+  }
+  test("tracked placement verifies its baseline and abort restore preserves intervening edits", async () => {
+    const f = fixture();
+    f.blocks.set("0,64,0", { block: "minecraft:dirt", states: {} });
+    const id = await checkpoint(f);
+    const placed = await f.schematic.execute({
+      checkpoint_id: id,
+      regions: [{ x: 0, y: 64, z: 0, block: "stone" }],
+    });
+    expect(placed.data).toMatchObject({ checkpointVerified: true });
+    f.blocks.set("1,64,0", { block: "minecraft:diamond_block", states: {} });
+    const before = f.writes.length;
+    const aborted = await f.schematic.execute({
+      action: "restore",
+      checkpoint_id: id,
+      conflict_policy: "abort",
+    });
+    expect(aborted).toMatchObject({ success: false, outcome: "not_started" });
+    expect(aborted.data).toMatchObject({ conflictCount: 1 });
+    expect(f.writes).toHaveLength(before);
+    const restored = await f.schematic.execute({
+      action: "restore",
+      checkpoint_id: id,
+      conflict_policy: "overwrite",
+    });
+    expect(restored.success).toBe(true);
+    expect(f.blocks.get("0,64,0")?.block).toBe("minecraft:dirt");
+    expect(f.blocks.get("1,64,0")?.block).toBe("minecraft:air");
+  });
+  test("checkpoint baseline rejects a concurrent edit during post-write readback", async () => {
+    const f = fixture();
+    const id = await checkpoint(f);
+    const original = f.world.setBlock.bind(f.world);
+    f.world.setBlock = async (...args) => {
+      await original(...args);
+      f.blocks.set("0,64,0", { block: "minecraft:diamond_block", states: {} });
+    };
+    const result = await f.schematic.execute({
+      checkpoint_id: id,
+      regions: [{ x: 0, y: 64, z: 0, block: "stone" }],
+    });
+    expect(result).toMatchObject({
+      success: false,
+      outcome: "partial",
+      retryable: false,
+    });
+    expect(result.message).toContain("verification did not match");
+    expect(
+      (
+        await f.schematic.execute({
+          action: "restore",
+          checkpoint_id: id,
+          conflict_policy: "abort",
+        })
+      ).success
+    ).toBe(false);
+  });
+  test("checkpoint scopes follow authenticated principal and handles invalidate on rebind", async () => {
+    const f = fixture();
+    const context = (principal: string) => ({
+      controllerKey: "same-controller",
+      agentId: "",
+      initialized: true,
+      closed: false,
+      access: { role: "admin" as const, principal },
+    });
+    const id = await agentContext.run(context("alice"), () => checkpoint(f));
+    const denied = await agentContext.run(context("bob"), () =>
+      f.schematic.execute({
+        action: "restore",
+        checkpoint_id: id,
+        conflict_policy: "overwrite",
+      })
+    );
+    expect(denied.success).toBe(false);
+    expect(f.writes).toHaveLength(0);
+    f.schematic.setWorld(null);
+    f.schematic.setWorld(f.world);
+    const stale = await agentContext.run(context("alice"), () =>
+      f.schematic.execute({
+        action: "restore",
+        checkpoint_id: id,
+        conflict_policy: "overwrite",
+      })
+    );
+    expect(stale.success).toBe(false);
+  });
+  for (const action of ["checkpoint", "restore", "place"] as const) {
+    test(`${action} detects disconnect/reconnect to the same adapter during a pending read`, async () => {
+      const f = fixture();
+      const id = action === "restore" ? await checkpoint(f) : undefined;
+      const original = f.world.blockQueryOp.bind(f.world);
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const pending = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let paused = false;
+      f.world.blockQueryOp = async (args) => {
+        if (!paused && args.op === (action === "place" ? "describe" : "scan")) {
+          paused = true;
+          started();
+          await gate;
+        }
+        return original(args);
+      };
+      const request =
+        action === "checkpoint"
+          ? { action, bounds: checkpointBounds }
+          : action === "restore"
+            ? {
+                action,
+                checkpoint_id: id!,
+                conflict_policy: "overwrite" as const,
+              }
+            : {
+                action,
+                transform: { rotation: 90 as const },
+                regions: [{ x: 0, y: 64, z: 0, block: "stone" }],
+              };
+      const running = f.schematic.execute(request);
+      await pending;
+      f.schematic.setWorld(null);
+      f.schematic.setWorld(f.world);
+      release();
+      const result = await running;
+      expect(result.success).toBe(false);
+      expect(result.message).toContain("World changed");
+      expect(f.writes).toHaveLength(0);
+    });
+  }
+  test("reconnect between placement batches stops subsequent writes to the same adapter", async () => {
+    const f = fixture();
+    let dispatches = 0;
+    f.world.writeBlocks = async (operations) => {
+      dispatches++;
+      f.schematic.setWorld(null);
+      f.schematic.setWorld(f.world);
+      return operations.map(() => ({ success: true, placed: 1 }));
+    };
+    const result = await f.schematic.execute({
+      regions: Array.from({ length: 65 }, (_, i) => ({
+        x: i * 2,
+        y: 64,
+        z: 0,
+        block: "stone",
+      })),
+    });
+    expect(dispatches).toBe(1);
+    expect(result).toMatchObject({
+      success: false,
+      outcome: "unknown",
+      retryable: false,
+    });
+    expect(result.data).toMatchObject({ placedTotal: 64 });
+  });
+  test("legacy individual writes also stop on reconnect within one batch", async () => {
+    const f = fixture();
+    let dispatches = 0;
+    f.world.setBlock = async () => {
+      dispatches++;
+      f.schematic.setWorld(null);
+      f.schematic.setWorld(f.world);
+    };
+    const result = await f.schematic.execute({
+      regions: [0, 2].map((x) => ({ x, y: 64, z: 0, block: "stone" })),
+    });
+    expect(dispatches).toBe(1);
+    expect(result).toMatchObject({
+      success: false,
+      outcome: "unknown",
+      retryable: false,
+    });
+    expect(result.data).toMatchObject({ placedTotal: 1, requestedTotal: 2 });
+  });
+  test("checkpoint cache enforces retention capacity and expiration", () => {
+    const store = new SchematicCheckpoints();
+    const observation = {
+      points: Array.from({ length: 32768 }, () => ({})),
+    } as VolumeObservation;
+    const entries = Array.from({ length: 4 }, () =>
+      store.create(observation, 300)
+    );
+    expect(() => store.create(observation, 300)).toThrow("capacity");
+    entries[0]!.expiresAt = Date.now() - 1;
+    expect(() => store.get(entries[0]!.id)).toThrow("expired");
+    expect(store.create(observation, 300).id).toBeString();
+  });
+  const invalidPlans: Array<[string, Record<string, unknown>]> = [
+    ["missing representation", {}],
+    ["short RLE", { palette: ["stone"], size: [2, 1, 1], voxels: [[1, 0]] }],
+    ["long RLE", { palette: ["stone"], size: [1, 1, 1], voxels: [[2, 0]] }],
+    [
+      "invalid palette index",
+      { palette: ["stone"], size: [1, 1, 1], voxels: [[1, 1]] },
+    ],
+    [
+      "negative RLE count",
+      {
+        palette: ["stone"],
+        size: [1, 1, 1],
+        voxels: [
+          [-1, 0],
+          [2, 0],
+        ],
+      },
+    ],
+    [
+      "extra tuple element",
+      { palette: ["stone"], size: [1, 1, 1, 1], voxels: [[1, 0]] },
+    ],
+    [
+      "fractional coordinate",
+      { regions: [{ x: 0.5, y: 64, z: 0, block: "stone" }] },
+    ],
+    [
+      "invalid typed state",
+      {
+        regions: [{ x: 0, y: 64, z: 0, block: "stone", states: { bogus: {} } }],
+      },
+    ],
+    [
+      "out of bounds after origin",
+      { origin: { y: 319 }, regions: [{ x: 0, y: 1, z: 0, block: "stone" }] },
+    ],
+    [
+      "unsafe sum",
+      {
+        origin: { x: Number.MAX_SAFE_INTEGER },
+        regions: [{ x: 1, y: 64, z: 0, block: "stone" }],
+      },
+    ],
+    [
+      "unbounded region",
+      {
+        regions: [
+          {
+            x: 0,
+            y: -64,
+            z: 0,
+            x2: 1000000,
+            y2: 319,
+            z2: 1000000,
+            block: "stone",
+          },
+        ],
+      },
+    ],
+    [
+      "aggregate region limit",
+      {
+        regions: [0, 1].map(() => ({
+          x: 0,
+          y: 64,
+          z: 0,
+          x2: 1000000,
+          block: "stone",
+        })),
+      },
+    ],
+    [
+      "missing state entry",
+      {
+        palette: ["stone", "dirt"],
+        paletteStates: [{}],
+        size: [1, 1, 1],
+        voxels: [[1, 0]],
+      },
+    ],
+    [
+      "mixed representations",
+      {
+        regions: [{ x: 0, y: 64, z: 0, block: "stone" }],
+        palette: ["dirt"],
+        size: [1, 1, 1],
+        voxels: [[1, 0]],
+      },
+    ],
+    [
+      "unknown field",
+      { regions: [{ x: 0, y: 64, z: 0, block: "stone", typo: true }] },
+    ],
+  ];
+  test.each(invalidPlans)(
+    "%s fails whole-sequence preflight before earlier writes",
+    async (_label, input) => {
+      const f = fixture();
+      const sequence = new SequenceTool();
+      sequence.setToolRegistry(new Map([["schematic", f.schematic]]));
+      const first = {
+        regions: [{ x: 10, y: 64, z: 0, block: "diamond_block" }],
+      };
+      const result = await sequence.execute({
+        steps: [
+          { tool: "schematic", arguments: first },
+          { tool: "schematic", arguments: input },
+        ],
+      });
+      expect(result.success).toBe(false);
+      expect(result.message).toContain("Invalid schematic step");
+      expect(f.writes).toHaveLength(0);
+      expect((await f.schematic.execute(input)).success).toBe(false);
+      expect(f.writes).toHaveLength(0);
+    }
+  );
+
+  test("overlapping regions resolve last-region-wins before material grouping", async () => {
+    const f = fixture();
+    const result = await f.schematic.execute({
+      regions: [
+        { x: 2, x2: 0, y: 64, z: 0, block: "stone" },
+        { x: 0, x2: 1, y: 64, z: 0, block: "dirt" },
+        { x: 0, y: 64, z: 0, block: "stone" },
+      ],
+    });
+    expect(result.success).toBe(true);
+    expect([0, 1, 2].map((x) => f.blocks.get(`${x},64,0`)?.block)).toEqual([
+      "minecraft:stone",
+      "minecraft:dirt",
+      "minecraft:stone",
+    ]);
+    expect(result.data).toMatchObject({
+      requestedTotal: 3,
+      placedTotal: 3,
+      missing: 0,
+    });
+    expect(f.writes).toHaveLength(3);
+  });
+
+  test("capture round trips use full RLE despite truncated advisory regions", async () => {
+    const f = fixture();
+    f.blocks.set("0,64,0", {
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "x" },
+    });
+    f.blocks.set("1,64,0", { block: "minecraft:stone", states: {} });
+    const capture = await f.schematic.execute({
+      action: "capture",
+      bounds: {
+        min: { x: 0, y: 64, z: 0 },
+        max: { x: 1, y: 64, z: 0 },
+      },
+    });
+    const exported = (capture.data as { result: Record<string, unknown> })
+      .result;
+    const result = await f.schematic.execute({
+      ...exported,
+      origin: { x: 10, y: 64, z: 0 },
+      regions: [],
+      regionsTruncated: true,
+    } as Parameters<SchematicTool["execute"]>[0]);
+    expect(result.success).toBe(true);
+    expect(f.blocks.get("10,64,0")).toEqual(f.blocks.get("0,64,0"));
+    expect(f.blocks.get("11,64,0")).toEqual(f.blocks.get("1,64,0"));
+  });
+
+  for (const name of ["schematic", "build_shape"] as const) {
+    test(`${name} unknown writes cannot be retried by a surrounding sequence`, async () => {
+      const f = fixture();
+      let dispatches = 0;
+      f.world.writeBlocks = async () => {
+        dispatches++;
+        throw new Error("Lost acknowledgment");
+      };
+      const shape = new BuildShapeTool();
+      shape.setWorld(f.world);
+      const sequence = new SequenceTool();
+      sequence.setToolRegistry(
+        new Map([[name, name === "schematic" ? f.schematic : shape]])
+      );
+      const args =
+        name === "schematic"
+          ? { regions: [{ x: 0, y: 64, z: 0, block: "stone" }] }
+          : {
+              shape: "cube",
+              params: {
+                x1: 0,
+                y1: 64,
+                z1: 0,
+                x2: 1,
+                y2: 65,
+                z2: 1,
+                material: "stone",
+              },
+            };
+      const result = await sequence.execute({
+        steps: [
+          { tool: name, arguments: args, on_error: "retry", retry_count: 2 },
+        ],
+      });
+      expect(dispatches).toBe(1);
+      expect(result).toMatchObject({
+        success: false,
+        outcome: "unknown",
+        retryable: false,
+      });
+      expect(result.data).toMatchObject({
+        results: [{ attempts: 1, outcome: "unknown", retryable: false }],
+      });
+    });
+  }
+
   test("unacknowledged batches preserve prior counts without replaying a schematic", async () => {
     const f = fixture(true);
     const commands: string[] = [];

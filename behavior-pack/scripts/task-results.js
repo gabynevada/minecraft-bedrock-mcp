@@ -1,6 +1,6 @@
 /** Publish completed prefixes while the next handler works. At most one POST
  * is in flight; buffered results are bounded by the dispatched batch size. */
-export async function runTaskBatch(tasks, execute, post, now, expensive) {
+export async function runTaskBatch(tasks, execute, post, now, expensive, retain) {
     let buffered = [];
     let inFlight;
     let error;
@@ -25,7 +25,9 @@ export async function runTaskBatch(tasks, execute, post, now, expensive) {
             if (failed)
                 throw error;
             const next = tasks[i + 1];
-            buffered.push(await execute(tasks[i]));
+            const result = await execute(tasks[i]);
+            retain?.(result);
+            buffered.push(result);
             if (buffered.length >= 20 ||
                 now() - lastFlush >= 100 ||
                 (next !== undefined && expensive(next)))

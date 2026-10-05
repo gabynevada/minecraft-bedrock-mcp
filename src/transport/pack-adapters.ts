@@ -32,6 +32,23 @@ import type {
 } from "../types/minecraft.js";
 import { UncertainBlockWriteError } from "../utils/integration/write-errors.js";
 
+/** A delivered native error must remain an error through typed adapters. */
+function requireSuccess(result: TaskResult): TaskResult {
+  if (result.statusCode < 0) throw new Error(result.statusMessage);
+  return result;
+}
+
+/** Missing read data is unavailable, never an invented world value. */
+function requireData<T>(result: TaskResult): T {
+  requireSuccess(result);
+  if (result.data === undefined || result.data === null)
+    throw new Error(
+      "PACK_DATA_UNAVAILABLE: " +
+        (result.statusMessage || "Missing native result data")
+    );
+  return result.data as T;
+}
+
 // ─── PackWorldAdapter ─────────────────────────────────────────────────────────
 
 /** Typed world operations backed by the polling bridge. */
@@ -82,10 +99,11 @@ export class PackWorldAdapter implements World {
       id: randomUUID(),
       op: "getTime",
     });
-    const d = r.data as
-      | { absoluteTime: number; timeOfDay: number; day: number }
-      | undefined;
-    return d ?? { absoluteTime: 0, timeOfDay: 0, day: 0 };
+    return requireData<{
+      absoluteTime: number;
+      timeOfDay: number;
+      day: number;
+    }>(r);
   }
 
   async runCommand(cmd: string): Promise<CommandResult> {
@@ -114,8 +132,10 @@ export class PackWorldAdapter implements World {
   }
 
   async sendMessage(message: string, target?: string): Promise<void> {
-    const cmd = target ? `tell ${target} ${message}` : `say ${message}`;
-    await this.bridge.runCommand(cmd);
+    const cmd = target
+      ? `tell ${JSON.stringify(target)} ${message}`
+      : `say ${message}`;
+    requireSuccess(await this.bridge.runCommand(cmd));
   }
 
   async getPlayers(): Promise<PackPlayerAdapter[]> {
@@ -125,7 +145,7 @@ export class PackWorldAdapter implements World {
   }
 
   async setTimeOfDay(ticks: number): Promise<void> {
-    await this.bridge.runCommand(`time set ${ticks}`);
+    requireSuccess(await this.bridge.runCommand(`time set ${ticks}`));
   }
 
   async getDay(): Promise<number> {
@@ -141,7 +161,7 @@ export class PackWorldAdapter implements World {
       duration !== undefined
         ? `weather ${type} ${duration}`
         : `weather ${type}`;
-    await this.bridge.runCommand(cmd);
+    requireSuccess(await this.bridge.runCommand(cmd));
   }
 
   async getWeather(): Promise<string> {
@@ -170,14 +190,10 @@ export class PackWorldAdapter implements World {
       yMax,
     };
     const r = await this.bridge.enqueueTask(task);
-    if (r.statusCode < 0) throw new Error(r.statusMessage);
-    if (r.data != null) {
-      return r.data as {
-        blockName: string;
-        location: { x: number; y: number; z: number };
-      };
-    }
-    return { blockName: "minecraft:air", location: { x, y: 0, z } };
+    return requireData<{
+      blockName: string;
+      location: Vec3;
+    }>(r);
   }
 
   async setBlock(
@@ -237,8 +253,7 @@ export class PackWorldAdapter implements World {
         : {}),
     });
     if (r.statusCode < 0) throw new Error(r.statusMessage);
-    const d = r.data as { placed?: number } | undefined;
-    return d?.placed ?? 0;
+    return requireData<{ placed: number }>(r).placed;
   }
 
   async writeBlocks(
@@ -393,13 +408,7 @@ export class PackPlayerAdapter implements Player {
       op: "getLocation",
       playerName: this.data.name,
     });
-    return (
-      (r.data as { x: number; y: number; z: number } | undefined) ?? {
-        x: 0,
-        y: 64,
-        z: 0,
-      }
-    );
+    return requireData<Vec3>(r);
   }
 
   async query(): Promise<{
@@ -414,37 +423,46 @@ export class PackPlayerAdapter implements Player {
       op: "query",
       playerName: this.data.name,
     });
-    return (
-      (r.data as
-        | {
-            yRot: number;
-            xRot: number;
-            dimension?: string;
-            location?: { x: number; y: number; z: number };
-          }
-        | undefined) ?? {
-        yRot: 0,
-        xRot: 0,
-      }
-    );
+    return requireData<{
+      yRot: number;
+      xRot: number;
+      dimension?: string;
+      location?: Vec3;
+    }>(r);
   }
 
   async sendMessage(message: string): Promise<void> {
-    await this.bridge.runCommand(`tell ${this.data.name} ${message}`);
+    requireSuccess(
+      await this.bridge.runCommand(
+        `tell ${JSON.stringify(this.data.name)} ${message}`
+      )
+    );
   }
 
   async giveItem(itemId: string, amount = 1, _opts?: unknown): Promise<void> {
-    await this.bridge.runCommand(`give ${this.data.name} ${itemId} ${amount}`);
+    requireSuccess(
+      await this.bridge.runCommand(
+        `give ${JSON.stringify(this.data.name)} ${itemId} ${amount}`
+      )
+    );
   }
 
   async setGameMode(gameMode?: { toString(): string }): Promise<void> {
     const mode =
       gameMode !== undefined ? gameModeToString(gameMode) : "survival";
-    await this.bridge.runCommand(`gamemode ${mode} ${this.data.name}`);
+    requireSuccess(
+      await this.bridge.runCommand(
+        `gamemode ${mode} ${JSON.stringify(this.data.name)}`
+      )
+    );
   }
 
   async addLevel(levels: number): Promise<void> {
-    await this.bridge.runCommand(`xp ${levels}L ${this.data.name}`);
+    requireSuccess(
+      await this.bridge.runCommand(
+        `xp ${levels}L ${JSON.stringify(this.data.name)}`
+      )
+    );
   }
 
   async getAbilities(): Promise<Record<string, boolean>> {
@@ -454,15 +472,17 @@ export class PackPlayerAdapter implements Player {
       op: "getAbilities",
       playerName: this.data.name,
     });
-    return (r.data as Record<string, boolean> | undefined) ?? {};
+    return requireData<Record<string, boolean>>(r);
   }
 
   async updateAbility(
     ability: { toString(): string },
     value: boolean
   ): Promise<void> {
-    await this.bridge.runCommand(
-      `ability ${this.data.name} ${String(ability)} ${value}`
+    requireSuccess(
+      await this.bridge.runCommand(
+        `ability ${JSON.stringify(this.data.name)} ${String(ability)} ${value}`
+      )
     );
   }
 
@@ -473,19 +493,7 @@ export class PackPlayerAdapter implements Player {
       op: "getTags",
       playerName: this.data.name,
     });
-    if (Array.isArray(r.data)) return r.data as string[];
-    // Fallback: parse "tag list" command output
-    const cmdResult = await this.bridge.runCommand(
-      `tag ${this.data.name} list`
-    );
-    if (cmdResult.statusCode < 0) return [];
-    // Bedrock: "The entity has the following tags: tag1, tag2"
-    const match = cmdResult.statusMessage.match(/tags?: (.+)/i);
-    if (!match?.[1]) return [];
-    return match[1]
-      .split(",")
-      .map((t) => t.trim())
-      .filter(Boolean);
+    return requireData<string[]>(r);
   }
 
   async hasTag(tag: string): Promise<boolean> {
@@ -500,6 +508,7 @@ export class PackPlayerAdapter implements Player {
       op: "getPing",
       playerName: this.data.name,
     });
+    requireSuccess(r);
     return typeof r.data === "number" ? r.data : null;
   }
 
@@ -511,11 +520,19 @@ export class PackPlayerAdapter implements Player {
     xRot?: number
   ): Promise<void> {
     const rot = yRot !== undefined ? ` ${yRot} ${xRot ?? 0}` : "";
-    await this.bridge.runCommand(`tp ${this.data.name} ${x} ${y} ${z}${rot}`);
+    requireSuccess(
+      await this.bridge.runCommand(
+        `tp ${JSON.stringify(this.data.name)} ${x} ${y} ${z}${rot}`
+      )
+    );
   }
 
   async setRotation(yRot: number, xRot = 0): Promise<void> {
-    await this.bridge.runCommand(`tp ${this.data.name} ~ ~ ~ ${yRot} ${xRot}`);
+    requireSuccess(
+      await this.bridge.runCommand(
+        `tp ${JSON.stringify(this.data.name)} ~ ~ ~ ${yRot} ${xRot}`
+      )
+    );
   }
 
   async getInventory(): Promise<
@@ -527,14 +544,9 @@ export class PackPlayerAdapter implements Player {
       op: "getInventory",
       playerName: this.data.name,
     });
-    return (
-      (r.data as Array<{
-        slot: number;
-        typeId: string;
-        amount: number;
-        nameTag?: string;
-      }>) ?? []
-    );
+    return requireData<
+      Array<{ slot: number; typeId: string; amount: number; nameTag?: string }>
+    >(r);
   }
 }
 
@@ -583,8 +595,10 @@ export class PackScreenDisplayAdapter implements ScreenDisplay {
     kind: "title" | "subtitle" | "actionbar",
     text: string
   ): Promise<void> {
-    await this.bridge.runCommand(
-      `titleraw ${this.target} ${kind} ${this.rawtext(text)}`
+    requireSuccess(
+      await this.bridge.runCommand(
+        `titleraw ${this.target} ${kind} ${this.rawtext(text)}`
+      )
     );
   }
 
@@ -594,10 +608,12 @@ export class PackScreenDisplayAdapter implements ScreenDisplay {
     stay: number,
     fadeOut: number
   ): Promise<void> {
-    await this.bridge.runCommand(
-      `titleraw ${this.target} times ${Math.round(fadeIn)} ${Math.round(
-        stay
-      )} ${Math.round(fadeOut)}`
+    requireSuccess(
+      await this.bridge.runCommand(
+        `titleraw ${this.target} times ${Math.round(fadeIn)} ${Math.round(
+          stay
+        )} ${Math.round(fadeOut)}`
+      )
     );
   }
 
@@ -637,11 +653,11 @@ export class PackScreenDisplayAdapter implements ScreenDisplay {
   }
 
   async clearTitle(): Promise<void> {
-    await this.bridge.runCommand(`title ${this.target} clear`);
+    requireSuccess(await this.bridge.runCommand(`title ${this.target} clear`));
   }
 
   async resetTitle(): Promise<void> {
-    await this.bridge.runCommand(`title ${this.target} reset`);
+    requireSuccess(await this.bridge.runCommand(`title ${this.target} reset`));
   }
 }
 
@@ -656,10 +672,10 @@ export class PackScoreboardAdapter implements Scoreboard {
 
   async getObjectives(): Promise<ScoreboardObjective[]> {
     const r = await this.bridge.scoreboardOp({ op: "getObjectives" });
-    const d = r.data as
-      | { objectives?: Array<{ id: string; displayName: string }> }
-      | undefined;
-    return (d?.objectives ?? []).map((o) => ({ ...o, toJSON: () => o }));
+    const d = requireData<{
+      objectives: Array<{ id: string; displayName: string }>;
+    }>(r);
+    return d.objectives.map((o) => ({ ...o, toJSON: () => o }));
   }
 
   async addObjective(
@@ -667,7 +683,7 @@ export class PackScoreboardAdapter implements Scoreboard {
     displayName?: string
   ): Promise<ScoreboardObjective | null> {
     const displayArg = displayName !== undefined ? ` "${displayName}"` : "";
-    await this.cmd(`objectives add ${id} dummy${displayArg}`);
+    requireSuccess(await this.cmd(`objectives add ${id} dummy${displayArg}`));
     const obj = { id, displayName: displayName ?? id };
     return { ...obj, toJSON: () => obj };
   }
@@ -683,8 +699,7 @@ export class PackScoreboardAdapter implements Scoreboard {
       objectiveId,
       player,
     });
-    const d = r.data as { score?: number } | undefined;
-    return d?.score ?? 0;
+    return requireData<{ score: number }>(r).score;
   }
 
   async setScore(
@@ -692,7 +707,9 @@ export class PackScoreboardAdapter implements Scoreboard {
     objectiveId: string,
     score: number
   ): Promise<number> {
-    await this.cmd(`players set ${player} ${objectiveId} ${score}`);
+    requireSuccess(
+      await this.cmd(`players set ${player} ${objectiveId} ${score}`)
+    );
     return score;
   }
 
@@ -701,7 +718,9 @@ export class PackScoreboardAdapter implements Scoreboard {
     objectiveId: string,
     score: number
   ): Promise<number> {
-    await this.cmd(`players add ${player} ${objectiveId} ${score}`);
+    requireSuccess(
+      await this.cmd(`players add ${player} ${objectiveId} ${score}`)
+    );
     return score;
   }
 
@@ -710,13 +729,15 @@ export class PackScoreboardAdapter implements Scoreboard {
     objectiveId: string,
     score: number
   ): Promise<number> {
-    await this.cmd(`players remove ${player} ${objectiveId} ${score}`);
+    requireSuccess(
+      await this.cmd(`players remove ${player} ${objectiveId} ${score}`)
+    );
     return 0;
   }
 
   async resetScore(player: string, objectiveId?: string): Promise<void> {
     const objArg = objectiveId !== undefined ? ` ${objectiveId}` : "";
-    await this.cmd(`players reset ${player}${objArg}`);
+    requireSuccess(await this.cmd(`players reset ${player}${objArg}`));
   }
 
   async setDisplay(
@@ -727,17 +748,18 @@ export class PackScoreboardAdapter implements Scoreboard {
     const slot = String(displaySlot);
     const objArg = objectiveId !== undefined ? ` ${objectiveId}` : "";
     const sortArg = sortOrder !== undefined ? ` ${String(sortOrder)}` : "";
-    await this.cmd(`objectives setdisplay ${slot}${objArg}${sortArg}`);
+    requireSuccess(
+      await this.cmd(`objectives setdisplay ${slot}${objArg}${sortArg}`)
+    );
   }
 
   async getScores(
     player: string
   ): Promise<Array<{ objective: string; score: number }>> {
     const r = await this.bridge.scoreboardOp({ op: "getScores", player });
-    const d = r.data as
-      | { scores?: Array<{ objective: string; score: number }> }
-      | undefined;
-    return d?.scores ?? [];
+    return requireData<{ scores: Array<{ objective: string; score: number }> }>(
+      r
+    ).scores;
   }
 }
 

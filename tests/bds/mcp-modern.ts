@@ -23,7 +23,7 @@ const second = new MinecraftClient({
 });
 const name = "ProtocolBuilder";
 const checks: string[] = [];
-const out = "/tmp/mcp-modern";
+const out = process.env["MCP_TEST_OUTPUT"] ?? "/tmp/mcp-modern";
 mkdirSync(out, { recursive: true });
 async function agent(client: MinecraftClient, args: Record<string, unknown>) {
   const result = await client.sdk.callTool({ name: "agent", arguments: args });

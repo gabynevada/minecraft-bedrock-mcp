@@ -546,10 +546,10 @@ export class PlayerTool extends BaseTool {
         },
       };
     } catch (error) {
-      return {
-        success: false,
-        message: `Player operation error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Player operation error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 

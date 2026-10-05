@@ -4,9 +4,14 @@ export class PackTaskError extends Error {
   constructor(
     message: string,
     readonly outcome: "unknown" | "not_started",
-    readonly code: string
+    readonly code: string,
+    readonly operationId?: string
   ) {
-    super(message);
+    super(
+      operationId
+        ? `${message}. Reconcile receipt: minecraft://operations/${operationId}`
+        : message
+    );
     this.name = "PackTaskError";
     this.retryable = outcome === "not_started";
   }
