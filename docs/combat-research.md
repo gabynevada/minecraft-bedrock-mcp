@@ -594,3 +594,12 @@ than labeling identical configurations as baseline/candidate. Historical results
 above remain evidence from the earlier opt-in experiments; enabling this by
 product decision does not change their statistical limitations. Hunt behavior
 is unchanged, and all freshness, visibility, threat and authorization guards remain.
+
+The switch-free build passed 1,095 unit/integration tests and all static/build
+checks. Native acceptance verified blocking and a shield-to-heal follow-up with
+no goal option present. The first healing-fixture attempt completed its hold
+without a gap receipt and healed afterward; its failure is retained. The fixture
+now starts the native attack immediately while supplying the potion to the other
+actor, eliminating a setup round trip inside the twenty-tick hold. The targeted
+rerun verified a recorded opportunity, dispatched recovery and native consumption.
+Evidence is retained at `/tmp/jev-always-on-20261004/`.

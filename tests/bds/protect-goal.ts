@@ -1346,15 +1346,17 @@ try {
               g.action.state === "running" &&
               g.action.elapsed_ticks <= 7
             ) {
-              // Supply healing during the hold, so the next fresh decision can
-              // use it without changing the conditions that elicited blocking.
-              if (followup)
-                await cmd(
-                  `replaceitem entity "${guardian.player_name}" slot.hotbar 3 potion 1 21`
-                );
-              const hit = await step(admin, attacker, {
-                action: "attack",
-              });
+              // Start the native ten-tick attack immediately. Granting the
+              // potion first can push the hit past this twenty-tick hold.
+              // These affect separate actors; await both without replaying either.
+              const [hit] = await Promise.all([
+                step(admin, attacker, { action: "attack" }),
+                followup
+                  ? cmd(
+                      `replaceitem entity "${guardian.player_name}" slot.hotbar 3 potion 1 21`
+                    )
+                  : Promise.resolve(),
+              ]);
               await Bun.sleep(150);
               const after = await step(admin, attacker, { action: "status" });
               const guardianAfter = await step(actor, guardian, {
