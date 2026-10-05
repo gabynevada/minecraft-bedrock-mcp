@@ -24,12 +24,29 @@ jobs:
   bds-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [core, agents, recovery]
     env:
       # Ephemeral, isolated, offline stack — a fixed throwaway token is fine.
       MCP_BRIDGE_TOKEN: e2e-token
       BDS_VERSION: ${{ github.event.inputs.bds_version || 'LATEST' }}
+      BDS_TEST_PROFILES: ${{ matrix.profile }}
+      BDS_ARTIFACT_DIR: ${{ runner.temp }}/bds-${{ matrix.profile }}
+      MCP_AGENT_MODE: manual
+      MCP_AGENT_CREDENTIALS: '{"team":{"token":"access-team-token","max_agents":2},"other":{"token":"access-other-token","max_agents":1}}'
     steps:
       - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.profile != 'core'
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install host fixture dependencies
+        if: matrix.profile != 'core'
+        run: bun install --frozen-lockfile
 
       - name: Preflight — world template present
         run: |
@@ -43,16 +60,10 @@ jobs:
       - name: Run real-BDS e2e stack
         run: bash scripts/run-bds-e2e.sh
 
-      - name: Collect stack logs on failure
-        if: failure()
-        run: |
-          docker compose -f docker-compose.bds-e2e.yml logs \
-            --no-color --tail=400 > bds-e2e-logs.txt 2>&1 || true
-
-      - name: Upload logs
-        if: failure()
+      - name: Upload native test evidence
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: bds-e2e-logs
-          path: bds-e2e-logs.txt
-          if-no-files-found: ignore
+          name: bds-e2e-${{ matrix.profile }}
+          path: ${{ env.BDS_ARTIFACT_DIR }}
+          if-no-files-found: warn

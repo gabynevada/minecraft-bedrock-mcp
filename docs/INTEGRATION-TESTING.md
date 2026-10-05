@@ -60,12 +60,12 @@ rebuilds the pack on startup; use `bds.sh pack --scene` after pack edits or
 
 The [suite manifest](../tests/bds/suite-manifest.ts) defines independent profiles:
 
-| Profile    | Coverage                                                      | Prerequisites                                                 |
-| ---------- | ------------------------------------------------------------- | ------------------------------------------------------------- |
-| `core`     | Basic tools, scene, scan, catalog, block contracts, resources | Loaded pack; network-player checks may skip                   |
-| `agents`   | Named players, access controls, camera targeting              | Manual agent mode and test owner credentials                  |
-| `recovery` | Transport and jobs across bridge restarts                     | Manual agent mode, test owner credentials, host Docker access |
-| `goals`    | Character goal scenarios                                      | Manual agent mode; inspect fixture model requirements         |
+| Profile    | Coverage                                                                        | Prerequisites                                                 |
+| ---------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `core`     | Basic tools, scene, scan, catalog, blocks, owned groups, construction, receipts | Loaded pack; network-player checks may skip                   |
+| `agents`   | Named players, access controls, observation, camera and adapter contracts       | Manual agent mode and test owner credentials                  |
+| `recovery` | Transport and jobs across bridge restarts                                       | Manual agent mode, test owner credentials, host Docker access |
+| `goals`    | Character goal scenarios                                                        | Manual agent mode; inspect fixture model requirements         |
 
 Select profiles explicitly, for example
 `BDS_TEST_PROFILES=core,agents bun tests/bds/run-suites.ts`. A core pass does not
@@ -115,8 +115,22 @@ bun run test:bds:full
 The one-shot runner stages the committed pack scripts; rebuild those first after
 source edits. Set `BDS_REQUIRE_BOT=1` to require successful network-player checks.
 An optional bot skip is not a pass for player coverage. The
-[nightly/manual workflow](../.github/workflows/bds-e2e.yml) runs this stack;
-real BDS tests are not part of ordinary pull-request CI.
+[nightly/manual workflow](../.github/workflows/bds-e2e.yml) runs independent
+`core`, `agents`, and `recovery` jobs. Real BDS tests are not part of ordinary
+pull-request CI; model-dependent `goals` remain explicitly selected local runs.
+
+The one-shot runner also accepts `BDS_TEST_PROFILES=agents` or `recovery` with
+the test credentials above. These profiles require host Bun dependencies and
+Docker access, rebuild/start the disposable stack with the local runbook, and
+run fixtures on the host so intentional container restarts do not stop the
+runner. Core keeps its lightweight container runner.
+
+Logs, suite receipts and fixture artifacts are copied before containers are
+removed, on success and failure. The default destination is
+`/tmp/mcp-bds-e2e-artifacts`; set `BDS_ARTIFACT_DIR` to an external directory to
+retain separate runs. CI uploads a separate artifact for each profile, including
+successful runs. Suite receipts are written after each completed fixture so
+earlier results survive interruption.
 
 ## World template and versions
 

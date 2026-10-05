@@ -29,7 +29,11 @@ import { agentContext, type AgentContext } from "./agent/context.js";
  * It will connect automatically on world load — no /connect needed.
  */
 
-import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
+import {
+  McpServer,
+  ResourceTemplate,
+  ResourceNotFoundError,
+} from "@modelcontextprotocol/server";
 import type { CallToolResult } from "@modelcontextprotocol/server";
 
 import { PackBridge, PackTaskError } from "./transport/pack-bridge.js";
@@ -255,6 +259,36 @@ export class MinecraftPackMCPServer {
   }
 
   private registerResources(mcp: McpServer, context: AgentContext): void {
+    mcp.registerResource(
+      "operation-receipt",
+      new ResourceTemplate("minecraft://operations/{id}", { list: undefined }),
+      {
+        title: "Operation reconciliation receipt",
+        mimeType: "application/json",
+        description:
+          "Read the receipt URI in an uncertain-operation error before considering another mutation. Scoped to its authenticated caller, retained up to five minutes in bridge memory; completed means a native response arrived, so inspect result.statusCode. Missing/expired never proves nonexecution.",
+      },
+      (uri, variables) => {
+        const id = variables["id"];
+        const receipt =
+          typeof id === "string"
+            ? this.bridge.operationReceipts.read(id, this.resultOwner(context))
+            : undefined;
+        if (!receipt)
+          throw new ResourceNotFoundError(
+            "Operation receipt unavailable or expired; do not infer nonexecution"
+          );
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: "application/json",
+              text: JSON.stringify(receipt),
+            },
+          ],
+        };
+      }
+    );
     mcp.registerResource(
       "agent-goal-help",
       "minecraft://help/agent-goal",

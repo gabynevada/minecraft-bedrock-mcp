@@ -1,5 +1,6 @@
 import { gameplayPolicyError } from "./agent-protocol.js";
-import { world, system, BlockVolume, BlockPermutation, } from "@minecraft/server";
+import { resolveBlockPermutation } from "./block-permutation.js";
+import { world, system, BlockVolume } from "@minecraft/server";
 import { acquireAgentJob, handleAgent, agentGeneration, } from "./agent-controller.js";
 import { JobEngine } from "./job-engine.js";
 const dimension = () => world.getDimension("overworld");
@@ -178,7 +179,7 @@ const runtime = {
                         };
                     }
                     else {
-                        const permutation = BlockPermutation.resolve(op.block, op.states);
+                        const permutation = resolveBlockPermutation(op.block, op.states);
                         if (op.type === "set")
                             dimension().setBlockPermutation(op.position, permutation);
                         else

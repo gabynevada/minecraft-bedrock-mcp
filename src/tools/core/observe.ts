@@ -16,7 +16,7 @@ export const observeSchema = withAgentSelector(
 export class ObserveTool extends BaseTool {
   readonly name = "observe";
   readonly description =
-    "See through your named character's eyes. image:false uses one fast native snapshot: tick/generation, self, sampled visible blocks with states, crosshair, visible entities with positions/bearings, own inventory and conservative short-step affordances. Missing samples are UNKNOWN, not air. image:true (default) renders the detailed first-person image. Overworld only. No remote camera or hidden entities.";
+    "See through your named character's eyes. Always returns a native snapshot: tick/generation, self, sampled visible blocks with states, crosshair, visible entities with positions/bearings, inventory and short-step affordances. Missing samples are UNKNOWN, not air. image:false uses one fast request. image:true (default) adds an optional image and render capture timing, then refreshes the snapshot; image and snapshot are not atomic. Use the snapshot for action guards. Render failure preserves the snapshot with render.status:unavailable. Overworld only. No remote camera or hidden entities.";
   readonly inputSchema: InputSchema = { type: "object", properties: {} };
   override readonly nativeInputSchema = observeSchema;
   constructor(private readonly agents: AgentService) {
@@ -35,11 +35,38 @@ export class ObserveTool extends BaseTool {
     const view = new LookTool(true, () => this.agents.visibleEntities(target));
     view.setWorld(this.world);
     view.setSelfResolver((s) => this.agents.selfState(s));
+    const startedAt = Date.now();
+    const started = performance.now();
     const result = await view.execute({
       ...(selector.agent ? { agent: selector.agent } : {}),
       ...(selector.agent_id ? { agent_id: selector.agent_id } : {}),
       quality: selector.quality,
     });
-    return result;
+    const completedAt = Date.now();
+    const elapsedMs = Math.round(performance.now() - started);
+    // Refresh after rendering: a detailed image can take longer than the
+    // native action guard's allowed age. Never present the image as an atomic
+    // representation of this newer snapshot.
+    const snapshot = await this.agents.observe(target);
+    if (!snapshot.success) return snapshot;
+    return {
+      ...snapshot,
+      message: result.success
+        ? `${snapshot.message ?? "Native observation"}\nImage captured before this snapshot; use snapshot tick/generation for action guards.\n${result.message ?? ""}`
+        : `${snapshot.message ?? "Native observation"}\nOptional image unavailable; native snapshot remains usable.`,
+      data: {
+        ...(snapshot.data as Record<string, unknown>),
+        render: {
+          status: result.success ? "available" : "unavailable",
+          started_at: startedAt,
+          completed_at: completedAt,
+          elapsed_ms: elapsedMs,
+          atomic: false,
+          snapshot_captured_after_render: true,
+          ...(result.success ? { view: result.data } : {}),
+        },
+      },
+      ...(result.success && result.images ? { images: result.images } : {}),
+    };
   }
 }

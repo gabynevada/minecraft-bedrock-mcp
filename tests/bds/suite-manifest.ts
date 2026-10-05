@@ -37,6 +37,12 @@ export const bdsSuites = [
     requires: "pack",
   },
   {
+    id: "construction",
+    path: "tests/bds/construction-contract.ts",
+    profile: "core",
+    requires: "pack",
+  },
+  {
     id: "named-players",
     path: "tests/bds/agent-player.ts",
     profile: "agents",
@@ -53,6 +59,13 @@ export const bdsSuites = [
     path: "tests/bds/tool-contract-camera.ts",
     profile: "agents",
     requires: "manual agent mode",
+  },
+  {
+    id: "adapters",
+    path: "tests/bds/adapter-contract.ts",
+    profile: "agents",
+    requires:
+      "manual agent mode; space-containing player names reported unsupported by managed-agent schema",
   },
   {
     id: "modern-recovery",

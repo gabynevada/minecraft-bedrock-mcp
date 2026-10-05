@@ -5,7 +5,8 @@ export async function runTaskBatch<T, R>(
   execute: (task: T) => Promise<R>,
   post: (results: R[]) => Promise<unknown>,
   now: () => number,
-  expensive: (task: T) => boolean
+  expensive: (task: T) => boolean,
+  retain?: (result: R) => void
 ): Promise<void> {
   let buffered: R[] = [];
   let inFlight: Promise<void> | undefined;
@@ -32,7 +33,9 @@ export async function runTaskBatch<T, R>(
     for (let i = 0; i < tasks.length; i++) {
       if (failed) throw error;
       const next = tasks[i + 1];
-      buffered.push(await execute(tasks[i]!));
+      const result = await execute(tasks[i]!);
+      retain?.(result);
+      buffered.push(result);
       if (
         buffered.length >= 20 ||
         now() - lastFlush >= 100 ||

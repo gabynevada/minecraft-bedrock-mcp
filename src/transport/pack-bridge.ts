@@ -16,6 +16,7 @@ import type {
   BlockWriteReceipt,
 } from "../types/block-writes.js";
 import { takeTasks, TaskPerformance } from "./task-performance.js";
+import { OperationReceipts, receiptOwner } from "./operation-receipts.js";
 /**
  * PackBridge — HTTP-polling bridge between the Bun MCP server and a Minecraft
  * behavior pack running inside BDS.
@@ -89,7 +90,19 @@ export interface TaskEffectOp {
 export interface TaskEntityOp {
   type: "entityOp";
   id: string;
-  op: "query" | "count" | "remove" | "tag_add" | "tag_remove";
+  op:
+    | "query"
+    | "count"
+    | "remove"
+    | "tag_add"
+    | "tag_remove"
+    | "spawn_owned"
+    | "group_query"
+    | "group_remove";
+  /** Server-derived authenticated principal; never a public tool argument. */
+  owner?: string;
+  groupId?: string;
+  positions?: Array<{ x: number; y: number; z: number }>;
   entityType?: string;
   location?: Vec3;
   maxDistance?: number;
@@ -246,6 +259,7 @@ export interface TaskResult {
   statusMessage: string;
   /** Extra structured data for rich operations (playerOp, dimQuery). */
   data?: unknown;
+  detailUnavailable?: boolean;
   /** Handler wall time, including cooperative yields; not exclusive CPU. */
   executionMs?: number;
 }
@@ -268,9 +282,11 @@ export interface HelloBody {
     simulatedPlayer?: boolean;
     biomes?: boolean;
     bulkBlockWrites?: boolean;
+    ownedEntityGroups?: boolean;
     blockWriteModes?: boolean;
     regionReadiness?: boolean;
     agentEvents?: boolean;
+    resultReceipts?: boolean;
   };
   packVersion: string;
   worldName: string;
@@ -303,6 +319,8 @@ interface Pending {
 
 export class PackBridge {
   private taskQueue: Task[] = [];
+  readonly operationReceipts = new OperationReceipts();
+  private supportsResultReceipts = false;
   agentGeneration: string | null = null;
   supportsAgentEvents = false;
   private eventToken = randomUUID();
@@ -345,6 +363,7 @@ export class PackBridge {
   private _lastPollAt = 0;
   private _supportsBiomes = false;
   supportsBulkBlockWrites = false;
+  supportsOwnedEntityGroups = false;
   supportsBlockWriteModes = false;
   private supportsRegionReadiness = false;
 
@@ -470,6 +489,11 @@ export class PackBridge {
         )
       );
     return new Promise<TaskResult>((resolve, reject) => {
+      this.operationReceipts.start(
+        task.id,
+        receiptOwner(agentContext.getStore()?.access),
+        this.agentGeneration
+      );
       const cleanup = (): void => signal?.removeEventListener("abort", abort);
       const abort = (): void => {
         clearTimeout(timer);
@@ -478,10 +502,16 @@ export class PackBridge {
             ? "not_started"
             : "unknown";
         this.finishPending(task.id, "cancelled");
+        this.operationReceipts.settle(task.id, outcome);
         this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
         cleanup();
         reject(
-          new PackTaskError("REQUEST_CANCELLED", outcome, "REQUEST_CANCELLED")
+          new PackTaskError(
+            "REQUEST_CANCELLED",
+            outcome,
+            "REQUEST_CANCELLED",
+            task.id
+          )
         );
       };
       const timer = setTimeout(() => {
@@ -491,12 +521,14 @@ export class PackBridge {
             ? "not_started"
             : "unknown";
         this.finishPending(task.id, "timedOut");
+        this.operationReceipts.settle(task.id, outcome);
         this.taskQueue = this.taskQueue.filter((t) => t.id !== task.id);
         reject(
           new PackTaskError(
             `Task timed out (${this.cmdTimeoutMs}ms); outcome ${outcome}: ${task.type}`,
             outcome,
-            "PACK_TASK_TIMEOUT"
+            "PACK_TASK_TIMEOUT",
+            task.id
           )
         );
       }, this.cmdTimeoutMs);
@@ -552,6 +584,17 @@ export class PackBridge {
   }
 
   entityOp(args: Omit<TaskEntityOp, "type" | "id">): Promise<TaskResult> {
+    if (
+      ["spawn_owned", "group_query", "group_remove"].includes(args.op) &&
+      !this.supportsOwnedEntityGroups
+    )
+      return Promise.reject(
+        new PackTaskError(
+          "Connected behavior pack does not support owned entity groups; rebuild and redeploy it.",
+          "not_started",
+          "ENTITY_GROUPS_UNSUPPORTED"
+        )
+      );
     return this.enqueueTask({ type: "entityOp", id: randomUUID(), ...args });
   }
 
@@ -653,11 +696,15 @@ export class PackBridge {
         this._supportsBiomes = body.capabilities?.biomes === true;
         this.supportsBulkBlockWrites =
           body.capabilities?.bulkBlockWrites === true;
+        this.supportsOwnedEntityGroups =
+          body.capabilities?.ownedEntityGroups === true;
         this.supportsBlockWriteModes =
           body.capabilities?.blockWriteModes === true;
         this.supportsRegionReadiness =
           body.capabilities?.regionReadiness === true;
         this.supportsAgentEvents = body.capabilities?.agentEvents === true;
+        this.supportsResultReceipts =
+          body.capabilities?.resultReceipts === true;
         this._worldName = body.worldName ?? "Unknown";
         this._localPlayer = body.localPlayer ?? null;
         this._players = body.players ?? [];
@@ -688,8 +735,41 @@ export class PackBridge {
 
       if (method === "POST" && url === "/api/results") {
         this._lastPollAt = Date.now();
-        const results = await readJson<TaskResult[]>(req);
+        const body = await readJson<
+          TaskResult[] | { generation: string; results: TaskResult[] }
+        >(req, 8 * 1024 * 1024);
+        if (!body || typeof body !== "object") {
+          json({ error: "invalid results" }, 400);
+          return;
+        }
+        const generation = Array.isArray(body)
+          ? this.agentGeneration
+          : body.generation;
+        if (
+          (Array.isArray(body) && this.supportsResultReceipts) ||
+          generation !== this.agentGeneration
+        ) {
+          json({ error: "stale or missing generation" }, 409);
+          return;
+        }
+        const results = Array.isArray(body) ? body : body.results;
+        if (
+          !Array.isArray(results) ||
+          results.length > 512 ||
+          results.some(
+            (r) =>
+              !r ||
+              typeof r.id !== "string" ||
+              typeof r.statusCode !== "number" ||
+              !Number.isFinite(r.statusCode) ||
+              typeof r.statusMessage !== "string"
+          )
+        ) {
+          json({ error: "invalid results" }, 400);
+          return;
+        }
         for (const r of results) {
+          this.operationReceipts.complete(r, generation);
           const p = this.pending.get(r.id);
           if (p) {
             clearTimeout(p.timer);
@@ -707,7 +787,16 @@ export class PackBridge {
               failed ? "failed" : "completed",
               r.executionMs
             );
-            p.resolve(r);
+            if (r.detailUnavailable)
+              p.reject(
+                new PackTaskError(
+                  "Native operation responded, but its result exceeded retention capacity; request smaller reads or reconcile world state",
+                  "unknown",
+                  "RESULT_DETAIL_UNAVAILABLE",
+                  r.id
+                )
+              );
+            else p.resolve(r);
           }
         }
         json({ ok: true });
@@ -857,8 +946,13 @@ export class PackBridge {
         new PackTaskError(
           `Pack disconnected: ${reason}`,
           p.dispatchedAt === undefined ? "not_started" : "unknown",
-          "PACK_DISCONNECTED"
+          "PACK_DISCONNECTED",
+          id
         )
+      );
+      this.operationReceipts.settle(
+        id,
+        p.dispatchedAt === undefined ? "not_started" : "unknown"
       );
       this.finishPending(id, "failed");
     }

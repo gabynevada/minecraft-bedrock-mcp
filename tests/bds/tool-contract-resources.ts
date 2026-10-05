@@ -24,6 +24,16 @@ try {
   const catalog = await read("minecraft://block-catalog/stairs/0");
   assert((catalog["blocks"] as string[]).includes("minecraft:oak_stairs"));
   assert((catalog["blocks"] as string[]).length <= 64);
+  const command = await client.callTool("execute_command", {
+    command: "testforblock 0 -64 0 bedrock",
+  });
+  assert(!command.isError, command.text);
+  const operation = command.raw.result!["structuredContent"] as {
+    data: { id: string };
+  };
+  const receipt = await read(`minecraft://operations/${operation.data.id}`);
+  assert.equal(receipt["outcome"], "completed");
+  assert.equal((receipt["result"] as { statusCode: number }).statusCode, 0);
   for (const value of [42, true, { stage: 3, done: false }]) {
     const set = await client.callTool("persistent_data", {
       op: "set",
@@ -43,7 +53,9 @@ try {
     };
     assert.deepEqual(body.data.value, value);
   }
-  console.log("PASS runtime block/state catalog and typed persistent values");
+  console.log(
+    "PASS runtime block/state catalog, operation receipts and typed persistent values"
+  );
 } finally {
   await client
     .callTool("persistent_data", { op: "delete", scope: "world", key })

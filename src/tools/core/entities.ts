@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentContext } from "../../agent/context.js";
 import {
   inputContract,
   toolInputMetadata,
@@ -14,7 +15,16 @@ import { ToolCallResult, InputSchema } from "../../types.js";
 
 const inputFields = {
   op: z
-    .enum(["query", "count", "remove", "tag_add", "tag_remove", "spawn"])
+    .enum([
+      "query",
+      "count",
+      "remove",
+      "tag_add",
+      "tag_remove",
+      "spawn",
+      "group_query",
+      "group_remove",
+    ])
     .describe("Operation to perform"),
   entityType: z
     .string()
@@ -60,6 +70,22 @@ const inputFields = {
     .string()
     .describe("Tag to add/remove (required for tag_add/tag_remove)")
     .optional(),
+  owned: z
+    .boolean()
+    .describe("spawn: record exact IDs for safe group cleanup")
+    .optional(),
+  group_id: z
+    .string()
+    .uuid()
+    .describe("Owned group handle from spawn; scoped to these credentials")
+    .optional(),
+  seed: z
+    .number()
+    .int()
+    .min(0)
+    .max(0xffffffff)
+    .describe("spawn: reproducible scatter seed")
+    .optional(),
 };
 
 function createInputSchema() {
@@ -83,9 +109,11 @@ function createInputSchema() {
   return z.union([
     branch(
       "spawn",
-      ["radius", "pattern", "y_offset"],
+      ["radius", "pattern", "y_offset", "owned", "seed"],
       ["entityType", "count", "x", "y", "z"]
     ),
+    branch("group_query", [], ["group_id"]),
+    branch("group_remove", [], ["group_id"]),
     ...constrain(
       constrain(
         ["query", "count", "remove", "tag_add", "tag_remove"].map((op) =>
@@ -117,7 +145,7 @@ export class EntitiesTool extends BaseTool {
     this.spawner.setCommandExecutor(executor);
   }
   readonly description =
-    "Query/filter/operate on entities via the scripting API. Ops: spawn(bulk entities in ring/grid/scatter; requires entityType,count,x,y,z; optional radius,pattern,y_offset), query(matched entities: id/typeId/location/nameTag, max 64), count(number only), remove(despawn matched, players skipped), tag_add/tag_remove(apply/remove a tag to matched). Filters (composable, ≥1 required): entityType, maxDistance+location, closest, tags. location defaults to the first player when a radius/closest filter is set.";
+    "Query/filter/operate on overworld entities. spawn requires entityType,count,x,y,z; optional radius,pattern:ring/grid/scatter,y_offset,seed. Set owned:true to capture exact IDs and return group_id. group_query/group_remove require that handle and the same credentials; cleanup never uses broad filters. Missing/unloaded IDs remain reported and retained for retry. Groups survive bridge reconnects, not world restarts; 128 retained groups, empty receipts expire after ten minutes. query returns max 64; count counts matches; remove despawns matches (players skipped); tag_add/tag_remove require tagName. Non-group operations require entityType, maxDistance+location, closest, or tags. Search origin defaults to the first player.";
 
   override readonly nativeInputSchema = createInputSchema();
   readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
@@ -136,12 +164,53 @@ export class EntitiesTool extends BaseTool {
     radius?: number;
     pattern?: "ring" | "grid" | "scatter";
     y_offset?: number;
+    owned?: boolean;
+    group_id?: string;
+    seed?: number;
   }): Promise<ToolCallResult> {
     if (!this.world) {
       return {
         success: false,
         message: "World not available. Ensure Minecraft is connected.",
       };
+    }
+
+    if (args.op === "group_query" || args.op === "group_remove") {
+      const access = agentContext.getStore()?.access;
+      if (!access || access.role !== "admin")
+        return this.createErrorResponse("AUTHENTICATION_REQUIRED");
+      if (!args.group_id || !z.uuid().safeParse(args.group_id).success)
+        return this.createErrorResponse("Valid group_id required");
+      try {
+        const result = await this.world.entityOp({
+          op: args.op,
+          owner: `${access.role}:${access.principal}`,
+          groupId: args.group_id,
+        });
+        if (result.statusCode < 0)
+          return this.createErrorResponse(result.statusMessage);
+        const data = result.data as {
+          complete?: boolean;
+          removed?: number;
+          count: number;
+        };
+        return {
+          success: args.op === "group_query" || data.complete === true,
+          message:
+            args.op === "group_query"
+              ? `Owned group has ${data.count} available entities`
+              : `Removed ${data.removed ?? 0} owned entities; cleanup ${data.complete ? "complete" : "incomplete (retain group_id and retry)"}`,
+          ...(args.op === "group_remove" && !data.complete
+            ? { outcome: "partial" as const, retryable: true }
+            : {}),
+          data,
+        };
+      } catch (error) {
+        return this.createErrorResponse(
+          `Owned group error: ${error instanceof Error ? error.message : String(error)}`,
+          error
+        );
+      }
     }
 
     if (args.op === "spawn") {
@@ -249,10 +318,10 @@ export class EntitiesTool extends BaseTool {
         data: { op, ...data, timestamp: Date.now() },
       };
     } catch (error) {
-      return {
-        success: false,
-        message: `Entities error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Entities error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

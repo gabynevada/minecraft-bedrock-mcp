@@ -146,6 +146,8 @@ services:
       BOT_WAIT_MS: "${BOT_WAIT_MS:-90000}"
       BDS_REQUIRE_BOT: "${BDS_REQUIRE_BOT:-0}"
       BDS_TEST_PROFILES: "core"
+      BDS_ARTIFACT_DIR: "/tmp/mcp-bds-artifacts"
+      BDS_SUITE_REPORT: "/tmp/mcp-bds-artifacts/suites.json"
     depends_on:
       - bridge
       - bot

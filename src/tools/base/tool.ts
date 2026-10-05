@@ -1,3 +1,4 @@
+import { PackTaskError } from "../../transport/pack-errors.js";
 import { abortableDelay, runSequence } from "../../utils/sequence-runner.js";
 import { agentContext } from "../../agent/context.js";
 import {
@@ -187,10 +188,10 @@ export abstract class BaseTool implements Tool {
     try {
       return await this.commandExecutor(command);
     } catch (error) {
-      return {
-        success: false,
-        message: `Command execution error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Command execution error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 
@@ -400,8 +401,21 @@ export abstract class BaseTool implements Tool {
   /**
    * Creates an error response
    */
-  protected createErrorResponse(message: string): ToolCallResult {
-    return { success: false, message };
+  protected createErrorResponse(
+    message: string,
+    error?: unknown
+  ): ToolCallResult {
+    return {
+      success: false,
+      message,
+      ...(error instanceof PackTaskError
+        ? {
+            outcome: error.outcome,
+            retryable: error.retryable,
+            code: error.code,
+          }
+        : {}),
+    };
   }
 
   /**

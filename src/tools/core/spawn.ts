@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
+import { agentContext } from "../../agent/context.js";
+import { PackTaskError } from "../../transport/pack-errors.js";
 import { toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
@@ -28,6 +31,17 @@ const inputFields = {
   y_offset: z
     .number()
     .describe("Vertical offset added to center Y for every entity (default 0)")
+    .optional(),
+  owned: z
+    .boolean()
+    .describe("Capture exact entity IDs in an owned cleanup group")
+    .optional(),
+  seed: z
+    .number()
+    .int()
+    .min(0)
+    .max(0xffffffff)
+    .describe("Deterministic scatter seed")
     .optional(),
 };
 
@@ -65,6 +79,8 @@ export class SpawnTool extends BaseTool {
     radius?: number;
     pattern?: "ring" | "grid" | "scatter";
     y_offset?: number;
+    owned?: boolean;
+    seed?: number;
   }): Promise<ToolCallResult> {
     const { entity } = args;
 
@@ -92,7 +108,69 @@ export class SpawnTool extends BaseTool {
     const cy = args.y + yOffset;
     const cz = args.z;
 
-    const points = this.layout(pattern, count, cx, cy, cz, radius);
+    const points = this.layout(pattern, count, cx, cy, cz, radius, args.seed);
+
+    if (args.owned) {
+      const access = agentContext.getStore()?.access;
+      if (!access || access.role !== "admin")
+        return this.createErrorResponse(
+          "AUTHENTICATION_REQUIRED: owned entity groups require administrator credentials"
+        );
+      if (!this.world) return this.createErrorResponse("World not available");
+      const groupId = randomUUID();
+      const bounds = SpawnTool.boundsOf(points)!;
+      try {
+        const result = await withLoadedRegion(this.world, bounds, () =>
+          this.world!.entityOp({
+            op: "spawn_owned",
+            owner: `${access.role}:${access.principal}`,
+            groupId,
+            entityType: entity.includes(":") ? entity : `minecraft:${entity}`,
+            positions: points,
+          }).catch((error: unknown) => {
+            if (error instanceof PackTaskError) throw error;
+            throw new PackTaskError(
+              `Owned spawn acknowledgement unavailable: ${String(error)}`,
+              "unknown",
+              "OWNED_SPAWN_UNCERTAIN"
+            );
+          })
+        );
+        if (result.statusCode < 0)
+          return {
+            ...this.createErrorResponse(result.statusMessage),
+            outcome: "unknown",
+            retryable: false,
+            data: { group_id: groupId },
+          };
+        const data = result.data as { spawned: number; failures: unknown[] };
+        return {
+          success: data.spawned > 0 && data.failures.length === 0,
+          message: `Spawned ${data.spawned}/${count} ${entity} in owned group ${groupId}. Retain group_id for exact cleanup.`,
+          ...(data.failures.length
+            ? { outcome: "partial" as const, retryable: false }
+            : {}),
+          data: {
+            ...data,
+            requested,
+            pattern,
+            radius,
+            ...(args.seed !== undefined ? { seed: args.seed } : {}),
+          },
+        };
+      } catch (error) {
+        const failure = this.createErrorResponse(
+          `Owned spawn error: ${error instanceof Error ? error.message : String(error)}`,
+          error
+        );
+        return {
+          ...failure,
+          outcome: failure.outcome ?? "unknown",
+          retryable: failure.retryable ?? false,
+          data: { group_id: groupId },
+        };
+      }
+    }
 
     const commands = points.map((p) => `summon ${entity} ${p.x} ${p.y} ${p.z}`);
 
@@ -171,7 +249,8 @@ export class SpawnTool extends BaseTool {
     cx: number,
     cy: number,
     cz: number,
-    radius: number
+    radius: number,
+    seed?: number
   ): Array<{ x: number; y: number; z: number }> {
     const pts: Array<{ x: number; y: number; z: number }> = [];
 
@@ -201,9 +280,17 @@ export class SpawnTool extends BaseTool {
     }
 
     if (pattern === "scatter") {
+      let state = seed ?? 0;
+      const random =
+        seed === undefined
+          ? Math.random
+          : () => {
+              state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+              return state / 0x100000000;
+            };
       for (let i = 0; i < count; i++) {
-        const ang = Math.random() * Math.PI * 2;
-        const r = Math.sqrt(Math.random()) * radius;
+        const ang = random() * Math.PI * 2;
+        const r = Math.sqrt(random()) * radius;
         pts.push({
           x: Math.floor(cx + Math.cos(ang) * r),
           y: Math.floor(cy),

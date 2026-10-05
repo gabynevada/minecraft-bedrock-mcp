@@ -180,17 +180,24 @@ Those are `agent` calls. To see through the character, call `observe`:
 { "agent": "Builder", "quality": "low", "image": true }
 ```
 
-Observation uses the character's head position and facing, fixed 80° horizontal
-FOV and 64-block range. Turn the character to change the view. It returns the
-crosshair block, visible entity IDs for targeting, and a schematic raycast image.
-`image:false` uses a separate fast native snapshot, with no image rendering:
+Observation uses the character's head position and facing. Turn the character
+to change the view. Both image settings return the same native snapshot fields:
 45 sampled block rays within 16 blocks (including block states), up to 32 visible
 entities within 32 blocks (positions, distance and relative bearing), own inventory,
 character state, generation/tick, and conservative forward/backward movement checks.
 Samples use an 80° by 50° view; missing blocks or entities are **unknown**, not air
 or proof that an area is safe. Block and entity data are visibility filtered; local
 movement checks disclose only whether a short step is safe, including behind you.
-Image observations retain the detailed rendering path. Entity visibility uses
+`image:false` uses one fast native request. `image:true` (the default) adds a
+schematic raycast image with an 80° horizontal FOV and 64-block range, then
+captures a fresh native snapshot for action guards. `render.view` contains the
+image's camera/crosshair/entity summary; `render.started_at`, `completed_at`
+(Unix milliseconds) and `elapsed_ms` describe its capture window. Image batches
+and the later snapshot are **not atomic**. Use top-level `generation` and `tick`
+for guarded actions, not the image. An unavailable optional image is reported as
+`render.status:"unavailable"` while preserving a successful native snapshot.
+
+Image entity visibility uses
 native visibility samples on entity bounds plus per-pixel model/block depth tests;
 fully occluded entities are omitted, while exposed body parts remain visible.
 Entity checks are conservative: glass or passable blocks can hide an entity

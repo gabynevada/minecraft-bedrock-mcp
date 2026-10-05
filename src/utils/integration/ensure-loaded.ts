@@ -15,6 +15,7 @@ import { agentContext } from "../../agent/context.js";
 
 import type { World } from "../../types/minecraft.js";
 import { UncertainBlockWriteError } from "./write-errors.js";
+import { PackTaskError } from "../../transport/pack-errors.js";
 
 export interface RegionBounds {
   minX: number;
@@ -196,7 +197,11 @@ export async function withLoadedRegion<T>(
         }
       } catch (err) {
         signal?.throwIfAborted();
-        if (err instanceof UncertainBlockWriteError) throw err;
+        if (
+          err instanceof UncertainBlockWriteError ||
+          (err instanceof PackTaskError && err.outcome === "unknown")
+        )
+          throw err;
         lastErr = err;
       }
     }

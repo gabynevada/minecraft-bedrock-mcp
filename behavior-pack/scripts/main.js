@@ -2,10 +2,12 @@ import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 import { handleBlockQueryOp, handleBlockWriteOp, handleBlockWriteBatch, } from "./block-ops.js";
 import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
+import { EntityGroups } from "./entity-groups.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 import { takeAgentChanges } from "./agent-events.js";
 import { handleBiomeOp } from "./biome-ops.js";
 import { runTaskBatch } from "./task-results.js";
+import { ResultOutbox } from "./result-outbox.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
  *
@@ -148,9 +150,8 @@ async function handlePlayerOp(task) {
             case "getAbilities": {
                 return {
                     id: task.id,
-                    statusCode: 0,
-                    statusMessage: "",
-                    data: { mayfly: false, worldbuilder: false, mute: false },
+                    statusCode: -1,
+                    statusMessage: "ABILITY_READ_UNSUPPORTED: the scripting API does not expose these ability flags",
                 };
             }
             case "getInventory": {
@@ -200,17 +201,13 @@ function handleDimQuery(task) {
                 };
             }
         }
-        catch {
-            // getTopmostBlock may not be available in all Bedrock versions; fall through.
+        catch (error) {
+            return fail(task.id, `SURFACE_UNAVAILABLE: ${String(error)}`);
         }
         return {
             id: task.id,
-            statusCode: 0,
-            statusMessage: "",
-            data: {
-                blockName: "minecraft:air",
-                location: { x: task.x, y: 0, z: task.z },
-            },
+            statusCode: -1,
+            statusMessage: "SURFACE_NOT_FOUND: no loaded surface was observed at these coordinates",
         };
     }
     return { id: task.id, statusCode: -1, statusMessage: "Unknown dimQuery" };
@@ -282,8 +279,26 @@ function handleEffectOp(task) {
         return fail(task.id, String(e));
     }
 }
-function handleEntityOp(task) {
+const entityGroups = new EntityGroups({
+    // IDs may come from installed packs; the native call validates availability.
+    spawn: (type, position, options) => getOverworld().spawnEntity(type, position, options),
+    get: (id) => world.getEntity(id),
+    checkpoint: () => workBudget.checkpoint(),
+});
+async function handleEntityOp(task) {
     try {
+        if (["spawn_owned", "group_query", "group_remove"].includes(task.op)) {
+            if (!task.owner || !task.groupId)
+                return fail(task.id, "ENTITY_GROUP_CONTEXT_REQUIRED");
+            if (task.op === "spawn_owned") {
+                if (!task.entityType || !task.positions)
+                    return fail(task.id, "INVALID_ENTITY_GROUP");
+                return ok(task.id, await entityGroups.spawn(task.owner, task.groupId, task.entityType, task.positions));
+            }
+            return ok(task.id, task.op === "group_query"
+                ? entityGroups.query(task.owner, task.groupId)
+                : entityGroups.remove(task.owner, task.groupId));
+        }
         const opts = {};
         if (task.entityType)
             opts.type = task.entityType;
@@ -528,6 +543,13 @@ async function executeTask(task) {
 // ─── Poll loop ────────────────────────────────────────────────────────────────
 let polling = false;
 let registered = false;
+const resultOutbox = new ResultOutbox(Date.now, undefined, (result) => ({
+    id: result.id,
+    statusCode: result.statusCode,
+    statusMessage: result.statusMessage.slice(0, 1024),
+    detailUnavailable: true,
+}));
+const deliverResults = (results) => post("/api/results", { generation: agentGeneration, results });
 /**
  * One self-healing cycle: (re)register with the bridge if needed, then poll
  * and execute tasks.
@@ -553,6 +575,9 @@ async function tick() {
                 return; // bridge not up yet; retry next tick
             }
         }
+        // Recover acknowledgements before accepting more work. The outbox lives
+        // across reconnects, but is naturally reset when the world generation ends.
+        await resultOutbox.flush(deliverResults);
         const res = await poll();
         if (res === null || !res.connected) {
             // Bridge gone, or a new bridge container that hasn't seen our hello.
@@ -565,13 +590,11 @@ async function tick() {
             const started = Date.now();
             const result = await executeTask(task);
             return { ...result, executionMs: Date.now() - started };
-        }, async (results) => {
-            await post("/api/results", results);
-        }, () => Date.now(), (task) => (task.type === "blockQueryOp" &&
+        }, async () => resultOutbox.flush(deliverResults), () => Date.now(), (task) => (task.type === "blockQueryOp" &&
             (task.op === "view" || task.op === "find")) ||
             task.type === "blockWriteBatchOp" ||
             task.type === "blockWriteOp" ||
-            (task.type === "biomeOp" && task.op === "locate"));
+            (task.type === "biomeOp" && task.op === "locate"), (result) => resultOutbox.retain(result));
     }
     catch {
         // Any unexpected failure: force re-registration on the next tick.
@@ -605,9 +628,11 @@ async function sendHello() {
             simulatedPlayer: true,
             biomes: true,
             bulkBlockWrites: true,
+            ownedEntityGroups: true,
             blockWriteModes: true,
             regionReadiness: true,
             agentEvents: true,
+            resultReceipts: true,
         },
         worldName: "BDS World",
         localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
@@ -618,6 +643,9 @@ async function sendHello() {
             "";
 }
 // ─── Event subscriptions ──────────────────────────────────────────────────────
+world.afterEvents.entityDie.subscribe((ev) => {
+    entityGroups.confirmedDeath(ev.deadEntity.id);
+});
 world.afterEvents.playerSpawn.subscribe((ev) => {
     void post("/api/event", {
         type: ev.initialSpawn ? "playerJoin" : "playerUpdate",
