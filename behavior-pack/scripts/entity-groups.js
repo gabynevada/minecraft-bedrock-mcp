@@ -63,7 +63,11 @@ export class EntityGroups {
                     await pause;
                 let entity;
                 try {
-                    entity = this.runtime.spawn(type, position);
+                    // Owned groups have an explicit cleanup lifecycle. Native spawn's
+                    // default distance-despawn would otherwise strand their ID receipts.
+                    entity = this.runtime.spawn(type, position, {
+                        initialPersistence: true,
+                    });
                     // Capture before any further native calls; failed tagging cannot orphan it.
                     group.ids.add(entity.id);
                     if (!entity.addTag(`mcp_group_${groupId}`))

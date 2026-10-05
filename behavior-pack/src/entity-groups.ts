@@ -21,7 +21,8 @@ export class EntityGroups {
     private readonly runtime: {
       spawn(
         type: string,
-        position: { x: number; y: number; z: number }
+        position: { x: number; y: number; z: number },
+        options: { initialPersistence: true }
       ): GroupEntity;
       get(id: string): GroupEntity | undefined;
       checkpoint(): Promise<void> | undefined;
@@ -99,7 +100,11 @@ export class EntityGroups {
         if (pause) await pause;
         let entity: GroupEntity | undefined;
         try {
-          entity = this.runtime.spawn(type, position);
+          // Owned groups have an explicit cleanup lifecycle. Native spawn's
+          // default distance-despawn would otherwise strand their ID receipts.
+          entity = this.runtime.spawn(type, position, {
+            initialPersistence: true,
+          });
           // Capture before any further native calls; failed tagging cannot orphan it.
           group.ids.add(entity.id);
           if (!entity.addTag(`mcp_group_${groupId}`))

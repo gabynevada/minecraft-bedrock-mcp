@@ -281,7 +281,7 @@ function handleEffectOp(task) {
 }
 const entityGroups = new EntityGroups({
     // IDs may come from installed packs; the native call validates availability.
-    spawn: (type, position) => getOverworld().spawnEntity(type, position),
+    spawn: (type, position, options) => getOverworld().spawnEntity(type, position, options),
     get: (id) => world.getEntity(id),
     checkpoint: () => workBudget.checkpoint(),
 });

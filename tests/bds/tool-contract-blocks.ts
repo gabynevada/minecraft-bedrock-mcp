@@ -378,6 +378,7 @@ try {
     await call("jobs", { action: "cancel", ...job });
   }
   const groups: string[] = [];
+  const groupCleanupErrors: unknown[] = [];
   try {
     const spawnArgs = {
       op: "spawn",
@@ -433,6 +434,19 @@ try {
     const deathGroupId = String(deathWave["group_id"]);
     groups.push(deathGroupId);
     assert.equal((deathWave["entity_ids"] as string[]).length, 1);
+    // Native spawn defaults can distance-despawn animals between calls. Owned
+    // groups must remain alive/cleanup-addressable until death or explicit removal.
+    await Bun.sleep(1500);
+    const liveDeathGroup = await call("entities", {
+      op: "group_query",
+      group_id: deathGroupId,
+    });
+    assert.equal(
+      liveDeathGroup["count"],
+      1,
+      "Owned cow despawned before the death test"
+    );
+    assert.deepEqual(liveDeathGroup["unavailable_ids"], []);
     // This fresh, server-generated tag belongs only to the cow just spawned.
     // /kill exercises the native death event; group_remove uses Entity.remove.
     await command(`kill @e[type=cow,tag=mcp_group_${deathGroupId}]`);
@@ -461,9 +475,21 @@ try {
     assert.equal(deadCleanup["complete"], true);
     assert.equal(deadCleanup["removed"], 0);
   } finally {
-    for (const group_id of groups)
-      await call("entities", { op: "group_remove", group_id });
+    for (const group_id of groups) {
+      try {
+        await call("entities", { op: "group_remove", group_id });
+      } catch (error) {
+        groupCleanupErrors.push(error);
+        console.error(`Owned group cleanup failed: ${String(error)}`);
+      }
+    }
   }
+  // An original test failure propagates past here after cleanup; only report
+  // cleanup as the primary failure when the checks themselves succeeded.
+  if (groupCleanupErrors.length)
+    throw new Error(
+      `Owned group cleanup failed: ${groupCleanupErrors.map(String).join("; ")}`
+    );
   console.log(
     `PASS native block modes, states, job parity, owned entity cleanup, reversed bounds, drops and validation (${index} calls)`
   );

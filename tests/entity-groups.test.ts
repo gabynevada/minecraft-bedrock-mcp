@@ -18,10 +18,12 @@ function fixture(capacity = 128) {
   const unavailable = new Set<string>();
   const removed: string[] = [];
   const failTags = new Set<number>();
+  const spawnOptions: Array<{ initialPersistence: true }> = [];
   const failRemoval = new Set<string>();
   const registry = new EntityGroups(
     {
-      spawn(typeId, location) {
+      spawn(typeId, location, options) {
+        spawnOptions.push(options);
         const index = serial++;
         const id = `entity-${index}`;
         const entity: GroupEntity = {
@@ -58,6 +60,7 @@ function fixture(capacity = 128) {
     unavailable,
     removed,
     failTags,
+    spawnOptions,
     failRemoval,
     advance: () => {
       now += 600_001;
@@ -69,6 +72,9 @@ test("owned cleanup uses exact IDs despite a copied group tag", async () => {
   const f = fixture();
   const a = await f.registry.spawn("admin:a", first, "minecraft:pig", points);
   const b = await f.registry.spawn("admin:a", second, "minecraft:pig", points);
+  expect(f.spawnOptions).toEqual(
+    Array.from({ length: 4 }, () => ({ initialPersistence: true }))
+  );
   f.entities.get(b.entity_ids[0]!)!.addTag(`mcp_group_${first}`);
   expect(f.registry.remove("admin:a", first)).toMatchObject({
     removed: 2,
