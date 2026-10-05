@@ -52,6 +52,8 @@ export interface Assignment {
   /** Observed damage to other assigned players and to the character itself;
    * undefined once the assignment lapses. */
   observedDamage(): { others: number; self: number } | undefined;
+  /** New witnessed damage to the ward from a different attacker; a wake hint only. */
+  wardAttackerSince?(tick: number, currentTarget: string): string | undefined;
   /** Raise an offhand shield against an imminent threat, or lower it. */
   shieldReflex(lower?: boolean): boolean;
 }

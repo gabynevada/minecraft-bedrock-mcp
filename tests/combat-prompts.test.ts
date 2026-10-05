@@ -45,6 +45,22 @@ for (const scenario of combatScenarios)
       }
     }
     expect(expectedAvailable).toBe(true);
+    if (scenario.name === "protect_missing_heal")
+      expect(
+        Object.values(candidate.branches)
+          .flatMap((branch) => Object.values(branch))
+          .some((option) => option.item?.capability === "healing")
+      ).toBe(false);
+    if (scenario.name === "protect_closing_gap") {
+      expect(
+        (candidate.state as Record<string, unknown>)["shield_followup"]
+      ).toBeUndefined();
+      expect(
+        Object.values(candidate.branches)
+          .flatMap((branch) => Object.values(branch))
+          .some((option) => option.input?.behavior?.style === "bow")
+      ).toBe(false);
+    }
     if (scenario.name === "protect_melee_pressure")
       expect(
         Object.keys(candidate.branches["attacker_0"]!).some((key) =>

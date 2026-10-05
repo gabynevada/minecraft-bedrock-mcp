@@ -23,6 +23,7 @@ export interface NativeBehavior {
     | "escort"
     | "escape"
     | "guard"
+    | "brace"
     | "regroup"
     | "search"
     | "resupply"
@@ -272,7 +273,7 @@ export interface ObservedItem {
   durability?: number;
   enchantments?: { id: string; level: number }[];
   potion?: { effect: string; delivery: string; duration?: number };
-  capability?: "melee" | "bow" | "healing" | "food";
+  capability?: "melee" | "bow" | "healing" | "regeneration" | "food";
 }
 /** Bounded, sampled first-person perception. Missing blocks/entities are unknown. */
 export type ObservationProfile = "full" | "combat" | "escort";
@@ -306,6 +307,8 @@ export interface AgentObservation {
   inventory: {
     selected_slot: number;
     slots: ObservedItem[];
+    /** Native offhand readback; omitted in lightweight escort observations. */
+    shield_equipped?: boolean;
   };
   protection?: ProtectionView;
   hunt?: HuntView;

@@ -5,6 +5,7 @@ import { PlayerTool } from "../src/tools/core/player.js";
 import { LookTool } from "../src/tools/core/look.js";
 import { ObserveTool } from "../src/tools/core/observe.js";
 import { AgentService } from "../src/agent/service.js";
+import { PackTaskError } from "../src/transport/pack-errors.js";
 import type {
   AgentTask,
   AgentSnapshot,
@@ -81,6 +82,62 @@ test("text-only observation takes one native request and never renders", async (
     ).success
   ).toBe(false);
   expect(h.calls).toHaveLength(1);
+});
+
+test("observation failures preserve stable causes without exposing transport payloads", async () => {
+  const h = setup();
+  h.bridge.enqueueTask = async () => {
+    throw new PackTaskError(
+      "private request https://secret.invalid/token",
+      "unknown",
+      "PACK_TASK_TIMEOUT"
+    );
+  };
+  const read = () =>
+    agentContext.run(h.ctx, () => h.service.observe({ agent: "Builder" }));
+  expect(await read()).toEqual({
+    success: false,
+    message: "PACK_TASK_TIMEOUT",
+  });
+  h.bridge.enqueueTask = async () => {
+    throw new Error("credential=private unexpected content");
+  };
+  expect(await read()).toEqual({
+    success: false,
+    message: "OBSERVATION_UNAVAILABLE",
+  });
+  h.bridge.enqueueTask = async (task) => ({
+    id: task.id,
+    statusCode: -1,
+    statusMessage: "AGENT_NOT_OWNED",
+  });
+  expect(await read()).toMatchObject({
+    success: false,
+    message: "AGENT_NOT_OWNED",
+  });
+});
+
+test("cancelled read-only observations stop waiting without dispatching native cancellation", async () => {
+  const h = setup();
+  const abort = new AbortController();
+  let complete!: (result: TaskResult) => void;
+  h.bridge.enqueueTask = async (task) => {
+    if (task.type !== "agentOp") throw new Error("unexpected");
+    h.calls.push(task);
+    return new Promise((resolve) => {
+      complete = resolve;
+    });
+  };
+  const reading = agentContext.run({ ...h.ctx, signal: abort.signal }, () =>
+    h.service.observe({ agent: "Builder" })
+  );
+  abort.abort();
+  expect(await reading).toEqual({
+    success: false,
+    message: "REQUEST_CANCELLED",
+  });
+  expect(h.calls.map((task) => task.op)).toEqual(["observe"]);
+  complete({ id: h.calls[0]!.id, statusCode: 0, statusMessage: "ok" });
 });
 
 test("removing an owned agent stops background lease renewals", async () => {

@@ -334,7 +334,7 @@ test("Jev validates typed distributions and does not leak server errors or keys"
       { approach: "go", request_plan: "ask" },
       new AbortController().signal
     )
-  ).rejects.toThrow("JEV_UNAVAILABLE");
+  ).rejects.toThrow("JEV_INVALID_DECISION");
   // Exact ties are valid; the provider, not our controller, chooses the winner.
   response.answers.action.probabilities = { approach: 0.5, request_plan: 0.5 };
   response.answers.action.confidence = 0;
@@ -352,7 +352,7 @@ test("Jev validates typed distributions and does not leak server errors or keys"
       { approach: "go", request_plan: "ask" },
       new AbortController().signal
     )
-  ).rejects.toThrow("JEV_UNAVAILABLE");
+  ).rejects.toThrow("JEV_INVALID_DECISION");
   const bad = new JevDecisionProvider({
     apiKey: "test-secret",
     fetch: (async () =>
@@ -360,7 +360,7 @@ test("Jev validates typed distributions and does not leak server errors or keys"
   });
   await expect(
     bad.choose({}, { go: "go" }, new AbortController().signal)
-  ).rejects.toThrow("JEV_UNAVAILABLE");
+  ).rejects.toThrow("JEV_AUTH_ERROR");
 });
 
 test("pausing after a verified harvest preserves replant progress on resume", async () => {

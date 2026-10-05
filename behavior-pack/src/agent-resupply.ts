@@ -11,9 +11,16 @@ const armor: [RegExp, EquipmentSlot][] = [
   [/_boots$/, EquipmentSlot.Feet],
 ];
 /** Stock a guardian carries after resupply; the chest keeps the rest. */
-const wanted = { melee: 1, bow: 1, arrow: 64, healing: 4, food: 16 };
+const wanted = {
+  melee: 1,
+  bow: 1,
+  arrow: 64,
+  healing: 4,
+  regeneration: 4,
+  food: 16,
+};
 const stacked = (kind: keyof typeof wanted) =>
-  kind === "arrow" || kind === "food";
+  kind === "arrow" || kind === "food" || kind === "regeneration";
 /** Reach for opening a chest. */
 const REACH = 3;
 
@@ -96,7 +103,14 @@ function takeKit(p: SimulatedPlayer, chest: Container): string[] {
   const inventory = p.getComponent("minecraft:inventory")?.container;
   const equipment = p.getComponent("minecraft:equippable");
   if (!inventory || !equipment) throw new Error("INVENTORY_UNAVAILABLE");
-  const held = { melee: 0, bow: 0, arrow: 0, healing: 0, food: 0 };
+  const held = {
+    melee: 0,
+    bow: 0,
+    arrow: 0,
+    healing: 0,
+    regeneration: 0,
+    food: 0,
+  };
   for (let i = 0; i < inventory.size; i++) {
     const item = inventory.getItem(i);
     if (!item) continue;

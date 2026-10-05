@@ -1072,7 +1072,9 @@ function start(
         }
         if (
           input.item_use === "consume" &&
-          !["healing", "food"].includes(observed.capability ?? "")
+          !["healing", "regeneration", "food"].includes(
+            observed.capability ?? ""
+          )
         )
           error("ITEM_USE_UNSUPPORTED");
         const before = {
@@ -1100,6 +1102,11 @@ function start(
                     ?.currentValue,
                   count: current?.amount ?? 0,
                   type: current?.typeId,
+                  effects: p.getEffects().map((e) => ({
+                    id: e.typeId,
+                    amplifier: e.amplifier,
+                    duration: e.duration,
+                  })),
                 },
               };
               return true;

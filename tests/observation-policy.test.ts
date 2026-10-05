@@ -231,7 +231,10 @@ test("quiet reacquisition resets the lost-contact deadline before a later loss",
     expect(result.state).toBe("needs_plan");
     expect(result.reason).toBe("TARGET_LOST");
     expect(waits).toBe(4);
-    expect(result.elapsedMs).toBe(2400);
+    expect(now).toBe(1002400);
+    // Wall time drives the fake lost-contact deadlines; reported durations use
+    // the independent monotonic clock and must not inherit wall-clock jumps.
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(0);
     expect(profiles.slice(0, 4)).toEqual([
       "combat",
       "escort",

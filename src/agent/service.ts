@@ -13,6 +13,19 @@ import type {
   ObservationProfile,
 } from "./protocol.js";
 
+/** Preserve useful machine causes without returning transport payloads or URLs. */
+export function observationFailureReason(error: unknown): string {
+  const code =
+    error && typeof error === "object" && "code" in error
+      ? error.code
+      : undefined;
+  const message = error instanceof Error ? error.message : error;
+  for (const value of [code, message])
+    if (typeof value === "string" && /^[A-Z][A-Z0-9_]{1,79}$/.test(value))
+      return value;
+  return "OBSERVATION_UNAVAILABLE";
+}
+
 /** Application controllers own control leases; the world owns named player records. */
 export class AgentService {
   private readonly controllers = new Map<
@@ -434,15 +447,37 @@ export class AgentService {
       !this.controllers.has(ctx.controllerKey)
     )
       return { success: false, message: "SESSION_NOT_INITIALIZED" };
+    const session = this.controllers.get(ctx.controllerKey)!;
+    const signal = ctx.signal
+      ? AbortSignal.any([ctx.signal, session.closed.signal])
+      : session.closed.signal;
+    if (signal.aborted) return { success: false, message: "REQUEST_CANCELLED" };
+    // Only this read may stop waiting on cancellation. Mutations still need a
+    // known receipt before a controller can release control or try again.
+    let aborted!: () => void;
+    const cancelled = new Promise<ToolCallResult>((resolve) => {
+      aborted = () => resolve({ success: false, message: "REQUEST_CANCELLED" });
+      signal.addEventListener("abort", aborted, { once: true });
+    });
     try {
-      return await this.send(
-        ctx,
-        "observe",
-        { action: "status", ...selector },
-        profile
-      );
-    } catch {
-      return { success: false, message: "OBSERVATION_UNAVAILABLE" };
+      const result = await Promise.race([
+        agentContext.run({ ...ctx, signal }, () =>
+          this.send(ctx, "observe", { action: "status", ...selector }, profile)
+        ),
+        cancelled,
+      ]);
+      return result.success
+        ? result
+        : { ...result, message: observationFailureReason(result.message) };
+    } catch (error) {
+      return {
+        success: false,
+        message: signal.aborted
+          ? "REQUEST_CANCELLED"
+          : observationFailureReason(error),
+      };
+    } finally {
+      signal.removeEventListener("abort", aborted);
     }
   }
   /** Only the authenticated controller that owns the agent can subscribe. */

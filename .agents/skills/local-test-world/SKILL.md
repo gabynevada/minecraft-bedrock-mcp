@@ -195,3 +195,10 @@ Stop the bot and remove test agents before no-player regression suites.
 
 Leave the stack up while more testing is likely, and tell the user it is still
 running and how to stop it.
+
+## Jev combat experiments
+
+For protection/hunt comparisons, use
+[jev-combat-evaluation](../jev-combat-evaluation/SKILL.md) for experiment design,
+measurement definitions and the existing sequential batch runner. Run one native
+fixture at a time in this shared world; measurement runs omit combat rendering.

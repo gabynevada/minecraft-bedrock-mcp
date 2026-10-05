@@ -220,7 +220,7 @@ test("an inference timeout releases its slot for queued work", async () => {
     .choose({}, { go: "go" }, signal())
     .catch((e: unknown) => e);
   const second = provider.choose({}, { go: "go" }, signal());
-  expect(await first).toMatchObject({ message: "JEV_UNAVAILABLE" });
+  expect(await first).toMatchObject({ message: "JEV_TIMEOUT" });
   expect((await second).choice).toBe("go");
   expect(calls).toBe(2);
 });

@@ -127,6 +127,12 @@ public goal default; set the variable explicitly for comparisons. Reports go to
 assertions. Use fresh actors and matched settings for repetitions; retain the
 revision, fixture settings, raw receipts, and cleanup results outside the checkout.
 
+`PROTECT_SHIELD=true` equips and verifies an offhand shield on the guardian;
+the default is false to preserve the original loadout. Keep defensive movement
+fixed when comparing shield use and inspect recorded enemy age/equipment:
+ordinary spawning can produce baby husks. See [combat research](combat-research.md)
+for the current experiments and next improvements to evaluate.
+
 ## Limits
 
 Protection cannot prevent the first hit, identify every hidden attacker, or
@@ -142,3 +148,68 @@ Goals remain bounded and are not durable across bridge restarts. Guardian
 navigation was subsequently improved; see its separate
 [evaluation](guardian-navigation-evaluation.md) and outstanding roadmap rather
 than treating the early escort failures here as a current navigation benchmark.
+
+## Shield follow-up batch
+
+Shield follow-up is now automatic in protect goals. The previous goal and wave
+fixture switches have been removed. A shield-equipped trio encounter uses:
+
+```sh
+PROTECT_ENCOUNTER=trio PROTECT_DEFENSIVE_MOVEMENT=false PROTECT_SHIELD=true \
+  bun tests/bds/protect-wave.ts
+```
+
+Deploy matching bridge and pack source. Automatic follow-up does not grant attack
+permission or alter native knockback. Historical flag comparisons remain in
+[combat research](combat-research.md); they are not current configuration examples.
+
+## Reusable measurement and repeated trials
+
+The wave fixture now defaults to `PROTECT_RENDER=measurement`: no screenshots
+interrupt polling. Use `PROTECT_RENDER=visual` for a separately labeled diagnostic
+cohort with before/combat/end images. Never mix these cohorts in a comparison.
+Timing begins before the first sequential spawn; reports preserve per-spawn and
+per-read request intervals. Parallel reads remain non-atomic, and an unavailable
+native tick is recorded as unknown. Events appearing in the same polling gap do
+not establish their relative order.
+
+After deploying matching source and pack using the local-test-world workflow:
+
+```sh
+PROTECT_BATCH_TRIALS=8 \
+  PROTECT_MAX_MODEL_CALLS=60 bun tests/bds/protect-batch.ts
+```
+
+This pilot runs eight sequential fresh encounters of the deployed standard policy,
+with the trio/shield loadout and disabled defensive movement. Comparing revisions
+requires distinct verified deployments and explicit cohort provenance; the runner
+does not emulate a disabled follow-up variant. Trial count and per-goal model calls are bounded; failures are
+retained without replacement, and incomplete cleanup stops the remaining batch.
+`PROTECT_BATCH_DIR` selects a new directory outside the checkout; existing output
+directories are refused.
+
+Write-once manifests retain source/pack/prompt/schema hashes, local model settings,
+host details and all resolved settings. Supply `PROTECT_DEPLOYMENT_MANIFEST` with
+the verified deployed-file provenance: local source hashes alone do not prove
+which bridge or pack is running. Runtime telemetry supplies resolved model facts
+when available; unknown values remain explicit. Reports retain actual spawned
+entities, per-read intervals, goal/native receipts, observer errors and cleanup.
+Even a client-close error leaves the final report and printed path available.
+
+The JSON comparison separates all-trial survival/clearance, successful-fight
+sampled clear-time medians, minimum sampled health, branch exposure and approximate
+precombat/combat/postcombat costs. Zero opportunities is an inconclusive feature
+comparison. See the project
+[evaluation skill](../.agents/skills/jev-combat-evaluation/SKILL.md) for the protocol,
+metric caveats and reusable research-assistant evaluation cases.
+
+Large goal status/wait responses can exceed the bridge's inline JSON limit as
+telemetry accumulates. Both native protection fixtures now retrieve and validate
+the exact paginated result resource without repeating the original tool call.
+Malformed, expired or unavailable resources fail explicitly and retain observer
+errors. Cost summaries use the latest available counters as labeled lower bounds
+if the final read is missing; entirely unknown totals remain null.
+
+To stop a future batch after the current trial finishes cleanup, create its `STOP`
+file (or set `PROTECT_STOP_FILE` to a custom path before starting). The runner
+checks it before every next trial and records all unexecuted assignments.

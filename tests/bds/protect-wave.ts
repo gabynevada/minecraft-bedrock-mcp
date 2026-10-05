@@ -1,6 +1,14 @@
 /** Observational single/pair/trio/wave encounters in the disposable local BDS only. */
 import assert from "node:assert/strict";
+import { readToolData } from "../helpers/mcp-result.js";
 import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  boundedInteger,
+  provenance,
+  timed,
+  trialSummary,
+  object,
+} from "../helpers/protect-experiment.js";
 import { MinecraftClient } from "../../src/client/minecraft-client.js";
 import type { AgentSnapshot } from "../../src/agent/protocol.js";
 import type { GoalStatus } from "../../src/controller/goals.js";
@@ -13,9 +21,9 @@ const actor = new MinecraftClient({
   url: "http://localhost:8060/mcp/agent",
   token: "access-team-token",
 });
-const id = Date.now().toString(36),
+const id = `${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`,
   tag = `guardian_wave_${id}`;
-const out = `/tmp/${tag}`;
+const out = process.env["PROTECT_OUTPUT_DIR"] ?? `/tmp/${tag}`;
 const decision = "jev";
 const scenario = process.env["PROTECT_ENCOUNTER"] ?? "waves";
 assert(
@@ -25,8 +33,60 @@ assert(
 const offsets =
   scenario === "single" ? [0] : scenario === "pair" ? [0, 2] : [-2, 0, 2];
 const defensiveMovement = process.env["PROTECT_DEFENSIVE_MOVEMENT"] !== "false";
+const shieldSetting = process.env["PROTECT_SHIELD"] ?? "false";
+assert(
+  ["true", "false"].includes(shieldSetting),
+  "PROTECT_SHIELD must be true or false"
+);
+const shield = shieldSetting === "true";
 const reinforcements = scenario === "waves";
-mkdirSync(out, { recursive: true });
+const renderMode = process.env["PROTECT_RENDER"] ?? "measurement";
+assert(
+  ["measurement", "visual"].includes(renderMode),
+  "PROTECT_RENDER must be measurement or visual"
+);
+const maxModelCalls = boundedInteger(
+  process.env["PROTECT_MAX_MODEL_CALLS"],
+  60,
+  600,
+  "PROTECT_MAX_MODEL_CALLS"
+);
+const windowMs = boundedInteger(
+  process.env["PROTECT_WINDOW_MS"],
+  45000,
+  90000,
+  "PROTECT_WINDOW_MS"
+);
+// Refuse an existing directory: old evidence must never be overwritten.
+mkdirSync(out);
+const manifest = {
+  id,
+  created_at: Date.now(),
+  provenance: provenance(),
+  settings: {
+    scenario,
+    defensive_movement: defensiveMovement,
+    shield,
+    shield_followup: true,
+    render: renderMode,
+    max_model_calls: maxModelCalls,
+    observation_window_ms: windowMs,
+    difficulty: "normal",
+    natural_regeneration: false,
+    armor: "iron",
+    inventory: [
+      "iron_sword",
+      "bow",
+      "32 arrows",
+      "2 healing potions",
+      "4 bread",
+    ],
+  },
+};
+writeFileSync(`${out}/manifest.json`, JSON.stringify(manifest, null, 2), {
+  flag: "wx",
+  mode: 0o600,
+});
 const report: Record<string, unknown> = {
   id,
   started_at: Date.now(),
@@ -36,15 +96,40 @@ const report: Record<string, unknown> = {
   prompt_policy: process.env["PROTECT_POLICY_LABEL"] ?? "established",
   scenario,
   defensive_movement: defensiveMovement,
+  shield,
+  shield_followup: true,
   initial_enemies: offsets.length,
   reinforcements,
-  observation_window_ms: 45000,
+  observation_window_ms: windowMs,
+  manifest: `${out}/manifest.json`,
+  render: renderMode,
+  observer_errors: [],
   samples: [],
   waves: [],
   cleanup: [],
 };
-const save = () =>
-  writeFileSync(`${out}/report.json`, JSON.stringify(report, null, 2));
+const capturedEvents = new Map<string, unknown>();
+const save = () => {
+  const samples = report["samples"] as Record<string, unknown>[];
+  const statuses = [
+    report["preflight"],
+    samples[samples.length - 1]?.["goal"],
+    report["final_goal"],
+    object(report["wait_receipt"])["status"],
+  ];
+  for (const state of statuses) {
+    const events = object(object(state)["protection"])["recent_events"];
+    if (Array.isArray(events))
+      for (const event of events) {
+        const id = object(event)["event_id"];
+        if (typeof id === "string") capturedEvents.set(id, event);
+      }
+  }
+  report["events"] = [...capturedEvents.values()];
+  writeFileSync(`${out}/report.json`, JSON.stringify(report, null, 2), {
+    mode: 0o600,
+  });
+};
 async function call<T>(
   client: MinecraftClient,
   name: string,
@@ -67,13 +152,11 @@ async function call<T>(
       throw e;
     response = await invoke();
   }
-  const r = response.structuredContent as {
-    success: boolean;
-    message?: string;
-    data: T;
-  };
-  assert(r?.success, `${name}: ${r?.message ?? "Missing result"}`);
-  return r.data;
+  return readToolData<T>(
+    response,
+    (uri) => client.sdk.readResource({ uri }),
+    name
+  );
 }
 const cmd = (command: string) => call(admin, "execute_command", { command });
 let ward: AgentSnapshot | undefined,
@@ -130,25 +213,34 @@ async function shot(label: string) {
 async function spawnWave(wave: number, offsets: number[]) {
   const w = await step(admin, ward!, { action: "status" });
   assert(w.lifecycle === "alive" && w.position, "Ward unavailable before wave");
+  const position = w.position;
+  const spawnIntervals: unknown[] = [];
+  const waveStartedAt = Date.now();
   for (const dx of offsets) {
     const name = `${tag}_${mobs.length}`;
     mobs.push(name);
-    await cmd(
-      `summon husk "${name}" ${Math.max(42, Math.min(58, w.position.x + dx))} -59 ${Math.max(12, Math.min(28, w.position.z + 4))}`
+    const spawn = await timed(() =>
+      cmd(
+        `summon husk "${name}" ${Math.max(42, Math.min(58, position.x + dx))} -59 ${Math.max(12, Math.min(28, position.z + 4))}`
+      )
     );
+    spawnIntervals.push({ name, ...spawn.interval });
     await cmd(`tag @e[type=husk,name="${name}"] add ${tag}`);
   }
   (report["waves"] as unknown[]).push({
     wave,
     count: offsets.length,
+    started_at: waveStartedAt,
     at: Date.now(),
+    spawn_intervals: spawnIntervals,
+    finished_monotonic_ms: performance.now(),
     entities: (await mobQuery()).entities,
   });
   console.log(`WAVE ${wave}: ${offsets.length} husks`);
   save();
 }
-await Promise.all([admin.connect(), actor.connect()]);
 try {
+  await Promise.all([admin.connect(), actor.connect()]);
   const players = await call<{ result: unknown[] }>(admin, "world", {
     action: "get_players",
   });
@@ -222,6 +314,15 @@ try {
     ["bread", 4, 0],
   ])
     await cmd(`give "${guardian.player_name}" ${item} ${amount} ${data}`);
+  if (shield) {
+    await cmd(
+      `replaceitem entity "${guardian.player_name}" slot.weapon.offhand 0 shield`
+    );
+    await cmd(
+      `testfor @a[name="${guardian.player_name}",hasitem={item=shield,location=slot.weapon.offhand}]`
+    );
+    report["shield_equipped_verified"] = true;
+  }
   await step(actor, guardian, { action: "turn", yaw: 0, pitch: 0 });
   await call(admin, "world", {
     action: "send_message",
@@ -240,7 +341,7 @@ try {
     limits: {
       duration_ms: 90000,
       max_actions: 200,
-      max_model_calls: 600,
+      max_model_calls: maxModelCalls,
     },
   });
   goalId = g.goal_id;
@@ -288,22 +389,35 @@ try {
     "Escort preflight failed"
   );
   report["preflight"] = ready;
-  await shot("before");
-  await spawnWave(1, offsets);
+  if (renderMode === "visual") await shot("before");
   const started = Date.now();
+  const startedMonotonic = performance.now();
   report["combat_started_at"] = started;
+  report["combat_started_monotonic_ms"] = startedMonotonic;
+  await spawnWave(1, offsets);
   let wave2 = false,
     photographed = false;
-  while (Date.now() - started < 45000) {
-    const [w, p, s, enemies] = await Promise.all([
-      step(admin, ward, { action: "status" }),
-      step(actor, guardian, { action: "status" }),
-      status(),
-      mobQuery(),
+  while (performance.now() - startedMonotonic < windowMs) {
+    const [wardRead, guardianRead, goalRead, enemyRead] = await Promise.all([
+      timed(() => step(admin, ward!, { action: "status" })),
+      timed(() => step(actor, guardian!, { action: "status" })),
+      timed(status),
+      timed(mobQuery),
     ]);
-    const elapsed = Date.now() - started;
+    const w = wardRead.value,
+      p = guardianRead.value,
+      s = goalRead.value,
+      enemies = enemyRead.value;
+    const elapsed = performance.now() - startedMonotonic;
     const sample = {
       elapsed_ms: elapsed,
+      reads: {
+        ward: wardRead.interval,
+        guardian: guardianRead.interval,
+        goal: goalRead.interval,
+        enemies: enemyRead.interval,
+      },
+      atomic: false,
       ward_health: w.health,
       guardian_health: p.health,
       ward_lifecycle: w.lifecycle,
@@ -343,7 +457,7 @@ try {
     }
     if (!reinforcements && enemies.count === 0)
       report["all_enemies_defeated_at_ms"] ??= elapsed;
-    if (!photographed && elapsed > 4000) {
+    if (renderMode === "visual" && !photographed && elapsed > 4000) {
       photographed = true;
       await shot("combat");
     }
@@ -360,7 +474,7 @@ try {
   });
   await monitor;
   assert(!report["wait_error"], String(report["wait_error"]));
-  await shot("end");
+  if (renderMode === "visual") await shot("end");
 } catch (e) {
   report["error"] = String(e);
   throw e;
@@ -409,7 +523,14 @@ try {
   if (built) await clean("arena", () => cmd("fill 40 -60 10 60 -54 30 air"));
   if (ticking)
     await clean("ticking area", () => cmd(`tickingarea remove ${tag}`));
-  await Promise.all([admin.close(), actor.close()]);
+  const closes = await Promise.allSettled([admin.close(), actor.close()]);
+  for (const [index, result] of closes.entries())
+    if (result.status === "rejected")
+      (report["observer_errors"] as unknown[]).push({
+        operation: `${index === 0 ? "admin" : "actor"}.close`,
+        error: String(result.reason),
+      });
+  report["summary"] = trialSummary(report);
   report["finished_at"] = Date.now();
   save();
   console.log(`REPORT ${out}/report.json`);

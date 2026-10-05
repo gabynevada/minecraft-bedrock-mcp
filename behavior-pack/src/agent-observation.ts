@@ -1,4 +1,5 @@
 import { observeItem } from "./agent-items.js";
+import { holdsShield } from "./agent-perception.js";
 import { system, type Vector3, type Entity } from "@minecraft/server";
 import type { SimulatedPlayer } from "@minecraft/server-gametest";
 import type {
@@ -295,7 +296,11 @@ export function observeAgent(
     ...(crosshair ? { crosshair } : {}),
     blocks: [...blocks.values()],
     visible,
-    inventory: { selected_slot: p.selectedSlotIndex, slots },
+    inventory: {
+      selected_slot: p.selectedSlotIndex,
+      slots,
+      ...(profile !== "escort" ? { shield_equipped: holdsShield(p) } : {}),
+    },
     ...(hunger !== undefined ? { hunger } : {}),
     on_ground: p.isOnGround,
     effects: p.getEffects().map((e) => ({

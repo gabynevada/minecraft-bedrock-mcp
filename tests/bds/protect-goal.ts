@@ -1,5 +1,6 @@
 /** Native protection and inventory acceptance. Uses only disposable local fixtures. */
 import assert from "node:assert/strict";
+import { readToolEnvelope } from "../helpers/mcp-result.js";
 import { writeFileSync } from "node:fs";
 import { MinecraftClient } from "../../src/client/minecraft-client.js";
 import type {
@@ -42,11 +43,7 @@ async function raw(
     );
     r = await invoke();
   }
-  return r.structuredContent as {
-    success: boolean;
-    message?: string;
-    data: unknown;
-  };
+  return readToolEnvelope(r, (uri) => c.sdk.readResource({ uri }), tool);
 }
 async function call<T>(
   c: MinecraftClient,
@@ -176,7 +173,7 @@ async function check(label: string, fn: () => Promise<unknown>) {
     const data = await fn();
     const goalStatuses = await Promise.all(goals.slice(firstGoal).map(status));
     if (
-      /native melee damage|native ranged retaliation|ten native melee|ordinary food|healing potion|grouped engagement|recovery finishes|witnessed self-defense|critical escape|critical offense|defensive melee|threat response|regroup re-enters/.test(
+      /native melee damage|native ranged retaliation|ten native melee|ordinary food|healing potion|golden apple|sprint approach|shield spacing|shield follow-up|grouped engagement|recovery finishes|witnessed self-defense|critical escape|critical offense|defensive melee|threat response|regroup re-enters/.test(
         label
       )
     )
@@ -1173,6 +1170,271 @@ try {
       throw new Error(JSON.stringify(await status(s.goal_id)));
     }
   );
+  await check(
+    "repeated self hits preserve witnessed ward contact",
+    async () => {
+      await reset();
+      await cmd(`clear "${guardian.player_name}"`);
+      // Stops knockback to the east without obstructing the ward to the south.
+      await cmd("fill 25 -60 19 25 -58 22 stone");
+      try {
+        const s = await start({
+          allow_player_retaliation: false,
+          follow_distance: 4,
+        });
+        await until(s.goal_id, (s) => s.phase === "watch");
+        const observe = () =>
+          call<AgentObservation>(actor, "observe", {
+            agent_id: guardian.agent_id,
+            image: false,
+          });
+        let v = await observe();
+        const firstSeen = (await status(s.goal_id)).protection!.tracking!
+          .last_seen_tick;
+        const samples: AgentObservation[] = [];
+        for (let i = 0; i < 10; i++) {
+          await cmd(
+            `tp "${attacker.player_name}" ${v.self.position!.x - 1.5} -60 ${v.self.position!.z}`
+          );
+          await step(admin, attacker, {
+            action: "attack",
+            entity_id: guardian.entity_id,
+          });
+          await Bun.sleep(250);
+          v = await observe();
+          samples.push(v);
+          assert.equal(
+            (await status(s.goal_id)).state,
+            "running",
+            "Fresh hits must not starve ward reacquisition"
+          );
+        }
+        const current = await status(s.goal_id);
+        assert(current.protection!.tracking!.last_seen_tick > firstSeen + 60);
+        assert(v.tick - current.protection!.tracking!.last_seen_tick <= 60);
+        assert(
+          current.protection!.observed_self_damage! >= 5,
+          "Test must include repeated native damage"
+        );
+        assert.equal(
+          (await step(admin, attacker, { action: "status" })).health,
+          20
+        );
+        return { samples, goal: await status(s.goal_id) };
+      } finally {
+        for (const id of goals.slice(-1))
+          await goal({ action: "cancel", goal_id: id });
+        await cmd("fill 25 -60 19 25 -58 22 air");
+      }
+    }
+  );
+  await check(
+    "golden apple grants native absorption and gradual recovery",
+    async () => {
+      await reset();
+      await cmd(`clear "${guardian.player_name}"`);
+      await cmd(`give "${guardian.player_name}" golden_apple 2`);
+      await cmd(`damage "${guardian.player_name}" 8`);
+      const s = await start({ calm_check_ms: 1000 });
+      const observations: AgentObservation[] = [];
+      for (let i = 0; i < 50; i++) {
+        const v = await call<AgentObservation>(actor, "observe", {
+          agent_id: guardian.agent_id,
+          image: false,
+        });
+        observations.push(v);
+        const effects =
+          v.effects?.map((e) => e.id.replace("minecraft:", "")) ?? [];
+        if (
+          effects.includes("absorption") &&
+          effects.includes("regeneration")
+        ) {
+          assert.equal(
+            v.inventory.slots.find((i) => i.type === "minecraft:golden_apple")
+              ?.count,
+            1
+          );
+          const r = await until(
+            s.goal_id,
+            (s) => (s.protection?.recoveries ?? 0) > 0
+          );
+          assert.equal(
+            r.protection?.last_behavior?.evidence["recovery_effects_verified"],
+            true
+          );
+          return { observations, goal: r };
+        }
+        await Bun.sleep(100);
+      }
+      throw new Error(
+        "Golden apple effects not observed: " + JSON.stringify(observations)
+      );
+    }
+  );
+  await check(
+    "sprint approach reaches a distant witnessed attacker",
+    async () => {
+      await reset();
+      await cmd(`clear "${guardian.player_name}"`);
+      await cmd(`give "${guardian.player_name}" iron_sword`);
+      const s = await start();
+      await until(s.goal_id, (s) => s.phase === "watch");
+      await step(admin, attacker, {
+        action: "attack",
+        entity_id: ward.entity_id,
+      });
+      await cmd(`tp "${attacker.player_name}" 24.5 -60 28.5`);
+      const r = await until(
+        s.goal_id,
+        (s) =>
+          Number(s.protection?.last_behavior?.evidence["sprint_ticks"] ?? 0) > 0
+      );
+      assert(
+        (await step(admin, attacker, { action: "status" })).health! < 20,
+        "Sprint must lead to actual native damage"
+      );
+      return r;
+    }
+  );
+  for (const followup of [false, true])
+    await check(
+      followup
+        ? "shield follow-up heals after native spacing"
+        : "shield spacing uses native blocking against a melee hit",
+      async () => {
+        await reset();
+        await cmd(`clear "${guardian.player_name}"`);
+        await cmd(
+          `replaceitem entity "${guardian.player_name}" slot.weapon.offhand 0 shield`
+        );
+        // A three-sided alcove removes lateral/backward retreat while leaving
+        // the attacker and ward visible. No command supplies damage or impulse
+        // to the attacker: measured separation must come from the native hit.
+        await cmd("fill 23 -60 19 25 -59 19 stone");
+        await cmd("fill 23 -60 20 23 -59 21 stone");
+        await cmd("fill 25 -60 20 25 -59 21 stone");
+        const s = await start({
+          allow_player_retaliation: false,
+          follow_distance: 4,
+        });
+        await until(
+          s.goal_id,
+          (s) =>
+            s.phase === "watch" || s.phase === "defend" || s.model_calls > 0
+        );
+        await cmd(`tp "${guardian.player_name}" 24.5 -60 20.5`);
+        await cmd(`damage "${guardian.player_name}" 12`);
+        const samples: unknown[] = [];
+        let brace = false,
+          knockback = false,
+          blocked = false;
+        try {
+          // Torso aim remains inside the hitbox both standing and crouching;
+          // native lookAtEntity can aim above a crouching simulated player's head.
+          await step(admin, attacker, { action: "turn", yaw: 180, pitch: 20 });
+          const before = await step(admin, attacker, { action: "status" });
+          await step(admin, attacker, {
+            action: "attack",
+          });
+          // Start the second native attack early in the one-second hold. The
+          // public attack adapter itself aims for ten ticks before striking.
+          for (let i = 0; i < 60; i++) {
+            const g = await step(actor, guardian, { action: "status" });
+            if (g.action?.evidence["behavior"] === "brace") brace = true;
+            if (
+              g.action?.evidence["behavior"] === "brace" &&
+              g.action.state === "running" &&
+              g.action.elapsed_ticks <= 7
+            ) {
+              // Start the native ten-tick attack immediately. Granting the
+              // potion first can push the hit past this twenty-tick hold.
+              // These affect separate actors; await both without replaying either.
+              const [hit] = await Promise.all([
+                step(admin, attacker, { action: "attack" }),
+                followup
+                  ? cmd(
+                      `replaceitem entity "${guardian.player_name}" slot.hotbar 3 potion 1 21`
+                    )
+                  : Promise.resolve(),
+              ]);
+              await Bun.sleep(150);
+              const after = await step(admin, attacker, { action: "status" });
+              const guardianAfter = await step(actor, guardian, {
+                action: "status",
+              });
+              const displaced = Math.hypot(
+                after.position!.x - before.position!.x,
+                after.position!.z - before.position!.z
+              );
+              samples.push({
+                before,
+                after,
+                guardian_before: g,
+                guardian: guardianAfter,
+                hit,
+                displaced,
+              });
+              blocked = g.health === guardianAfter.health;
+              knockback = displaced > 0.25;
+              assert.equal(
+                after.health,
+                before.health,
+                "Shield hold must cause no attack damage"
+              );
+              if (blocked && knockback) {
+                let followed;
+                if (followup) {
+                  followed = await until(
+                    s.goal_id,
+                    (s) => (s.protection?.shield_followups ?? 0) > 0
+                  );
+                  assert.equal(
+                    followed.protection?.last_shield_followup?.kind,
+                    "recover"
+                  );
+                  assert.equal(
+                    followed.protection?.last_shield_followup?.outcome,
+                    "consumed"
+                  );
+                  const healed = await step(actor, guardian, {
+                    action: "status",
+                  });
+                  assert(
+                    healed.health! > guardianAfter.health!,
+                    "Follow-up must restore native health"
+                  );
+                  samples.push({ followed, healed });
+                }
+                return {
+                  brace,
+                  blocked,
+                  knockback,
+                  samples,
+                  goal: followed ?? (await status(s.goal_id)),
+                };
+              }
+              break;
+            }
+            if (g.lifecycle === "dead") break;
+            await Bun.sleep(50);
+          }
+          throw new Error(
+            JSON.stringify({
+              brace,
+              blocked,
+              knockback,
+              samples,
+              goal: await status(s.goal_id),
+            })
+          );
+        } finally {
+          await goal({ action: "cancel", goal_id: s.goal_id });
+          await cmd("fill 23 -60 19 25 -59 19 air");
+          await cmd("fill 23 -60 20 23 -59 21 air");
+          await cmd("fill 25 -60 20 25 -59 21 air");
+        }
+      }
+    );
 } finally {
   for (const id of goals)
     await goal({ action: "cancel", goal_id: id }).catch(() => {});

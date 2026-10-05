@@ -1,4 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, test, spyOn } from "bun:test";
+import { ShieldFollowup } from "../src/controller/shield-followup.js";
+import { Tactics, type TacticalProgress } from "../src/controller/tactical.js";
+import type { ControlTransport } from "../src/controller/controller.js";
 import {
   protectGoalSchema,
   protectPlan,
@@ -116,6 +119,67 @@ function damage(v: AgentObservation) {
   });
   v.protection!.observed_damage = 2;
 }
+
+test("shield defense requires equipped shield and a fresh witnessed threat to self", () => {
+  const v = view();
+  damage(v);
+  v.inventory.shield_equipped = true;
+  expect(protectPlan(goal, v).branches["defend"]?.["shield"]).toBeUndefined();
+  v.protection!.events[0]!.victim_id = "a";
+  const option = protectPlan(goal, v).branches["defend"]!["shield"]!;
+  expect(option.input).toMatchObject({
+    entity_id: "enemy",
+    behavior: { kind: "brace" },
+  });
+  expect(option.evidence).toBeUndefined();
+  v.inventory.shield_equipped = false;
+  expect(protectPlan(goal, v).branches["defend"]?.["shield"]).toBeUndefined();
+  v.inventory.shield_equipped = true;
+  v.tick += 41;
+  expect(protectPlan(goal, v).branches["defend"]?.["shield"]).toBeUndefined();
+});
+
+test("golden apples recover health at full hunger without repeating active regeneration", () => {
+  const v = view();
+  v.self.health = 8;
+  v.hunger = 20;
+  v.inventory.slots = [
+    {
+      slot: 0,
+      type: "minecraft:golden_apple",
+      capability: "regeneration",
+      count: 2,
+      fingerprint: "apple",
+    },
+  ];
+  expect(
+    protectPlan(goal, v).branches["recover"]!["slot_0"]?.description
+  ).toContain("not an instant health potion");
+  v.effects = [{ id: "minecraft:regeneration", amplifier: 1, duration: 80 }];
+  expect(protectPlan(goal, v).branches["recover"]).toBeUndefined();
+  v.effects[0]!.duration = 0;
+  expect(protectPlan(goal, v).branches["recover"]).toBeDefined();
+});
+
+test("combat facts distinguish distant pursuit, current ward damage and unknown enemy health", () => {
+  const v = view();
+  damage(v);
+  v.visible[1]!.position = { x: 4, y: 0, z: 12 };
+  const state = protectPlan(goal, v).state as {
+    confirmed_attackers: {
+      tactics: Record<string, unknown>;
+      recent_ward_damage: number;
+    }[];
+  };
+  expect(state.confirmed_attackers[0]!.tactics).toMatchObject({
+    melee_requires_approach: true,
+    approach_band: "far",
+    target_health_known: false,
+    target_motion: "unknown",
+    bow_charge_ticks: 20,
+  });
+  expect(state.confirmed_attackers[0]!.recent_ward_damage).toBeGreaterThan(0);
+});
 /** An unattributed hit on the protector, such as knockback from an unseen mob. */
 function hurt(v: AgentObservation) {
   v.protection!.events.push({
@@ -2304,4 +2368,613 @@ test("periodic calm check-ins do not interrupt an active walking escort", async 
   });
   expect(decisions).toBe(0);
   expect(sent).toEqual([]);
+});
+
+test("shield opportunity needs measured separation and a fresh same-assignment observation", () => {
+  const v = view();
+  const window = new ShieldFollowup();
+  const input: AgentInput = {
+    action: "behavior",
+    entity_id: "enemy",
+    behavior: { kind: "brace", registration: "r" },
+  };
+  const receipt = {
+    action_id: "brace-1",
+    action: "behavior" as const,
+    state: "completed" as const,
+    reason: null,
+    elapsed_ticks: 10,
+    evidence: {
+      outcome: "shield_spacing_observed",
+      observed_separation_gain: 1.1,
+    },
+  };
+  expect(
+    window.capture(input, v, {
+      ...receipt,
+      evidence: { outcome: "shield_hold_complete" },
+    })
+  ).toBe(false);
+  expect(window.capture(input, v, receipt)).toBe(true);
+  expect(window.facts(v)).toBeUndefined();
+  const fresh = structuredClone(v);
+  fresh.tick = 12;
+  fresh.visible[1]!.position.z = 4;
+  const facts = window.facts(fresh)!;
+  expect(facts.current_distance).toBeGreaterThan(4);
+  expect(facts.source_action_id).toBe("brace-1");
+  const candidate = protectPlan(goal, fresh, facts);
+  expect(candidate.state).toMatchObject({ shield_followup: facts });
+  expect(candidate.questions["activity"]!.instructions).toContain(
+    "Never precommit"
+  );
+  expect(candidate.routine).toBeUndefined();
+  expect(window.consume(fresh)).toMatchObject({
+    source_action_id: facts.source_action_id,
+    current_distance: facts.current_distance,
+  });
+  expect(window.facts(fresh)).toBeUndefined();
+  for (const change of [
+    "generation",
+    "registration",
+    "unseen",
+    "closed",
+    "expired",
+    "another attacker",
+  ] as const) {
+    const w = new ShieldFollowup();
+    w.capture(input, v, receipt);
+    const changed = structuredClone(fresh);
+    if (change === "generation") changed.generation = "new";
+    if (change === "registration") changed.protection!.registration = "new";
+    if (change === "unseen") changed.visible.pop();
+    if (change === "closed") changed.visible[1]!.position.z = 1;
+    if (change === "another attacker") {
+      changed.visible.push({
+        ...changed.visible[1]!,
+        entity_id: "enemy2",
+        position: { x: 0, y: 0, z: 2 },
+      });
+      changed.protection!.events.push({
+        event_id: "new",
+        attacker_id: "enemy2",
+        victim_id: "a",
+        damage: 1,
+        tick: changed.tick,
+        expires_at: Date.now() + 1000,
+        cause: "entityAttack",
+      });
+    }
+    const clock =
+      change === "expired"
+        ? spyOn(Date, "now").mockReturnValue(Date.now() + 1600)
+        : undefined;
+    try {
+      expect(w.facts(changed)).toBeUndefined();
+    } finally {
+      clock?.mockRestore();
+    }
+    // A lost/expired opportunity cannot reappear later.
+    expect(w.facts(fresh)).toBeUndefined();
+  }
+});
+
+for (const change of ["none", "gap closes", "ward hit"] as const) {
+  const gapCloses = change === "gap closes";
+  const dangerChanges = change !== "none";
+  test(`shield follow-up reobserves before dispatch and ${change === "none" ? "executes guarded healing" : `reconsiders when ${change}`}`, async () => {
+    const v = view();
+    damage(v);
+    v.protection!.events[0]!.victim_id = "a";
+    v.inventory.shield_equipped = true;
+    v.self.health = 7;
+    const candidate = {
+      ...goal,
+      defensive_movement: false,
+    };
+    const sent: AgentInput[] = [];
+    let reads = 0,
+      choices = 0;
+    const progress: import("../src/controller/protect-controller.js").ProtectProgress =
+      {
+        phase: "starting",
+        observed_damage: 0,
+        questions: 0,
+      };
+    const result = await new ProtectController({
+      observe: async () => {
+        reads++;
+        v.tick += 10;
+        if (change === "ward hit" && reads === 3)
+          v.protection!.observed_damage += 1;
+        if (sent.length)
+          v.visible[1]!.position.z = gapCloses && reads >= 3 ? 2 : 5;
+        return structuredClone(v);
+      },
+      act: async (input) => {
+        sent.push(input);
+        return {
+          ...v.self,
+          action: {
+            action_id: input.request_id!,
+            action: input.action,
+            state: "completed",
+            reason: null,
+            elapsed_ticks: 5,
+            evidence:
+              input.behavior?.kind === "brace"
+                ? {
+                    outcome: "shield_spacing_observed",
+                    observed_separation_gain: 2,
+                    shield_hold_ticks: 5,
+                  }
+                : { outcome: "consumed" },
+          },
+        };
+      },
+    }).run(candidate, v.protection!, {
+      signal: new AbortController().signal,
+      maxActions: 2,
+      expiresAt: Date.now() + 3000,
+      generation: "g",
+      progress,
+      evaluate: async (state, questions) => {
+        choices++;
+        if (choices === 2)
+          expect(state).toMatchObject({
+            observation: { shield_followup: { threat_id: "enemy" } },
+          });
+        if (choices === 3 && gapCloses)
+          expect(state).not.toMatchObject({
+            observation: { shield_followup: { threat_id: "enemy" } },
+          });
+        const branch = choices === 1 ? "defend" : "recover";
+        const option =
+          choices === 1
+            ? "shield"
+            : Object.keys(questions[branch]!.options).find(
+                (k) => k !== "reassess"
+              )!;
+        return {
+          inputTokens: 1,
+          answers: {
+            activity: { choice: branch, confidence: 1 },
+            [branch]: { choice: option, confidence: 1 },
+          },
+        };
+      },
+      onProgress: () => {},
+    });
+    expect(result.actions).toBe(2);
+    expect(choices).toBe(dangerChanges ? 3 : 2);
+    expect(reads).toBe(dangerChanges ? 4 : 3);
+    expect(sent[1]!.behavior?.kind).toBe("recover");
+    expect(sent[1]!.guard?.item?.fingerprint).toBe("healing");
+    expect(progress.shield_followup_opportunities).toBe(1);
+    expect(progress.shield_followups ?? 0).toBe(dangerChanges ? 0 : 1);
+    if (!dangerChanges)
+      expect(progress.last_shield_followup).toMatchObject({
+        kind: "recover",
+        state: "completed",
+        outcome: "consumed",
+      });
+  });
+}
+
+for (const kind of ["recover", "brace"] as const) {
+  test(`fresh validation permits ${kind} with a recently remembered ward`, async () => {
+    const v = view();
+    damage(v);
+    v.tick = 50;
+    v.protection!.events[0]!.tick = 50;
+    v.protection!.events[0]!.victim_id = "a";
+    v.self.health = 7;
+    v.inventory.shield_equipped = true;
+    let reads = 0;
+    const sent: AgentInput[] = [];
+    const progress = { phase: "starting", questions: 0, observed_damage: 0 };
+    const result = await new ProtectController({
+      observe: async () => {
+        const observation = structuredClone(v);
+        if (++reads > 1) facingAway(observation, 20);
+        return observation;
+      },
+      act: async (input) => {
+        sent.push(input);
+        return {
+          ...v.self,
+          action: {
+            action_id: input.request_id!,
+            action: input.action,
+            state: "completed",
+            reason: null,
+            elapsed_ticks: 5,
+            evidence:
+              kind === "recover"
+                ? { outcome: "consumed" }
+                : { shield_hold_ticks: 5 },
+          },
+        };
+      },
+    }).run(goal, v.protection!, {
+      signal: new AbortController().signal,
+      generation: "g",
+      progress,
+      maxActions: 1,
+      expiresAt: Date.now() + 1500,
+      evaluate: async () => {
+        await Bun.sleep(360);
+        const branch = kind === "brace" ? "defend" : "recover";
+        return {
+          inputTokens: 1,
+          answers: {
+            activity: { choice: branch, confidence: 1 },
+            [branch]: {
+              choice: kind === "brace" ? "shield" : "slot_3",
+              confidence: 1,
+            },
+          },
+        };
+      },
+      onProgress: () => {},
+    });
+    expect(reads).toBe(2);
+    expect(result.actions).toBe(1);
+    expect(sent[0]?.behavior?.kind).toBe(kind);
+    if (kind === "recover") expect(sent[0]?.guard?.defense).toBeUndefined();
+  });
+}
+
+function tacticalHarness(
+  transport: ControlTransport,
+  signal = new AbortController().signal
+) {
+  const progress: TacticalProgress = { phase: "starting", questions: 0 };
+  const tactics = new Tactics(transport, {
+    signal,
+    maxActions: 10,
+    expiresAt: Date.now() + 10000,
+    progress,
+    report: (phase) => {
+      progress.phase = phase;
+    },
+    visibilityReasons: [],
+    combatMeasures: () => ({}),
+    escalationContext: () => ({}),
+    evaluate: async () => ({ inputTokens: 1, answers: {} }),
+  });
+  return { tactics, progress };
+}
+
+for (const reason of [
+  "PACK_TASK_TIMEOUT",
+  "BRIDGE_BACKPRESSURE",
+  "WORLD_UNAVAILABLE",
+]) {
+  test(`read-only tactical ${reason} recovers within bounded retries`, async () => {
+    let reads = 0;
+    const v = view();
+    const { tactics, progress } = tacticalHarness({
+      observe: async () => {
+        if (++reads === 1) throw new Error(reason);
+        return v;
+      },
+      act: async () => {
+        throw new Error("must not mutate");
+      },
+    });
+    expect(await tactics.observe("g")).toBe(v);
+    expect(reads).toBe(2);
+    expect(progress.observation_retries).toBe(1);
+    expect(progress.observation_error).toBeUndefined();
+    expect(progress.recent_events?.map((event) => event.kind)).toEqual([
+      "observation_started",
+      "observation_failed",
+      "observation_retry",
+      "observation_started",
+      "observation_result",
+    ]);
+  });
+}
+
+test("observation retries exhaust, preserve the cause, and never retry terminal failures", async () => {
+  for (const [reason, expectedReads] of [
+    ["PACK_TASK_TIMEOUT", 3],
+    ["AGENT_NOT_OWNED", 1],
+    ["OBSERVATION_UNAVAILABLE", 1],
+  ] as const) {
+    let reads = 0;
+    const { tactics } = tacticalHarness({
+      observe: async () => {
+        reads++;
+        throw new Error(reason);
+      },
+      act: async () => {
+        throw new Error("must not mutate");
+      },
+    });
+    await expect(tactics.observe("g")).rejects.toThrow(reason);
+    expect(reads).toBe(expectedReads);
+    expect(tactics.actions).toBe(0);
+  }
+});
+
+test("cancelled tactical observation returns promptly and cannot dispatch or retry", async () => {
+  const abort = new AbortController();
+  let reads = 0;
+  const { tactics, progress } = tacticalHarness(
+    {
+      observe: async () => {
+        reads++;
+        return new Promise(() => {});
+      },
+      act: async () => {
+        throw new Error("must not mutate");
+      },
+    },
+    abort.signal
+  );
+  const pending = tactics.observe("g");
+  abort.abort();
+  await expect(pending).rejects.toThrow("REQUEST_CANCELLED");
+  expect(reads).toBe(1);
+  expect(progress.observation_retries).toBeUndefined();
+  expect(tactics.ended().state).toBe("cancelled");
+});
+
+test("tactical trace is bounded, correlates IDs, uses monotonic intervals and flags clock skew", async () => {
+  const v = view();
+  v.captured_at = Date.now() + 600000;
+  const { tactics, progress } = tacticalHarness({
+    observe: async () => v,
+    act: async (input) => ({
+      ...v.self,
+      action: {
+        action_id: input.request_id!,
+        action: input.action,
+        state: "completed",
+        reason: null,
+        elapsed_ticks: 1,
+        evidence: {},
+      },
+    }),
+  });
+  tactics.observed(await tactics.observe("g"));
+  await tactics.decide({}, {}, () => "watch");
+  await tactics.act({ action: "stop" }, v);
+  const result = progress.recent_events!.find(
+    (event) => event.kind === "action_result"
+  )!;
+  const dispatch = progress.recent_events!.find(
+    (event) => event.kind === "action_dispatched"
+  )!;
+  expect(result).toMatchObject({
+    action_id: dispatch.action_id,
+    observation_id: dispatch.observation_id,
+    decision_id: dispatch.decision_id,
+    native_tick: v.tick,
+    native_captured_at: v.captured_at,
+    health: 20,
+    lifecycle: "alive",
+    ward_visible: true,
+    clock_skew: true,
+  });
+  expect(result.elapsed_ms).toBeGreaterThanOrEqual(0);
+  expect(result.bridge_monotonic_ms).toBeGreaterThanOrEqual(
+    dispatch.bridge_monotonic_ms
+  );
+  for (let i = 0; i < 80; i++) tactics.event("bounded_test");
+  expect(progress.recent_events).toHaveLength(64);
+});
+
+test("unknown action receipts escalate once and are never replayed by observation recovery", async () => {
+  const v = view();
+  let mutations = 0;
+  const { tactics, progress } = tacticalHarness({
+    observe: async () => v,
+    act: async () => {
+      mutations++;
+      throw new Error("PACK_TASK_TIMEOUT");
+    },
+  });
+  let result;
+  try {
+    await tactics.act({ action: "stop" }, v);
+  } catch (error) {
+    result = tactics.failed(error);
+  }
+  expect(result).toMatchObject({
+    state: "needs_plan",
+    reason: "RESULT_UNKNOWN",
+  });
+  expect(mutations).toBe(1);
+  expect(progress.recent_events?.map((event) => event.kind)).toEqual([
+    "action_dispatched",
+    "action_result_unknown",
+    "escalation",
+  ]);
+});
+
+test("native melee shield gaps require completed measured receipts and current source visibility", () => {
+  const v = view();
+  const input: AgentInput = {
+    action: "behavior",
+    entity_id: "enemy",
+    behavior: {
+      kind: "engage",
+      registration: "r",
+      style: "melee",
+    },
+  };
+  const gap = {
+    source_id: "enemy",
+    baseline_tick: 1,
+    observed_tick: 5,
+    initial_distance: 2,
+    distance: 4,
+    separation_gain: 2,
+    shield_raised_ticks: 4,
+  };
+  const receipt = {
+    action_id: "melee-gap",
+    action: "behavior" as const,
+    state: "completed" as const,
+    reason: null,
+    elapsed_ticks: 4,
+    evidence: { outcome: "shield_gap_reconsider", shield_gap: gap },
+  };
+  for (const patch of [
+    { separation_gain: 0.5 },
+    { distance: 3 },
+    { shield_raised_ticks: 0 },
+    { observed_tick: 0 },
+  ]) {
+    expect(
+      new ShieldFollowup().capture(input, v, {
+        ...receipt,
+        evidence: { ...receipt.evidence, shield_gap: { ...gap, ...patch } },
+      })
+    ).toBe(false);
+  }
+  expect(
+    new ShieldFollowup().capture(input, v, { ...receipt, state: "failed" })
+  ).toBe(false);
+  expect(
+    new ShieldFollowup().capture(input, v, { ...receipt, state: "cancelled" })
+  ).toBe(false);
+  for (const behavior of [{ ...input.behavior!, style: "bow" as const }])
+    expect(
+      new ShieldFollowup().capture({ ...input, behavior }, v, receipt)
+    ).toBe(false);
+  const reasons: string[] = [];
+  const window = new ShieldFollowup((reason) => reasons.push(reason));
+  expect(window.capture(input, v, receipt)).toBe(true);
+  expect(window.facts(v)).toBeUndefined();
+  v.tick = 5;
+  v.visible[1]!.position.z = 5;
+  expect(window.facts(v)).toMatchObject({
+    source_action_id: "melee-gap",
+    threat_id: "enemy",
+  });
+  v.visible.pop();
+  expect(window.facts(v)).toBeUndefined();
+  expect(reasons).toEqual(["threat_not_visible"]);
+});
+
+{
+  test("protect shield exposure and follow-up are automatic", async () => {
+    const v = view();
+    damage(v);
+    v.protection!.events[0]!.victim_id = "a";
+    v.inventory.shield_equipped = true;
+    const progress: TacticalProgress = { phase: "starting", questions: 0 };
+    const tactics = new Tactics(
+      {
+        observe: async () => v,
+        act: async (input) => ({
+          ...v.self,
+          action: {
+            action_id: input.request_id!,
+            action: input.action,
+            state: "completed",
+            reason: null,
+            elapsed_ticks: 5,
+            evidence:
+              input.behavior?.kind === "brace"
+                ? {
+                    shield_hold_ticks: 5,
+                    outcome: "shield_spacing_observed",
+                    observed_separation_gain: 2,
+                  }
+                : { outcome: "consumed" },
+          },
+        }),
+      },
+      {
+        signal: new AbortController().signal,
+        maxActions: 2,
+        expiresAt: Date.now() + 2000,
+        progress,
+        report: () => {},
+        visibilityReasons: [],
+        combatMeasures: () => ({}),
+        escalationContext: () => ({}),
+        evaluate: async () => ({ inputTokens: 0, answers: {} }),
+      }
+    );
+    const plan = protectPlan(goal, v);
+    tactics.offered(plan);
+    const shield = plan.branches["defend"]!["shield"]!;
+    tactics.selected(shield);
+    await tactics.act(shield.input!, v);
+    v.tick = 10;
+    v.visible[1]!.position.z = 5;
+    expect(!!tactics.shieldFollowup(v)).toBe(true);
+    tactics.shieldFollowup(v); // repeated inspection must not double count a window
+    await tactics.act(
+      { action: "behavior", behavior: { kind: "recover", registration: "r" } },
+      v
+    );
+    expect(progress.shield_metrics).toMatchObject({
+      offered: 1,
+      selected: 1,
+      started: 1,
+      completed: 1,
+      gaps: 1,
+      valid_windows: 1,
+      dispatched: 1,
+      results: 1,
+    });
+    expect(progress.shield_followup_opportunities ?? 0).toBe(1);
+    expect(progress.shield_followups ?? 0).toBe(1);
+  });
+}
+
+test("provider rate-limit exhaustion escalates instead of masquerading as a local budget limit", () => {
+  const { tactics, progress } = tacticalHarness({
+    observe: async () => view(),
+    act: async () => view().self,
+  });
+  expect(tactics.failed(new Error("JEV_RATE_LIMITED"))).toMatchObject({
+    state: "needs_plan",
+    reason: "JEV_RATE_LIMITED",
+  });
+  expect(progress.escalation?.reason).toBe("JEV_RATE_LIMITED");
+  expect(tactics.failed(new Error("MODEL_CALL_LIMIT"))).toMatchObject({
+    state: "limit",
+  });
+});
+
+for (const removedFlag of [false, true])
+  test(`protect rejects the removed shield-followup switch (${removedFlag})`, () => {
+    expect(
+      protectGoalSchema.safeParse({ ...goal, shield_followup: removedFlag })
+        .success
+    ).toBe(false);
+  });
+
+test("shield follow-up capture is restricted to protect assignments", () => {
+  const v = view();
+  delete v.protection;
+  expect(
+    new ShieldFollowup().capture(
+      {
+        action: "behavior",
+        entity_id: "enemy",
+        behavior: { kind: "brace", registration: "r" },
+      },
+      v,
+      {
+        action_id: "hold",
+        action: "behavior",
+        state: "completed",
+        reason: null,
+        elapsed_ticks: 5,
+        evidence: {
+          outcome: "shield_spacing_observed",
+          observed_separation_gain: 2,
+        },
+      }
+    )
+  ).toBe(false);
 });

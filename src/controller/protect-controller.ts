@@ -109,6 +109,7 @@ export class ProtectController {
                 phase === "reassessing" ||
                 phase === "reacquiring" ||
                 phase === "revalidating" ||
+                phase === "reobserving" ||
                 phase === "waiting_for_landing" ||
                 phase === "escalated"
               ? "impaired"
@@ -197,6 +198,7 @@ export class ProtectController {
         }
         quiet = false;
         const observedAt = Date.now();
+        const observedMonotonic = performance.now();
         if (
           o.progress.reassessment &&
           Date.now() >= o.progress.reassessment.deadline
@@ -210,7 +212,9 @@ export class ProtectController {
             position: { ...player.position },
             tick: v.tick,
           };
-        const plan = protectPlan(goal, v);
+        const shieldFollowup = t.shieldFollowup(v);
+        const plan = protectPlan(goal, v, shieldFollowup);
+        t.offered(plan);
         const navigation = v.self.navigation;
         const moving =
           navigation?.registration === registration.registration &&
@@ -440,12 +444,32 @@ export class ProtectController {
         if ("done" in decided) return decided.done;
         if ("retry" in decided) continue;
         let selected = decided.selected;
+        t.selected(selected);
         if (o.signal.aborted) break;
-        if (Date.now() - observedAt > 1500) continue;
+        if (performance.now() - observedMonotonic > 1500) {
+          t.event("decision_discarded", { reason: "DECISION_EXPIRED" });
+          continue;
+        }
         // A quick decision acts on its own observation: native guards recheck
         // evidence, sight, leash and items every tick. A slower one reobserves.
-        if (Date.now() - observedAt > QUICK_DECISION_MS) {
+        if (
+          shieldFollowup ||
+          performance.now() - observedMonotonic > QUICK_DECISION_MS
+        ) {
           const fresh = await observe();
+          const freshFollowup = t.shieldFollowup(fresh);
+          // The choice depended on a short-lived gap. Reconsider if it closed,
+          // expired or disappeared during inference, even for quick decisions.
+          if (shieldFollowup && !freshFollowup) continue;
+          if (
+            shieldFollowup &&
+            (fresh.protection!.observed_damage >
+              v.protection!.observed_damage ||
+              (fresh.self.health ?? 20) < (v.self.health ?? 20))
+          ) {
+            t.discardShield("damage_changed");
+            continue;
+          }
           if (
             selected.evidence &&
             !fresh.protection?.events.some(
@@ -456,6 +480,7 @@ export class ProtectController {
           // Self-defense may face away from the ward; the refreshed plan
           // bounds how long ago the ward was witnessed.
           if (
+            selected.evidence &&
             selected.evidence?.victim_id !== fresh.self.entity_id &&
             !fresh.visible.some(
               (e) => e.entity_id === registration.player_entity_id
@@ -473,7 +498,7 @@ export class ProtectController {
             continue;
           }
           const refreshed = refreshProtectOption(
-            protectPlan(goal, fresh),
+            protectPlan(goal, fresh, freshFollowup),
             selected
           );
           if (!refreshed) {

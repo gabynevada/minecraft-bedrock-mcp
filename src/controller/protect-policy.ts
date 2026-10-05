@@ -3,6 +3,17 @@ import {
   combatBranchInstructions,
 } from "./tactical-prompts.js";
 import { z } from "zod";
+import {
+  shieldFollowupInstructions,
+  type ShieldFollowupFacts,
+} from "./shield-followup.js";
+import {
+  combatFacts,
+  usefulRecovery,
+  recoveryTiming,
+  shieldThreat,
+  shieldDescription,
+} from "./combat-facts.js";
 import type {
   AgentInput,
   AgentObservation,
@@ -202,7 +213,8 @@ export function clearShot(
 }
 export function protectPlan(
   goal: ProtectGoal,
-  view: AgentObservation
+  view: AgentObservation,
+  shieldFollowup?: ShieldFollowupFacts
 ): ProtectPlan {
   const branches: ProtectPlan["branches"] = {},
     questions: ProtectPlan["questions"] = {};
@@ -259,12 +271,9 @@ export function protectPlan(
   for (const item of items) {
     if (Object.keys(recovery).length >= 8) break;
     if (!item.fingerprint) continue;
-    if (
-      (item.capability === "healing" && (view.self.health ?? 20) < 16) ||
-      (item.capability === "food" && (view.hunger ?? 20) < 16)
-    )
+    if (usefulRecovery(item, view))
       recovery[`slot_${item.slot}`] = {
-        description: `Consume ${item.type} now; capability=${item.capability}; protector health=${view.self.health}/20; hunger=${view.hunger ?? 20}/20; potion=${JSON.stringify(item.potion ?? null)}; count=${item.count}. A successful previous consumption does not prevent using another available item when recovery is still needed.`,
+        description: `Consume ${item.type} now; capability=${item.capability}; protector health=${view.self.health}/20; hunger=${view.hunger ?? 20}/20; potion=${JSON.stringify(item.potion ?? null)}; count=${item.count}. ${recoveryTiming(item)} A successful previous consumption does not prevent using another available item when recovery is still needed.`,
         phase: "recover",
         item,
         input: {
@@ -312,7 +321,7 @@ export function protectPlan(
       .filter((s) => s.capability === "melee" && s.fingerprint)
       .slice(0, 6))
       choices[`melee_${item.slot}`] = {
-        description: `Equip ${item.type}, ${flying ? "hold position facing the flying attacker with any shield raised and strike as it swoops into reach" : "safely approach, track and strike the confirmed attacker"} for at most 3.5 seconds; durability=${item.durability}; enchantments=${JSON.stringify(item.enchantments ?? [])}`,
+        description: `Equip ${item.type}, ${flying ? "hold position facing the flying attacker with any shield raised and strike as it swoops into reach" : "approach on checked ground, sprinting when safe, then track and strike the confirmed attacker"} for at most 3.5 seconds; approach_required=${d > 2.6}; approach_distance=${Math.max(0, d - 2.6).toFixed(1)} blocks. A far attacker requires travel before the first hit; compare an available clear bow shot when the ward is being hit. durability=${item.durability}; enchantments=${JSON.stringify(item.enchantments ?? [])}`,
         phase: "engage",
         item,
         evidence: event,
@@ -514,6 +523,20 @@ export function protectPlan(
         branches["defend"] = guarding;
     }
   }
+  const shieldTarget = shieldThreat(view);
+  if (shieldTarget)
+    branches["defend"] = {
+      ...branches["defend"],
+      shield: {
+        phase: "defend",
+        description: shieldDescription,
+        input: {
+          action: "behavior",
+          entity_id: shieldTarget.entity_id,
+          behavior: { kind: "brace", registration: p.registration },
+        },
+      },
+    };
   // Nothing is happening: no recent damage or sighting of any kind, attributed
   // or not, and no incoming threat. The choice is routine and needs no model
   // call: regroup outside the leash, heal only when badly hurt, follow when
@@ -522,14 +545,20 @@ export function protectPlan(
     !p.events.some(
       (e) => e.expires_at > Date.now() && view.tick - e.tick <= CALM_AFTER_TICKS
     ) && !p.incoming?.threats.some((t) => t.expires_tick >= view.tick);
-  const routine = calm
-    ? (branches["regroup"]?.["approach"] ??
-      ((view.self.health ?? 20) <= CALM_HEAL_AT
-        ? Object.values(recovery).find((o) => o.item?.capability === "healing")
-        : undefined) ??
-      (escort as Record<string, ProtectOption>)["follow"] ??
-      null)
-    : undefined;
+  const routine =
+    calm && !shieldFollowup
+      ? (branches["regroup"]?.["approach"] ??
+        ((view.self.health ?? 20) <= CALM_HEAL_AT
+          ? (Object.values(recovery).find(
+              (o) => o.item?.capability === "healing"
+            ) ??
+            Object.values(recovery).find(
+              (o) => o.item?.capability === "regeneration"
+            ))
+          : undefined) ??
+        (escort as Record<string, ProtectOption>)["follow"] ??
+        null)
+      : undefined;
   if (
     low &&
     !calm &&
@@ -563,7 +592,9 @@ export function protectPlan(
         )
       : ordered;
   questions["activity"] = {
-    instructions: combatActivityInstructions("protect"),
+    instructions:
+      combatActivityInstructions("protect") +
+      (shieldFollowup ? shieldFollowupInstructions : ""),
     options: Object.fromEntries(
       required.map((k) => [
         k,
@@ -574,7 +605,7 @@ export function protectPlan(
             : k === "recover"
               ? "Use a supported inventory item to recover the protector's health or hunger"
               : k === "defend"
-                ? "Respond to an estimated incoming threat with movement only; this never authorizes an attack"
+                ? "Defend yourself using a listed shield hold or evasive movement; this never authorizes an attack and does not shield the ward"
                 : k === "escape"
                   ? "Create space on checked ground, optionally then heal; keep the protected player within the leash"
                   : "Stay near and watch the protected player",
@@ -606,10 +637,12 @@ export function protectPlan(
     branches,
     ...(routine !== undefined ? { routine } : {}),
     state: {
+      ...(shieldFollowup ? { shield_followup: shieldFollowup } : {}),
       incoming_threats: p.incoming,
       observed_tick: view.tick,
       camera_yaw: view.camera.yaw,
       incoming_melee_pressure: incomingMelee,
+      shield_equipped: view.inventory.shield_equipped ?? false,
       positioning: {
         separation,
         follow_distance: goal.follow_distance,
@@ -647,6 +680,17 @@ export function protectPlan(
       confirmed_attackers: enemies.map((target, i) => ({
         ...target,
         branch_id: `attacker_${i}`,
+        tactics: combatFacts(view, target, clearShot(view, target)),
+        recent_ward_damage: validEvents
+          .filter(
+            (e) =>
+              e.attacker_id === target.entity_id &&
+              e.victim_id === p.player_entity_id &&
+              e.damage > 0 &&
+              view.tick >= e.tick &&
+              view.tick - e.tick <= 40
+          )
+          .reduce((sum, e) => sum + e.damage, 0),
         attacked: [
           ...new Set(
             validEvents

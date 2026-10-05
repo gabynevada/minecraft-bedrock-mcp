@@ -39,6 +39,8 @@ export function observeItem(item: ItemStack, slot: number): ObservedItem {
   )
     value.capability = "melee";
   if (item.typeId === "minecraft:bow") value.capability = "bow";
+  if (item.typeId === "minecraft:golden_apple")
+    value.capability = "regeneration";
   if (foods.has(item.typeId.replace("minecraft:", "")))
     value.capability = "food";
   if (

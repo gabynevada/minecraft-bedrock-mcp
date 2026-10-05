@@ -390,11 +390,16 @@ export function trackProtection(
     senseHostiles(r, target, now);
   // Face a felt striker, else the nearest known attacker, glancing back at the
   // ward every so often; otherwise watch the ward.
+  // Repeated fresh hits must not suppress every glance at the ward. Keep
+  // the immediate hit response, but revisit the last witnessed ward after
+  // one glance interval even while the striker remains fresh.
   const striker = strikerFocus(r, now),
     attacker = striker ? undefined : attackerFocus(r, now),
     glance =
-      !!attacker && now % ATTACKER_GLANCE_EVERY_TICKS < ATTACKER_GLANCE_TICKS,
-    focus = striker ?? (glance ? undefined : attacker);
+      !!(striker || attacker) &&
+      (!striker || now - t.tick >= ATTACKER_GLANCE_EVERY_TICKS) &&
+      now % ATTACKER_GLANCE_EVERY_TICKS < ATTACKER_GLANCE_TICKS,
+    focus = glance ? undefined : (striker ?? attacker);
   if (steer && focus) r.player.lookAtLocation(focus);
   if (steer && glance) r.player.lookAtLocation(t.head);
   if (witnessed(r.player, target)) {
@@ -885,6 +890,23 @@ export function protectionAssignment(
       return view
         ? { others: view.observed_damage, self: view.observed_self_damage ?? 0 }
         : undefined;
+    },
+    wardAttackerSince: (tick, currentTarget) => {
+      const r = records.get(agent);
+      if (!r || r.owner !== owner || !active(r)) return undefined;
+      return r.events.find((event) => {
+        if (
+          event.tick <= tick ||
+          event.damage <= 0 ||
+          event.expires_at <= Date.now() ||
+          event.victim_id !== r.victim ||
+          !event.attacker_id ||
+          event.attacker_id === currentTarget
+        )
+          return false;
+        const target = world.getEntity(event.attacker_id);
+        return target?.isValid && witnessed(r.player, target);
+      })?.attacker_id;
     },
     shieldReflex: (lower) => shieldReflex(agent, owner, lower),
   };

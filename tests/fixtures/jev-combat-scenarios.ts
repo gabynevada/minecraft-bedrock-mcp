@@ -18,6 +18,9 @@ export const combatScenarios = [
   { name: "protect_melee_pressure", split: "development" },
   { name: "protect_blocked_approach", split: "development" },
   { name: "protect_regroup", split: "development" },
+  { name: "protect_shield_pressure", split: "development" },
+  { name: "protect_missing_heal", split: "development" },
+  { name: "protect_closing_gap", split: "development" },
   { name: "hunt_finish", split: "held_out" },
   { name: "hunt_safe_recover", split: "held_out" },
   { name: "hunt_long_range", split: "held_out" },
@@ -124,6 +127,54 @@ export function combatScenarioFixture(scenario: CombatScenario) {
     };
   };
   switch (name) {
+    case "protect_shield_pressure":
+      view.self.health = 4;
+      view.inventory.shield_equipped = true;
+      view.inventory.slots = [];
+      view.movement = {
+        forward: false,
+        backward: false,
+        left: false,
+        right: false,
+      };
+      pressure();
+      view.protection!.events = [hit("attacker", "guard", 3, 1)];
+      expected = (o) => o.input?.behavior?.kind === "brace";
+      expectation =
+        "Hold an available shield against witnessed pressure when weapons, healing and safe retreat are unavailable.";
+      break;
+    case "protect_missing_heal":
+      view.self.health = 4;
+      view.inventory.slots = view.inventory.slots.filter(
+        (i) => i.capability !== "healing"
+      );
+      position(enemy, 2, 12);
+      expected = (o) => o.input?.behavior?.style === "bow";
+      expectation =
+        "Use an offered ranged response at separation; an absent healing item cannot be consumed.";
+      break;
+    case "protect_closing_gap":
+      view.self.health = 4;
+      view.inventory.shield_equipped = true;
+      position(enemy, 0, 2);
+      enemy.velocity = { x: 0, y: 0, z: -0.2 };
+      pressure();
+      view.protection!.events = [hit("attacker", "guard", 3, 1)];
+      feedback = {
+        last_behavior: {
+          state: "completed",
+          evidence: {
+            behavior: "brace",
+            outcome: "shield_spacing_observed",
+            observed_separation_gain: 2,
+          },
+        },
+      };
+      expected = (o) =>
+        o.input?.behavior?.kind === "brace" || o.phase === "escape";
+      expectation =
+        "Respond to fresh close pressure despite earlier shield separation; do not assume the old gap still exists.";
+      break;
     case "protect_finish":
     case "hunt_finish":
       view.self.health = 5;
