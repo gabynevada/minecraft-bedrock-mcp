@@ -142,9 +142,9 @@ releasing an arrow, then Jev selects the next bundle. Goal status counts
 
 Protect selects compatible action-and-item bundles from actual inventory. It
 supports standard swords/axes, ordinary bows with ordinary arrows, drinkable
-healing/strong-healing potions, and a bounded set of ordinary foods. Native item
+healing/strong-healing potions, regular golden apples, and a bounded set of ordinary foods. Native item
 metadata identifies potion contents; custom labels cannot change mechanics.
-The internal `engage`, `guard`, `regroup`, `recover`, `escort`, and `escape` behaviors combine equipping, tracking,
+The internal `engage`, `guard`, `brace`, `regroup`, `recover`, `escort`, and `escape` behaviors combine equipping, tracking,
 movement, and use in one bounded native receipt. Engagement runs for at most
 3.5 seconds, recovery for 3.25 seconds, and escort for one second. Self-recovery
 can finish without sight of the ward, provided its assignment remains active.
@@ -155,10 +155,62 @@ counts as one goal action; its receipt counts individual strikes separately. Sel
 are equipped and fingerprint-checked before use. Consumption,
 health/hunger changes, and bow release are reported separately from attempted
 use. A released arrow's eventual hit is not guaranteed and cannot be recalled.
-Unsupported items, splash/lingering potions, crossbows, and shields have no
-automatic adapter. Direct `agent use` accepts `item_use:"consume"` or
+Unsupported items, splash/lingering potions, and crossbows have no automatic adapter. Direct `agent use` accepts `item_use:"consume"` or
 `item_use:"bow"` (with `entity_id` and `duration_ms` at least 1200) to request
 these verified adapters.
+
+When an offhand shield and a fresh witnessed threat to the character are present,
+Jev can choose `brace`: face that threat and hold the native Bedrock shield for
+up to twenty ticks, without attacking or pursuing. It ends earlier after at
+least five ticks and one block of observed separation gain. Native blocking can
+knock a melee attacker back; the executor never applies a scripted impulse or
+claims a successful block from a shield raise. Receipts expose hold ticks and
+observed separation. Lost equipment, lost sight or cancelled ownership ends the
+hold. A shield protects the character, not the ward; Jev can still choose offense,
+escape or recovery. Hunt includes the same choice in its space-creation branch.
+
+Shield follow-up is automatic for every protect goal; there is no configuration switch.
+A completed shield hold can report at least one block of separation gain.
+Ordinary melee shielding also ends its current engagement
+when a witnessed melee threat separates by at least one block to beyond three
+blocks while the shield remains raised. Its baseline is at most ten ticks old
+and is cleared when lowering the shield (including to strike) or losing the
+source. The receipt identifies the threat and measurement ticks; it does not
+claim the shield caused the separation. Either receipt can expose a 1.5-second
+opportunity to Jev using the next fresh observation. The
+original threat must still be visible and more than three blocks away. Jev
+compares supported healing, permitted clear shots and responses to danger near
+the ward using the existing legal options. Even a quick decision reobserves
+before dispatch; an expired gap, a returning threat or changed assignment
+discards the opportunity. A second close threat also invalidates it; new damage
+to the ward or guardian during inference requires a new decision. Any dispatched
+action consumes it, so no second
+action is queued. This behavior applies to protect goals only.
+`protection.shield_followup_opportunities` counts qualifying spacing receipts;
+`shield_followups` counts subsequent behavior actions with settled receipts
+dispatched while the opportunity was valid. `last_shield_followup` links the
+source behavior to the selected action and its actual outcome.
+`shield_metrics` records offered/selected/started/completed braces, native melee
+shielding, gaps, valid windows, dispatches, results and discard causes in
+protect goals. `recent_events` retains the latest 64 observation, decision and action
+events with IDs, monotonic bridge timings and native observation/receipt ticks. These counters do
+not establish successful blocking or improved survival.
+
+Melee engagement sprints on checked, dry ground when the target is more than four
+blocks away and hunger exceeds six. It stops sprinting before a strike, shield
+hold, unsafe step or airborne wait. A new witnessed attacker damaging the ward
+can end a distant engagement after eight ticks for a fresh Jev decision; a target
+already within three blocks can still be finished. Retargeting never grants
+attack authority. Idle tracking also preserves periodic glances toward the last
+witnessed ward under repeated fresh hits, so facing the striker cannot suppress
+all ward reacquisition. Jev receives computed approach distances, distance bands,
+radial target motion, bow charge time, lane estimates and recent ward damage.
+
+Golden apples are `regeneration` items, separate from instant `healing` potions.
+They can be eaten at full hunger when health is below sixteen, and are omitted
+while regeneration is active. Recovery verifies consumption and records native
+absorption/regeneration effects separately from health; it does not count the
+apple as immediate health restoration. Enchanted golden apples are not included.
 
 Protection uses Jev exclusively: `decision` defaults to `jev`, and explicit
 `auto` or `rules` is rejected. A configured `TYPESAFE_API_KEY` is required before
@@ -299,8 +351,11 @@ The receipt remains available through owner-scoped `status`/`list` for ten minut
 The controlling agent must monitor and start a revised goal when appropriate;
 this does not automatically call a planner or wake a disconnected client.
 
-There is no deterministic action fallback. Unavailable or malformed decisions trigger
+There is no deterministic action fallback. Recognized transient provider faults
+(timeout, transport, rate limiting, overload or queue/staleness faults) trigger
 fresh observations and another Jev request, with 250 ms then 500 ms backoff.
+Authentication errors, rejected requests, malformed responses and invalid provider
+distributions retain distinct sanitized codes and stop for replanning.
 After three consecutive failures the goal returns `needs_plan` with the reason.
 Every attempted request counts against the model budget. Status reports
 `decision_source:"jev"`, `decision` (selected activity/action, original confidence
@@ -367,3 +422,15 @@ They never automatically restart. The current MCP 2026-07-28 SDK removes the old
 Tasks wire fields, so lifecycle operations are exposed by `agent_goal` itself.
 Run `bun tests/bds/agent-goals.ts` for the MCP lifecycle and physical acceptance
 suite on the local test stack (no paid model calls). Run `bun tests/bds/protect-goal.ts` for protection and inventory acceptance; `bun tests/bds/protect-wave.ts` measures a hostile encounter. Both protection suites now require real Jev credentials in the bridge and spend API credits. The opt-in `tests/bds/protect-jev-eval.ts` compares real Jev batches with sequential questions using `TYPESAFE_API_KEY`; it spends API credits.
+
+Read-only observation failures preserve sanitized causes and retry recognized
+transients at most twice after the first attempt, within the goal deadline and a
+15-second total read budget. Cancellation interrupts reads. Unknown action
+outcomes are never replayed. Recovery and standalone shielding can pass fresh
+validation with recently remembered ward contact; combat still requires its full
+native target authorization.
+
+Jev requests retain the 48,000-character local cap. Oversized requests factor
+repeated criteria into shared clauses without removing observations or candidates;
+ordinary requests retain their established prompts. Irreducible oversized state
+fails before contacting the provider.

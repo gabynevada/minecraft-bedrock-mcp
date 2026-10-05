@@ -94,6 +94,65 @@ const hit = (attacker: string) => ({
   damage: 3,
 });
 
+test("hunters offer shield spacing and delayed apple recovery under pressure", () => {
+  const v = view();
+  v.self.health = 8;
+  v.inventory.shield_equipped = true;
+  v.inventory.slots.push({
+    slot: 1,
+    type: "minecraft:golden_apple",
+    count: 2,
+    fingerprint: "apple",
+    capability: "regeneration",
+  });
+  v.hunt!.events.push(hit("prey"));
+  let plan = huntPlan(goal, v, memory());
+  expect(plan.branches["escape"]!["brace"]?.input?.behavior?.kind).toBe(
+    "brace"
+  );
+  expect(plan.questions["escape"]?.instructions).toContain("shield hold");
+  expect(plan.branches["recover"]!["slot_1"]?.item?.capability).toBe(
+    "regeneration"
+  );
+  v.effects = [{ id: "regeneration", amplifier: 1, duration: 50 }];
+  v.inventory.shield_equipped = false;
+  plan = huntPlan(goal, v, memory());
+  expect(plan.branches["escape"]?.["brace"]).toBeUndefined();
+  expect(plan.branches["recover"]).toBeUndefined();
+});
+
+test("full hunt decision including shield remains within Jev's eight-question budget", () => {
+  const v = view();
+  v.self.health = 6;
+  v.inventory.shield_equipped = true;
+  v.inventory.slots.push({
+    slot: 1,
+    type: "minecraft:golden_apple",
+    count: 1,
+    fingerprint: "apple",
+    capability: "regeneration",
+  });
+  for (const id of ["prey2", "prey3", "mob1", "mob2"]) {
+    v.visible.push({
+      ...v.visible[0]!,
+      entity_id: id,
+      name: id,
+      type: id.startsWith("mob") ? "minecraft:zombie" : "player",
+    });
+    if (id.startsWith("prey"))
+      v.hunt!.quarry.push({ ...v.hunt!.quarry[0]!, name: id, entity_id: id });
+    else v.hunt!.events.push(hit(id));
+  }
+  const plan = huntPlan(
+    huntGoalSchema.parse({ type: "hunt", players: ["Prey", "prey2", "prey3"] }),
+    v,
+    memory()
+  );
+  expect(Object.keys(plan.questions)).toHaveLength(8);
+  expect(plan.branches["escape"]?.["brace"]).toBeDefined();
+  expect(plan.branches["recover"]).toBeDefined();
+});
+
 test("hunt contract: unique named players, Jev only, bounded limits", () => {
   expect(goal).toMatchObject({
     tracking: "sight",

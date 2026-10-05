@@ -1,4 +1,5 @@
 import { observeItem } from "./agent-items.js";
+import { holdsShield } from "./agent-perception.js";
 import { system } from "@minecraft/server";
 import { pointInSight } from "./entity-visual.js";
 const radians = Math.PI / 180;
@@ -253,7 +254,11 @@ export function observeAgent(p, self, profile = "full") {
         ...(crosshair ? { crosshair } : {}),
         blocks: [...blocks.values()],
         visible,
-        inventory: { selected_slot: p.selectedSlotIndex, slots },
+        inventory: {
+            selected_slot: p.selectedSlotIndex,
+            slots,
+            ...(profile !== "escort" ? { shield_equipped: holdsShield(p) } : {}),
+        },
         ...(hunger !== undefined ? { hunger } : {}),
         on_ground: p.isOnGround,
         effects: p.getEffects().map((e) => ({

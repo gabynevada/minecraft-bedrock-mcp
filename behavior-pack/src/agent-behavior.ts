@@ -4,7 +4,7 @@ import type { AgentInput, AgentAction, Point } from "./agent-protocol.js";
 import { observeItem } from "./agent-items.js";
 import { safeMove, direction } from "./agent-observation.js";
 import { assignmentFor } from "./agent-assignment.js";
-import { witnessed } from "./agent-perception.js";
+import { witnessed, holdsShield } from "./agent-perception.js";
 import { pointInSight } from "./entity-visual.js";
 
 /** A ward witnessed this recently (5 s) still guides escort and regroup. */
@@ -71,6 +71,7 @@ export function startAssignedBehavior(
       "escort",
       "escape",
       "guard",
+      "brace",
       "regroup",
       "search",
       "pursue",
@@ -80,6 +81,8 @@ export function startAssignedBehavior(
   const a = assignmentFor(agent, owner);
   if (!a) throw new Error("DEFENSE_NOT_AUTHORIZED");
   a.checkActive(b.registration);
+  if (b.kind === "brace" && (!input.entity_id || !holdsShield(p)))
+    throw new Error("SHIELD_REQUIRED");
   if (
     b.kind === "engage" &&
     (!input.entity_id ||
@@ -129,6 +132,7 @@ export function startAssignedBehavior(
   const start = system.currentTick,
     ev = result.evidence;
   ev["behavior"] = b.kind;
+  ev["started_tick"] = start;
   ev["stage"] = "equip";
   if (b.maneuver) {
     ev["maneuver"] = b.maneuver;
@@ -158,7 +162,7 @@ export function startAssignedBehavior(
       const capability = observeItem(item, slot).capability;
       if (
         consumes
-          ? !["food", "healing"].includes(capability ?? "")
+          ? !["food", "healing", "regeneration"].includes(capability ?? "")
           : capability !== b.style
       )
         throw new Error("ITEM_USE_UNSUPPORTED");
@@ -209,15 +213,75 @@ export function startAssignedBehavior(
   const initial = { ...p.location };
   // Only a stationary watch or a melee fight blocks; other behaviors move.
   const blocks =
-    b.kind === "guard" || (b.kind === "engage" && b.style === "melee");
+    b.kind === "guard" ||
+    b.kind === "brace" ||
+    (b.kind === "engage" && b.style === "melee");
   let shieldUp = false,
     sprinting = false,
     quarryLostAt: number | undefined;
-  const block = (lower = false) => {
-    const raised = a.shieldReflex(lower);
+  const sprint = (enabled: boolean) => {
+    if (sprinting === enabled) return;
+    sprinting = enabled;
+    try {
+      p.isSprinting = enabled;
+    } catch {
+      sprinting = false;
+      /* Walking remains available. */
+    }
+  };
+  let shieldGap:
+    | {
+        source_id: string;
+        baseline_tick: number;
+        initial_distance: number;
+        shield_raised_ticks: number;
+      }
+    | undefined;
+  const separation = (entity: { location: Point }) =>
+    Math.hypot(
+      entity.location.x - p.location.x,
+      entity.location.y - p.location.y,
+      entity.location.z - p.location.z
+    );
+  const block = (lower = false, hold = false) => {
+    const raised =
+      hold && holdsShield(p) ? (p.isSneaking = true) : a.shieldReflex(lower);
+    if (raised) {
+      sprint(false);
+      ev["shield_raised_ticks"] = Number(ev["shield_raised_ticks"] ?? 0) + 1;
+    }
     if (raised && !shieldUp)
       ev["shield_raises"] = Number(ev["shield_raises"] ?? 0) + 1;
     shieldUp = raised;
+    if (a.kind === "protect" && b.kind === "engage" && b.style === "melee") {
+      if (!raised) shieldGap = undefined;
+      else {
+        const tick = system.currentTick;
+        const threat = a
+          .threats()
+          .threats.find(
+            (t) =>
+              t.kind === "melee_approach" &&
+              t.threatened_actor === "guardian" &&
+              t.urgency === "high" &&
+              t.expires_tick >= tick
+          );
+        const source = threat && world.getEntity(threat.source_id);
+        if (!source?.isValid || !witnessed(p, source)) shieldGap = undefined;
+        else if (
+          !shieldGap ||
+          shieldGap.source_id !== source.id ||
+          tick - shieldGap.baseline_tick > 10
+        )
+          shieldGap = {
+            source_id: source.id,
+            baseline_tick: tick,
+            initial_distance: separation(source),
+            shield_raised_ticks: 1,
+          };
+        else shieldGap.shield_raised_ticks++;
+      }
+    }
   };
   if (!blocks) block(true);
   const cancel = () => {
@@ -241,6 +305,7 @@ export function startAssignedBehavior(
   const complete = (outcome: string) => {
     cancel();
     ev["outcome"] = outcome;
+    ev["completed_tick"] = system.currentTick;
     ev["distance_moved"] = Math.hypot(
       p.location.x - initial.x,
       p.location.z - initial.z
@@ -264,16 +329,25 @@ export function startAssignedBehavior(
     hunger: hunger(),
     count: c.getItem(slot)?.amount ?? 0,
     type: c.getItem(slot)?.typeId,
+    effects: p.getEffects().map((e) => ({
+      id: e.typeId,
+      amplifier: e.amplifier,
+      duration: e.duration,
+    })),
   };
+  let consumedAt: number | undefined;
+  let braceDistance: number | undefined;
   const step = (forward: number, strafe = 0) => {
     // Knockback temporarily removes floor support. Wait within the same bounded
     // behavior instead of treating mid-air geometry as a navigable ground step.
     if (p.isOnGround === false) {
+      sprint(false);
       p.stopMoving();
       ev["stage"] = "wait_for_ground";
       return true;
     }
     if (!safeMove(p, forward, strafe)) {
+      sprint(false);
       p.stopMoving();
       return false;
     }
@@ -390,6 +464,29 @@ export function startAssignedBehavior(
         Number(ev["observed_health_lost"]) +
         Math.max(0, previousSelfHealth - currentHealth);
       previousSelfHealth = currentHealth;
+      if (b.kind === "brace") {
+        if (!holdsShield(p)) throw new Error("SHIELD_REQUIRED");
+        const threat = world.getEntity(input.entity_id!);
+        if (!threat?.isValid || !witnessed(p, threat))
+          return complete("shield_threat_lost");
+        p.stopMoving();
+        p.lookAtLocation(threat.getHeadLocation());
+        block(false, true);
+        ev["stage"] = "shield_hold";
+        ev["shield_hold_ticks"] = elapsed;
+        const distance = Math.hypot(
+          threat.location.x - p.location.x,
+          threat.location.y - p.location.y,
+          threat.location.z - p.location.z
+        );
+        braceDistance ??= distance;
+        ev["observed_separation_gain"] = Math.max(0, distance - braceDistance);
+        // Readback proves separation, never its cause: no scripted impulse or damage.
+        if (elapsed >= 5 && distance >= braceDistance + 1)
+          return complete("shield_spacing_observed");
+        if (elapsed >= 20) return complete("shield_hold_complete");
+        return false;
+      }
       if (b.kind === "guard") {
         if (elapsed >= 70) return complete("threat_watch_complete");
         // Aim while waiting, then preserve the current movement frame for the burst.
@@ -442,12 +539,28 @@ export function startAssignedBehavior(
           using &&
           (item?.typeId !== before.type || (item?.amount ?? 0) < before.count)
         ) {
+          consumedAt ??= tick;
+          const effects = p.getEffects().map((e) => ({
+            id: e.typeId,
+            amplifier: e.amplifier,
+            duration: e.duration,
+          }));
+          if (before.type === "minecraft:golden_apple") {
+            const verified = ["absorption", "regeneration"].every((id) =>
+              effects.some(
+                (e) => e.id.replace("minecraft:", "") === id && e.duration > 0
+              )
+            );
+            ev["recovery_effects_verified"] = verified;
+            if (!verified && tick - consumedAt < 5) return false;
+          }
           ev["before"] = before;
           ev["after"] = {
             health: health(),
             hunger: hunger(),
             count: item?.amount ?? 0,
             type: item?.typeId,
+            effects,
           };
           ev["verification"] = "consumed";
           return complete("consumed");
@@ -604,6 +717,27 @@ export function startAssignedBehavior(
         if (!forward()) navigate(goal, tick);
         return false;
       }
+      // A measured gap is an opportunity, not proof of shield-caused knockback.
+      // Check before lowering the shield for pursuit; no attacks occur here.
+      if (shieldGap && shieldUp && holdsShield(p)) {
+        const source = world.getEntity(shieldGap.source_id);
+        if (
+          source?.isValid &&
+          witnessed(p, source) &&
+          tick - shieldGap.baseline_tick <= 10
+        ) {
+          const distance = separation(source);
+          if (distance > 3 && distance - shieldGap.initial_distance >= 1) {
+            ev["shield_gap"] = {
+              ...shieldGap,
+              observed_tick: tick,
+              distance,
+              separation_gain: distance - shieldGap.initial_distance,
+            };
+            return complete("shield_gap_reconsider");
+          }
+        } else shieldGap = undefined;
+      }
       const target = world.getEntity(input.entity_id!);
       if (!target?.isValid) return complete("target_unavailable");
       // Only witnessed health can verify death or damage; this never authorizes
@@ -633,6 +767,7 @@ export function startAssignedBehavior(
       if (tick < glanceUntil && glanceAt) {
         ev["stage"] = "glance_ward";
         block(true);
+        sprint(false);
         p.stopMoving();
         p.lookAtLocation(glanceAt);
         a.track(false);
@@ -651,6 +786,7 @@ export function startAssignedBehavior(
           // allows it again, instead of abandoning the fight.
           ev["stage"] = "return_to_leash";
           block(true);
+          sprint(false);
           leashLostAt ??= tick;
           if (using) cancel();
           if (tick - leashLostAt >= 40 || elapsed >= 70) throw e;
@@ -698,11 +834,20 @@ export function startAssignedBehavior(
       lastAim = { ...end };
       p.lookAtLocation(lastAim);
       const distance = Math.hypot(end.x - eye.x, end.y - eye.y, end.z - eye.z);
+      const urgent =
+        distance > 3 && elapsed >= 8
+          ? a.wardAttackerSince?.(eventBaseline, input.entity_id!)
+          : undefined;
+      if (urgent) {
+        ev["reconsider_for_attacker"] = urgent;
+        return complete("ward_attacker_changed");
+      }
       const range = b.style === "bow" ? BOW_RANGE : 3;
       const aimed =
         p.getEntitiesFromViewDirection({ maxDistance: range })[0]?.entity.id ===
         target.id;
       const response = react(tick);
+      if (response !== "idle") sprint(false);
       if (response === "blocked") return complete("defensive_route_blocked");
       if (response === "moving") return false;
       // A flying attacker cannot be walked to: hold position facing it, shield
@@ -714,6 +859,7 @@ export function startAssignedBehavior(
         end.y > eye.y + 0.5
       ) {
         ev["stage"] = "await_swoop";
+        sprint(false);
         p.stopMoving();
         route = undefined;
         block();
@@ -722,6 +868,13 @@ export function startAssignedBehavior(
       if (b.style === "melee" && distance > 2.6) {
         ev["stage"] = "approach";
         block(true);
+        sprint(
+          distance > 4 &&
+            p.isOnGround !== false &&
+            p.isInWater !== true &&
+            hunger() > 6
+        );
+        if (sprinting) ev["sprint_ticks"] = Number(ev["sprint_ticks"] ?? 0) + 1;
         if (b.maneuver) {
           let stepped: boolean;
           try {
@@ -741,6 +894,7 @@ export function startAssignedBehavior(
         return false;
       }
       p.stopMoving();
+      sprint(false);
       route = undefined;
       if (!aimed || distance > range || !pointInSight(p.dimension, eye, end)) {
         ev["stage"] = "aim";

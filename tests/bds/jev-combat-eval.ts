@@ -1,6 +1,6 @@
 /** Paid opt-in combat rubric A/B. Fixtures are authored preferences, not proof
  * of superior game outcomes. Native candidate/guard correctness is separate.
- * Defaults: development split, two option orders, one trial = 24 requests.
+ * Defaults: development split, two option orders, one trial = 36 requests.
  * Held-out split is evaluated after the candidate is fixed; never tune on it.
  * TYPESAFE_API_KEY stays in the environment. No world mutation. */
 import assert from "node:assert/strict";

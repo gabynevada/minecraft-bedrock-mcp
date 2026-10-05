@@ -1715,6 +1715,30 @@ test("idle tracking turns toward a felt hit, keeps facing the known striker, the
   expect(tracking.reacquisitions).toBeGreaterThan(0);
 });
 
+test("repeated fresh hits cannot starve idle glances at the ward", async () => {
+  const f = await behaviorFixture();
+  const { protectionView } =
+    await import("../behavior-pack/src/agent-protection.js");
+  advance(1);
+  const initial = protectionView(f.input.agent_id!, "owner")!.tracking!
+    .last_seen_tick;
+  f.enemy.location = { x: 24, y: -60, z: 18 };
+  for (let i = 0; i < 100; i++) {
+    if (i % 10 === 0)
+      hurtCallbacks.forEach((fn) =>
+        fn({
+          hurtEntity: f.guard,
+          damage: 1,
+          damageSource: { damagingEntity: f.enemy, cause: "entityAttack" },
+        })
+      );
+    advance(1);
+  }
+  const tracking = protectionView(f.input.agent_id!, "owner")!.tracking!;
+  expect(tracking.last_seen_tick).toBeGreaterThan(initial + 60);
+  expect(f.enemy.health).toBe(20);
+});
+
 test("a hit from beyond notice range never turns the guardian", async () => {
   const f = await behaviorFixture();
   advance(1);
@@ -2935,6 +2959,162 @@ test("without a shield the guardian never crouches to block", async () => {
   }
 });
 
+test("shield hold creates no attacks and reports separation without claiming knockback", async () => {
+  const f = await behaviorFixture();
+  giveShield(f.guard);
+  f.input.behavior = { kind: "brace", registration: f.config.registration };
+  delete f.input.guard!.item;
+  delete f.input.guard!.defense;
+  call(f.input);
+  advance(6);
+  expect(f.guard.isSneaking).toBe(true);
+  expect(f.enemy.health).toBe(20);
+  expect(f.status().action?.evidence["shield_hold_ticks"]).toBe(6);
+  f.enemy.location.z += 2;
+  advance(1);
+  expect(f.status().action).toMatchObject({
+    state: "completed",
+    evidence: { outcome: "shield_spacing_observed", strikes: 0 },
+  });
+  expect(f.guard.isSneaking).toBe(false);
+  expect(f.enemy.health).toBe(20);
+});
+
+test("shield hold expires after one second even without separation", async () => {
+  const f = await behaviorFixture();
+  giveShield(f.guard);
+  f.input.behavior = { kind: "brace", registration: f.config.registration };
+  delete f.input.guard!.item;
+  delete f.input.guard!.defense;
+  call(f.input);
+  advance(20);
+  expect(f.status().action).toMatchObject({
+    state: "completed",
+    evidence: {
+      outcome: "shield_hold_complete",
+      strikes: 0,
+      shield_hold_ticks: 20,
+    },
+  });
+  expect(f.guard.isSneaking).toBe(false);
+  expect(f.enemy.health).toBe(20);
+});
+
+for (const removed of [true, false])
+  test(`shield hold stops on ${removed ? "equipment loss" : "cancellation"}`, async () => {
+    const f = await behaviorFixture();
+    giveShield(f.guard);
+    f.input.behavior = { kind: "brace", registration: f.config.registration };
+    delete f.input.guard!.item;
+    delete f.input.guard!.defense;
+    call(f.input);
+    advance(2);
+    if (removed) {
+      const original = f.guard.getComponent.bind(f.guard);
+      Object.assign(f.guard, {
+        getComponent: (id: string): unknown =>
+          id === "minecraft:equippable"
+            ? { getEquipment: () => undefined }
+            : original(id),
+      });
+      advance(1);
+      expect(f.status().action?.reason).toBe("SHIELD_REQUIRED");
+    } else
+      call({
+        action: "stop",
+        agent_id: f.input.agent_id!,
+        request_id: "stop-brace",
+      });
+    expect(f.guard.isSneaking).toBe(false);
+  });
+
+test("engagement sprints on checked ground and stops sprinting before a strike", async () => {
+  const f = await behaviorFixture();
+  f.enemy.location.z = 27;
+  call(f.input);
+  advance(2);
+  expect((f.guard as unknown as { isSprinting: boolean }).isSprinting).toBe(
+    true
+  );
+  expect(f.status().action?.evidence["sprint_ticks"]).toBeGreaterThan(0);
+  f.enemy.location = { ...f.guard.location, z: f.guard.location.z + 2 };
+  advance(2);
+  expect((f.guard as unknown as { isSprinting: boolean }).isSprinting).toBe(
+    false
+  );
+  expect(f.enemy.health).toBeLessThan(20);
+});
+
+for (const far of [true, false])
+  test(`new ward attacker ${far ? "interrupts distant pursuit" : "preserves in-reach finish"}`, async () => {
+    const f = await behaviorFixture();
+    f.enemy.location.z = far ? 27 : 22;
+    const other = new FakePlayer(`Other${far}`);
+    other.location = { x: 25, y: -60, z: 23 };
+    players.push(other);
+    call(f.input);
+    advance(8);
+    hurtCallbacks.forEach((fn) =>
+      fn({
+        hurtEntity: f.ward,
+        damage: 2,
+        damageSource: { damagingEntity: other, cause: "entityAttack" },
+      })
+    );
+    advance(1);
+    if (far) {
+      expect(f.status().action).toMatchObject({
+        state: "completed",
+        evidence: {
+          outcome: "ward_attacker_changed",
+          reconsider_for_attacker: other.id,
+        },
+      });
+      expect((f.guard as unknown as { isSprinting: boolean }).isSprinting).toBe(
+        false
+      );
+    } else expect(f.status().action?.state).toBe("running");
+    expect(other.health).toBe(20);
+  });
+
+test("golden apple consumption records native recovery effects separately from health", async () => {
+  const f = await behaviorFixture();
+  const { observeItem } = await import("../behavior-pack/src/agent-items.js");
+  const apple = f.items.get(10)!;
+  apple.typeId = "minecraft:golden_apple";
+  apple.amount = 2;
+  const observed = observeItem(
+    apple as unknown as Parameters<typeof observeItem>[0],
+    10
+  );
+  expect(observed.capability).toBe("regeneration");
+  f.guard.health = 8;
+  f.input.behavior = { kind: "recover", registration: f.config.registration };
+  delete f.input.guard!.defense;
+  delete f.input.entity_id;
+  f.input.guard!.item!.fingerprint = observed.fingerprint!;
+  call(f.input);
+  advance(2);
+  apple.amount--;
+  advance(1);
+  expect(f.status().action?.state).toBe("running");
+  Object.assign(f.guard, {
+    getEffects: () => [
+      { typeId: "minecraft:absorption", amplifier: 0, duration: 2400 },
+      { typeId: "minecraft:regeneration", amplifier: 1, duration: 100 },
+    ],
+  });
+  advance(1);
+  expect(f.status().action).toMatchObject({
+    state: "completed",
+    evidence: {
+      verification: "consumed",
+      recovery_effects_verified: true,
+      after: { health: 8, count: 1 },
+    },
+  });
+});
+
 test("an idle guardian raises its shield at an imminent hit and lowers it when protection ends", async () => {
   const f = await behaviorFixture();
   const { clearProtection } =
@@ -4013,4 +4193,39 @@ test("hunt authorization rejects new occlusion after cached same-frame sight", a
   } finally {
     rays.mockRestore();
   }
+});
+
+test("ordinary protect melee shield gap reconsideration is automatic", async () => {
+  const f = await behaviorFixture();
+  giveShield(f.guard);
+  f.enemy.lookAtLocation(f.guard.getHeadLocation());
+  call(f.input);
+  advance(3);
+  expect(f.guard.isSneaking).toBe(true);
+  const before = f.enemy.health;
+  f.enemy.location.z += 2;
+  advance(1);
+  const action = f.status().action!;
+  expect(action.state).toBe("completed");
+  {
+    expect(action.evidence["outcome"]).toBe("shield_gap_reconsider");
+    expect(action.evidence["shield_gap"]).toMatchObject({
+      source_id: f.enemy.id,
+    });
+    expect(Number(action.evidence["completed_tick"])).toBeGreaterThan(
+      Number(action.evidence["started_tick"])
+    );
+    expect(f.enemy.health).toBe(before);
+  }
+});
+
+test("melee follow-up never attributes a gap without an equipped raised shield", async () => {
+  const f = await behaviorFixture();
+  f.enemy.lookAtLocation(f.guard.getHeadLocation());
+  call(f.input);
+  advance(3);
+  f.enemy.location.z += 2;
+  advance(1);
+  expect(f.status().action?.state).toBe("running");
+  expect(f.status().action?.evidence["shield_gap"]).toBeUndefined();
 });

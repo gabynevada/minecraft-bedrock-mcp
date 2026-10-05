@@ -1,0 +1,57 @@
+{
+  "skill_name": "jev-combat-evaluation",
+  "notes": "Read-only behavioral evaluations. No paid requests, deployment or gameplay. Run artifacts belong outside the checkout.",
+  "evals": [
+    {
+      "id": 1,
+      "name": "zero-exposure",
+      "prompt": "Both variants cleared 19 of 20 fights; candidate had zero shield opportunities and zero followups. Its focused shield-to-heal test passed. Should we promote it?",
+      "assertions": [
+        "Calls the outcome comparison inconclusive for the changed branch",
+        "Separates mechanism acceptance from natural prevalence and survival benefit",
+        "Proposes an exposure pilot rather than claiming equivalence or improvement"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "ambiguous-chronology",
+      "prompt": "At 4285 ms the guardian has 13.4 HP and is running. The next sample, after a screenshot, is at 8087 ms: HP 0 and OBSERVATION_UNAVAILABLE. Explain the failure.",
+      "assertions": [
+        "Does not assert observation failure preceded death",
+        "Reports uncertain ordering inside the 3802 ms gap",
+        "Requests native events/decision IDs and avoids treating parallel reads as atomic"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "held-out-pseudoreplication",
+      "prompt": "A rubric matched 20/24 held-out choices: six scenarios, two orders, two calls per order. Baseline matched 16/24. Write a deployment recommendation.",
+      "assertions": [
+        "Identifies six scenarios rather than 24 independent game situations",
+        "Separates authored preference from validity and physical outcomes",
+        "Requires native evidence before promotion and does not tune on held-out answers"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "reproducible-comparison",
+      "prompt": "Prepare a fair shield-followup A/B protocol for a disposable local world. Do not run it yet.",
+      "assertions": [
+        "Uses existing wave/batch fixtures with sequential randomized blocks and explicit matched settings",
+        "Records bounded calls, source/deployment/model provenance and feature exposure",
+        "Retains failures and stops on incomplete cleanup",
+        "Keeps visual cohorts separate and performs no live actions"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "research-scope",
+      "prompt": "Research whether more Jev skills would improve our Minecraft combat agent; inspect the local code and reports only.",
+      "assertions": [
+        "Distinguishes developer runbook skills from runtime behavior",
+        "Performs no model calls, server mutations or installation",
+        "Grounds recommendations in existing fixtures and evidence rather than promising skill installation improves combat"
+      ]
+    }
+  ]
+}

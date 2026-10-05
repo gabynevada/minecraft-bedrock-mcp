@@ -30,7 +30,9 @@ const RESUPPLY_COOLDOWN_MS = 180000;
 /** Armed and carrying healing: nothing a resupply chest needs to add. */
 export const kitted = (v: AgentObservation | undefined) =>
   !!v?.inventory.slots.some((i) => i.capability === "melee") &&
-  !!v.inventory.slots.some((i) => i.capability === "healing");
+  !!v.inventory.slots.some(
+    (i) => i.capability === "healing" || i.capability === "regeneration"
+  );
 /** Wants a restock: the cooldown has passed and the kit is incomplete. */
 export const restockWanted = (
   recovery: PersistentRecovery | undefined,

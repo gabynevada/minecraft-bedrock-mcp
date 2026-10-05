@@ -491,7 +491,7 @@ export class GoalService {
     let observedVersion = 0;
     const transport = {
       observe: async (
-        _signal?: AbortSignal,
+        signal?: AbortSignal,
         profile?: ObservationProfile
       ): Promise<AgentObservation> => {
         agentContext.run(r.ctx, () => {
@@ -505,10 +505,11 @@ export class GoalService {
             profile = "combat";
           observedVersion = this.agents.changeVersion(r.status.agent_id);
         });
-        const result = await agentContext.run(r.ctx, () =>
+        const result = await agentContext.run({ ...r.ctx, signal }, () =>
           this.agents.observe({ agent_id: r.status.agent_id }, profile)
         );
-        if (!result.success) throw new Error("OBSERVATION_UNAVAILABLE");
+        if (!result.success)
+          throw new Error(result.message ?? "OBSERVATION_UNAVAILABLE");
         return result.data as AgentObservation;
       },
       waitForChange: (timeoutMs: number, signal?: AbortSignal): Promise<void> =>

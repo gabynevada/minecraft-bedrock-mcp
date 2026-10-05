@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { observationFailureReason } from "../agent/service.js";
+import { ShieldFollowup } from "./shield-followup.js";
 import type {
   AgentAction,
   AgentInput,
@@ -36,6 +38,41 @@ export interface RetryWindow {
   attempts: number;
   started_at: number;
   deadline: number;
+}
+/** Small bounded breadcrumbs, never full prompts, inventories or credentials. */
+export interface TacticalEvent {
+  event_id: string;
+  kind: string;
+  bridge_wall_ms: number;
+  bridge_monotonic_ms: number;
+  observation_id?: string;
+  decision_id?: string;
+  action_id?: string;
+  native_tick?: number;
+  native_captured_at?: number;
+  health?: number;
+  lifecycle?: string;
+  visible_entities?: number;
+  ward_visible?: boolean;
+  /** Native and bridge wall clocks are not assumed synchronized. */
+  clock_skew?: boolean;
+  elapsed_ms?: number;
+  reason?: string;
+  details?: Record<string, string | number | boolean | undefined>;
+}
+export interface ShieldMetrics {
+  offered: number;
+  selected: number;
+  started: number;
+  completed: number;
+  /** Melee receipts reporting a measured raised-shield interval, in either arm. */
+  native_shield_started: number;
+  native_shield_completed: number;
+  gaps: number;
+  valid_windows: number;
+  dispatched: number;
+  results: number;
+  discards: Record<string, number>;
 }
 /** Terminal escalation with the latest observation, plus goal context E. */
 export interface Escalation<E = unknown> {
@@ -80,6 +117,11 @@ export interface TacticalProgress<M extends string = never, E = unknown> {
   decision_failures?: number;
   /** Round trip of the latest Jev request, in milliseconds. */
   decision_latency_ms?: number;
+  observation_failures?: number;
+  observation_retries?: number;
+  observation_error?: string;
+  recent_events?: TacticalEvent[];
+  shield_metrics?: ShieldMetrics;
   strikes?: number;
   observed_target_damage?: number;
   shots_released?: number;
@@ -91,6 +133,16 @@ export interface TacticalProgress<M extends string = never, E = unknown> {
   threat_triggers?: number;
   defensive_blocks?: number;
   recent_combat?: CombatOutcome<M>[];
+  shield_followup_opportunities?: number;
+  shield_followups?: number;
+  last_shield_followup?: {
+    source_action_id: string;
+    action_id: string;
+    kind: string;
+    style?: string;
+    state: AgentAction["state"];
+    outcome?: unknown;
+  };
 }
 export interface TacticalOptions<M extends string, E> {
   signal: AbortSignal;
@@ -120,12 +172,25 @@ export type Decided<T> =
   | { aborted: true };
 /** Recoverable decision faults: reobserve and ask Jev again. */
 const DECISION_FAULTS = [
+  "JEV_TIMEOUT",
+  "JEV_TRANSPORT_ERROR",
+  "JEV_RATE_LIMITED",
+  "JEV_OVERLOADED",
   "JEV_UNAVAILABLE",
   "JEV_CAPACITY",
   "JEV_STALE",
   "JEV_SUPERSEDED",
   "INVALID_DECISION",
 ];
+/** Read-only observations can be repeated; unknown/native policy failures cannot. */
+const OBSERVATION_TRANSIENTS = new Set([
+  "PACK_TASK_TIMEOUT",
+  "OBSERVATION_TIMEOUT",
+  "PACK_DISCONNECTED",
+  "PACK_NOT_CONNECTED",
+  "WORLD_UNAVAILABLE",
+  "BRIDGE_BACKPRESSURE",
+]);
 export const wait = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
     if (signal.aborted) {
@@ -227,27 +292,149 @@ export function behaviorProgressed(
         Number(e["shots_released"] ?? 0) > 0 ||
         Number(e["distance_moved"] ?? 0) > 0.1 ||
         e["outcome"] === "target_dead" ||
+        e["outcome"] === "ward_attacker_changed" ||
+        e["outcome"] === "shield_gap_reconsider" ||
         e["outcome"] === "bow_interrupted_by_melee"
-    : kind === "guard"
-      ? e["outcome"] === "threat_watch_complete" ||
-        e["outcome"] === "threat_watch_interrupted" ||
-        e["outcome"] === "threat_response_complete"
-      : kind === "escape"
-        ? e["escape_completed"] === true || e["outcome"] === "consumed"
-        : kind === "recover"
-          ? e["outcome"] === "consumed"
-          : Number(e["distance_moved"] ?? 0) > 0.1 ||
-            e["outcome"] === "escort_intent_accepted" ||
-            e["outcome"] === "escort_distance_reached" ||
-            e["outcome"] === "regroup_distance_reached" ||
-            (typeof e["outcome"] === "string" &&
-              /_interrupted_by_(attack|threat)$/.test(e["outcome"])) ||
-            e["outcome"] === "ward_reacquired" ||
-            e["outcome"] === "quarry_sighted" ||
-            e["outcome"] === "quarry_in_reach" ||
-            e["outcome"] === "search_point_reached";
+    : kind === "brace"
+      ? Number(e["shield_hold_ticks"] ?? 0) >= 5
+      : kind === "guard"
+        ? e["outcome"] === "threat_watch_complete" ||
+          e["outcome"] === "threat_watch_interrupted" ||
+          e["outcome"] === "threat_response_complete"
+        : kind === "escape"
+          ? e["escape_completed"] === true || e["outcome"] === "consumed"
+          : kind === "recover"
+            ? e["outcome"] === "consumed"
+            : Number(e["distance_moved"] ?? 0) > 0.1 ||
+              e["outcome"] === "escort_intent_accepted" ||
+              e["outcome"] === "escort_distance_reached" ||
+              e["outcome"] === "regroup_distance_reached" ||
+              (typeof e["outcome"] === "string" &&
+                /_interrupted_by_(attack|threat)$/.test(e["outcome"])) ||
+              e["outcome"] === "ward_reacquired" ||
+              e["outcome"] === "quarry_sighted" ||
+              e["outcome"] === "quarry_in_reach" ||
+              e["outcome"] === "search_point_reached";
 }
 export class Tactics<M extends string = never, E = unknown> {
+  private readonly shieldWindow = new ShieldFollowup((reason) =>
+    this.recordShieldDiscard(reason)
+  );
+  private observationId: string | undefined;
+  private decisionId: string | undefined;
+  private readonly validShieldWindows = new Set<string>();
+
+  private get shieldMetrics(): ShieldMetrics {
+    return (this.progress.shield_metrics ??= {
+      offered: 0,
+      selected: 0,
+      started: 0,
+      completed: 0,
+      native_shield_started: 0,
+      native_shield_completed: 0,
+      gaps: 0,
+      valid_windows: 0,
+      dispatched: 0,
+      results: 0,
+      discards: {},
+    });
+  }
+
+  event(
+    kind: string,
+    fields: Pick<
+      TacticalEvent,
+      "action_id" | "elapsed_ms" | "reason" | "details"
+    > = {},
+    view: AgentObservation | null | undefined = this.latest
+  ) {
+    const wall = Date.now();
+    const ward = view?.protection?.player_entity_id;
+    const age = view ? wall - view.captured_at : 0;
+    this.progress.recent_events = [
+      ...(this.progress.recent_events ?? []),
+      {
+        event_id: randomUUID(),
+        kind,
+        bridge_wall_ms: wall,
+        bridge_monotonic_ms: performance.now(),
+        ...(this.observationId ? { observation_id: this.observationId } : {}),
+        ...(this.decisionId ? { decision_id: this.decisionId } : {}),
+        ...(view
+          ? {
+              native_tick: view.tick,
+              native_captured_at: view.captured_at,
+              lifecycle: view.self.lifecycle,
+              ...(view.self.health !== undefined
+                ? { health: view.self.health }
+                : {}),
+              visible_entities: view.visible.length,
+              ...(ward
+                ? {
+                    ward_visible: view.visible.some(
+                      (e) => e.entity_id === ward
+                    ),
+                  }
+                : {}),
+              ...(age < 0 || age > 60000 || !Number.isFinite(age)
+                ? { clock_skew: true }
+                : {}),
+            }
+          : {}),
+        ...fields,
+      },
+    ].slice(-64);
+  }
+
+  /** Record shield offer/selection exposure without choosing the policy. */
+  offered(plan: TacticalPlan<TacticalOption>) {
+    if (
+      Object.values(plan.branches).some((branch) =>
+        Object.values(branch).some(
+          (option) => option.input?.behavior?.kind === "brace"
+        )
+      )
+    ) {
+      this.shieldMetrics.offered++;
+      this.event("shield_offered");
+    }
+  }
+
+  selected(option: TacticalOption) {
+    if (option.input?.behavior?.kind === "brace") {
+      this.shieldMetrics.selected++;
+      this.event("shield_selected");
+    }
+  }
+
+  discardShield(reason: string) {
+    this.shieldWindow.invalidate(reason);
+  }
+
+  private recordShieldDiscard(reason: string) {
+    const discards = this.shieldMetrics.discards;
+    discards[reason] = (discards[reason] ?? 0) + 1;
+    this.event("shield_discarded", { reason });
+  }
+
+  shieldFollowup(v: AgentObservation) {
+    const facts = this.shieldWindow.facts(v);
+    if (facts && !this.validShieldWindows.has(facts.source_action_id)) {
+      this.validShieldWindows.add(facts.source_action_id);
+      // Only one window is retained; keep bookkeeping bounded too.
+      if (this.validShieldWindows.size > 8)
+        this.validShieldWindows.delete(
+          this.validShieldWindows.values().next().value!
+        );
+      this.shieldMetrics.valid_windows++;
+      this.event(
+        "shield_window_valid",
+        { action_id: facts.source_action_id },
+        v
+      );
+    }
+    return v.protection ? facts : undefined;
+  }
   actions = 0;
   decisions = 0;
   inputTokens = 0;
@@ -261,7 +448,7 @@ export class Tactics<M extends string = never, E = unknown> {
   private pending:
     | { outcome: CombatOutcome<M>; baseline: Record<M, number> }
     | undefined;
-  private readonly start = Date.now();
+  private readonly start = performance.now();
   /** A new session starts without a previous session's retry windows. */
   constructor(
     private readonly transport: ControlTransport,
@@ -280,10 +467,80 @@ export class Tactics<M extends string = never, E = unknown> {
     generation: string,
     profile: ObservationProfile = "combat"
   ): Promise<AgentObservation> {
-    const v = await this.transport.observe(this.o.signal, profile);
-    if (v.generation !== generation || v.self.lifecycle !== "alive")
-      throw new Error("WORLD_OR_CHARACTER_CHANGED");
-    return v;
+    const recoveryStart = performance.now();
+    for (let attempt = 1; ; attempt++) {
+      if (this.o.signal.aborted) throw new Error("REQUEST_CANCELLED");
+      if (Date.now() >= this.o.expiresAt) throw new Error("CONTROL_LIMIT");
+      const started = performance.now();
+      this.observationId = randomUUID();
+      this.event(
+        "observation_started",
+        { details: { attempt, profile } },
+        null
+      );
+      const timeout = AbortSignal.timeout(
+        Math.max(
+          1,
+          Math.min(
+            5000,
+            this.o.expiresAt - Date.now(),
+            15000 - (started - recoveryStart)
+          )
+        )
+      );
+      const signal = AbortSignal.any([this.o.signal, timeout]);
+      let abort!: () => void;
+      const cancelled = new Promise<never>((_, reject) => {
+        abort = () => reject(new Error("REQUEST_CANCELLED"));
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      try {
+        const v = await Promise.race([
+          this.transport.observe(signal, profile),
+          cancelled,
+        ]);
+        if (this.o.signal.aborted) throw new Error("REQUEST_CANCELLED");
+        this.event(
+          "observation_result",
+          { elapsed_ms: performance.now() - started },
+          v
+        );
+        if (v.generation !== generation || v.self.lifecycle !== "alive")
+          throw new Error("WORLD_OR_CHARACTER_CHANGED");
+        delete this.progress.observation_error;
+        return v;
+      } catch (error) {
+        const reason = this.o.signal.aborted
+          ? "REQUEST_CANCELLED"
+          : timeout.aborted
+            ? "OBSERVATION_TIMEOUT"
+            : observationFailureReason(error);
+        this.progress.observation_error = reason;
+        this.progress.observation_failures =
+          (this.progress.observation_failures ?? 0) + 1;
+        this.event("observation_failed", {
+          reason,
+          elapsed_ms: performance.now() - started,
+        });
+        if (
+          !OBSERVATION_TRANSIENTS.has(reason) ||
+          attempt >= 3 ||
+          performance.now() - recoveryStart >= 15000 ||
+          Date.now() >= this.o.expiresAt
+        )
+          throw new Error(reason, { cause: error });
+        this.progress.observation_retries =
+          (this.progress.observation_retries ?? 0) + 1;
+        this.event("observation_retry", { reason, details: { attempt } });
+        this.o.report("reobserving");
+        await wait(
+          Math.min(100 * attempt, Math.max(0, this.o.expiresAt - Date.now())),
+          this.o.signal
+        );
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    }
   }
   /** Accept a validated observation; completes a pending engagement outcome. */
   observed(v: AgentObservation) {
@@ -304,6 +561,7 @@ export class Tactics<M extends string = never, E = unknown> {
   }
   finish(state: ControlResult["state"], reason: string): ControlResult {
     if (state === "needs_plan") {
+      this.event("escalation", { reason });
       const latest = this.latest;
       this.progress.escalation = {
         reason,
@@ -347,7 +605,7 @@ export class Tactics<M extends string = never, E = unknown> {
       actions: this.actions,
       decisions: this.decisions,
       inputTokens: this.inputTokens,
-      elapsedMs: Date.now() - this.start,
+      elapsedMs: performance.now() - this.start,
     };
   }
   /** The loop ran out of time or actions, or was cancelled. */
@@ -363,7 +621,10 @@ export class Tactics<M extends string = never, E = unknown> {
         ? "needs_plan"
         : this.o.signal.aborted
           ? "cancelled"
-          : String(e).includes("LIMIT")
+          : e instanceof Error &&
+              ["ACTION_LIMIT", "CONTROL_LIMIT", "MODEL_CALL_LIMIT"].includes(
+                e.message
+              )
             ? "limit"
             : "needs_plan",
       this.unknown
@@ -419,28 +680,126 @@ export class Tactics<M extends string = never, E = unknown> {
     if (o.signal.aborted || Date.now() >= o.expiresAt) return false;
     if (this.actions >= o.maxActions) throw new Error("ACTION_LIMIT");
     const id = randomUUID();
+    const followup = this.shieldWindow.consume(v);
+    const started = performance.now();
+    if (followup) this.shieldMetrics.dispatched++;
     this.actions++;
     this.unknown = true;
-    const result = await this.transport.act({
-      ...input,
-      request_id: id,
-      wait_ms: 5000,
-      guard: {
-        generation: v.generation,
-        agent_id: v.self.agent_id!,
-        tick: v.tick,
-        max_age_ticks: 40,
-        ...(input.action === "move" ? { safe_move: true } : {}),
-        ...input.guard,
+    this.event(
+      "action_dispatched",
+      {
+        action_id: id,
+        details: {
+          kind: input.behavior?.kind ?? input.action,
+          target_id: input.entity_id,
+          shield_followup: !!followup,
+          ...(followup ? { source_action_id: followup.source_action_id } : {}),
+        },
       },
-    });
+      v
+    );
+    let result;
+    try {
+      result = await this.transport.act({
+        ...input,
+        request_id: id,
+        wait_ms: 5000,
+        guard: {
+          generation: v.generation,
+          agent_id: v.self.agent_id!,
+          tick: v.tick,
+          max_age_ticks: 40,
+          ...(input.action === "move" ? { safe_move: true } : {}),
+          ...input.guard,
+        },
+      });
+    } catch (error) {
+      this.event(
+        "action_result_unknown",
+        {
+          action_id: id,
+          reason: "RESULT_UNKNOWN",
+          elapsed_ms: performance.now() - started,
+        },
+        v
+      );
+      throw error;
+    }
     if (
       result.action?.action_id !== id ||
       ["running", "queued"].includes(result.action.state)
-    )
+    ) {
+      this.event(
+        "action_result_unknown",
+        {
+          action_id: id,
+          reason: "RESULT_UNKNOWN",
+          elapsed_ms: performance.now() - started,
+        },
+        v
+      );
       throw new Error("RESULT_UNKNOWN");
+    }
     this.unknown = false;
+    this.event(
+      "action_result",
+      {
+        action_id: id,
+        elapsed_ms: performance.now() - started,
+        ...(result.action.reason ? { reason: result.action.reason } : {}),
+        details: {
+          state: result.action.state,
+          elapsed_ticks: result.action.elapsed_ticks,
+          started_tick:
+            typeof result.action.evidence["started_tick"] === "number"
+              ? result.action.evidence["started_tick"]
+              : undefined,
+          completed_tick:
+            typeof result.action.evidence["completed_tick"] === "number"
+              ? result.action.evidence["completed_tick"]
+              : undefined,
+          kind: input.behavior?.kind ?? input.action,
+          outcome:
+            typeof result.action.evidence["outcome"] === "string"
+              ? result.action.evidence["outcome"]
+              : undefined,
+        },
+      },
+      v
+    );
+    if (followup) this.shieldMetrics.results++;
+    if (
+      input.behavior?.kind === "engage" &&
+      Number(result.action.evidence["shield_raised_ticks"] ?? 0) > 0
+    ) {
+      this.shieldMetrics.native_shield_started++;
+      if (result.action.state === "completed")
+        this.shieldMetrics.native_shield_completed++;
+    }
+    if (input.behavior?.kind === "brace") {
+      // A dispatch is not proof the native hold began: require a measured tick.
+      if (Number(result.action.evidence["shield_hold_ticks"] ?? 0) > 0)
+        this.shieldMetrics.started++;
+      if (result.action.state === "completed") this.shieldMetrics.completed++;
+    }
     progress.last_action = result.action;
+    if (followup && input.action === "behavior") {
+      progress.shield_followups = (progress.shield_followups ?? 0) + 1;
+      progress.last_shield_followup = {
+        source_action_id: followup.source_action_id,
+        action_id: id,
+        kind: input.behavior?.kind ?? input.action,
+        ...(input.behavior?.style ? { style: input.behavior.style } : {}),
+        state: result.action.state,
+        outcome: result.action.evidence["outcome"],
+      };
+    }
+    if (this.shieldWindow.capture(input, v, result.action)) {
+      this.shieldMetrics.gaps++;
+      this.event("shield_gap_observed", { action_id: id }, v);
+      progress.shield_followup_opportunities =
+        (progress.shield_followup_opportunities ?? 0) + 1;
+    }
     if (input.action === "behavior") {
       progress.last_behavior = result.action;
       const e = result.action.evidence;
@@ -531,10 +890,23 @@ export class Tactics<M extends string = never, E = unknown> {
   ): Promise<Decided<T>> {
     const o = this.o,
       progress = this.progress;
+    this.decisionId = randomUUID();
+    const asked = performance.now();
+    this.event("decision_started", {
+      details: { questions: Object.keys(questions).length },
+    });
     try {
-      const asked = Date.now();
       const batch = await o.evaluate(state, questions, o.signal, context);
-      progress.decision_latency_ms = Date.now() - asked;
+      progress.decision_latency_ms = performance.now() - asked;
+      this.event("decision_result", {
+        elapsed_ms: progress.decision_latency_ms,
+        details: {
+          input_tokens: batch.inputTokens,
+          activity: batch.answers["activity"]?.choice,
+          model: batch.model,
+          phase: progress.phase,
+        },
+      });
       this.decisions++;
       this.inputTokens += batch.inputTokens;
       progress.questions += Object.keys(questions).length;
@@ -555,8 +927,18 @@ export class Tactics<M extends string = never, E = unknown> {
       this.decisionFailures = 0;
       return { selected };
     } catch (e) {
-      if (o.signal.aborted) return { aborted: true };
+      if (o.signal.aborted) {
+        this.event("decision_cancelled", {
+          reason: "REQUEST_CANCELLED",
+          elapsed_ms: performance.now() - asked,
+        });
+        return { aborted: true };
+      }
       const reason = e instanceof Error ? e.message : "JEV_UNAVAILABLE";
+      this.event("decision_failed", {
+        reason: observationFailureReason(reason),
+        elapsed_ms: performance.now() - asked,
+      });
       if (reason === "REASSESS_REQUESTED") {
         delete progress.decision_error;
         this.decisionFailures = 0;

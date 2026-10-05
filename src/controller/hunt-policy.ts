@@ -2,6 +2,13 @@ import {
   combatActivityInstructions,
   combatBranchInstructions,
 } from "./tactical-prompts.js";
+import {
+  combatFacts,
+  usefulRecovery,
+  recoveryTiming,
+  shieldThreat,
+  shieldDescription,
+} from "./combat-facts.js";
 import { z } from "zod";
 import type {
   AgentInput,
@@ -277,12 +284,9 @@ export function huntPlan(
   for (const item of items) {
     if (Object.keys(recovery).length >= 8) break;
     if (!item.fingerprint) continue;
-    if (
-      (item.capability === "healing" && health < 16) ||
-      (item.capability === "food" && (view.hunger ?? 20) < 16)
-    )
+    if (usefulRecovery(item, view))
       recovery[`slot_${item.slot}`] = {
-        description: `Consume ${item.type} now; capability=${item.capability}; hunter health=${view.self.health}/20; hunger=${view.hunger ?? 20}/20; potion=${JSON.stringify(item.potion ?? null)}; count=${item.count}`,
+        description: `Consume ${item.type} now; capability=${item.capability}; hunter health=${view.self.health}/20; hunger=${view.hunger ?? 20}/20; potion=${JSON.stringify(item.potion ?? null)}; count=${item.count}. ${recoveryTiming(item)}`,
         phase: "recover",
         item,
         input: {
@@ -302,7 +306,9 @@ export function huntPlan(
       behavior: { kind: "pursue", registration },
     },
   });
+  const shieldTarget = shieldThreat(view);
   const contact =
+    !!shieldTarget ||
     near.length > 0 ||
     attackers.length > 0 ||
     huntable.length > 1 ||
@@ -332,7 +338,12 @@ export function huntPlan(
       return { branches, questions, state: {}, routine: pursue(huntable[0]) };
     const heal =
       health <= CALM_HEAL_AT && !pressured
-        ? Object.values(recovery).find((o) => o.item?.capability === "healing")
+        ? (Object.values(recovery).find(
+            (o) => o.item?.capability === "healing"
+          ) ??
+          Object.values(recovery).find(
+            (o) => o.item?.capability === "regeneration"
+          ))
         : undefined;
     if (heal) return { branches, questions, state: {}, routine: heal };
     if (!h.quarry.some((q) => q.state === "hunting"))
@@ -410,6 +421,19 @@ export function huntPlan(
       for (const option of Object.values(recovery).slice(0, 2))
         escape[`${direction}_slot_${option.item!.slot}`] = make(option.item);
     }
+  if (shieldTarget) {
+    labels["escape"] =
+      "Create space using checked movement or hold your shield toward a witnessed threat";
+    escape["brace"] = {
+      phase: "defend",
+      description: shieldDescription,
+      input: {
+        action: "behavior",
+        entity_id: shieldTarget.entity_id,
+        behavior: { kind: "brace", registration },
+      },
+    };
+  }
   if (Object.keys(escape).length) branches["escape"] = escape;
   const names = Object.keys(branches);
   if (!names.length)
@@ -428,7 +452,12 @@ export function huntPlan(
   };
   for (const [key, options] of Object.entries(branches))
     questions[key] = {
-      instructions: combatBranchInstructions(key, "hunt"),
+      instructions: combatBranchInstructions(
+        key,
+        "hunt",
+        false,
+        key === "escape" && !!shieldTarget
+      ),
       options: {
         ...Object.fromEntries(
           Object.entries(options).map(([k, v]) => [k, v.description])
@@ -452,6 +481,7 @@ export function huntPlan(
         on_ground: view.on_ground,
         selected_slot: view.inventory.selected_slot,
         inside_arena: inside,
+        shield_equipped: view.inventory.shield_equipped ?? false,
       },
       critical_health: low,
       incoming_threats: h.incoming,
@@ -473,6 +503,7 @@ export function huntPlan(
                 distance: distance(self, seen.position),
                 remaining_health: seen.health ?? null,
                 health_known: seen.health !== undefined,
+                tactics: combatFacts(view, seen, clearShot(view, seen)),
               }
             : q.last_seen
               ? {
@@ -488,6 +519,7 @@ export function huntPlan(
         branch_id: `defend_${i}`,
         distance: distance(self, e.position),
         remaining_health: e.health ?? null,
+        tactics: combatFacts(view, e, clearShot(view, e)),
       })),
       recent_damage_to_hunter: h.events.slice(-8).map((e) => ({
         attacker_id: e.attacker_id ?? null,
