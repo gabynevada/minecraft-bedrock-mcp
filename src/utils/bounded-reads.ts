@@ -6,7 +6,7 @@ interface WaitingRead {
 }
 
 /** Share admission across tools using the same World. A permit represents
- * roughly 512 cells, 256 columns, or 1024 rays, rather than one arbitrary call. */
+ * roughly 512 cells, 256 columns, or 2048 rays, rather than one arbitrary call. */
 class ReadPool {
   private available = 8;
   private readonly owners = new Map<string | symbol, WaitingRead[]>();

@@ -354,7 +354,7 @@ export class LookTool extends BaseTool {
           {
             scope: this.world!,
             cost: ([rowStart = 0]) =>
-              Math.ceil((width * Math.min(rows, height - rowStart)) / 1024),
+              Math.ceil((width * Math.min(rows, height - rowStart)) / 2048),
           }
         );
       };

@@ -193,7 +193,7 @@ test("large fills and bulk writes retain twenty-task batches without reordering"
   ]);
 });
 
-test("view dispatch uses 1024-ray units and preserves actual ray telemetry", () => {
+test("view dispatch uses 2048-ray units and preserves actual ray telemetry", () => {
   const view: Task = {
     type: "blockQueryOp",
     id: "view",
@@ -202,14 +202,22 @@ test("view dispatch uses 1024-ray units and preserves actual ray telemetry", () 
     rowStart: 0,
     rowEnd: 16,
   };
-  expect(readCost(view)).toBe(40);
-  const half: Task = { ...view, rowEnd: 8 };
-  const queue = [half, { ...half, id: "second" }, read("after", true)];
+  expect(readCost(view)).toBe(20);
+  const queue = [view, { ...view, id: "second" }, read("after", true)];
   expect(
     takeTasks(queue, () => 0, 100, 20, { budget: 40 }).map((t) => t.id)
   ).toEqual(["after", "view"]);
-  const twoViews = [half, { ...half, id: "second" }];
-  expect(takeTasks(twoViews, () => 0, 100)).toHaveLength(2);
+  const views = Array.from({ length: 5 }, (_, i) => ({
+    ...view,
+    id: `view-${i}`,
+  }));
+  expect(takeTasks(views, () => 0, 100).map((task) => task.id)).toEqual([
+    "view-0",
+    "view-1",
+    "view-2",
+    "view-3",
+  ]);
+  expect(views.map((task) => task.id)).toEqual(["view-4"]);
   const metrics = new TaskPerformance();
   metrics.record(view, {
     outcome: "completed",

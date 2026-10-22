@@ -216,3 +216,33 @@ test("invalid batch sizes fail instead of leaving an infinite read loop", async 
     "positive integer"
   );
 });
+
+test("four standard view batches fit globally without multiplying by callers", async () => {
+  const world = {};
+  const completions: Array<() => void> = [];
+  let active = 0,
+    maximum = 0;
+  const work = () =>
+    readBatches(
+      [3840, 3840, 3840, 3840],
+      1,
+      async () => {
+        maximum = Math.max(maximum, ++active);
+        await new Promise<void>((resolve) => completions.push(resolve));
+        active--;
+        return true;
+      },
+      { scope: world, cost: ([rays = 0]) => Math.ceil(rays / 2048) }
+    );
+  const first = controllerRun("view-one", work);
+  const second = controllerRun("view-two", work);
+  await turn();
+  expect(active).toBe(4);
+  for (const complete of completions.splice(0)) complete();
+  await turn();
+  expect(active).toBe(4);
+  for (const complete of completions.splice(0)) complete();
+  await Promise.all([first, second]);
+  expect(maximum).toBe(4);
+  expect(active).toBe(0);
+});

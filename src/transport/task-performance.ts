@@ -20,7 +20,7 @@ export function readCost(task: Task): number | undefined {
           Math.ceil((task.columns?.length ?? 256) / 256) * 10
         );
       if (task.op === "view")
-        return Math.max(10, Math.ceil(taskWorkUnits(task) / 1024) * 10);
+        return Math.max(10, Math.ceil(taskWorkUnits(task) / 2048) * 10);
       if (task.op === "find")
         return Math.max(10, Math.ceil(taskWorkUnits(task) / 512) * 10);
       return 10;
@@ -61,7 +61,7 @@ export function takeTasks(
 ): Task[] {
   const result: Task[] = [];
   const state = options.state ?? {};
-  // Two full region/view slices fit. Only reads have weighted costs; mutation
+  // Two full region slices or four view batches fit. Only reads have weighted costs; mutation
   // barriers retain the historical 20-task cap and serial cooperative execution.
   const budget = options.budget ?? 80;
   const ownerOf = options.ownerOf ?? (() => "");

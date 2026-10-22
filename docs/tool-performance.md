@@ -15,7 +15,7 @@ and validation reviews refined the original proposal before implementation:
   after one second. Reads never pass mutation barriers. Native calls remain
   indivisible; these are admission estimates rather than CPU guarantees.
 - Share eight weighted read permits per World adapter. A 512-cell scan,
-  256-column surface batch, or 1,024-ray view costs one permit; a 2,048-cell region
+  256-column surface batch, or 2,048-ray view costs one permit; a 2,048-cell region
   slice costs four. Each call still drains its four-request window on failure
   or cancellation. Queued admissions are cancellable and rotate controllers. This bounds admitted
   work, not all waiting caller memory. Existing task `queueMs` starts at bridge
@@ -44,6 +44,11 @@ result contracts and metric meanings remain. A lower task count by itself does
 not prove fewer polling cycles: weighted dispatch and end-to-end measurements
 must be considered together.
 
+Fairness governs admission order, not equal completion latency. A waiting heavy
+request reserves its next turn, which can temporarily leave permits unused;
+aged tasks override controller rotation. Once dispatched, a native task cannot
+be preempted by a newly arriving request.
+
 The new `tests/bds/shared-performance.ts` fixture uses independent application
 controllers at 1/4/8/16 concurrent reads, then each level of large reads plus
 one separate cheap-read controller. It checkpoints and restores its volume,
@@ -68,8 +73,14 @@ candidate uses a budget of 80 with the same eight weighted admission permits,
 allowing two full slices per poll. All mutations and opaque commands
 retain the twenty-task count limit: limiting ordered writes would add polls
 without letting reads pass those barriers. Each native view batch uses one permit
-per 1,024 rays; weighting by 128 rays was rejected during code review because
-normal roughly 4,000-ray batches would monopolize admission.
+per 2,048 rays. The earlier 1,024-ray weighting limited a normal look call to
+two roughly 4,000-ray batches; seven measured high-quality calls had a median
+of 5.541 s versus the 5.004 s baseline. The 2,048-ray weighting restores the
+existing four-batch window while limiting all callers together to four full
+view batches. Already-dispatched view work can still delay newly arriving
+cheap reads; this tuning preserves the historical single-caller window rather
+than promising preemption. Weighting by 128 rays was rejected during code review
+because normal batches would monopolize admission.
 
 The first budget-80 run also exposed a result-delivery delay: compact region
 slices were missing from the pack's expensive-task flush policy. Completed
@@ -82,6 +93,82 @@ partial evidence remains in `/tmp/mc-shared-team-candidate/results.json`.
 Exploratory reports are `/tmp/mc-perf-team-budget40/results.json` and
 `/tmp/mc-perf-team-candidate/results.json`. Final measurements below use a reset
 flat scene and the final bridge/pack configuration.
+
+### Shared-agent measurements
+
+The same-host comparison uses baseline `c5df6df` and candidate `abe9854` on
+Bedrock 1.26.52.3 (build 51798919), Bun 1.4.4 and macOS ARM64 with amd64 BDS
+emulation. Each isolated workload has one warmup and seven measured calls;
+values below are medians. Block workloads are unaffected by the subsequent
+view-only 2,048-ray tuning. Both runs use a reset, preloaded flat scene with no
+players.
+
+| Workload                       | Baseline | Candidate |
+| ------------------------------ | -------: | --------: |
+| Single block                   |   202 ms |    176 ms |
+| Exact read, 4,096 cells        |   607 ms |    452 ms |
+| Exact read, 32,768 cells       | 5,037 ms |  3,743 ms |
+| Schematic capture, 4,096 cells |   673 ms |    467 ms |
+| Inspect text, 4,096 cells      |   795 ms |    655 ms |
+| Survey text, 4,096 columns     | 2,073 ms |  2,072 ms |
+| Batch, 100 commands            | 1,497 ms |  1,360 ms |
+
+Exact reads improved by about 26% and capture by 31%; surface survey was
+unchanged. Mean whole-container CPU per maximum read fell from 1,832 to
+1,638 ms in BDS and from 336 to 222 ms in the bridge. These counters include
+idle simulation and sampling overhead, not exclusive handler CPU. The new
+protocol removes repeated coordinate objects, but does not eliminate native
+cell reads or polling.
+
+Independent-controller runs use five measured rounds per level. For concurrent
+4,096-cell reads, tool-response medians and whole-group throughput were:
+
+| Controllers | Baseline median | Candidate median | Baseline calls/s | Candidate calls/s |
+| ----------- | --------------: | ---------------: | ---------------: | ----------------: |
+| 1           |          676 ms |           487 ms |             1.37 |              1.88 |
+| 4           |        1,420 ms |         1,730 ms |             2.38 |              1.97 |
+| 8           |        2,876 ms |         2,972 ms |             2.04 |              2.05 |
+| 16          |        5,871 ms |         6,193 ms |             2.07 |              2.01 |
+
+This is a responsiveness and bounded-admission tradeoff, not a universal
+throughput improvement. Four-controller throughput fell 17%; eight-controller
+throughput was effectively unchanged and sixteen-controller throughput fell
+3%. In mixed workloads, large-read median latency also rose from 14.25 to
+15.67 s with four controllers and from 25.81 to 31.03 s with eight controllers.
+All controllers completed, but rotation does not establish equal observed
+completion times. Throughput includes exact-result retrieval; reported tool
+latency ends at the tool response and times retrieval separately.
+
+During maximum-size reads plus a separate one-block query, cheap-request
+latency was:
+
+| Heavy controllers | Baseline cheap median / maximum | Candidate cheap median / maximum |
+| ----------------- | ------------------------------: | -------------------------------: |
+| 1                 |                    484 / 616 ms |                     564 / 577 ms |
+| 4                 |                1,036 / 1,641 ms |                     817 / 939 ms |
+| 8                 |                  337 / 1,953 ms |                   565 / 1,031 ms |
+| 16                |                3,442 / 3,593 ms |                     731 / 830 ms |
+
+Every cheap request finished before its heavy group completed. With only five
+cheap calls per level, the reported p95 is the observed maximum, not a reliable
+production tail estimate. The lower maximum at sixteen controllers is a 77%
+reduction in this run. All exact reads passed without timeouts; this fixture
+uses application controllers sharing one admin principal, not in-world players.
+
+The sixteen-controller read group processed the same 327,680 cells using 160
+compact tasks instead of 640 sparse tasks. Recorded task-input JSON fell from
+7,923,840 to 27,440 bytes (99.65% less); this excludes results, MCP messages and
+HTTP framing. This deterministic protocol reduction does not imply the same
+reduction in total network traffic or elapsed time.
+
+The shared baseline and candidate artifacts are
+`/tmp/mc-shared-team-baseline/results.json` and
+`/tmp/mc-shared-team-shipping/results.json`.
+
+Artifacts are `/tmp/mc-perf-team-baseline/results.json`,
+`/tmp/mc-perf-team-baseline-commands/results.json` and
+`/tmp/mc-perf-team-shipping/results.json` on the measurement machine. Preserve
+these outside the checkout when rerunning; the tables are the checked-in record.
 
 ### Native correctness coverage
 
@@ -98,7 +185,13 @@ The first exploratory run stopped at an already-air `fill` during setup; that
 command correctly reported zero successes. The corrected fixture seeds stone
 before clearing, and explicitly exercises a deferred-result subset. Failed
 setup evidence remains in `/tmp/mc-region-team-candidate/results.json`; the
-successful report is `/tmp/mc-region-team-candidate-fixed/results.json`.
+corrected report is `/tmp/mc-region-team-candidate-fixed/results.json` and the
+shipping rerun passed both groups in `/tmp/mc-region-team-shipping/results.json`.
+
+The older concurrency fixture initially assumed every result was inline and
+stopped at its first read assertion. It now follows the same exact-result
+resource helper as the shared fixture; tool latency still excludes retrieval.
+That failed fixture run is retained in `/tmp/mc-concurrent-team-shipping`.
 
 ## First optimization pass
 

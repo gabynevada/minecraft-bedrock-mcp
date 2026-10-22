@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { McpTestClient, type ToolCallOutcome } from "../helpers/mcp-client.js";
+import { readToolEnvelope } from "../helpers/mcp-result.js";
 import type {
   Bounds3,
   SiteProposal,
@@ -12,6 +13,7 @@ import type {
 } from "../../src/scan/types.js";
 
 type Data = Record<string, unknown>;
+type ResolvedToolOutcome = ToolCallOutcome & { exactData?: unknown };
 const output = process.env["MC_SHOTS"] ?? "/tmp/mc-scan-v2";
 mkdirSync(output, { recursive: true });
 const client = new McpTestClient(
@@ -28,7 +30,13 @@ const second: Bounds3 = {
 };
 const checkpoint = `scan_v2_${Date.now().toString(36)}`;
 const lease = `${checkpoint}_area`;
-const timings: Array<{ label: string; ms: number; tool: string }> = [];
+const timings: Array<{
+  label: string;
+  ms: number;
+  tool: string;
+  retrievalMs: number;
+  resourceReads: number;
+}> = [];
 const checks: Array<{ name: string; passed: boolean; error?: string }> = [];
 let saved = false;
 let acquired = false;
@@ -38,19 +46,36 @@ function object(value: unknown): Data {
   assert(value !== null && typeof value === "object" && !Array.isArray(value));
   return value as Data;
 }
-function data(outcome: ToolCallOutcome): Data {
-  return object(object(outcome.raw.result?.["structuredContent"])["data"]);
+function data(outcome: ResolvedToolOutcome): Data {
+  return object(outcome.exactData);
 }
 async function call(
   tool: string,
   args: Data,
   label: string,
   allowError = false
-): Promise<ToolCallOutcome> {
+): Promise<ResolvedToolOutcome> {
   const startedAt = performance.now();
   const result = await client.callTool(tool, args);
   const ms = Math.round(performance.now() - startedAt);
-  timings.push({ label, ms, tool });
+  const retrievalStart = performance.now();
+  let resourceReads = 0;
+  const structuredContent = result.raw.result?.["structuredContent"];
+  const envelope =
+    structuredContent === undefined
+      ? undefined
+      : await readToolEnvelope(
+          { structuredContent },
+          async (uri) => {
+            resourceReads++;
+            const resource = await client.readResource(uri);
+            assert(!resource.error, JSON.stringify(resource.error));
+            return resource.result;
+          },
+          label
+        );
+  const retrievalMs = performance.now() - retrievalStart;
+  timings.push({ label, ms, tool, retrievalMs, resourceReads });
   console.log(`TIME ${label}: ${ms} ms`);
   const filename = `${String(++callIndex).padStart(2, "0")}-${label}`;
   writeFileSync(
@@ -60,6 +85,9 @@ async function call(
         tool,
         args,
         ms,
+        retrievalMs,
+        resourceReads,
+        exactEnvelope: envelope,
         text: result.text,
         result: { ...result.raw.result, content: undefined },
         error: result.raw.error,
@@ -75,7 +103,7 @@ async function call(
     )
   );
   if (!allowError) assert(!result.isError, `${label}: ${result.text}`);
-  return result;
+  return { ...result, exactData: envelope?.data };
 }
 async function command(command: string, label: string): Promise<void> {
   await call("execute_command", { command }, label);
