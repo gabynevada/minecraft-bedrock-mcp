@@ -330,6 +330,10 @@ export class PackWorldAdapter implements World {
     return this.bridge.entityOp(args);
   }
 
+  get supportsRegionReads(): boolean {
+    return this.bridge.supportsRegionReads;
+  }
+
   blockQueryOp(
     args: Omit<TaskBlockQueryOp, "type" | "id">
   ): Promise<TaskResult> {

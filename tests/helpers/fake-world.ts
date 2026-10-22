@@ -1,3 +1,8 @@
+import {
+  regionScanLayout,
+  regionLocation,
+  RegionPalette,
+} from "../../behavior-pack/src/region-scan.js";
 import { JobEngine } from "../../src/jobs/engine.js";
 import {
   BLOCK_WRITE_BATCH_LIMIT,
@@ -877,6 +882,29 @@ export class FakeWorld {
         const loc = { x: task.x, y: task.y, z: task.z };
         const b = this.getBlockDirect(task.x, task.y, task.z);
         return ok(task.id, { ...b, location: loc, loaded: true });
+      }
+      case "scan_region": {
+        try {
+          const layout = regionScanLayout(
+            task.from,
+            task.to,
+            task.offset,
+            task.count
+          );
+          const result = new RegionPalette();
+          for (let i = 0; i < layout.count; i++) {
+            const p = regionLocation(layout, i);
+            result.add(this.getBlockDirect(p.x, p.y, p.z));
+          }
+          return ok(task.id, {
+            offset: layout.offset,
+            count: layout.count,
+            palette: result.palette,
+            indices: result.indices,
+          });
+        } catch (error) {
+          return fail(task.id, String(error));
+        }
       }
       case "scan": {
         const locs = task.locations ?? [];

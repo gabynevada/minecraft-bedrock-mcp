@@ -24,7 +24,7 @@ import { handleAgent, agentGeneration } from "./agent-controller.js";
 import { takeAgentChanges } from "./agent-events.js";
 import type { AgentSnapshot } from "./agent-protocol.js";
 import { handleBiomeOp } from "./biome-ops.js";
-import { runTaskBatch } from "./task-results.js";
+import { runTaskBatch, flushBeforeTask } from "./task-results.js";
 import { ResultOutbox } from "./result-outbox.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
@@ -680,12 +680,7 @@ async function tick(): Promise<void> {
       },
       async () => resultOutbox.flush(deliverResults),
       () => Date.now(),
-      (task) =>
-        (task.type === "blockQueryOp" &&
-          (task.op === "view" || task.op === "find")) ||
-        task.type === "blockWriteBatchOp" ||
-        task.type === "blockWriteOp" ||
-        (task.type === "biomeOp" && task.op === "locate"),
+      flushBeforeTask,
       (result) => resultOutbox.retain(result)
     );
   } catch {
@@ -726,6 +721,7 @@ async function sendHello(): Promise<void> {
       ownedEntityGroups: true,
       blockWriteModes: true,
       regionReadiness: true,
+      regionReads: true,
       agentEvents: true,
       resultReceipts: true,
     },

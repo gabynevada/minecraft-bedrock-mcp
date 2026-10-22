@@ -6,6 +6,11 @@ import {
 } from "@minecraft/server";
 import { describeBlock, searchBlocks } from "./block-catalog.js";
 import { resolveBlockPermutation } from "./block-permutation.js";
+import {
+  regionScanLayout,
+  regionLocation,
+  RegionPalette,
+} from "./region-scan.js";
 import { probeLoadedRegion } from "./region-readiness.js";
 import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 import type {
@@ -302,6 +307,28 @@ export async function handleBlockQueryOp(
             unloaded: true,
           });
         return ok(task.id, { ...r, location: loc, loaded: true });
+      }
+      case "scan_region": {
+        const layout = regionScanLayout(
+          task.from,
+          task.to,
+          task.offset,
+          task.count
+        );
+        const result = new RegionPalette();
+        for (let i = 0; i < layout.count; i++) {
+          if (i % 16 === 0) {
+            const pause = workBudget.checkpoint();
+            if (pause) await pause;
+          }
+          result.add(readBlock(regionLocation(layout, i)));
+        }
+        return ok(task.id, {
+          offset: layout.offset,
+          count: layout.count,
+          palette: result.palette,
+          indices: result.indices,
+        });
       }
       case "scan": {
         const locs = task.locations ?? [];

@@ -12,7 +12,8 @@ export const RESULT_LIMITS = {
   inlineJsonBytes: 32768,
   inlineImages: 4,
   inlineImageBytes: 2 * 1024 * 1024,
-  pageCharacters: 4096,
+  pageCharacters: 16384,
+  pageBytes: 32768,
   retainedBytes: 32 * 1024 * 1024,
   entries: 16,
   ttlMs: 5 * 60 * 1000,
@@ -85,7 +86,13 @@ export class ToolResults {
       this.entries.size >= RESULT_LIMITS.entries ||
       retained + bytes > RESULT_LIMITS.retainedBytes
     ) {
-      const first = this.entries.entries().next().value;
+      // Repeated large results from one principal replace its own oldest
+      // artifacts before disturbing another principal. This is opportunistic
+      // fairness under the global caps, not a reserved quota per controller.
+      const first =
+        [...this.entries.entries()].find(
+          ([, entry]) => entry.owner === owner
+        ) ?? this.entries.entries().next().value;
       if (!first) break;
       retained -= first[1].bytes;
       this.entries.delete(first[0]);
@@ -177,6 +184,8 @@ export class ToolResults {
         text: JSON.stringify({
           format: "json-text-pages",
           characters: entry.text.length,
+          pageCharacters: RESULT_LIMITS.pageCharacters,
+          pageBytes: RESULT_LIMITS.pageBytes,
           first: `minecraft://results/${id}/data-0`,
           imageCount: entry.images.length,
           imageTemplate: `minecraft://results/${id}/image-{index}`,
@@ -194,20 +203,30 @@ export class ToolResults {
         entry.text.length,
         offset + RESULT_LIMITS.pageCharacters
       );
-      const last = entry.text.charCodeAt(end - 1);
-      if (end < entry.text.length && last >= 0xd800 && last <= 0xdbff) end--;
-      return {
-        uri,
-        mimeType: "application/json",
-        text: JSON.stringify({
-          offset,
-          chunk: entry.text.slice(offset, end),
-          next:
-            end < entry.text.length
-              ? `minecraft://results/${id}/data-${end}`
-              : null,
-        }),
-      };
+      // The JSON page is itself carried inside a JSON text resource. Escaping
+      // and UTF-8 can expand it beyond the character count. Halving bounds
+      // serialization work while usually delivering four times more text.
+      for (;;) {
+        const last = entry.text.charCodeAt(end - 1);
+        if (end < entry.text.length && last >= 0xd800 && last <= 0xdbff) end--;
+        const resource: TextResourceContents = {
+          uri,
+          mimeType: "application/json",
+          text: JSON.stringify({
+            offset,
+            chunk: entry.text.slice(offset, end),
+            next:
+              end < entry.text.length
+                ? `minecraft://results/${id}/data-${end}`
+                : null,
+          }),
+        };
+        if (
+          Buffer.byteLength(JSON.stringify(resource)) <= RESULT_LIMITS.pageBytes
+        )
+          return resource;
+        end = offset + Math.floor((end - offset) / 2);
+      }
     }
     const image = /^image-(0|[1-9]\d*)$/.exec(part);
     if (image) {

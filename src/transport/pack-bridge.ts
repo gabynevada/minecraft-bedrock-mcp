@@ -117,6 +117,7 @@ export interface TaskBlockQueryOp {
   op:
     | "get"
     | "scan"
+    | "scan_region"
     | "find"
     | "heightmap"
     | "view"
@@ -124,7 +125,10 @@ export interface TaskBlockQueryOp {
     | "describe"
     | "catalog";
   prefix?: string;
+  /** scan_region: x-fastest linear slice; catalog: result offset. */
   offset?: number;
+  /** scan_region: at most 2048 cells in this slice. */
+  count?: number;
   x?: number;
   y?: number;
   z?: number;
@@ -285,6 +289,7 @@ export interface HelloBody {
     ownedEntityGroups?: boolean;
     blockWriteModes?: boolean;
     regionReadiness?: boolean;
+    regionReads?: boolean;
     agentEvents?: boolean;
     resultReceipts?: boolean;
   };
@@ -310,6 +315,7 @@ type PlayerCb = (name: string) => void;
 interface Pending {
   task: Task;
   enqueuedAt: number;
+  controllerKey: string;
   dispatchedAt?: number;
   bytes: number;
   resolve: (r: TaskResult) => void;
@@ -319,6 +325,7 @@ interface Pending {
 
 export class PackBridge {
   private taskQueue: Task[] = [];
+  private readonly dispatchState: { lastOwner?: string } = {};
   readonly operationReceipts = new OperationReceipts();
   private supportsResultReceipts = false;
   agentGeneration: string | null = null;
@@ -366,6 +373,7 @@ export class PackBridge {
   supportsOwnedEntityGroups = false;
   supportsBlockWriteModes = false;
   private supportsRegionReadiness = false;
+  supportsRegionReads = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
   readonly world: PackWorldAdapter;
@@ -537,6 +545,7 @@ export class PackBridge {
       this.pending.set(task.id, {
         task,
         enqueuedAt: Date.now(),
+        controllerKey: agentContext.getStore()?.controllerKey ?? "",
         bytes,
         resolve: (result) => {
           cleanup();
@@ -601,6 +610,12 @@ export class PackBridge {
   blockQueryOp(
     args: Omit<TaskBlockQueryOp, "type" | "id">
   ): Promise<TaskResult> {
+    if (args.op === "scan_region" && !this.supportsRegionReads)
+      return Promise.resolve({
+        id: "",
+        statusCode: -1,
+        statusMessage: "Connected behavior pack does not support region reads",
+      });
     if (args.op === "loaded" && !this.supportsRegionReadiness)
       return Promise.resolve({
         id: "",
@@ -702,6 +717,7 @@ export class PackBridge {
           body.capabilities?.blockWriteModes === true;
         this.supportsRegionReadiness =
           body.capabilities?.regionReadiness === true;
+        this.supportsRegionReads = body.capabilities?.regionReads === true;
         this.supportsAgentEvents = body.capabilities?.agentEvents === true;
         this.supportsResultReceipts =
           body.capabilities?.resultReceipts === true;
@@ -723,7 +739,12 @@ export class PackBridge {
         const tasks = takeTasks(
           this.taskQueue,
           (id) => this.pending.get(id)?.enqueuedAt ?? Date.now(),
-          Date.now()
+          Date.now(),
+          20,
+          {
+            ownerOf: (id) => this.pending.get(id)?.controllerKey ?? "",
+            state: this.dispatchState,
+          }
         );
         for (const task of tasks) {
           const pending = this.pending.get(task.id);

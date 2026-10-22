@@ -9,6 +9,7 @@ export const SCAN_LIMITS = {
   MAX_HEIGHTMAP_COLUMNS: 4096,
   MAX_VOLUME_CELLS: 32768,
   VOLUME_BATCH: 512,
+  REGION_BATCH: 2048,
   SURFACE_BATCH: 256,
   MAX_ECHOED_CELLS: 4096,
   /** Max cells (volume) for a single `probe`/`column` sweep. */

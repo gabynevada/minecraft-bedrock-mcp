@@ -14,6 +14,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Bounds3 } from "../../src/scan/types.js";
 import { McpTestClient } from "../helpers/mcp-client.js";
+import { readToolEnvelope } from "../helpers/mcp-result.js";
 
 type Data = Record<string, unknown>;
 const exec = promisify(execFile);
@@ -43,6 +44,8 @@ const calls: Array<{
   finishedMs: number;
   ms: number;
   outputBytes: number;
+  retrievalMs?: number;
+  resourceReads?: number;
   imageCount?: number;
   expectedError: boolean;
   isError: boolean;
@@ -76,7 +79,7 @@ function save(): void {
         fixture:
           "Disposable flat BDS world; preloaded, checkpointed x80..111 y-60..-29 z80..111",
         outputByteScope:
-          "UTF-8 bytes of reserialized JSON-RPC response, excluding HTTP/SSE framing",
+          "UTF-8 bytes of initial reserialized JSON-RPC tool response, excluding resource retrieval and HTTP/SSE framing; tool latency ends at that response, retrieval is measured separately",
         telemetryScope:
           "Cumulative operation counters and recent 256-sample latency/tick windows; not exclusive CPU time",
         untestedProfiles: [
@@ -127,10 +130,29 @@ async function call(
   expectedError = false
 ) {
   const start = performance.now();
+  let responseFinished: number | undefined;
   try {
     const result = await client.callTool(tool, args);
     const finished = performance.now();
-    const data = object(result.raw.result?.["structuredContent"] ?? {})["data"];
+    responseFinished = finished;
+    let resourceReads = 0;
+    const retrievalStart = performance.now();
+    const structuredContent = result.raw.result?.["structuredContent"];
+    const envelope =
+      structuredContent === undefined
+        ? undefined
+        : await readToolEnvelope(
+            { structuredContent },
+            async (uri) => {
+              resourceReads++;
+              const resource = await client.readResource(uri);
+              assert(!resource.error, JSON.stringify(resource.error));
+              return resource.result;
+            },
+            label
+          );
+    const retrievalMs = performance.now() - retrievalStart;
+    const data = envelope?.data;
     const body =
       data && typeof data === "object" && !Array.isArray(data)
         ? (data as Data)
@@ -142,6 +164,8 @@ async function call(
       finishedMs: finished - startedAt,
       ms: finished - start,
       outputBytes: Buffer.byteLength(JSON.stringify(result.raw)),
+      retrievalMs,
+      resourceReads,
       imageCount: result.images.length,
       expectedError,
       isError: result.isError,
@@ -162,7 +186,7 @@ async function call(
     return { data: body, row };
   } catch (error) {
     if (!calls.some((row) => row.label === label)) {
-      const finished = performance.now();
+      const finished = responseFinished ?? performance.now();
       calls.push({
         label,
         tool,

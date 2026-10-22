@@ -30,7 +30,8 @@ test("large goal status/wait telemetry resolves all deferred pages without anoth
   );
   expect(value).toEqual(status);
   expect(value.state).toBe("running");
-  expect(reads.length).toBeGreaterThan(8);
+  expect(reads.length).toBeGreaterThan(2);
+  expect(reads.length).toBeLessThanOrEqual(8);
 });
 test("inline data does not read resources", async () => {
   const result = await readToolData(

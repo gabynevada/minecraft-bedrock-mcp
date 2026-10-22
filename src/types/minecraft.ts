@@ -305,6 +305,7 @@ export interface BlockQueryOpArgs {
   op:
     | "get"
     | "scan"
+    | "scan_region"
     | "find"
     | "heightmap"
     | "view"
@@ -312,7 +313,10 @@ export interface BlockQueryOpArgs {
     | "describe"
     | "catalog";
   prefix?: string;
+  /** scan_region: x-fastest linear slice; catalog: result offset. */
   offset?: number;
+  /** scan_region: at most 2048 cells in this slice. */
+  count?: number;
   x?: number;
   y?: number;
   z?: number;
@@ -417,6 +421,7 @@ export interface World {
   // ── Rich scripting-API operations (pack mode only) ────────────────────────
   effectOp(args: EffectOpArgs): Promise<PackOpResult>;
   entityOp(args: EntityOpArgs): Promise<PackOpResult>;
+  readonly supportsRegionReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;
   soundOp(args: SoundOpArgs): Promise<PackOpResult>;
   persistOp(args: PersistOpArgs): Promise<PackOpResult>;

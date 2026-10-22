@@ -1,9 +1,11 @@
-import { setTimeout as delay } from "node:timers/promises";
 import { agentContext } from "../agent/context.js";
 import type { World } from "../types/minecraft.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
 import { readBatches } from "../utils/bounded-reads.js";
-import { activeTickingAreas } from "../utils/integration/ensure-loaded.js";
+import {
+  activeTickingAreas,
+  waitForRegionReady,
+} from "../utils/integration/ensure-loaded.js";
 import type { HeightmapColumn } from "../utils/render/heightmap-ascii.js";
 import type {
   BlockSample,
@@ -114,15 +116,26 @@ async function retryLoaded(
   if (complete()) return;
   checkCancellation();
   const name = `mcprd_${Date.now().toString(36)}_${(areaSequence++).toString(36)}`;
+  const context = agentContext.getStore();
   let added = false;
+  let addUncertain = false;
   try {
     try {
       const { min, max } = bounds;
-      const response = await world.runCommand(
-        `tickingarea add ${min.x} ${min.y} ${min.z} ${max.x} ${max.y} ${max.z} ${name}`
-      );
+      const add = () =>
+        world.runCommand(
+          `tickingarea add ${min.x} ${min.y} ${min.z} ${max.x} ${max.y} ${max.z} ${name}`
+        );
+      // Drain lease acquisition even if the caller cancels, so its cleanup
+      // cannot race an in-flight add and leak the ticking area.
+      addUncertain = true;
+      activeTickingAreas.add(name);
+      const response = context
+        ? await agentContext.run({ ...context, signal: undefined }, add)
+        : await add();
       added = response.statusCode >= 0;
-      if (added) activeTickingAreas.add(name);
+      addUncertain = false;
+      if (!added) activeTickingAreas.delete(name);
     } catch {
       checkCancellation();
     }
@@ -130,18 +143,15 @@ async function retryLoaded(
     for (let attempt = 0; attempt < (added ? 2 : 1); attempt++) {
       checkCancellation();
       if (added) {
-        await delay(800, undefined, {
-          signal: agentContext.getStore()?.signal,
-        });
+        await waitForRegionReady(world, bounds.min, bounds.max);
       }
       checkCancellation();
       await readMissing();
       if (complete()) break;
     }
   } finally {
-    if (added) {
+    if (added || addUncertain) {
       try {
-        const context = agentContext.getStore();
         const remove = () => world.runCommand(`tickingarea remove ${name}`);
         const response = context
           ? await agentContext.run({ ...context, signal: undefined }, remove)
@@ -240,63 +250,142 @@ export async function readVolume(
   let readCalls = 0;
   const sweep = async () => {
     const pending = points.filter((p) => !p.loaded);
-    await readBatches(pending, SCAN_LIMITS.VOLUME_BATCH, async (batch) => {
-      checkCancellation();
-      readCalls++;
-      try {
-        const response = await world.blockQueryOp({
-          op: "scan",
-          locations: batch.map(({ x, y, z }) => ({ x, y, z })),
-        });
+    await readBatches(
+      pending,
+      SCAN_LIMITS.VOLUME_BATCH,
+      async (batch) => {
         checkCancellation();
-        if (response.statusCode < 0) return false;
-        const requested = new Map(batch.map((p) => [key(p), p]));
-        const accepted = normalizeBatch(
-          object(response.data)?.blocks,
-          requested,
-          (p) =>
-            Number.isSafeInteger(p.x) &&
-            Number.isSafeInteger(p.y) &&
-            Number.isSafeInteger(p.z)
-              ? `${String(p.x)},${String(p.y)},${String(p.z)}`
-              : null,
-          (p) => {
-            const stateMap = states(
-              p.states === undefined &&
-                typeof p.block === "string" &&
-                AIR_IDS.has(p.block)
-                ? {}
-                : p.states
-            );
-            if (
-              (p.loaded !== undefined && p.loaded !== true) ||
-              (p.unloaded !== undefined && p.unloaded !== false) ||
-              !blockId(p.block) ||
-              !stateMap
-            )
-              return null;
-            return {
-              x: p.x as number,
-              y: p.y as number,
-              z: p.z as number,
-              block: p.block,
-              states: stateMap,
-              loaded: true,
-            };
-          }
-        );
-        for (const [location, sample] of accepted)
-          Object.assign(requested.get(location)!, sample);
-        return true;
-      } catch {
-        checkCancellation();
-        // A failed batch remains unknown and is eligible for the bounded retry.
-        // Drain this window, but do not queue any later windows on failure.
-        return false;
-      }
-    });
+        readCalls++;
+        try {
+          const response = await world.blockQueryOp({
+            op: "scan",
+            locations: batch.map(({ x, y, z }) => ({ x, y, z })),
+          });
+          checkCancellation();
+          if (response.statusCode < 0) return false;
+          const requested = new Map(batch.map((p) => [key(p), p]));
+          const accepted = normalizeBatch(
+            object(response.data)?.blocks,
+            requested,
+            (p) =>
+              Number.isSafeInteger(p.x) &&
+              Number.isSafeInteger(p.y) &&
+              Number.isSafeInteger(p.z)
+                ? `${String(p.x)},${String(p.y)},${String(p.z)}`
+                : null,
+            (p) => {
+              const stateMap = states(
+                p.states === undefined &&
+                  typeof p.block === "string" &&
+                  AIR_IDS.has(p.block)
+                  ? {}
+                  : p.states
+              );
+              if (
+                (p.loaded !== undefined && p.loaded !== true) ||
+                (p.unloaded !== undefined && p.unloaded !== false) ||
+                !blockId(p.block) ||
+                !stateMap
+              )
+                return null;
+              return {
+                x: p.x as number,
+                y: p.y as number,
+                z: p.z as number,
+                block: p.block,
+                states: stateMap,
+                loaded: true,
+              };
+            }
+          );
+          for (const [location, sample] of accepted)
+            Object.assign(requested.get(location)!, sample);
+          return true;
+        } catch {
+          checkCancellation();
+          // A failed batch remains unknown and is eligible for the bounded retry.
+          // Drain this window, but do not queue any later windows on failure.
+          return false;
+        }
+      },
+      { scope: world }
+    );
   };
-  await sweep();
+  if (world.supportsRegionReads === true) {
+    const offsets = Array.from(
+      { length: Math.ceil(points.length / SCAN_LIMITS.REGION_BATCH) },
+      (_, i) => i * SCAN_LIMITS.REGION_BATCH
+    );
+    await readBatches(
+      offsets,
+      1,
+      async ([offset]) => {
+        checkCancellation();
+        const start = offset!;
+        const count = Math.min(SCAN_LIMITS.REGION_BATCH, points.length - start);
+        readCalls++;
+        try {
+          const response = await world.blockQueryOp({
+            op: "scan_region",
+            from: bounds.min,
+            to: bounds.max,
+            offset: start,
+            count,
+          });
+          checkCancellation();
+          if (response.statusCode < 0) return false;
+          const data = object(response.data);
+          // Never shift positions when a slice is truncated or its envelope is
+          // inconsistent. Invalid individual entries remain unknown for recovery.
+          if (
+            data?.offset !== start ||
+            data.count !== count ||
+            !Array.isArray(data.palette) ||
+            data.palette.length > count ||
+            !Array.isArray(data.indices) ||
+            data.indices.length !== count
+          )
+            return false;
+          const palette = data.palette.map((entry: unknown) => {
+            const sample = object(entry);
+            const stateMap = states(sample?.states);
+            return sample && blockId(sample.block) && stateMap
+              ? { block: sample.block, states: stateMap }
+              : null;
+          });
+          for (let i = 0; i < count; i++) {
+            const index: unknown = data.indices[i];
+            if (
+              typeof index !== "number" ||
+              !Number.isSafeInteger(index) ||
+              index < 0
+            )
+              continue;
+            const sample = palette[index];
+            if (sample)
+              Object.assign(points[start + i]!, sample, {
+                states: { ...sample.states },
+                loaded: true,
+              });
+          }
+          return true;
+        } catch {
+          checkCancellation();
+          return false;
+        }
+      },
+      {
+        scope: world,
+        cost: ([offset]) =>
+          Math.ceil(
+            Math.min(SCAN_LIMITS.REGION_BATCH, points.length - offset!) /
+              SCAN_LIMITS.VOLUME_BATCH
+          ),
+      }
+    );
+  } else {
+    await sweep();
+  }
   await retryLoaded(world, bounds, sweep, () => points.every((p) => p.loaded));
   checkCancellation();
   return {
@@ -326,61 +415,66 @@ export async function readSurface(
   let readCalls = 0;
   const sweep = async () => {
     const pending = columns.filter((p) => p.y === null);
-    await readBatches(pending, SCAN_LIMITS.SURFACE_BATCH, async (batch) => {
-      checkCancellation();
-      readCalls++;
-      try {
-        const response = await world.blockQueryOp({
-          op: "heightmap",
-          columns: batch.map(({ x, z }) => ({ x, z })),
-          yMax,
-        });
+    await readBatches(
+      pending,
+      SCAN_LIMITS.SURFACE_BATCH,
+      async (batch) => {
         checkCancellation();
-        if (response.statusCode < 0) return false;
-        const requested = new Map(batch.map((p) => [`${p.x},${p.z}`, p]));
-        const accepted = normalizeBatch(
-          object(response.data)?.columns,
-          requested,
-          (p) =>
-            Number.isSafeInteger(p.x) && Number.isSafeInteger(p.z)
-              ? `${String(p.x)},${String(p.z)}`
-              : null,
-          (p) => {
-            if (
-              (p.loaded !== undefined && p.loaded !== true) ||
-              (p.unloaded !== undefined && p.unloaded !== false) ||
-              !Number.isSafeInteger(p.y) ||
-              (p.y as number) < MIN_Y ||
-              (p.y as number) > yMax ||
-              !blockId(p.blockName)
-            )
-              return null;
-            const column: HeightmapColumn = {
-              x: p.x as number,
-              z: p.z as number,
-              y: p.y as number,
-              blockName: p.blockName,
-            };
-            if (
-              Number.isSafeInteger(p.groundY) &&
-              (p.groundY as number) >= MIN_Y &&
-              (p.groundY as number) <= (p.y as number) &&
-              blockId(p.groundBlock)
-            ) {
-              column.groundY = p.groundY as number;
-              column.groundBlock = p.groundBlock;
+        readCalls++;
+        try {
+          const response = await world.blockQueryOp({
+            op: "heightmap",
+            columns: batch.map(({ x, z }) => ({ x, z })),
+            yMax,
+          });
+          checkCancellation();
+          if (response.statusCode < 0) return false;
+          const requested = new Map(batch.map((p) => [`${p.x},${p.z}`, p]));
+          const accepted = normalizeBatch(
+            object(response.data)?.columns,
+            requested,
+            (p) =>
+              Number.isSafeInteger(p.x) && Number.isSafeInteger(p.z)
+                ? `${String(p.x)},${String(p.z)}`
+                : null,
+            (p) => {
+              if (
+                (p.loaded !== undefined && p.loaded !== true) ||
+                (p.unloaded !== undefined && p.unloaded !== false) ||
+                !Number.isSafeInteger(p.y) ||
+                (p.y as number) < MIN_Y ||
+                (p.y as number) > yMax ||
+                !blockId(p.blockName)
+              )
+                return null;
+              const column: HeightmapColumn = {
+                x: p.x as number,
+                z: p.z as number,
+                y: p.y as number,
+                blockName: p.blockName,
+              };
+              if (
+                Number.isSafeInteger(p.groundY) &&
+                (p.groundY as number) >= MIN_Y &&
+                (p.groundY as number) <= (p.y as number) &&
+                blockId(p.groundBlock)
+              ) {
+                column.groundY = p.groundY as number;
+                column.groundBlock = p.groundBlock;
+              }
+              return column;
             }
-            return column;
-          }
-        );
-        for (const [location, column] of accepted)
-          Object.assign(requested.get(location)!, column);
-        return true;
-      } catch {
-        checkCancellation();
-        return false;
-      }
-    });
+          );
+          for (const [location, column] of accepted)
+            Object.assign(requested.get(location)!, column);
+          return true;
+        } catch {
+          checkCancellation();
+          return false;
+        }
+      },
+      { scope: world }
+    );
   };
   await sweep();
   await retryLoaded(

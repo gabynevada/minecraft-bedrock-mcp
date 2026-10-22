@@ -10,6 +10,7 @@
 
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import { PackBridge } from "../src/transport/pack-bridge.js";
+import { agentContext } from "../src/agent/context.js";
 import type { PackPlayer } from "../src/transport/pack-bridge.js";
 
 // Use a port that won't collide with a running server
@@ -583,6 +584,49 @@ describe("PackBridge HTTP transport", () => {
     await packEvent("playerLeave", "Kai");
     expect(bridge.playersData.some((p) => p.name === "Kai")).toBe(false);
     expect(leftName).toBe("Kai");
+  });
+
+  test("polls share bounded read work across controllers before the next mutation", async () => {
+    const pending = ["a", "b"].flatMap((owner) =>
+      agentContext.run(
+        {
+          controllerKey: owner,
+          agentId: owner,
+          initialized: true,
+          closed: false,
+        },
+        () =>
+          Array.from({ length: 4 }, (_, i) =>
+            bridge.enqueueTask({
+              type: "blockQueryOp",
+              id: `fair-${owner}-${i}`,
+              op: "scan",
+              locations: Array.from({ length: 512 }, () => ({
+                x: 0,
+                y: 0,
+                z: 0,
+              })),
+            })
+          )
+      )
+    );
+    const mutation = bridge.runCommand("time set day");
+    const first = await resolvePendingTasks();
+    expect(first.map((t) => t.id)).toEqual([
+      "fair-a-0",
+      "fair-b-0",
+      "fair-a-1",
+      "fair-b-1",
+      "fair-a-2",
+      "fair-b-2",
+      "fair-a-3",
+      "fair-b-3",
+    ]);
+    expect(first.every((t) => !("controllerKey" in t))).toBe(true);
+    const second = await resolvePendingTasks();
+    expect(second).toHaveLength(1);
+    expect(second[0]!.type).toBe("cmd");
+    await Promise.all([...pending, mutation]);
   });
 
   test("batch poll drains up to 20 tasks at once", async () => {

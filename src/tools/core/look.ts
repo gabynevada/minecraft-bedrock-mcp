@@ -308,46 +308,55 @@ export class LookTool extends BaseTool {
           { length: Math.ceil(height / rows) },
           (_, i) => i * rows
         );
-        await readBatches(starts, 1, async ([rowStart = 0]) => {
-          const rowEnd = Math.min(height, rowStart + rows);
-          const res = await this.world!.blockQueryOp({
-            op: "view",
-            eye,
-            ...basis,
-            tanX,
-            tanY,
-            width,
-            height,
-            rowStart,
-            rowEnd,
-            maxDistance,
-          });
-          if (res.statusCode < 0) {
-            throw new Error(res.statusMessage || "view raycast failed");
-          }
-          const data = (res.data ?? {}) as {
-            palette?: string[];
-            rays?: number[];
-          };
-          // Remap this batch's palette into the frame's.
-          const remap = (data.palette ?? []).map((id) => {
-            let pi = paletteIndex.get(id);
-            if (pi === undefined) {
-              pi = palette.length;
-              palette.push(id);
-              paletteIndex.set(id, pi);
+        await readBatches(
+          starts,
+          1,
+          async ([rowStart = 0]) => {
+            const rowEnd = Math.min(height, rowStart + rows);
+            const res = await this.world!.blockQueryOp({
+              op: "view",
+              eye,
+              ...basis,
+              tanX,
+              tanY,
+              width,
+              height,
+              rowStart,
+              rowEnd,
+              maxDistance,
+            });
+            if (res.statusCode < 0) {
+              throw new Error(res.statusMessage || "view raycast failed");
             }
-            return pi + 1;
-          });
-          const src = data.rays ?? [];
-          const base = rowStart * width * VIEW_STRIDE;
-          for (let k = 0; k < src.length; k++) {
-            const v = src[k] ?? 0;
-            rays[base + k] =
-              k % VIEW_STRIDE === 0 && v > 0 ? (remap[v - 1] ?? 0) : v;
+            const data = (res.data ?? {}) as {
+              palette?: string[];
+              rays?: number[];
+            };
+            // Remap this batch's palette into the frame's.
+            const remap = (data.palette ?? []).map((id) => {
+              let pi = paletteIndex.get(id);
+              if (pi === undefined) {
+                pi = palette.length;
+                palette.push(id);
+                paletteIndex.set(id, pi);
+              }
+              return pi + 1;
+            });
+            const src = data.rays ?? [];
+            const base = rowStart * width * VIEW_STRIDE;
+            for (let k = 0; k < src.length; k++) {
+              const v = src[k] ?? 0;
+              rays[base + k] =
+                k % VIEW_STRIDE === 0 && v > 0 ? (remap[v - 1] ?? 0) : v;
+            }
+            return true;
+          },
+          {
+            scope: this.world!,
+            cost: ([rowStart = 0]) =>
+              Math.ceil((width * Math.min(rows, height - rowStart)) / 2048),
           }
-          return true;
-        });
+        );
       };
       if (fromPlayer) {
         // A player keeps the chunks around them loaded already.

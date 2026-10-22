@@ -61,6 +61,32 @@ async function waitForChunks(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** A confirmed native probe can avoid settling; all unknown results retain it. */
+export async function waitForRegionReady(
+  world: World,
+  from: { x: number; y: number; z: number },
+  to: { x: number; y: number; z: number },
+  settleMs = 800
+): Promise<void> {
+  const signal = agentContext.getStore()?.signal;
+  signal?.throwIfAborted();
+  if (settleMs <= 0) return;
+  const settleUntil = Date.now() + settleMs;
+  let ready = false;
+  if (typeof world.blockQueryOp === "function") {
+    try {
+      const probe = await world.blockQueryOp({ op: "loaded", from, to });
+      const data = probe.data as { loaded?: unknown } | undefined;
+      ready = probe.statusCode >= 0 && data?.loaded === true;
+    } catch {
+      // Old packs and unavailable regions retain the bounded fallback delay.
+      signal?.throwIfAborted();
+    }
+  }
+  signal?.throwIfAborted();
+  if (!ready) await waitForChunks(settleUntil - Date.now(), signal);
+}
+
 /**
  * Best-effort removal of every ticking area this process still owns. Used by
  * the graceful-shutdown path. Never throws; each removal is independent.
@@ -144,25 +170,12 @@ export async function withLoadedRegion<T>(
     signal?.throwIfAborted();
 
     if (added && settleMs > 0) {
-      const settleUntil = Date.now() + settleMs;
-      let ready = false;
-      if (typeof world.blockQueryOp === "function") {
-        try {
-          const probe = await world.blockQueryOp({
-            op: "loaded",
-            from: { x: minX, y: minY, z: minZ },
-            to: { x: maxX, y: maxY, z: maxZ },
-          });
-          const data = probe.data as { loaded?: unknown } | undefined;
-          ready = probe.statusCode >= 0 && data?.loaded === true;
-        } catch {
-          // Older packs/adapters may not support readiness. Retain the original
-          // settle delay and partial-write backoffs when readiness is unknown.
-          signal?.throwIfAborted();
-        }
-      }
-      signal?.throwIfAborted();
-      if (!ready) await waitForChunks(settleUntil - Date.now(), signal);
+      await waitForRegionReady(
+        world,
+        { x: minX, y: minY, z: minZ },
+        { x: maxX, y: maxY, z: maxZ },
+        settleMs
+      );
     }
 
     // A never-generated chunk can take several seconds to come online even

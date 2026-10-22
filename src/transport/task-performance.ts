@@ -5,7 +5,25 @@ import type { Task } from "./pack-bridge.js";
 export function readCost(task: Task): number | undefined {
   switch (task.type) {
     case "blockQueryOp":
-      return task.op === "get" ? 1 : task.op === "loaded" ? 2 : 10;
+      if (task.op === "get") return 1;
+      if (task.op === "loaded") return 2;
+      if (task.op === "scan_region")
+        return Math.max(10, Math.ceil((task.count ?? 512) / 512) * 10);
+      if (task.op === "scan")
+        return Math.max(
+          10,
+          Math.ceil((task.locations?.length ?? 512) / 512) * 10
+        );
+      if (task.op === "heightmap")
+        return Math.max(
+          10,
+          Math.ceil((task.columns?.length ?? 256) / 256) * 10
+        );
+      if (task.op === "view")
+        return Math.max(10, Math.ceil(taskWorkUnits(task) / 2048) * 10);
+      if (task.op === "find")
+        return Math.max(10, Math.ceil(taskWorkUnits(task) / 512) * 10);
+      return 10;
     case "worldOp":
     case "playerOp":
     case "scoreboardOp":
@@ -22,36 +40,64 @@ export function readCost(task: Task): number | undefined {
   }
 }
 
-/** Short reads first within each uninterrupted read segment. After one second
- * a queued read takes FIFO priority. Never cross a mutation barrier. */
+/** State belongs to one bridge, and contains no wire-visible caller identity. */
+export interface DispatchState {
+  lastOwner?: string;
+}
+
+/** Bound each serial pack batch so newly queued work can enter the next poll.
+ * Rotate controllers inside read segments; aged reads retain FIFO priority.
+ * Neither fairness nor cost selection may move a read across a mutation. */
 export function takeTasks(
   queue: Task[],
   queuedAt: (id: string) => number,
   now: number,
-  limit = 20
+  limit = 20,
+  options: {
+    ownerOf?: (id: string) => string;
+    state?: DispatchState;
+    budget?: number;
+  } = {}
 ): Task[] {
   const result: Task[] = [];
+  const state = options.state ?? {};
+  // Two full region slices or four view batches fit. Only reads have weighted costs; mutation
+  // barriers retain the historical 20-task cap and serial cooperative execution.
+  const budget = options.budget ?? 80;
+  const ownerOf = options.ownerOf ?? (() => "");
+  let spent = 0;
   while (result.length < limit && queue.length > 0) {
-    if (readCost(queue[0]!) === undefined) {
-      result.push(queue.shift()!);
-      continue;
+    let index = 0;
+    if (readCost(queue[0]!) !== undefined) {
+      let end = 0;
+      while (end < queue.length && readCost(queue[end]!) !== undefined) end++;
+      const prefix = queue.slice(0, end);
+      const aged = prefix.findIndex((task) => now - queuedAt(task.id) >= 1000);
+      if (aged >= 0) {
+        index = aged;
+      } else {
+        const owners = [...new Set(prefix.map((task) => ownerOf(task.id)))];
+        const previous = owners.indexOf(state.lastOwner ?? "");
+        const owner = owners[(previous + 1) % owners.length]!;
+        let cheapest = Infinity;
+        for (let i = 0; i < prefix.length; i++) {
+          const task = prefix[i]!;
+          const cost = readCost(task)!;
+          if (ownerOf(task.id) === owner && cost < cheapest) {
+            index = i;
+            cheapest = cost;
+          }
+        }
+      }
     }
-    let end = 0;
-    while (end < queue.length && readCost(queue[end]!) !== undefined) end++;
-    const prefix = queue.slice(0, end).map((task, index) => ({ task, index }));
-    prefix.sort((a, b) => {
-      const aCost = now - queuedAt(a.task.id) >= 1000 ? -1 : readCost(a.task)!;
-      const bCost = now - queuedAt(b.task.id) >= 1000 ? -1 : readCost(b.task)!;
-      return aCost - bCost || a.index - b.index;
-    });
-    const selected = prefix.slice(0, limit - result.length);
-    const ids = new Set(selected.map(({ task }) => task.id));
-    queue.splice(
-      0,
-      end,
-      ...queue.slice(0, end).filter((task) => !ids.has(task.id))
-    );
-    result.push(...selected.map(({ task }) => task));
+    const task = queue[index]!;
+    const cost = readCost(task) ?? 1;
+    // Always admit one task, even if its estimate exceeds the whole budget.
+    if (result.length > 0 && spent + cost > budget) break;
+    queue.splice(index, 1);
+    result.push(task);
+    spent += cost;
+    if (readCost(task) !== undefined) state.lastOwner = ownerOf(task.id);
   }
   return result;
 }
@@ -101,6 +147,7 @@ interface TaskStats {
 export function taskWorkUnits(task: Task): number {
   if (task.type === "blockWriteBatchOp") return task.operations.length;
   if (task.type !== "blockQueryOp") return 1;
+  if (task.op === "scan_region") return task.count ?? 0;
   if (task.locations) return task.locations.length;
   if (task.columns) return task.columns.length;
   if (task.op === "view")

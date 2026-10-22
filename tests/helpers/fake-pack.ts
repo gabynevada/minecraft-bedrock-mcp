@@ -137,6 +137,7 @@ export class FakePack {
           bulkBlockWrites: true,
           blockWriteModes: true,
           regionReadiness: true,
+          regionReads: true,
         },
         worldName: this.world.worldName,
         localPlayer: local ? packPlayer(local, true) : null,
