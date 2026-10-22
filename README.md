@@ -91,7 +91,7 @@ explains these boundaries.
 
 ## Development
 
-Install Bun 1.4+ and Node.js 24+/npm, then run `bun install --frozen-lockfile`
+Install Bun 1.4.4+ and Node.js 24+/npm, then run `bun install --frozen-lockfile`
 and `bun run pack:build`.
 
 ```sh
