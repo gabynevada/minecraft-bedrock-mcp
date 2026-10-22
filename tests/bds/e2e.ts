@@ -26,6 +26,8 @@ const X = 8,
   Y = 120,
   Z = 8;
 const AREA = "mcp_e2e_area";
+// Keep the no-player scoreboard check independent of the bot joining mid-call.
+const SCOREBOARD_PARTICIPANT = "McpE2eScore";
 
 let passed = 0;
 let failed = 0;
@@ -189,18 +191,19 @@ async function main(): Promise<number> {
       objective_id: "e2e_obj",
       display_name: "E2E",
     });
-    await client.callTool("system", {
+    const setScore = await client.callTool("system", {
       category: "scoreboard",
       action: "set_score",
       objective_id: "e2e_obj",
-      player_name: BOT,
+      player_name: SCOREBOARD_PARTICIPANT,
       score: 13,
     });
+    check(!setScore.isError, "scoreboard set succeeds", setScore.text);
     const score = await client.callTool("system", {
       category: "scoreboard",
       action: "get_score",
       objective_id: "e2e_obj",
-      player_name: BOT,
+      player_name: SCOREBOARD_PARTICIPANT,
     });
     check(
       !score.isError && score.text.includes("13"),

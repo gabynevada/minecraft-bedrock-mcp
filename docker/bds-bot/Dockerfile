@@ -7,7 +7,7 @@
 # patch createClient to use the pure-JS `jsp-raknet` backend (already a
 # bedrock-protocol dependency, supported by its rak.js). Pure JS → no native
 # build, works under Bun on any arch (local arm64 + CI amd64 alike).
-FROM oven/bun:1.4-alpine
+FROM oven/bun:1.4.4-alpine
 WORKDIR /app
 
 COPY package.json bun.lock* ./

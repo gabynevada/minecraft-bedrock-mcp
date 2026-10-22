@@ -3,6 +3,7 @@
 [Project overview](../README.md) · [Documentation index](README.md)
 
 This project is **pure ESM** (`"type": "module"`) and runs on the **Bun** runtime.
+Use Bun **1.4.4 or newer**; CI and Docker images pin the tested version.
 
 ```bash
 bun run dev      # run TypeScript source directly (no build step)
@@ -10,6 +11,18 @@ bun run build    # type-check + emit ESM to dist/ via tsc
 bun start        # run the compiled dist/server-pack.js
 bun test         # run the test suite
 ```
+
+`bun run typecheck` and `bun run typecheck:tests` use
+[`bun check`](https://bun.com/docs/runtime/check) with the bridge and test
+TypeScript configurations. Keep TypeScript installed: `bun run build` and the
+behavior-pack build still use `tsc` to emit JavaScript and declaration files.
+
+`bun run format` and `bun run format:check` use
+[`bun fmt`](https://bun.com/docs/format), which reads the existing
+`.oxfmtrc.json` options and exclusions without an `oxfmt` dependency.
+`bun fmt --changed=origin/main` can format only changes from the main branch.
+`bun run lint` uses Oxlint with type-aware rules; the built-in
+[`bun lint`](https://bun.com/docs/lint) is not available in stable Bun 1.4.4.
 
 After switching revisions that remove or rename source files, remove `dist/`
 before running `bun run build`. TypeScript emits current modules but does not
