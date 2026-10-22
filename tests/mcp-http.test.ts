@@ -297,3 +297,113 @@ test("concurrent admission respects controller limit and cleanup restores capaci
     await bounded.stop();
   }
 });
+
+for (const ending of ["complete", "cancel", "shutdown"] as const) {
+  test(`streaming leases survive idle sweeps and release on ${ending}`, async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let aborted!: () => void;
+    const cancelled = new Promise<void>((resolve) => {
+      aborted = resolve;
+    });
+    let opened = 0;
+    let closed = 0;
+    const streaming = new McpHttpServer({
+      port: 9935,
+      token: "test-token",
+      maxInFlight: 1,
+      maxControllers: 1,
+      controllerIdleMs: 40,
+      sweepIntervalMs: 10,
+      keepAliveMs: 10,
+      onControllerOpened: () => {
+        opened++;
+      },
+      onControllerClosed: async () => {
+        closed++;
+      },
+      registerTools(mcp) {
+        mcp.registerTool(
+          "stream",
+          { inputSchema: z.object({}) },
+          async (_args, ctx) => {
+            ctx.mcpReq.signal.addEventListener(
+              "abort",
+              () => {
+                aborted();
+                release();
+              },
+              { once: true }
+            );
+            await ctx.mcpReq.notify({
+              method: "notifications/progress",
+              params: { progressToken: "stream", progress: 0, total: 1 },
+            });
+            await held;
+            return { content: [{ type: "text", text: "finished" }] };
+          }
+        );
+      },
+    });
+    const call = (method: string, params: Record<string, unknown> = {}) => {
+      const wire = modernRequest(method, params);
+      return fetch("http://localhost:9935/mcp", {
+        method: "POST",
+        signal: AbortSignal.timeout(3000),
+        ...wire,
+        headers: { ...wire.headers, Authorization: "Bearer test-token" },
+      });
+    };
+    streaming.start();
+    try {
+      const response = await call("tools/call", { name: "stream" });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain(
+        "text/event-stream"
+      );
+      const reader = response.body!.getReader();
+      expect((await reader.read()).value!.length).toBeGreaterThan(0);
+      await Bun.sleep(100);
+      expect(opened).toBe(1);
+      expect(closed).toBe(0);
+      const full = await call("server/discover");
+      expect(full.status).toBe(503);
+      expect(full.headers.get("retry-after")).toBe("5");
+      await full.text();
+
+      if (ending === "complete") {
+        release();
+        let body = "";
+        const decoder = new TextDecoder();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          body += decoder.decode(value, { stream: true });
+        }
+        expect(body).toContain("finished");
+      } else {
+        if (ending === "shutdown") await streaming.stop();
+        else await reader.cancel();
+        await Promise.race([
+          cancelled,
+          Bun.sleep(2000).then(() => {
+            throw new Error("Streaming cancellation not delivered");
+          }),
+        ]);
+      }
+      if (ending !== "shutdown") {
+        await Bun.sleep(20);
+        const recovered = await call("server/discover");
+        expect(recovered.status).toBe(200);
+        await recovered.text();
+        await Bun.sleep(100);
+      }
+      expect(closed).toBe(opened);
+    } finally {
+      release();
+      await streaming.stop();
+    }
+  });
+}
