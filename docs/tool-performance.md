@@ -120,6 +120,15 @@ idle simulation and sampling overhead, not exclusive handler CPU. The new
 protocol removes repeated coordinate objects, but does not eliminate native
 cell reads or polling.
 
+After the view-only tuning, another reset scene with one warmup and seven
+measured high-quality looks produced a 3,876 ms median versus 5,004 ms at
+baseline (23% lower). Its range was 3,707–13,587 ms: the long outlier prevents
+a claim of consistently improved view latency. Mean whole-container CPU per
+call was 1,830 ms for BDS and 137 ms for the bridge. The representative PNG was
+visually checked. This separate run is
+`/tmp/mc-perf-team-view-final/results.json`; its metadata records parent commit
+`abe9854`, with the view source changes subsequently committed as `1b63395`.
+
 Independent-controller runs use five measured rounds per level. For concurrent
 4,096-cell reads, tool-response medians and whole-group throughput were:
 
@@ -192,6 +201,17 @@ The older concurrency fixture initially assumed every result was inline and
 stopped at its first read assertion. It now follows the same exact-result
 resource helper as the shared fixture; tool latency still excludes retrieval.
 That failed fixture run is retained in `/tmp/mc-concurrent-team-shipping`.
+
+Final validation passed 1,216 unit tests, production/test typechecks, lint,
+formatting, the bridge build and generated-source synchronization. The pack
+was rebuilt and its installed checksum verified. Native reruns passed all ten
+concurrency/write groups, all seven scan-v2 groups, and the resource-contract
+fixture. During the mixed view check, the cheap query finished in 300 ms while
+the high-quality look took 3,729 ms. Exact native block states, partial write
+counts, historical snapshots and unchanged neighboring blocks were preserved.
+Artifacts are `/tmp/mc-concurrent-team-final`, `/tmp/mc-scan-team-final`, and
+`/tmp/mc-resources-team-final.log`. All temporary fixtures restored their
+checkpoints and removed their leases.
 
 ## First optimization pass
 
