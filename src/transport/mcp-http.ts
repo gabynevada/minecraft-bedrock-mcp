@@ -1,17 +1,8 @@
 import { PROJECT_VERSION } from "../version.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import {
-  createServer,
-  type IncomingMessage,
-  type ServerResponse,
-} from "node:http";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-import {
-  toNodeHandler,
-  type NodeIncomingMessageLike,
-} from "@modelcontextprotocol/node";
 import type { AgentContext } from "../agent/context.js";
 import {
   httpLifecycleSchema,
@@ -87,11 +78,10 @@ export class McpHttpServer {
     access: NonNullable<AgentContext["access"]>;
     controllerId: string;
     profileId: string;
-    res: ServerResponse;
+    onComplete: (callback: () => void) => void;
   }>();
   private readonly handler;
-  private readonly nodeHandler;
-  private httpServer: ReturnType<typeof createServer> | null = null;
+  private httpServer: Bun.Server<undefined> | null = null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly opts: McpHttpServerOptions) {
@@ -143,17 +133,10 @@ export class McpHttpServer {
         controller.activeRequests++;
         controller.lastActivity = Date.now();
         const current = controller;
-        let finished = false;
-        const release = (): void => {
-          if (finished) return;
-          finished = true;
-          request.res.off("finish", release);
-          request.res.off("close", release);
+        request.onComplete(() => {
           current.activeRequests--;
           current.lastActivity = Date.now();
-        };
-        request.res.once("finish", release);
-        request.res.once("close", release);
+        });
         const server = new McpServer({
           name: "minecraft-bedrock-pack-mcp",
           version: PROJECT_VERSION,
@@ -163,25 +146,25 @@ export class McpHttpServer {
       },
       { legacy: "reject", keepAliveMs: this.lifecycle.keepAliveMs }
     );
-    this.nodeHandler = toNodeHandler(this.handler, {
-      onerror: (error) => console.error("MCP request failed", error),
-    });
   }
 
   start(): void {
-    this.httpServer = createServer((req, res) => {
-      void this.handleRequest(req, res).catch((error: unknown) => {
+    this.httpServer = Bun.serve({
+      port: this.opts.port,
+      // MCP tools and SSE streams can be quiet longer than Bun's default 10s.
+      idleTimeout: 0,
+      fetch: (req) => this.handleRequest(req),
+      error: (error) => {
         console.error("MCP request failed", error);
-        if (!res.headersSent)
-          this.sendJson(res, 500, { error: "Internal server error" });
-        else res.destroy();
-      });
+        return Response.json(
+          { error: "Internal server error" },
+          { status: 500 }
+        );
+      },
     });
-    this.httpServer.listen(this.opts.port, () => {
-      console.error(
-        `MCP 2026-07-28 listening on port ${this.opts.port} (POST /mcp, /mcp/agent)`
-      );
-    });
+    console.error(
+      `MCP 2026-07-28 listening on port ${this.opts.port} (POST /mcp, /mcp/agent)`
+    );
     this.sweepTimer = setInterval(
       () => this.reapControllers(),
       this.lifecycle.sweepIntervalMs
@@ -219,37 +202,27 @@ export class McpHttpServer {
     for (const [key, controller] of this.controllers)
       void this.closeController(key, controller);
     await Promise.all(this.closing);
-    await new Promise<void>((resolve) => {
-      if (!this.httpServer) return resolve();
-      this.httpServer.close(() => resolve());
-      this.httpServer.closeAllConnections();
-    });
+    await this.httpServer?.stop(true);
     this.httpServer = null;
   }
 
-  private async handleRequest(
-    req: IncomingMessage,
-    res: ServerResponse
-  ): Promise<void> {
-    const path = req.url?.split("?")[0];
+  private async handleRequest(req: Request): Promise<Response> {
+    const path = new URL(req.url).pathname;
     if (path !== "/mcp" && path !== "/mcp/agent") {
-      this.sendJson(res, 404, { error: "Not found" });
-      return;
+      return Response.json({ error: "Not found" }, { status: 404 });
     }
-    if (!this.allowedHosts.includes(req.headers.host ?? "")) {
-      this.sendJson(res, 403, {
-        error: `Invalid Host header: ${req.headers.host ?? ""}`,
-      });
-      return;
+    const host = req.headers.get("host") ?? "";
+    if (!this.allowedHosts.includes(host)) {
+      return Response.json(
+        { error: `Invalid Host header: ${host}` },
+        { status: 403 }
+      );
     }
-    if (
-      req.headers.origin !== undefined &&
-      !this.allowedOrigins.includes(req.headers.origin)
-    ) {
-      this.sendJson(res, 403, { error: "Invalid Origin header" });
-      return;
+    const origin = req.headers.get("origin");
+    if (origin !== null && !this.allowedOrigins.includes(origin)) {
+      return Response.json({ error: "Invalid Origin header" }, { status: 403 });
     }
-    const token = req.headers.authorization;
+    const token = req.headers.get("authorization");
     let access: AgentContext["access"];
     if (path === "/mcp" && token === `Bearer ${this.opts.token}`)
       access = { role: "admin", principal: "admin" };
@@ -264,42 +237,44 @@ export class McpHttpServer {
           };
     }
     if (!access) {
-      res.setHeader(
-        "WWW-Authenticate",
-        `Bearer realm="minecraft-bedrock-mcp", error="${token ? "invalid_token" : "invalid_request"}"`
+      return Response.json(
+        { error: "Unauthorized" },
+        {
+          status: 401,
+          headers: {
+            "WWW-Authenticate": `Bearer realm="minecraft-bedrock-mcp", error="${token ? "invalid_token" : "invalid_request"}"`,
+          },
+        }
       );
-      this.sendJson(res, 401, { error: "Unauthorized" });
-      return;
     }
     if (req.method !== "POST") {
-      res.setHeader("Allow", "POST");
-      this.sendJson(res, 405, {
-        error:
-          "MCP 2026-07-28 accepts POST; protocol sessions are not supported",
-      });
-      return;
+      return Response.json(
+        {
+          error:
+            "MCP 2026-07-28 accepts POST; protocol sessions are not supported",
+        },
+        { status: 405, headers: { Allow: "POST" } }
+      );
     }
-    const controllerId = req.headers["x-mcp-controller-id"] ?? "default";
-    const profileId = req.headers["x-mcp-agent-id"] ?? "default";
+    const controllerId = req.headers.get("x-mcp-controller-id") ?? "default";
+    const profileId = req.headers.get("x-mcp-agent-id") ?? "default";
     if (
-      typeof controllerId !== "string" ||
       !/^[A-Za-z0-9_-]{1,64}$/.test(controllerId) ||
-      typeof profileId !== "string" ||
       !/^[A-Za-z0-9_-]{1,64}$/.test(profileId)
     ) {
-      this.sendJson(res, 400, {
-        error: "Invalid controller or profile identity",
-      });
-      return;
+      return Response.json(
+        { error: "Invalid controller or profile identity" },
+        { status: 400 }
+      );
     }
     const key = JSON.stringify([access.role, access.principal, controllerId]);
     this.reapControllers();
     const existing = this.controllers.get(key);
     if (existing && existing.context.agentId !== profileId) {
-      this.sendJson(res, 409, {
-        error: "Controller profile cannot change while active",
-      });
-      return;
+      return Response.json(
+        { error: "Controller profile cannot change while active" },
+        { status: 409 }
+      );
     }
     const occupied = new Set([
       ...this.controllers.keys(),
@@ -309,30 +284,85 @@ export class McpHttpServer {
       this.inFlight >= this.lifecycle.maxInFlight ||
       (!occupied.has(key) && occupied.size >= this.lifecycle.maxControllers)
     ) {
-      res.setHeader("Retry-After", "5");
-      this.sendJson(res, 503, { error: "MCP capacity reached; retry later" });
-      return;
+      return Response.json(
+        { error: "MCP capacity reached; retry later" },
+        { status: 503, headers: { "Retry-After": "5" } }
+      );
     }
     this.inFlight++;
     this.pendingControllers.set(
       key,
       (this.pendingControllers.get(key) ?? 0) + 1
     );
-    req.socket.setKeepAlive(true, 30_000);
-    try {
-      await this.request.run({ access, controllerId, profileId, res }, () =>
-        this.nodeHandler(req as unknown as NodeIncomingMessageLike, res)
-      );
-    } finally {
+    // Returning a Response does not finish a streaming MCP exchange. Hold its
+    // admission slot and controller until the body ends or the client leaves.
+    let finished = false;
+    const callbacks: Array<() => void> = [];
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      req.signal.removeEventListener("abort", finish);
       this.inFlight--;
       const remaining = (this.pendingControllers.get(key) ?? 1) - 1;
       if (remaining) this.pendingControllers.set(key, remaining);
       else this.pendingControllers.delete(key);
+      for (const callback of callbacks) callback();
+    };
+    const onComplete = (callback: () => void): void => {
+      if (finished) callback();
+      else callbacks.push(callback);
+    };
+    req.signal.addEventListener("abort", finish, { once: true });
+    try {
+      if (req.signal.aborted) {
+        finish();
+        return new Response(null, { status: 499 });
+      }
+      const response = await this.request.run(
+        { access, controllerId, profileId, onComplete },
+        () => this.handler.fetch(req)
+      );
+      if (!response.body) {
+        finish();
+        return response;
+      }
+      const reader = response.body.getReader();
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (cancelled) return;
+            if (done) {
+              finish();
+              reader.releaseLock();
+              controller.close();
+            } else controller.enqueue(value);
+          } catch (error) {
+            if (cancelled) return;
+            finish();
+            reader.releaseLock();
+            controller.error(error);
+          }
+        },
+        async cancel(reason: unknown) {
+          cancelled = true;
+          finish();
+          try {
+            await reader.cancel(reason);
+          } finally {
+            reader.releaseLock();
+          }
+        },
+      });
+      return new Response(body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    } catch (error) {
+      finish();
+      throw error;
     }
-  }
-
-  private sendJson(res: ServerResponse, status: number, body: unknown): void {
-    res.writeHead(status, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(body));
   }
 }
