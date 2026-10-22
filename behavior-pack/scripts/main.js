@@ -6,7 +6,7 @@ import { EntityGroups } from "./entity-groups.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 import { takeAgentChanges } from "./agent-events.js";
 import { handleBiomeOp } from "./biome-ops.js";
-import { runTaskBatch } from "./task-results.js";
+import { runTaskBatch, flushBeforeTask } from "./task-results.js";
 import { ResultOutbox } from "./result-outbox.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
@@ -590,11 +590,7 @@ async function tick() {
             const started = Date.now();
             const result = await executeTask(task);
             return { ...result, executionMs: Date.now() - started };
-        }, async () => resultOutbox.flush(deliverResults), () => Date.now(), (task) => (task.type === "blockQueryOp" &&
-            (task.op === "view" || task.op === "find")) ||
-            task.type === "blockWriteBatchOp" ||
-            task.type === "blockWriteOp" ||
-            (task.type === "biomeOp" && task.op === "locate"), (result) => resultOutbox.retain(result));
+        }, async () => resultOutbox.flush(deliverResults), () => Date.now(), flushBeforeTask, (result) => resultOutbox.retain(result));
     }
     catch {
         // Any unexpected failure: force re-registration on the next tick.

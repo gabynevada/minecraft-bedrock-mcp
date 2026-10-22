@@ -40,44 +40,6 @@ export function readCost(task: Task): number | undefined {
   }
 }
 
-function fillCost(
-  from: { x: number; y: number; z: number } | undefined,
-  to: { x: number; y: number; z: number } | undefined
-): number {
-  if (
-    !from ||
-    !to ||
-    ![from.x, from.y, from.z, to.x, to.y, to.z].every(Number.isSafeInteger)
-  )
-    return 40;
-  const volume =
-    (Math.abs(to.x - from.x) + 1) *
-    (Math.abs(to.y - from.y) + 1) *
-    (Math.abs(to.z - from.z) + 1);
-  return Number.isSafeInteger(volume)
-    ? Math.max(1, Math.min(40, Math.ceil(volume / 512)))
-    : 40;
-}
-
-function mutationCost(task: Task): number {
-  if (task.type === "blockWriteOp")
-    return task.op === "set" ? 1 : fillCost(task.from, task.to);
-  if (task.type === "blockWriteBatchOp")
-    return Math.max(
-      1,
-      Math.min(
-        40,
-        task.operations.reduce(
-          (sum, operation) => sum + fillCost(operation.from, operation.to),
-          0
-        )
-      )
-    );
-  // Opaque commands have no reliable work estimate. Preserve the task-count
-  // limit for these and cheap native agent/job operations.
-  return 1;
-}
-
 /** State belongs to one bridge, and contains no wire-visible caller identity. */
 export interface DispatchState {
   lastOwner?: string;
@@ -99,8 +61,8 @@ export function takeTasks(
 ): Task[] {
   const result: Task[] = [];
   const state = options.state ?? {};
-  // Two full region/view slices fit; estimates bound admission, not the
-  // duration of atomic native calls. The pack still executes serially and yields.
+  // Two full region/view slices fit. Only reads have weighted costs; mutation
+  // barriers retain the historical 20-task cap and serial cooperative execution.
   const budget = options.budget ?? 80;
   const ownerOf = options.ownerOf ?? (() => "");
   let spent = 0;
@@ -129,7 +91,7 @@ export function takeTasks(
       }
     }
     const task = queue[index]!;
-    const cost = readCost(task) ?? mutationCost(task);
+    const cost = readCost(task) ?? 1;
     // Always admit one task, even if its estimate exceeds the whole budget.
     if (result.length > 0 && spent + cost > budget) break;
     queue.splice(index, 1);

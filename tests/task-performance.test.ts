@@ -157,52 +157,40 @@ test("small native writes retain twenty-task batches in their original order", (
   expect(queue).toHaveLength(5);
 });
 
-test("fill and batch write dispatch accounts for volume without penalizing tiny writes", () => {
-  const small: Task = {
-    type: "blockWriteBatchOp",
-    id: "small",
-    stopOnError: true,
-    operations: Array.from({ length: 4 }, () => ({
-      from: { x: 0, y: 64, z: 0 },
-      to: { x: 0, y: 64, z: 0 },
-      blockId: "minecraft:stone",
-    })),
-  };
-  const large: Task = {
-    type: "blockWriteOp",
-    id: "large",
-    op: "fill",
-    blockId: "minecraft:stone",
-    from: { x: 0, y: 64, z: 0 },
-    to: { x: 31, y: 95, z: 31 },
-  };
-  const queue = [small, { ...small, id: "small2" }, large, read("after")];
-  expect(
-    takeTasks(queue, () => 0, 100, 20, { budget: 40 }).map((t) => t.id)
-  ).toEqual(["small", "small2"]);
-  expect(
-    takeTasks(queue, () => 0, 100, 20, { budget: 40 }).map((t) => t.id)
-  ).toEqual(["large"]);
-  expect(queue.map((t) => t.id)).toEqual(["after"]);
-  const batch: Task = {
-    ...small,
-    id: "batch",
-    operations: [
-      {
-        from: large.from!,
-        to: large.to!,
-        blockId: "minecraft:stone",
-      },
-    ],
-  };
-  const batchQueue = [batch, read("after")];
-  expect(
-    takeTasks(batchQueue, () => 0, 100, 20, { budget: 40 }).map((t) => t.id)
-  ).toEqual(["batch"]);
-  const malformed: Task = { ...large, from: { x: NaN, y: 64, z: 0 } };
-  expect(
-    takeTasks([malformed, read("after")], () => 0, 100, 20, { budget: 40 })
-  ).toEqual([malformed]);
+test("large fills and bulk writes retain twenty-task batches without reordering", () => {
+  const from = { x: 0, y: 64, z: 0 };
+  const to = { x: 31, y: 95, z: 31 };
+  const writes: Task[] = Array.from({ length: 22 }, (_, i): Task =>
+    i % 2 === 0
+      ? {
+          type: "blockWriteOp",
+          id: `write-${i}`,
+          op: "fill",
+          blockId: "minecraft:stone",
+          from,
+          to,
+        }
+      : {
+          type: "blockWriteBatchOp",
+          id: `write-${i}`,
+          stopOnError: true,
+          operations: [{ from, to, blockId: "minecraft:stone" }],
+        }
+  );
+  const queue = [...writes, read("after")];
+  expect(takeTasks(queue, () => 0, 100).map((task) => task.id)).toEqual(
+    Array.from({ length: 20 }, (_, i) => `write-${i}`)
+  );
+  expect(queue.map((task) => task.id)).toEqual([
+    "write-20",
+    "write-21",
+    "after",
+  ]);
+  expect(takeTasks(queue, () => 0, 100).map((task) => task.id)).toEqual([
+    "write-20",
+    "write-21",
+    "after",
+  ]);
 });
 
 test("view dispatch uses 1024-ray units and preserves actual ray telemetry", () => {
@@ -266,6 +254,7 @@ test("two large native mutations share a dispatch while later reads stay after t
   expect(takeTasks(queue, () => 0, 100).map((task) => task.id)).toEqual([
     "fill-0",
     "fill-1",
+    "after",
   ]);
-  expect(queue.map((task) => task.id)).toEqual(["after"]);
+  expect(queue).toEqual([]);
 });

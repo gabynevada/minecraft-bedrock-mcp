@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { runTaskBatch } from "../behavior-pack/src/task-results.js";
+import {
+  runTaskBatch,
+  flushBeforeTask,
+} from "../behavior-pack/src/task-results.js";
+import type { Task } from "../behavior-pack/src/task-protocol.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -8,6 +12,38 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+test("native region policy flushes cheap results before a large slice and groups small slices", async () => {
+  for (const count of [512, 2048]) {
+    const long = deferred<string>();
+    const started = deferred<void>();
+    const posted: string[][] = [];
+    const tasks: Task[] = [
+      { type: "worldOp", id: "short", op: "getTime" },
+      { type: "blockQueryOp", id: "region", op: "scan_region", count },
+    ];
+    const run = runTaskBatch(
+      tasks,
+      async (task) => {
+        if (task.id === "region") {
+          started.resolve();
+          return long.promise;
+        }
+        return task.id;
+      },
+      async (results) => {
+        posted.push(results);
+      },
+      () => 0,
+      flushBeforeTask
+    );
+    await started.promise;
+    expect(posted).toEqual(count > 512 ? [["short"]] : []);
+    long.resolve("region");
+    await run;
+    expect(posted.flat()).toEqual(["short", "region"]);
+  }
+});
 
 test("a completed short task is posted while a later long task is running", async () => {
   const long = deferred<string>();

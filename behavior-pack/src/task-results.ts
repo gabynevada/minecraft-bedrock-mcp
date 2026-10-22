@@ -1,3 +1,19 @@
+import type { Task } from "./task-protocol.js";
+
+/** Flush cheap results before a handler likely to span multiple ticks. Small
+ * region slices stay grouped just like the existing sparse scan batches. */
+export function flushBeforeTask(task: Task): boolean {
+  return (
+    (task.type === "blockQueryOp" &&
+      (task.op === "view" ||
+        task.op === "find" ||
+        (task.op === "scan_region" && (task.count ?? 0) > 512))) ||
+    task.type === "blockWriteBatchOp" ||
+    task.type === "blockWriteOp" ||
+    (task.type === "biomeOp" && task.op === "locate")
+  );
+}
+
 /** Publish completed prefixes while the next handler works. At most one POST
  * is in flight; buffered results are bounded by the dispatched batch size. */
 export async function runTaskBatch<T, R>(

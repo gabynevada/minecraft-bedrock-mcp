@@ -65,13 +65,23 @@ poll. In three measured calls it did not improve the loaded-volume baseline
 (5.178 s versus 5.037 s), and high-quality look was slower (6.379 s versus
 5.004 s). Those exploratory runs are not the final comparison. The final
 candidate uses a budget of 80 with the same eight weighted admission permits,
-allowing two full slices per poll. Small native writes and opaque commands
-retain the twenty-task count limit. Each native view batch uses one permit
+allowing two full slices per poll. All mutations and opaque commands
+retain the twenty-task count limit: limiting ordered writes would add polls
+without letting reads pass those barriers. Each native view batch uses one permit
 per 1,024 rays; weighting by 128 rays was rejected during code review because
 normal roughly 4,000-ray batches would monopolize admission.
 
-The exploratory report is `/tmp/mc-perf-team-budget40/results.json`. Final
-measurements below use a reset flat scene and the final bridge configuration.
+The first budget-80 run also exposed a result-delivery delay: compact region
+slices were missing from the pack's expensive-task flush policy. Completed
+prefixes now flush before region slices larger than 512 cells, while small
+slices remain grouped. This is covered by a regression that holds a large
+region task open and observes delivery of the preceding cheap result. The
+intermediate shared-controller run was stopped and its disposable world reset;
+partial evidence remains in `/tmp/mc-shared-team-candidate/results.json`.
+
+Exploratory reports are `/tmp/mc-perf-team-budget40/results.json` and
+`/tmp/mc-perf-team-candidate/results.json`. Final measurements below use a reset
+flat scene and the final bridge/pack configuration.
 
 ### Native correctness coverage
 
