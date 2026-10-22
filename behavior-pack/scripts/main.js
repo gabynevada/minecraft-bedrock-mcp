@@ -631,6 +631,7 @@ async function sendHello() {
             ownedEntityGroups: true,
             blockWriteModes: true,
             regionReadiness: true,
+            regionReads: true,
             agentEvents: true,
             resultReceipts: true,
         },

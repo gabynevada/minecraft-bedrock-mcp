@@ -4,6 +4,92 @@ Baseline measured on 2026-10-04 at revision
 `82a5fa302693d99bdaa692828ed54d3ec882b42d`; the follow-up measures the working-tree
 changes described below on the same machine, Bedrock version and scene.
 
+## Shared-agent optimization design (2026-10-22)
+
+The third pass targets work shared by all MCP callers. Scheduling, transport,
+and validation reviews refined the original proposal before implementation:
+
+- Keep native task execution serial. Bound each dispatched batch by estimated
+  work (budget 80; at most two full region slices), rotate controllers within
+  read-only segments, and retain FIFO priority
+  after one second. Reads never pass mutation barriers. Native calls remain
+  indivisible; these are admission estimates rather than CPU guarantees.
+- Share eight weighted read permits per World adapter. A 512-cell scan,
+  256-column surface batch, or 1,024-ray view costs one permit; a 2,048-cell region
+  slice costs four. Each call still drains its four-request window on failure
+  or cancellation. Queued admissions are cancellable and rotate controllers. This bounds admitted
+  work, not all waiting caller memory. Existing task `queueMs` starts at bridge
+  enqueue and excludes permit waiting; tool/client latency includes that wait.
+- Advertise `regionReads` before using `scan_region`. Requests carry normalized
+  bounds, linear offset and count; responses carry a palette of complete block
+  states and indices in x/z/y order. Index -1 means unknown, while air has an
+  ordinary palette entry. Slices contain at most 2,048 cells and regions at most
+  32,768 cells. Recovery reads only missing coordinates using the existing
+  sparse protocol. Older packs retain the old path. Fresh reads span multiple
+  ticks and do not promise an atomic world snapshot.
+- Share the native readiness check between write loading and scan recovery.
+  Explicit readiness skips the 800 ms fallback; unknown, unsupported, failed,
+  and unloaded probes retain it. Read lease acquisition and cleanup drain
+  outside caller cancellation, including uncertain acquisition outcomes.
+- Increase exact-result pages to at most 16,384 characters and 32,768 bytes of
+  serialized `TextResourceContents` (excluding the outer JSON-RPC wrapper).
+  Unicode boundaries and next offsets remain exact. Under retention pressure,
+  an incoming principal replaces its own oldest result first. Global 16-entry,
+  32 MiB and five-minute limits remain; this is not a per-controller quota.
+
+Decoupled pack execution was rejected for this pass because it would require
+new ordering, generation, execution and receipt guarantees. Selective result
+queries and approximate response-byte telemetry were deferred; existing exact
+result contracts and metric meanings remain. A lower task count by itself does
+not prove fewer polling cycles: weighted dispatch and end-to-end measurements
+must be considered together.
+
+The new `tests/bds/shared-performance.ts` fixture uses independent application
+controllers at 1/4/8/16 concurrent reads, then each level of large reads plus
+one separate cheap-read controller. It checkpoints and restores its volume,
+checks exact results, and records individual latency, retrieval cost, CPU
+counters and bridge telemetry. All clients share one authenticated admin
+principal; it does not measure simulated-player behavior or different-principal
+retention fairness. The latter has dedicated unit tests.
+
+```sh
+MC_SHARED_OUTPUT=/tmp/mc-shared-team-baseline bun tests/bds/shared-performance.ts
+# Deploy both the candidate bridge and compiled pack before the second run.
+MC_SHARED_OUTPUT=/tmp/mc-shared-team-candidate bun tests/bds/shared-performance.ts
+```
+
+### Dispatch tuning
+
+An exploratory budget of 40 admitted only one full compact region slice per
+poll. In three measured calls it did not improve the loaded-volume baseline
+(5.178 s versus 5.037 s), and high-quality look was slower (6.379 s versus
+5.004 s). Those exploratory runs are not the final comparison. The final
+candidate uses a budget of 80 with the same eight weighted admission permits,
+allowing two full slices per poll. Small native writes and opaque commands
+retain the twenty-task count limit. Each native view batch uses one permit
+per 1,024 rays; weighting by 128 rays was rejected during code review because
+normal roughly 4,000-ray batches would monopolize admission.
+
+The exploratory report is `/tmp/mc-perf-team-budget40/results.json`. Final
+measurements below use a reset flat scene and the final bridge configuration.
+
+### Native correctness coverage
+
+`tests/bds/region-performance.ts` validates 4,624 exact cells across negative
+coordinates, chunk boundaries and three compact slices, including oriented
+stairs, logs, slabs and both door halves. Capture and deferred resource
+reconstruction agree with native single-block ground truth. A separate distant
+sky region starts genuinely partially unloaded: recovery retained 512 known
+cells, retried only 7,680 unknown cells, and returned all 8,192 cells as known
+air. Telemetry confirms compact reads, sparse recovery and native readiness
+probes. The fixture restores its checkpoint and removes its leases.
+
+The first exploratory run stopped at an already-air `fill` during setup; that
+command correctly reported zero successes. The corrected fixture seeds stone
+before clearing, and explicitly exercises a deferred-result subset. Failed
+setup evidence remains in `/tmp/mc-region-team-candidate/results.json`; the
+successful report is `/tmp/mc-region-team-candidate-fixed/results.json`.
+
 ## First optimization pass
 
 - **Sparse geometry:** the optimizer visits occupied starting positions in the

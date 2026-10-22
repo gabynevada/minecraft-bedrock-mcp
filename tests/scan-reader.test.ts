@@ -23,6 +23,8 @@ function fixture(
   const commands: string[] = [];
   const world = {
     blockQueryOp: async (args: BlockQueryOpArgs) => {
+      if (args.op === "loaded")
+        return { statusCode: 0, statusMessage: "", data: { loaded: true } };
       calls.push(args);
       return {
         statusCode: 0,

@@ -81,6 +81,118 @@ describe("bounded tool result delivery", () => {
     expect(body.outcome).toBe("partial");
   });
 
+  test("ordinary exact JSON uses fewer resource calls with bounded larger pages", () => {
+    const store = new ToolResults();
+    const original = { success: true, data: "x".repeat(64000) };
+    const response = store.format("admin", original);
+    const body = toolResultSchema.parse(response.structuredContent);
+    const [id] = location(body.delivery!.uri!);
+    const index = text(store.read("admin", id, "index"));
+    expect(index["pageCharacters"]).toBe(16384);
+    expect(index["pageBytes"]).toBe(32768);
+    let uri = index["first"] as string | null;
+    let combined = "";
+    let reads = 0;
+    while (uri) {
+      const [, part] = location(uri);
+      const raw = store.read("admin", id, part);
+      expect(Buffer.byteLength(JSON.stringify(raw))).toBeLessThanOrEqual(
+        RESULT_LIMITS.pageBytes
+      );
+      const page = text(raw);
+      combined += page["chunk"] as string;
+      uri = page["next"] as string | null;
+      reads++;
+    }
+    expect(reads).toBe(4);
+    expect(JSON.parse(combined)).toEqual(original);
+  });
+
+  test("UTF-8 and nested JSON escaping stay within the resource byte cap", () => {
+    for (const value of [
+      "界".repeat(20000),
+      "🧱".repeat(20000),
+      '\\"\u0000'.repeat(20000),
+    ]) {
+      const store = new ToolResults();
+      const original = { success: true, data: value };
+      const body = toolResultSchema.parse(
+        store.format("owner", original).structuredContent
+      );
+      const [id] = location(body.delivery!.uri!);
+      let uri: string | null = `minecraft://results/${id}/data-0`;
+      let combined = "";
+      while (uri) {
+        const [, part] = location(uri);
+        const raw = store.read("owner", id, part);
+        expect(Buffer.byteLength(JSON.stringify(raw))).toBeLessThanOrEqual(
+          RESULT_LIMITS.pageBytes
+        );
+        const page = text(raw);
+        const chunk = page["chunk"] as string;
+        expect(chunk.length).toBeGreaterThan(0);
+        expect(chunk.length).toBeLessThanOrEqual(RESULT_LIMITS.pageCharacters);
+        const last = chunk.charCodeAt(chunk.length - 1);
+        expect(last < 0xd800 || last > 0xdbff).toBe(true);
+        combined += chunk;
+        uri = page["next"] as string | null;
+      }
+      expect(JSON.parse(combined)).toEqual(original);
+    }
+  });
+
+  test("a noisy principal replaces its own oldest result before other principals", () => {
+    const store = new ToolResults();
+    const retain = (owner: string) => {
+      const response = store.format(owner, {
+        success: true,
+        data: "x".repeat(40000),
+      });
+      const body = toolResultSchema.parse(response.structuredContent);
+      return location(body.delivery!.uri!);
+    };
+    const quiet = retain("principal-quiet");
+    const noisy = retain("principal-noisy");
+    for (let n = 2; n < RESULT_LIMITS.entries + 1; n++)
+      retain("principal-noisy");
+    expect(text(store.read("principal-quiet", ...quiet))).toHaveProperty(
+      "first"
+    );
+    expect(() => store.read("principal-noisy", ...noisy)).toThrow(
+      "unavailable"
+    );
+    expect(() => store.read("principal-noisy", ...quiet)).toThrow(
+      "unavailable"
+    );
+    // The owner is authenticated principal+role, not a claimed controller ID.
+    const newest = retain("principal-quiet");
+    expect(() => store.read("principal-quiet", ...quiet)).toThrow(
+      "unavailable"
+    );
+    expect(text(store.read("principal-quiet", ...newest))).toHaveProperty(
+      "first"
+    );
+  });
+
+  test("owner-first byte eviction retains another principal under the global cap", () => {
+    const store = new ToolResults();
+    const retained = (owner: string, bytes: number) => {
+      const response = store.format(owner, {
+        success: true,
+        data: "x".repeat(bytes),
+      });
+      return location(
+        toolResultSchema.parse(response.structuredContent).delivery!.uri!
+      );
+    };
+    const quiet = retained("quiet", 2 * 1024 * 1024);
+    const oldest = retained("noisy", 15 * 1024 * 1024);
+    const newest = retained("noisy", 16 * 1024 * 1024);
+    expect(text(store.read("quiet", ...quiet))).toHaveProperty("first");
+    expect(() => store.read("noisy", ...oldest)).toThrow("unavailable");
+    expect(text(store.read("noisy", ...newest))).toHaveProperty("first");
+  });
+
   test("sequence image overflow is explicitly deferred and retrievable", () => {
     const store = new ToolResults();
     const images = Array.from({ length: 7 }, (_, i) => ({

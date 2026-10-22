@@ -726,6 +726,7 @@ async function sendHello(): Promise<void> {
       ownedEntityGroups: true,
       blockWriteModes: true,
       regionReadiness: true,
+      regionReads: true,
       agentEvents: true,
       resultReceipts: true,
     },

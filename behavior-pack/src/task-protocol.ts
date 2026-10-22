@@ -84,6 +84,7 @@ export interface TaskBlockQueryOp {
   op:
     | "get"
     | "scan"
+    | "scan_region"
     | "find"
     | "heightmap"
     | "view"
@@ -91,7 +92,10 @@ export interface TaskBlockQueryOp {
     | "describe"
     | "catalog";
   prefix?: string;
+  /** scan_region: x-fastest linear slice; catalog: result offset. */
   offset?: number;
+  /** scan_region: at most 2048 cells in this slice. */
+  count?: number;
   x?: number;
   y?: number;
   z?: number;

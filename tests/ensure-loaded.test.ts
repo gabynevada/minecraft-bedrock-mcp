@@ -93,20 +93,19 @@ test("missing, failed, and unknown readiness retain fallback settling", async ()
   ];
   for (const probe of probes) {
     const { world } = fixture(probe);
-    let written = false;
-    const pending = withLoadedRegion(
+    const started = Date.now();
+    let writtenAt = 0;
+    await withLoadedRegion(
       world,
       region,
       async () => {
-        written = true;
+        writtenAt = Date.now();
       },
       25
     );
-    // Enough microtasks for add/probe to resolve; the fallback timer is still pending.
-    for (let i = 0; i < 10; i++) await Promise.resolve();
-    expect(written).toBe(false);
-    await pending;
-    expect(written).toBe(true);
+    // Probe time counts toward settling, including a descheduled microtask.
+    // Do not assume that fewer than 25 ms pass before the probe resolves.
+    expect(writtenAt - started).toBeGreaterThanOrEqual(24);
   }
 });
 
