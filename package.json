@@ -27,7 +27,7 @@
     "release:package": "bash scripts/package-release.sh"
   },
   "dependencies": {
-    "@modelcontextprotocol/client": "^2.3.1",
+    "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/server": "^2.3.1",
     "zod": "^4.6.7"
   },
