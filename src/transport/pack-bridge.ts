@@ -30,6 +30,7 @@ import {
   type TaskBiomeOp,
 } from "./task-protocol.js";
 export type * from "./task-protocol.js";
+import { recoverTrackedAreas } from "../utils/integration/ensure-loaded.js";
 import { readAdmissionSnapshot } from "../utils/bounded-reads.js";
 import { DispatchBudget, WORK_POLICY } from "./work-policy.js";
 import { JOB_LIMITS } from "../jobs/protocol.js";
@@ -549,12 +550,12 @@ export class PackBridge {
         const generation = features.simulatedPlayer
           ? (body.agentGeneration ?? null)
           : null;
-        if (
-          this._connected &&
-          (generation === null ||
-            generation !== this.agentGeneration ||
-            this._worldName !== (body.worldName ?? "Unknown"))
-        )
+        const sameWorld =
+          typeof generation === "string" &&
+          generation.length > 0 &&
+          generation === this.agentGeneration &&
+          this._worldName === (body.worldName ?? "Unknown");
+        if (this._connected && !sameWorld)
           this.markDisconnected("world restarted");
         this.agentGeneration = generation;
         this._supportsBiomes = features.biomes;
@@ -579,9 +580,11 @@ export class PackBridge {
         this._connectedAt = new Date();
         this._lastPollAt = Date.now();
         if (!this._connected) {
+          const previous = this.connectionSignal;
           this.connection.abort(new Error("World connection changed"));
           this.connection = new AbortController();
           this._connected = true;
+          if (sameWorld) recoverTrackedAreas(this.world, previous);
           this.onConnectCb?.();
         }
         json({ ok: true, agentEventToken: this.eventToken });

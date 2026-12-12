@@ -247,7 +247,11 @@ For mixed slices with more than 512 missing cells, packs advertising
 checks the echoed runs and index count before mapping any reply into a grid.
 Small gaps and older packs use explicit coordinate batches. Known air and
 previously observed states survive recovery. Failed lease removal
-remains tracked by world for a final attempt at graceful shutdown.
+remains tracked for graceful shutdown. When a disconnected pack returns with
+the same nonempty generation and world name, the bridge queues removal of its
+orphaned temporary areas before accepting new work. It never resumes the old
+operations. A different generation, an unidentified legacy pack or a bridge
+restart cannot recover that in-memory ownership.
 
 Packs advertising `guardedWrites` check all intersecting chunks and vertical
 sections before starting a single batch. Ordinary guarded batches allow 64
