@@ -192,6 +192,7 @@ export class BatchTool extends BaseTool {
     }> = [];
     const failures: Array<{ i: number; command: string; status: string }> = [];
     let succeeded = 0;
+    let unknown = false;
     let connectionLost = false;
     let ranCount = 0;
 
@@ -212,6 +213,7 @@ export class BatchTool extends BaseTool {
           // failing ToolCallResult there.
           const res = await this.executeCommand(command);
           success = res.success;
+          if (res.outcome === "unknown") unknown = true;
           status = res.message || (success ? "ok" : "failed");
 
           if (!success && BatchTool.isConnectionLost(res.message)) {
@@ -291,6 +293,12 @@ export class BatchTool extends BaseTool {
     // softening this flag. Callers branch on the tally, not on `success`.
     return {
       success: failed === 0 && !connectionLost && !stoppedEarly,
+      ...(failed
+        ? {
+            retryable: false,
+            outcome: unknown ? ("unknown" as const) : ("partial" as const),
+          }
+        : {}),
       message,
       data: {
         total,

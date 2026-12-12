@@ -151,10 +151,10 @@ export class PersistentDataTool extends BaseTool {
         data: { op, scope, ...extra, timestamp: Date.now() },
       };
     } catch (error) {
-      return {
-        success: false,
-        message: `Persistent data error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Persistent data error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

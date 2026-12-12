@@ -240,7 +240,8 @@ export class BuildEllipsoidTool extends BuildingTool {
       );
     } catch (error) {
       return this.createErrorResponse(
-        `Error building ellipsoid: ${error instanceof Error ? error.message : String(error)}`
+        `Error building ellipsoid: ${error instanceof Error ? error.message : String(error)}`,
+        error
       );
     }
   }

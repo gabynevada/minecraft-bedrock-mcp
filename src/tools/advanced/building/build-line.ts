@@ -223,16 +223,16 @@ export class BuildLineTool extends BaseTool {
           data: result.data,
         };
       } catch (error) {
-        return {
-          success: false,
-          message: `Building error: ${error instanceof Error ? error.message : String(error)}`,
-        };
+        return this.createErrorResponse(
+          `Building error: ${error instanceof Error ? error.message : String(error)}`,
+          error
+        );
       }
     } catch (error) {
-      return {
-        success: false,
-        message: `Error building line: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Error building line: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

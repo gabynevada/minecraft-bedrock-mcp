@@ -273,7 +273,8 @@ export class BuildCylinderTool extends BuildingTool {
       );
     } catch (error) {
       return this.createErrorResponse(
-        `Error building cylinder: ${error instanceof Error ? error.message : String(error)}`
+        `Error building cylinder: ${error instanceof Error ? error.message : String(error)}`,
+        error
       );
     }
   }

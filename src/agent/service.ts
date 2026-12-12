@@ -370,6 +370,8 @@ export class AgentService {
     } catch (e) {
       return {
         success: false,
+        outcome: "unknown",
+        retryable: false,
         message: `RESULT_UNKNOWN: ${String(e)}. Query status before retrying.`,
         data: {
           action_id: request.request_id,

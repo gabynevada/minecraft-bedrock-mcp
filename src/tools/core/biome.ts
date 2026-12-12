@@ -163,10 +163,10 @@ export class BiomeTool extends BaseTool {
           return this.createErrorResponse(`Unknown op: ${args.op}`);
       }
     } catch (error) {
-      return {
-        success: false,
-        message: `Biome error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Biome error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 

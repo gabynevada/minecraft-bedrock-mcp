@@ -79,12 +79,12 @@ export abstract class BuildingTool extends BaseTool {
         directionalParams
       );
     } catch (buildError) {
-      return {
-        success: false,
-        message: `Building error: ${
+      return this.createErrorResponse(
+        `Building error: ${
           buildError instanceof Error ? buildError.message : String(buildError)
         }`,
-      };
+        buildError
+      );
     }
   }
 }

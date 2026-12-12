@@ -237,16 +237,16 @@ export class BuildBezierTool extends BaseTool {
 
         return result;
       } catch (buildError) {
-        return {
-          success: false,
-          message: `Building error: ${buildError instanceof Error ? buildError.message : String(buildError)}`,
-        };
+        return this.createErrorResponse(
+          `Building error: ${buildError instanceof Error ? buildError.message : String(buildError)}`,
+          buildError
+        );
       }
     } catch (error) {
-      return {
-        success: false,
-        message: `Error building Bezier curve: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Error building Bezier curve: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

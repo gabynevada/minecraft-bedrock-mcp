@@ -242,10 +242,10 @@ export class BuildParaboloidTool extends BuildingTool {
         }
       );
     } catch (error) {
-      return {
-        success: false,
-        message: `Error building paraboloid: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Error building paraboloid: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

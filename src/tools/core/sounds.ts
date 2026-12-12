@@ -99,10 +99,10 @@ export class SoundsTool extends BaseTool {
         data: { op, sound: args.sound, timestamp: Date.now() },
       };
     } catch (error) {
-      return {
-        success: false,
-        message: `Sounds error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Sounds error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

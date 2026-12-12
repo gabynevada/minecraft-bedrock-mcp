@@ -204,10 +204,10 @@ export class BuildCubeTool extends BuildingTool {
         rotated.transformInfo
       );
     } catch (error) {
-      return {
-        success: false,
-        message: `Error building cube: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Error building cube: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

@@ -1,3 +1,4 @@
+import { failureDetails } from "../transport/pack-errors.js";
 import { createHash, randomUUID } from "node:crypto";
 import { agentContext } from "../agent/context.js";
 import type { AgentService } from "../agent/service.js";
@@ -87,6 +88,7 @@ export class JobService {
     } catch (e) {
       return {
         success: false,
+        ...failureDetails(e),
         message: String(e).includes("TASK_BYTES_LIMIT")
           ? "APPEND_BYTES_LIMIT"
           : `JOB_TRANSPORT_UNAVAILABLE: ${String(e)}`,
@@ -143,6 +145,14 @@ export class JobService {
       !(submit && state.message?.startsWith("JOB_TRANSPORT_UNAVAILABLE"))
     )
       return state;
+    // Once a job exists, even a pre-dispatch failure of a later status
+    // request says nothing about commands already handed to the scheduler.
+    const interrupted = (failure: ToolCallResult): ToolCallResult => ({
+      ...failure,
+      outcome: "unknown",
+      retryable: false,
+      data: { ...key },
+    });
     let terminal = false;
     try {
       if (!state.success) return state;
@@ -162,7 +172,7 @@ export class JobService {
             state = status;
             break;
           }
-          return state;
+          return interrupted(state);
         }
         seq++;
         operations = nextPage();
@@ -187,7 +197,7 @@ export class JobService {
           state = await call("status");
         }
       }
-      if (!state.success) return state;
+      if (!state.success) return interrupted(state);
       const s = state.data as JobSummary;
       terminal = true;
       const details =
@@ -213,6 +223,9 @@ export class JobService {
       }));
       return {
         success: s.state === "completed",
+        ...(s.state === "completed"
+          ? {}
+          : { retryable: false, outcome: "partial" as const }),
         message: `Batch: ${s.succeeded}/${commands.length} commands succeeded, ${s.failed} failed.`,
         data: {
           total: commands.length,

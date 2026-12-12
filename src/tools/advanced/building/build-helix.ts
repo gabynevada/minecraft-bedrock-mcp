@@ -287,7 +287,8 @@ export class BuildHelixTool extends BuildingTool {
       );
     } catch (error) {
       return this.createErrorResponse(
-        `Error building helix: ${error instanceof Error ? error.message : String(error)}`
+        `Error building helix: ${error instanceof Error ? error.message : String(error)}`,
+        error
       );
     }
   }

@@ -1,3 +1,4 @@
+import { failureDetails } from "../transport/pack-errors.js";
 import type { SequenceStep } from "../tools/base/tool.js";
 import type { ToolCallResult, ToolImage } from "../types.js";
 
@@ -80,9 +81,10 @@ function canRetry(result: ToolCallResult): boolean {
   return (
     !wasCancelled(result) &&
     result.retryable !== false &&
-    result.outcome !== "unknown" &&
+    (result.outcome === undefined || result.outcome === "not_started") &&
     data?.retryable !== false &&
-    data?.outcome !== "unknown"
+    (data?.outcome === undefined || data.outcome === "not_started") &&
+    (result.retryable === true || result.outcome === "not_started")
   );
 }
 
@@ -144,9 +146,10 @@ export async function runSequence(
         }
         return await execute(step, index);
       } catch (error) {
-        return signal?.aborted
+        const details = failureDetails(error);
+        return signal?.aborted && details.outcome !== "unknown"
           ? cancelledResult()
-          : { success: false, message: String(error) };
+          : { success: false, message: String(error), ...details };
       }
     };
     let result = await invoke();
@@ -170,6 +173,9 @@ export async function runSequence(
         result = await invoke();
       }
     }
+    const child = result.data as { outcome?: unknown } | undefined;
+    if (!result.success && child?.outcome === "unknown")
+      result = { ...result, outcome: "unknown", retryable: false };
     const imageStart = images.length;
     images.push(...(result.images ?? []));
     const { images: _images, ...detail } = result;
@@ -205,11 +211,11 @@ export async function runSequence(
   }
   return {
     success: !cancelled && failed === 0,
-    ...(cancelled
-      ? { code: "CANCELLED", outcome: "cancelled" as const, retryable: false }
-      : results.some((result) => result["outcome"] === "unknown")
-        ? { outcome: "unknown" as const, retryable: false }
-        : results.some((result) => result["retryable"] === false)
+    ...(results.some((result) => result["outcome"] === "unknown")
+      ? { outcome: "unknown" as const, retryable: false }
+      : cancelled
+        ? { code: "CANCELLED", outcome: "cancelled" as const, retryable: false }
+        : failed
           ? { retryable: false }
           : {}),
     message:

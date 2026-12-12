@@ -244,7 +244,8 @@ export class BuildTorusTool extends BuildingTool {
       );
     } catch (error) {
       return this.createErrorResponse(
-        `Error building torus: ${error instanceof Error ? error.message : String(error)}`
+        `Error building torus: ${error instanceof Error ? error.message : String(error)}`,
+        error
       );
     }
   }
