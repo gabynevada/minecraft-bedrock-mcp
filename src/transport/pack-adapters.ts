@@ -58,6 +58,9 @@ function requireData<T>(result: TaskResult): T {
 
 /** Typed world operations backed by the polling bridge. */
 export class PackWorldAdapter implements World {
+  get connectionSignal(): AbortSignal {
+    return this.bridge.connectionSignal;
+  }
   constructor(private readonly bridge: PackBridge) {}
 
   // ── Properties ─────────────────────────────────────────────────────────────

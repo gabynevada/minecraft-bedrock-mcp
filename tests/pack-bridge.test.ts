@@ -1,3 +1,9 @@
+import { BlockQueryTool } from "../src/tools/core/block-query.js";
+import { PACK_CAPABILITIES } from "../src/transport/task-protocol.js";
+import {
+  trackArea,
+  isAreaTracked,
+} from "../src/utils/integration/ensure-loaded.js";
 /**
  * Integration tests for the PackBridge HTTP transport.
  *
@@ -898,4 +904,74 @@ test("only current pack telemetry can change dispatch and it resets at disconnec
   await packHello();
   await sample(registration.agentEventToken);
   expect(await status()).toMatchObject({ budget: 80, pack: null });
+});
+
+test("a replacement world cannot finish a scan, retry a lease or receive stale cleanup", async () => {
+  const register = async (generation: string) => {
+    const response = await fetch(BASE + "/api/hello", {
+      method: "POST",
+      body: JSON.stringify({
+        agentGeneration: generation,
+        worldName: "same",
+        capabilities: PACK_CAPABILITIES,
+      }),
+    });
+    expect(response.ok).toBe(true);
+  };
+  await register("a");
+  const worldSignal = bridge.connectionSignal;
+  await register("a");
+  expect(bridge.connectionSignal).toBe(worldSignal);
+  const tool = new BlockQueryTool();
+  tool.setWorld(bridge.world);
+  const pending = tool.execute({
+    op: "read",
+    bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 31, y: 7, z: 31 } },
+    format: "rle",
+  });
+  const { tasks } = await packPoll();
+  expect(tasks).toHaveLength(1);
+  const first = tasks[0]!;
+  expect(first["op"]).toBe("scan_region");
+  await fetch(BASE + "/api/results", {
+    method: "POST",
+    body: JSON.stringify({
+      generation: "a",
+      results: [
+        {
+          id: first["id"],
+          statusCode: 0,
+          statusMessage: "ok",
+          data: {
+            offset: 0,
+            count: first["count"],
+            palette: [{ block: "minecraft:stone", states: {} }],
+            indices: Array(first["count"] as number).fill(0),
+          },
+        },
+      ],
+    }),
+  });
+  trackArea(bridge.world, "owned_a");
+  await register("b");
+  expect(worldSignal.aborted).toBe(true);
+  expect(await pending).toMatchObject({
+    success: false,
+    message: expect.stringContaining("World connection changed"),
+  });
+  expect(isAreaTracked(bridge.world, "owned_a")).toBe(false);
+  await expect(
+    agentContext.run(
+      {
+        worldSignal,
+        controllerKey: "test",
+        agentId: "test",
+        initialized: true,
+        closed: false,
+        signal: undefined,
+      },
+      () => bridge.runCommand("say stale")
+    )
+  ).rejects.toMatchObject({ code: "WORLD_CHANGED", retryable: false });
+  expect((await packPoll()).tasks).toEqual([]);
 });

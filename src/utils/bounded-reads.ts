@@ -133,19 +133,30 @@ export function readAdmissionSnapshot(scope: object) {
 export async function withScanCapacity<T>(
   scope: object,
   cells: number,
-  scan: () => Promise<T>
+  scan: (checkCancellation: () => void) => Promise<T>
 ): Promise<T> {
   const pools = admission(scope);
   const pool = cells <= SMALL_SCAN ? pools.smallScans : pools.largeScans;
   const context = agentContext.getStore();
+  const connection =
+    "connectionSignal" in scope && scope.connectionSignal instanceof AbortSignal
+      ? scope.connectionSignal
+      : undefined;
+  const signal =
+    connection && context?.signal
+      ? AbortSignal.any([connection, context.signal])
+      : (connection ?? context?.signal);
+  const check = () => signal?.throwIfAborted();
   const release = await pool.acquire(
     context?.controllerKey ?? Symbol("scan"),
     cells,
-    context?.signal
+    signal
   );
   try {
-    context?.signal?.throwIfAborted();
-    return await scan();
+    check();
+    const result = await scan(check);
+    check();
+    return result;
   } finally {
     release();
   }

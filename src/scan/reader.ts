@@ -108,19 +108,17 @@ export function validateBounds3(bounds: Bounds3): Bounds3 {
   };
 }
 
-function checkCancellation(): void {
-  agentContext.getStore()?.signal?.throwIfAborted();
-}
-
 /** Read leases retry only missing data; write-guard replay semantics are unsuitable. */
 async function retryLoaded(
   world: World,
   bounds: Bounds3,
   readMissing: () => Promise<void>,
-  complete: () => boolean
+  complete: () => boolean,
+  checkCancellation: () => void
 ): Promise<void> {
   if (complete()) return;
   checkCancellation();
+  const connection = world.connectionSignal;
   const name = `mcprd_${Date.now().toString(36)}_${(areaSequence++).toString(36)}`;
   const context = agentContext.getStore();
   let added = false;
@@ -156,7 +154,7 @@ async function retryLoaded(
       if (complete()) break;
     }
   } finally {
-    if (added || addUncertain) {
+    if (!connection?.aborted && (added || addUncertain)) {
       try {
         const remove = () => world.runCommand(`tickingarea remove ${name}`);
         const response = context
@@ -256,7 +254,7 @@ function normalizeLocations(batch: Vector3[], data: unknown) {
 export async function readLocations(world: World, locations: Vector3[]) {
   if (!locations.length || locations.length > SCAN_LIMITS.VOLUME_BATCH)
     throw new Error("Expected 1..512 locations");
-  return withScanCapacity(world, locations.length, async () => {
+  return withScanCapacity(world, locations.length, async (check) => {
     const unique = [
       ...new Map(locations.map((p) => [locationKey(p), p])).values(),
     ];
@@ -265,6 +263,7 @@ export async function readLocations(world: World, locations: Vector3[]) {
       unique,
       SCAN_LIMITS.VOLUME_BATCH,
       async (batch) => {
+        check();
         const response = await world.blockQueryOp({
           op: "scan",
           locations: batch,
@@ -297,8 +296,12 @@ export async function readVolume(
   input: Bounds3
 ): Promise<VolumeObservation> {
   const bounds = validateBounds3(input);
-  return withScanCapacity(world, volumeSize(bounds), async () => {
-    const { indices, palette, ...metadata } = await scanVolume(world, bounds);
+  return withScanCapacity(world, volumeSize(bounds), async (check) => {
+    const { indices, palette, ...metadata } = await scanVolume(
+      world,
+      bounds,
+      check
+    );
     const points = Array.from(indices, (index, i) => {
       const sample = palette[index - 1];
       return {
@@ -317,14 +320,15 @@ export async function readPackedVolume(
   input: Bounds3
 ): Promise<PackedVolume> {
   const bounds = validateBounds3(input);
-  return withScanCapacity(world, volumeSize(bounds), () =>
-    scanVolume(world, bounds)
+  return withScanCapacity(world, volumeSize(bounds), (check) =>
+    scanVolume(world, bounds, check)
   );
 }
 
 async function scanVolume(
   world: World,
-  bounds: Bounds3
+  bounds: Bounds3,
+  checkCancellation: () => void
 ): Promise<PackedVolume> {
   const startedAt = Date.now();
   const indices = new Uint16Array(volumeSize(bounds));
@@ -504,7 +508,13 @@ async function scanVolume(
     );
   };
   await sweep(true);
-  await retryLoaded(world, bounds, sweep, () => !indices.includes(0));
+  await retryLoaded(
+    world,
+    bounds,
+    sweep,
+    () => !indices.includes(0),
+    checkCancellation
+  );
   checkCancellation();
   return {
     kind: "volume",
@@ -531,13 +541,16 @@ export async function readSurface(
   height(yMax, "yMax");
   const count =
     (bounds.max.x - bounds.min.x + 1) * (bounds.max.z - bounds.min.z + 1);
-  return withScanCapacity(world, count, () => scanSurface(world, bounds, yMax));
+  return withScanCapacity(world, count, (check) =>
+    scanSurface(world, bounds, yMax, check)
+  );
 }
 
 async function scanSurface(
   world: World,
   bounds: Bounds2,
-  yMax: number
+  yMax: number,
+  checkCancellation: () => void
 ): Promise<SurfaceObservation> {
   const startedAt = Date.now();
   const columns: HeightmapColumn[] = [];
@@ -687,7 +700,8 @@ async function scanSurface(
       if (compact.length) await sweep(compact, true);
       if (sparse.length) await sweep(sparse, false);
     },
-    () => columns.every((p) => p.y !== null)
+    () => columns.every((p) => p.y !== null),
+    checkCancellation
   );
   checkCancellation();
   return {

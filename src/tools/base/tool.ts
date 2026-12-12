@@ -509,8 +509,11 @@ export abstract class BaseTool implements Tool {
    *
    * @protected
    */
-  protected delay(seconds: number): Promise<void> {
-    return abortableDelay(seconds, agentContext.getStore()?.signal);
+  protected delay(
+    seconds: number,
+    signal = agentContext.getStore()?.signal
+  ): Promise<void> {
+    return abortableDelay(seconds, signal);
   }
 
   /**

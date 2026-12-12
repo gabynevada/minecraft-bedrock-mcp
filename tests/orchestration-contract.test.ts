@@ -470,3 +470,32 @@ describe("camera ownership", () => {
     expect(tool.delays).toEqual([0, 0]);
   });
 });
+
+test("a sequence interrupted between calls cannot follow the adapter across reconnects", async () => {
+  const child = new RecordingTool("sample");
+  const sequence = new SequenceTool();
+  const world = {} as World;
+  sequence.setWorld(world);
+  sequence.setToolRegistry(new Map([[child.name, child]]));
+  const result = sequence.execute({
+    steps: [
+      {
+        tool: "sample",
+        arguments: { value: 1 },
+        wait_time: 1,
+        on_error: "continue",
+      },
+      { tool: "sample", arguments: { value: 2 }, on_error: "retry" },
+    ],
+  });
+  await sleep(10);
+  sequence.setWorld(null);
+  sequence.setWorld(world);
+  expect(await result).toMatchObject({
+    success: false,
+    outcome: "cancelled",
+    retryable: false,
+    data: { skipped: 1 },
+  });
+  expect(child.calls).toEqual([{ value: 1 }]);
+});
