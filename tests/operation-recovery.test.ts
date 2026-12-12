@@ -56,7 +56,7 @@ test("outbox retains every completed prefix, retries delivery and never reexecut
         return { id, statusCode: 0, statusMessage: "ok" };
       },
       () =>
-        outbox.flush(async () => {
+        outbox.flush("world-1", async () => {
           throw new Error("connection lost");
         }),
       () => 0,
@@ -64,11 +64,56 @@ test("outbox retains every completed prefix, retries delivery and never reexecut
       (result) => outbox.retain(result)
     )
   ).rejects.toThrow("connection lost");
-  await outbox.flush(async (results) => {
+  await outbox.flush("world-1", async (body) => {
+    const { results } = JSON.parse(body) as { results: TaskResult[] };
     delivered.push(...results.map((r) => r.id));
   });
   expect(delivered).toEqual(executed);
   expect(new Set(executed).size).toBe(executed.length);
+});
+
+test("outbox serializes once, preserving the completed result through retries and replacement", async () => {
+  const outbox = new ResultOutbox<TaskResult>();
+  let serializations = 0;
+  const generation = 'world-"\\雪';
+  const original = {
+    id: "one",
+    statusCode: 0,
+    statusMessage: "ok",
+    data: {
+      toJSON() {
+        serializations++;
+        return 'one\\n"雪';
+      },
+    },
+  };
+  outbox.retain(original);
+  original.statusMessage = "changed after completion";
+  const bodies: string[] = [];
+  await expect(
+    outbox.flush(generation, async (body) => {
+      bodies.push(body);
+      throw new Error("offline");
+    })
+  ).rejects.toThrow("offline");
+  await outbox.flush(generation, async (body) => {
+    bodies.push(body);
+    if (bodies.length === 2)
+      outbox.retain({ id: "one", statusCode: 0, statusMessage: "replacement" });
+  });
+  expect(serializations).toBe(1);
+  expect(bodies).toHaveLength(3);
+  expect(bodies[1]).toBe(bodies[0]!);
+  expect(JSON.parse(bodies[0]!)).toEqual({
+    generation,
+    results: [
+      { id: "one", statusCode: 0, statusMessage: "ok", data: 'one\\n"雪' },
+    ],
+  });
+  expect(JSON.parse(bodies[2]!)).toEqual({
+    generation,
+    results: [{ id: "one", statusCode: 0, statusMessage: "replacement" }],
+  });
 });
 
 test("outbox bounds retained receipts and expires old results", async () => {
@@ -80,13 +125,14 @@ test("outbox bounds retained receipts and expires old results", async () => {
   });
   for (const id of ["one", "two", "three"]) outbox.retain({ id });
   const delivered: string[] = [];
-  await outbox.flush(async (rows) => {
+  await outbox.flush("world-1", async (body) => {
+    const { results: rows } = JSON.parse(body) as { results: { id: string }[] };
     delivered.push(...rows.map((r) => r.id));
   });
   expect(delivered).toEqual(["two", "three"]);
   outbox.retain({ id: "expired" });
   now = 101;
-  await outbox.flush(async () => {
+  await outbox.flush("world-1", async () => {
     throw new Error("must not send expired receipts");
   });
 });
@@ -109,7 +155,8 @@ test("oversized native details retain a compact receipt instead of losing comple
     data: "x".repeat(1024),
   });
   const received: TaskResult[] = [];
-  await outbox.flush(async (results) => {
+  await outbox.flush("world-1", async (body) => {
+    const { results } = JSON.parse(body) as { results: TaskResult[] };
     received.push(...results);
   });
   expect(received).toHaveLength(1);
@@ -160,10 +207,11 @@ test("late native results reconcile unknown operations and duplicate acknowledge
   const outbox = new ResultOutbox<TaskResult>();
   outbox.retain(result);
   let first = true;
-  const deliver = async (results: TaskResult[]) => {
-    const response = await post("/api/results", {
-      generation: "world-1",
-      results,
+  const deliver = async (body: string) => {
+    const response = await fetch(`${base}/api/results`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
     });
     expect(response.status).toBe(200);
     if (first) {
@@ -171,8 +219,10 @@ test("late native results reconcile unknown operations and duplicate acknowledge
       throw new Error("response lost after server accepted receipt");
     }
   };
-  await expect(outbox.flush(deliver)).rejects.toThrow("response lost");
-  await outbox.flush(deliver);
+  await expect(outbox.flush("world-1", deliver)).rejects.toThrow(
+    "response lost"
+  );
+  await outbox.flush("world-1", deliver);
   expect(bridge.operationReceipts.read(id, owner)?.result).toEqual(result);
   expect(
     bridge.operationReceipts.read(

@@ -243,6 +243,55 @@ function surfaceColumns(
   return columns;
 }
 
+/** Scan once in row order. A valid width-long run ending at x extends
+ * the rectangle above it only when both rows have the same ground height.
+ * Each column is tested once, with just one row of scratch space. */
+function* flatFootprints(
+  columns: Map<string, HeightmapColumn | null>,
+  { min, max }: Bounds2,
+  { width, depth, height }: Footprint
+): Generator<Bounds3> {
+  const rowSize = max.x - min.x + 1;
+  if (width > rowSize || depth > max.z - min.z + 1) return;
+  const heights = new Int16Array(rowSize);
+  const depths = new Uint16Array(rowSize);
+  for (let z = min.z; z <= max.z; z++) {
+    let run = 0;
+    let rowY: number | undefined;
+    for (let x = min.x; x <= max.x; x++) {
+      const i = x - min.x;
+      const c = columns.get(key2(x, z));
+      const id = c?.blockName ? vanilla(c.blockName) : null;
+      if (
+        !c ||
+        c.y === null ||
+        c.y + height > MAX_Y ||
+        id === null ||
+        !NATURAL_GROUND.has(id) ||
+        (c.groundY !== undefined && c.groundY !== c.y)
+      ) {
+        run = 0;
+        depths[i] = 0;
+        continue;
+      }
+      run = rowY === c.y ? run + 1 : 1;
+      rowY = c.y;
+      if (run < width) {
+        depths[i] = 0;
+        continue;
+      }
+      const rows = heights[i] === c.y ? depths[i]! + 1 : 1;
+      depths[i] = rows;
+      heights[i] = c.y;
+      if (rows >= depth)
+        yield {
+          min: { x: x - width + 1, y: c.y + 1, z: z - depth + 1 },
+          max: { x, y: c.y + height, z },
+        };
+    }
+  }
+}
+
 export function analyzeSurvey(
   observation: SurfaceObservation,
   footprint?: Footprint,
@@ -383,54 +432,28 @@ export function analyzeSurvey(
   if (footprint) {
     const proposals: SiteProposal[] = [];
     const ref = options.reference;
-    for (let z = min.z; z + footprint.depth - 1 <= max.z; z++)
-      for (let x = min.x; x + footprint.width - 1 <= max.x; x++) {
-        const first = columns.get(key2(x, z));
-        if (!first || first.y === null || first.y + footprint.height > MAX_Y)
-          continue;
-        const groundY = first.y;
-        const bounds: Bounds3 = {
-          min: { x, y: groundY + 1, z },
-          max: {
-            x: x + footprint.width - 1,
-            y: groundY + footprint.height,
-            z: z + footprint.depth - 1,
-          },
-        };
-        if (
-          ref &&
-          (!separated(bounds, ref, setback) ||
-            (options.side === "north" && bounds.max.z >= ref.min.z - setback) ||
-            (options.side === "south" && bounds.min.z <= ref.max.z + setback) ||
-            (options.side === "west" && bounds.max.x >= ref.min.x - setback) ||
-            (options.side === "east" && bounds.min.x <= ref.max.x + setback))
-        )
-          continue;
-        let suitable = true;
-        for (let pz = bounds.min.z; suitable && pz <= bounds.max.z; pz++)
-          for (let px = bounds.min.x; px <= bounds.max.x; px++) {
-            const c = columns.get(key2(px, pz));
-            const id = c?.blockName ? vanilla(c.blockName) : null;
-            if (
-              !c ||
-              c.y !== groundY ||
-              id === null ||
-              !NATURAL_GROUND.has(id) ||
-              (c.groundY !== undefined && c.groundY !== c.y)
-            ) {
-              suitable = false;
-              break;
-            }
-          }
-        if (suitable)
-          proposals.push({
-            bounds,
-            status: "unvalidated",
-            groundY,
-            reason:
-              "Flat, dry, fully observed natural surface. Exact support and volume clearance still require validation.",
-          });
-      }
+    for (const bounds of flatFootprints(
+      columns,
+      observation.bounds,
+      footprint
+    )) {
+      if (
+        ref &&
+        (!separated(bounds, ref, setback) ||
+          (options.side === "north" && bounds.max.z >= ref.min.z - setback) ||
+          (options.side === "south" && bounds.min.z <= ref.max.z + setback) ||
+          (options.side === "west" && bounds.max.x >= ref.min.x - setback) ||
+          (options.side === "east" && bounds.min.x <= ref.max.x + setback))
+      )
+        continue;
+      proposals.push({
+        bounds,
+        status: "unvalidated",
+        groundY: bounds.min.y - 1,
+        reason:
+          "Flat, dry, fully observed natural surface. Exact support and volume clearance still require validation.",
+      });
+    }
     const target = ref ?? observation.bounds;
     const centerX = (target.min.x + target.max.x) / 2;
     const centerZ = (target.min.z + target.max.z) / 2;

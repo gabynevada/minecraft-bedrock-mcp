@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { agentContext } from "../src/agent/context.js";
+import { readAdmissionSnapshot } from "../src/utils/bounded-reads.js";
 import { readVolume } from "../src/scan/reader.js";
 import type {
   BlockQueryOpArgs,
@@ -142,4 +143,108 @@ test("an unacknowledged read lease add is cleaned up by its unique owned name", 
     `tickingarea remove ${commands[0]!.split(" ").pop()}`
   );
   expect(activeTickingAreas.has(commands[1]!.split(" ").pop()!)).toBe(false);
+});
+
+test("large scans reserve cells before dispatch, isolate small reads and hold capacity through cleanup", async () => {
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let removing = 0;
+  let cleanupStarted!: () => void;
+  const removingFour = new Promise<void>((resolve) => {
+    cleanupStarted = resolve;
+  });
+  const world = {
+    supportsRegionReads: true,
+    blockQueryOp: async (args: BlockQueryOpArgs) => {
+      if (args.op === "loaded") return ok({ loaded: true });
+      if (args.op === "scan") return ok({ blocks: [] });
+      const indices = Array<number>(args.count!).fill(0);
+      if (args.offset === 0 && args.count === 2048) indices[0] = -1;
+      return ok({
+        offset: args.offset,
+        count: args.count,
+        palette: [{ block: "minecraft:stone", states: {} }],
+        indices,
+      });
+    },
+    runCommand: async (command: string) => {
+      if (command.startsWith("tickingarea remove")) {
+        if (++removing === 4) cleanupStarted();
+        await blocked;
+      }
+      return ok();
+    },
+  } as unknown as World;
+  const large = { min: bounds.min, max: { x: 31, y: 95, z: 31 } };
+  const scans = Array.from({ length: 4 }, () => readVolume(world, large));
+  await removingFour;
+  const abort = new AbortController();
+  const queued = context(abort.signal, () => readVolume(world, large));
+  try {
+    expect(readAdmissionSnapshot(world).largeScans).toMatchObject({
+      capacity: 131072,
+      inUse: 131072,
+      waiting: 1,
+      waitMs: { count: 4 },
+    });
+    expect((await readVolume(world, bounds)).coverage.complete).toBe(true);
+    abort.abort(new Error("cancel queued scan"));
+    await expect(queued).rejects.toThrow("cancel queued scan");
+    expect(readAdmissionSnapshot(world).largeScans).toMatchObject({
+      waiting: 0,
+      cancelled: 1,
+      waitMs: { count: 4 },
+    });
+  } finally {
+    release();
+    await Promise.all(scans);
+  }
+  expect(removing).toBe(4);
+  expect(readAdmissionSnapshot(world).largeScans.inUse).toBe(0);
+});
+
+test("cancelling compact slices drops queued permits and drains started reads before freeing cells", async () => {
+  const abort = new AbortController();
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  let started = 0;
+  let bothStarted!: () => void;
+  const active = new Promise<void>((resolve) => {
+    bothStarted = resolve;
+  });
+  const world = {
+    supportsRegionReads: true,
+    blockQueryOp: async () => {
+      if (++started === 2) bothStarted();
+      await pending;
+      return ok();
+    },
+  } as unknown as World;
+  const run = context(abort.signal, () =>
+    readVolume(world, {
+      min: bounds.min,
+      max: { x: 31, y: 95, z: 31 },
+    })
+  );
+  await active;
+  expect(readAdmissionSnapshot(world).permits).toMatchObject({
+    inUse: 8,
+    waiting: 2,
+  });
+  abort.abort(new Error("stop active scan"));
+  expect(readAdmissionSnapshot(world)).toMatchObject({
+    permits: { inUse: 8, waiting: 0, cancelled: 2 },
+    largeScans: { inUse: 32768 },
+  });
+  finish();
+  await expect(run).rejects.toThrow("stop active scan");
+  expect(started).toBe(2);
+  expect(readAdmissionSnapshot(world)).toMatchObject({
+    permits: { inUse: 0, waiting: 0 },
+    largeScans: { inUse: 0 },
+  });
 });

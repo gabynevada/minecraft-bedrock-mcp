@@ -25,18 +25,18 @@ import type {
 const MAX_SCAN_LOCATIONS = 512;
 const MAX_FIND_VOLUME = 4096;
 
-function readBlock(loc: { x: number; y: number; z: number }): {
-  block: string;
-  states: Record<string, string | number | boolean>;
-} | null {
-  let block: Block | undefined;
+function loadedBlock(loc: Vec3): Block | undefined {
   try {
-    block = getOverworld().getBlock(loc);
+    return getOverworld().getBlock(loc);
   } catch (error) {
     if (error instanceof Error && error.name === "LocationInUnloadedChunkError")
-      return null;
+      return undefined;
     throw error;
   }
+}
+
+function readBlock(loc: Vec3) {
+  const block = loadedBlock(loc);
   if (!block) return null;
   return { block: block.typeId, states: block.permutation.getAllStates() };
 }
@@ -388,9 +388,9 @@ export async function handleBlockQueryOp(
                 const pause = workBudget.checkpoint();
                 if (pause) await pause;
               }
-              const r = readBlock({ x, y, z });
-              if (!r) unknown++;
-              if (r && r.block === want) matches.push({ x, y, z });
+              const block = loadedBlock({ x, y, z });
+              if (!block) unknown++;
+              else if (block.typeId === want) matches.push({ x, y, z });
             }
           }
         }

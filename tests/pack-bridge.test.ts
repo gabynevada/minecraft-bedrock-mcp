@@ -9,6 +9,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
+import { readVolume } from "../src/scan/reader.js";
 import { PackBridge } from "../src/transport/pack-bridge.js";
 import { agentContext } from "../src/agent/context.js";
 import type { PackPlayer } from "../src/transport/pack-bridge.js";
@@ -200,6 +201,41 @@ describe("PackBridge HTTP transport", () => {
     };
     expect(empty.pendingCount).toBe(0);
     expect(empty.pendingBytes).toBe(0);
+  });
+
+  test("status exposes active scan cells and permit waits on the bridge world", async () => {
+    const point = { x: 1, y: 64, z: 2 };
+    const run = readVolume(bridge.world, { min: point, max: point });
+    const { tasks } = await packPoll();
+    expect(tasks).toHaveLength(1);
+    const pending = await (await fetch(`${BASE}/api/status`)).json();
+    expect(pending).toMatchObject({
+      performance: {
+        readAdmission: {
+          smallScans: { inUse: 1, waiting: 0 },
+          largeScans: { inUse: 0 },
+          permits: { inUse: 1, waitMs: { count: 1 } },
+        },
+      },
+    });
+    await packResults([
+      {
+        id: tasks[0]!["id"] as string,
+        statusCode: 0,
+        statusMessage: "ok",
+        data: { blocks: [{ ...point, block: "minecraft:air", states: {} }] },
+      },
+    ]);
+    expect((await run).coverage.complete).toBe(true);
+    const done = await (await fetch(`${BASE}/api/status`)).json();
+    expect(done).toMatchObject({
+      performance: {
+        readAdmission: {
+          smallScans: { inUse: 0 },
+          permits: { inUse: 0 },
+        },
+      },
+    });
   });
 
   test("failed command returns negative statusCode", async () => {

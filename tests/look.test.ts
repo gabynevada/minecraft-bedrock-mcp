@@ -112,6 +112,45 @@ describe("renderFirstPerson", () => {
 });
 
 describe("LookTool", () => {
+  test("player camera uses same-tick feet and rotation when available, falling back for older packs", async () => {
+    for (const hasLocation of [true, false]) {
+      const calls: string[] = [];
+      const location = { x: 2, y: 64, z: 3 };
+      const tool = new LookTool();
+      tool.setWorld({
+        getPlayers: async () => [
+          {
+            name: "Alex",
+            query: async () => {
+              calls.push("query");
+              return {
+                xRot: 6,
+                yRot: 23,
+                ...(hasLocation ? { location } : {}),
+              };
+            },
+            getLocation: async () => {
+              calls.push("getLocation");
+              return location;
+            },
+          },
+        ],
+        blockQueryOp: async () => ({
+          statusCode: 0,
+          data: { palette: [], rays: [] },
+        }),
+      } as unknown as World);
+      const result = await tool.execute({
+        player_name: "Alex",
+        quality: "low",
+      });
+      expect(result.data).toMatchObject({
+        camera: { eye: { x: 2, y: 65.6, z: 3 }, pitch: 6, yaw: 23 },
+      });
+      expect(calls).toEqual(hasLocation ? ["query"] : ["query", "getLocation"]);
+    }
+  });
+
   test("needs a player or an explicit eye position", async () => {
     const world = {
       localPlayer: null,

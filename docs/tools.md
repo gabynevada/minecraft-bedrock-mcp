@@ -49,6 +49,25 @@ exported regions, cells and statistics are advisory. This preserves the full
 copy even when the advisory regions are truncated. Explicit air regions clear
 blocks; voxel air defaults to skip unless `air_mode:"place"` is supplied.
 
+For copies or programmatic reads, set `format:"rle"` on `schematic`
+`action:"capture"` or `block_query` `op:"read"`. This keeps the complete
+voxel runs, palette, states, origin, size, air mode and statistics. It skips
+the advisory `regions` and `cells` arrays and sets both truncation flags to
+`true`. Coverage still reports unknown cells. Omit `format` or use
+`format:"full"` for the usual grouped coordinates and regions, subject to
+their size limits. Large results in either format can require resource reads.
+
+```json
+{
+  "action": "capture",
+  "bounds": {
+    "min": { "x": 0, "y": 64, "z": 0 },
+    "max": { "x": 15, "y": 79, "z": 15 }
+  },
+  "format": "rle"
+}
+```
+
 Use `action:"plan"` with the same placement payload to obtain bounds, expanded
 work, overlap count, unique final cells, fill operations, materials and a textual
 top preview. The preview shows the highest planned cell in each column, with a

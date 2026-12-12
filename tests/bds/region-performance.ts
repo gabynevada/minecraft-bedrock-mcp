@@ -333,6 +333,45 @@ try {
     "stateful-capture"
   );
   assert.deepEqual(decode(exact(captured.data, 4624)), decoded);
+  for (const [tool, args] of [
+    ["block_query", { op: "read" }],
+    ["schematic", { action: "capture" }],
+  ] as const) {
+    const compact = await call(
+      tool,
+      { ...args, bounds, format: "rle" },
+      `stateful-${tool}-rle`
+    );
+    const result = exact(compact.data, 4624);
+    assert.equal(result.cells, undefined);
+    assert.equal(result.regions, undefined);
+    assert.equal(compact.resourceReads, 0);
+    assert.deepEqual(decode(result), decoded);
+    const planned = await call(
+      "schematic",
+      { ...result, action: "plan" },
+      `plan-${tool}-rle`
+    );
+    assert.equal(planned.data["uniqueCells"], 4624);
+  }
+  const found = await call(
+    "block_query",
+    {
+      op: "find",
+      from: { ...bounds.min, y: -58 },
+      to: bounds.max,
+      blockType: "oak_log",
+    },
+    "find-logs"
+  );
+  assert.equal(found.data["complete"], true);
+  assert.deepEqual(found.data["matches"], [
+    { x: -177, y: -58, z: 95 },
+    { x: -176, y: -58, z: 96 },
+  ]);
+  checks.push(
+    "Both RLE-only tools preserve all permutations inline and round-trip through plan. Find matches logs with different pillar axes."
+  );
   const subset = await call(
     "block_query",
     { op: "read", bounds: { min: bounds.min, max: { ...bounds.max, y: -59 } } },

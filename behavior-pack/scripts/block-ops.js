@@ -7,16 +7,18 @@ import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 // A bounded block-read batch; the bridge awaits each batch before sending more.
 const MAX_SCAN_LOCATIONS = 512;
 const MAX_FIND_VOLUME = 4096;
-function readBlock(loc) {
-    let block;
+function loadedBlock(loc) {
     try {
-        block = getOverworld().getBlock(loc);
+        return getOverworld().getBlock(loc);
     }
     catch (error) {
         if (error instanceof Error && error.name === "LocationInUnloadedChunkError")
-            return null;
+            return undefined;
         throw error;
     }
+}
+function readBlock(loc) {
+    const block = loadedBlock(loc);
     if (!block)
         return null;
     return { block: block.typeId, states: block.permutation.getAllStates() };
@@ -318,10 +320,10 @@ export async function handleBlockQueryOp(task) {
                                 if (pause)
                                     await pause;
                             }
-                            const r = readBlock({ x, y, z });
-                            if (!r)
+                            const block = loadedBlock({ x, y, z });
+                            if (!block)
                                 unknown++;
-                            if (r && r.block === want)
+                            else if (block.typeId === want)
                                 matches.push({ x, y, z });
                         }
                     }

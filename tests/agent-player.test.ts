@@ -12,6 +12,7 @@ import type {
   AgentInput,
 } from "../src/agent/protocol.js";
 import type { Task, TaskResult } from "../src/transport/pack-bridge.js";
+import type { BlockQueryOpArgs, World } from "../src/types/minecraft.js";
 function setup(mode = "manual") {
   const calls: AgentTask[] = [];
   let response: AgentSnapshot = {
@@ -81,6 +82,79 @@ test("text-only observation takes one native request and never renders", async (
       )
     ).success
   ).toBe(false);
+  expect(h.calls).toHaveLength(1);
+});
+
+test("image observations reuse the authorized pose and refresh by stable ID after rendering", async () => {
+  const h = setup();
+  h.ctx.access = { role: "agent", principal: "team" };
+  const eye = { x: 12, y: 64.5, z: 34 };
+  const calls: string[] = [];
+  const send = h.bridge.enqueueTask;
+  h.bridge.enqueueTask = async (task) => {
+    if (task.type !== "agentOp") throw new Error("unexpected");
+    calls.push(task.op === "command" ? task.input.action : task.op);
+    const result = await send(task);
+    if (task.op === "perception") return { ...result, data: { entities: [] } };
+    if (task.op === "observe") return { ...result, data: { tick: 100 } };
+    return {
+      ...result,
+      data: {
+        ...(result.data as AgentSnapshot),
+        dimension: "minecraft:overworld",
+        head_position: eye,
+        rotation: { x: 25, y: 90 },
+      },
+    };
+  };
+  const tool = new ObserveTool(h.service);
+  tool.setWorld({
+    getPlayers: async () => [
+      {
+        name: "Original",
+        getLocation: async () => calls.push("getLocation"),
+        query: async () => calls.push("query"),
+      },
+    ],
+    blockQueryOp: async (args: BlockQueryOpArgs) => {
+      calls.push(args.op);
+      expect(args.eye).toEqual(eye);
+      return {
+        statusCode: 0,
+        statusMessage: "",
+        data: { rays: [], palette: [] },
+      };
+    },
+  } as unknown as World);
+  const result = await agentContext.run(h.ctx, () =>
+    tool.execute({ agent: "Builder" })
+  );
+  expect(result.data).toMatchObject({
+    tick: 100,
+    render: {
+      status: "available",
+      view: { camera: { eye, yaw: 90, pitch: 25 } },
+    },
+  });
+  expect(calls).toEqual(["status", "view", "view", "perception", "observe"]);
+  for (const task of h.calls.slice(1)) {
+    expect(task.input).toEqual({ action: "status", agent_id: "id" });
+    expect(task.access).toEqual(h.ctx.access);
+  }
+});
+
+test("camera perception stops on generation change or controller closure", async () => {
+  const h = setup();
+  const state = await agentContext.run(h.ctx, () =>
+    h.service.selfState({ agent: "Builder" })
+  );
+  const read = () =>
+    agentContext.run(h.ctx, () => h.service.visibleEntities(state));
+  h.bridge.agentGeneration = "restarted";
+  await expect(read()).rejects.toThrow("WORLD_RESTARTED");
+  h.bridge.agentGeneration = "g";
+  await h.service.closed(h.ctx);
+  await expect(read()).rejects.toThrow("SESSION_NOT_INITIALIZED");
   expect(h.calls).toHaveLength(1);
 });
 

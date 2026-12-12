@@ -1,15 +1,33 @@
 import { agentContext } from "../agent/context.js";
+import { SCAN_LIMITS } from "./constants/scan-limits.js";
+import { Samples } from "./samples.js";
 
 interface WaitingRead {
   cost: number;
   admit: () => void;
 }
 
-/** Share admission across tools using the same World. A permit represents
- * roughly 512 cells, 256 columns, or 2048 rays, rather than one arbitrary call. */
+/** Weighted capacity with round-robin admission by controller. */
 class ReadPool {
-  private available = 8;
+  private available: number;
+  private waiting = 0;
+  private cancelled = 0;
+  private readonly waitMs = new Samples();
   private readonly owners = new Map<string | symbol, WaitingRead[]>();
+
+  constructor(private readonly capacity: number) {
+    this.available = capacity;
+  }
+
+  snapshot() {
+    return {
+      capacity: this.capacity,
+      inUse: this.capacity - this.available,
+      waiting: this.waiting,
+      cancelled: this.cancelled,
+      waitMs: this.waitMs.snapshot(),
+    };
+  }
 
   acquire(
     owner: string | symbol,
@@ -17,12 +35,18 @@ class ReadPool {
     signal?: AbortSignal
   ): Promise<() => void> {
     signal?.throwIfAborted();
+    if (!Number.isSafeInteger(cost) || cost < 1 || cost > this.capacity)
+      throw new Error("Invalid read admission cost");
+    const started = performance.now();
+    this.waiting++;
     return new Promise((resolve, reject) => {
       const cancel = () => {
         const queue = this.owners.get(owner);
         if (!queue) return;
         const index = queue.indexOf(waiter);
         if (index < 0) return;
+        this.waiting--;
+        this.cancelled++;
         queue.splice(index, 1);
         if (queue.length === 0) this.owners.delete(owner);
         signal?.removeEventListener("abort", cancel);
@@ -32,6 +56,8 @@ class ReadPool {
       const waiter: WaitingRead = {
         cost,
         admit: () => {
+          this.waiting--;
+          this.waitMs.add(performance.now() - started);
           signal?.removeEventListener("abort", cancel);
           let released = false;
           resolve(() => {
@@ -66,61 +92,114 @@ class ReadPool {
   }
 }
 
-const pools = new WeakMap<object, ReadPool>();
+// Reserve independent space for small scans so a backlog of maximum-size
+// volumes cannot monopolize all available cell storage. Dispatch permits
+// remain shared: one permit per 512 cells, 256 columns, or 2048 rays.
+const SMALL_SCAN = SCAN_LIMITS.MAX_HEIGHTMAP_COLUMNS;
+const PERMITS = 8;
 
-/** Keep a small window of reads in flight. Drain the entire window before
- * returning/throwing, so callers may safely release chunk-loading leases.
- * A false result stops later windows after a recoverable transport failure. */
+class ReadAdmission {
+  readonly smallScans = new ReadPool(4 * SMALL_SCAN);
+  readonly largeScans = new ReadPool(4 * SCAN_LIMITS.MAX_VOLUME_CELLS);
+  readonly permits = new ReadPool(PERMITS);
+}
+
+const pools = new WeakMap<object, ReadAdmission>();
+
+function admission(scope: object): ReadAdmission {
+  let pool = pools.get(scope);
+  if (!pool) {
+    pool = new ReadAdmission();
+    pools.set(scope, pool);
+  }
+  return pool;
+}
+
+export function readAdmissionSnapshot(scope: object) {
+  const pool = admission(scope);
+  return {
+    smallScans: pool.smallScans.snapshot(),
+    largeScans: pool.largeScans.snapshot(),
+    permits: pool.permits.snapshot(),
+  };
+}
+
+/** Reserve cells before allocating observation arrays. Keep them reserved
+ * through retries and lease cleanup, which never acquire another reservation.
+ * Consumers retaining completed observations have their own separate caps. */
+export async function withScanCapacity<T>(
+  scope: object,
+  cells: number,
+  scan: () => Promise<T>
+): Promise<T> {
+  const pools = admission(scope);
+  const pool = cells <= SMALL_SCAN ? pools.smallScans : pools.largeScans;
+  const context = agentContext.getStore();
+  const release = await pool.acquire(
+    context?.controllerKey ?? Symbol("scan"),
+    cells,
+    context?.signal
+  );
+  try {
+    context?.signal?.throwIfAborted();
+    return await scan();
+  } finally {
+    release();
+  }
+}
+
+/** Drain all admitted reads before returning so callers may safely release
+ * chunk-loading leases. Fixed windows are the default. Independent compact
+ * slices can refill a slot as it finishes, until a sibling signals failure. */
 export async function readBatches<T>(
   items: readonly T[],
   batchSize: number,
   read: (batch: T[]) => Promise<boolean>,
-  options?: { scope: object; cost?: (batch: T[]) => number }
+  options?: { scope: object; cost?: (batch: T[]) => number; rolling?: boolean }
 ): Promise<void> {
   if (!Number.isSafeInteger(batchSize) || batchSize <= 0)
     throw new Error("Read batch size must be a positive integer");
   const concurrency = 4;
   const context = agentContext.getStore();
   const owner = context?.controllerKey ?? Symbol("read invocation");
-  let pool: ReadPool | undefined;
-  if (options) {
-    pool = pools.get(options.scope);
-    if (!pool) {
-      pool = new ReadPool();
-      pools.set(options.scope, pool);
-    }
-  }
-  const check = () => agentContext.getStore()?.signal?.throwIfAborted();
-  for (let start = 0; start < items.length; start += batchSize * concurrency) {
+  const pool = options && admission(options.scope).permits;
+  const check = () => context?.signal?.throwIfAborted();
+  let next = 0;
+  while (next < items.length) {
     check();
-    const pending: Promise<boolean>[] = [];
-    for (
-      let i = start;
-      i < Math.min(items.length, start + batchSize * concurrency);
-      i += batchSize
-    ) {
-      const batch = items.slice(i, i + batchSize);
-      pending.push(
-        Promise.resolve().then(async () => {
+    const end = options?.rolling
+      ? items.length
+      : Math.min(next + batchSize * concurrency, items.length);
+    let stopped = false;
+    const worker = async () => {
+      try {
+        while (!stopped && next < end) {
           check();
+          const batch = items.slice(next, next + batchSize);
+          next += batchSize;
           const estimate = options?.cost?.(batch) ?? 1;
           const cost = Number.isFinite(estimate)
-            ? Math.max(1, Math.min(8, Math.ceil(estimate)))
-            : 8;
+            ? Math.max(1, Math.min(PERMITS, Math.ceil(estimate)))
+            : PERMITS;
           const release = await pool?.acquire(owner, cost, context?.signal);
           try {
             check();
-            return await read(batch);
+            if (options?.rolling && stopped) return;
+            if (!(await read(batch))) stopped = true;
           } finally {
             release?.();
           }
-        })
-      );
-    }
-    const results = await Promise.allSettled(pending);
+        }
+      } catch (error) {
+        stopped = true;
+        throw error;
+      }
+    };
+    const length = Math.min(concurrency, Math.ceil((end - next) / batchSize));
+    const results = await Promise.allSettled(Array.from({ length }, worker));
     check();
     const error = results.find((r) => r.status === "rejected");
     if (error?.status === "rejected") throw error.reason;
-    if (results.some((r) => r.status === "fulfilled" && !r.value)) return;
+    if (stopped) return;
   }
 }

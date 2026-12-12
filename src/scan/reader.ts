@@ -1,7 +1,7 @@
 import { agentContext } from "../agent/context.js";
 import type { World } from "../types/minecraft.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
-import { readBatches } from "../utils/bounded-reads.js";
+import { readBatches, withScanCapacity } from "../utils/bounded-reads.js";
 import {
   activeTickingAreas,
   waitForRegionReady,
@@ -239,6 +239,15 @@ export async function readVolume(
   input: Bounds3
 ): Promise<VolumeObservation> {
   const bounds = validateBounds3(input);
+  return withScanCapacity(world, volumeSize(bounds), () =>
+    scanVolume(world, bounds)
+  );
+}
+
+async function scanVolume(
+  world: World,
+  bounds: Bounds3
+): Promise<VolumeObservation> {
   const startedAt = Date.now();
   const points: BlockSample[] = [];
   for (let y = bounds.min.y; y <= bounds.max.y; y++)
@@ -376,6 +385,7 @@ export async function readVolume(
       },
       {
         scope: world,
+        rolling: true,
         cost: ([offset]) =>
           Math.ceil(
             Math.min(SCAN_LIMITS.REGION_BATCH, points.length - offset!) /
@@ -407,6 +417,16 @@ export async function readSurface(
 ): Promise<SurfaceObservation> {
   const bounds = validateBounds2(input);
   height(yMax, "yMax");
+  const count =
+    (bounds.max.x - bounds.min.x + 1) * (bounds.max.z - bounds.min.z + 1);
+  return withScanCapacity(world, count, () => scanSurface(world, bounds, yMax));
+}
+
+async function scanSurface(
+  world: World,
+  bounds: Bounds2,
+  yMax: number
+): Promise<SurfaceObservation> {
   const startedAt = Date.now();
   const columns: HeightmapColumn[] = [];
   for (let z = bounds.min.z; z <= bounds.max.z; z++)
