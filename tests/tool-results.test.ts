@@ -1,3 +1,4 @@
+import { runSequence } from "../src/utils/sequence-runner.js";
 import { describe, expect, test } from "bun:test";
 import {
   ToolResults,
@@ -280,4 +281,96 @@ describe("bounded tool result delivery", () => {
     expect(toolAnnotations("block_query").readOnlyHint).toBe(true);
     expect(toolAnnotations("minecraft_wiki").openWorldHint).toBe(true);
   });
+});
+
+test("sequence pages preserve per-step snapshots, Unicode, images and principal scope", async () => {
+  const store = new ToolResults();
+  const payload = { value: "" };
+  const result = await runSequence(
+    Array.from({ length: 10 }, () => ({ type: "read" })),
+    async (_, i) => {
+      payload.value = i + '🧱"\\'.repeat(1800);
+      return {
+        success: true,
+        data: payload,
+        images: [
+          {
+            mimeType: "image/png",
+            data: Buffer.from("image" + i).toString("base64"),
+          },
+        ],
+      };
+    },
+    async () => {}
+  );
+  const body = toolResultSchema.parse(
+    store.format("owner", result).structuredContent
+  );
+  expect(body.delivery).toMatchObject({
+    data: "resource",
+    imagesReturned: 4,
+    imagesTotal: 10,
+  });
+  const [id] = location(body.delivery!.uri!);
+  expect(() => store.read("another", id, "data-0")).toThrow();
+  let next: string | null = "minecraft://results/" + id + "/data-0";
+  let exact = "";
+  while (next) {
+    const page = text(store.read("owner", ...location(next)));
+    exact += page["chunk"] as string;
+    next = page["next"] as string | null;
+  }
+  const { images, ...fields } = result;
+  expect(JSON.parse(exact)).toEqual(JSON.parse(JSON.stringify(fields)));
+  expect(JSON.parse(exact).data.results[0].data.value.startsWith("0")).toBe(
+    true
+  );
+  expect(store.read("owner", id, "image-9")).toMatchObject({
+    blob: images![9]!.data,
+  });
+});
+
+test("overflow preserves a retrievable prefix, skipped detail counts and unknown receipts", async () => {
+  const store = new ToolResults();
+  const data = "b".repeat(512 * 1024);
+  let calls = 0;
+  const result = await runSequence(
+    Array.from({ length: 65 }, () => ({ type: "write" })),
+    async (_, i) => {
+      calls++;
+      return {
+        success: i !== 64,
+        ...(i === 64
+          ? {
+              outcome: "unknown" as const,
+              retryable: false,
+              message: "minecraft://operations/original",
+            }
+          : {}),
+        images: [{ mimeType: "image/png", data }],
+      };
+    },
+    async () => {}
+  );
+  expect(calls).toBe(65);
+  expect(result.images).toHaveLength(61);
+  expect(result).toMatchObject({
+    success: false,
+    outcome: "unknown",
+    retryable: false,
+    data: { omittedSteps: 4, omittedImages: 4 },
+  });
+  expect((result.data as { results: unknown[] }).results[64]).toMatchObject({
+    outcome: "unknown",
+    detailsOmitted: true,
+    message: "minecraft://operations/original",
+    imageCount: 0,
+  });
+  const body = toolResultSchema.parse(
+    store.format("owner", result).structuredContent
+  );
+  expect(body.delivery?.uri).toBeDefined();
+  const [id] = location(body.delivery!.uri!);
+  expect(store.read("owner", id, "image-60")).toMatchObject({ blob: data });
+  expect(() => store.read("owner", id, "image-61")).toThrow();
 });

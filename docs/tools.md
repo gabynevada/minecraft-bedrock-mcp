@@ -389,6 +389,16 @@ still fails. Cancellation stops subsequent calls, waits and retries, and preserv
 completed results. Nested cross-tool and tool-local sequences are rejected;
 `agent.batch` remains available.
 
+Sequence output is accumulated one step at a time. Each run retains up to
+31 MiB of serialized step records and base64 images, with a separate reserve
+for compact receipts. The summary includes up to 4,096 characters of step
+messages. Read the result resource for the ordered records and images.
+If a step exceeds the remaining budget or the 1,000-image cap, its receipt
+keeps its status, attempt count and a short message, sets `detailsOmitted`,
+and reports `omittedImages`. The sequence reports `omittedSteps` and
+`omittedImages` totals. Image offsets refer to retained images. Execution
+continues under the requested error policy, even when output is omitted.
+
 **Never replay an unknown mutation outcome.** `outcome:"unknown"` or
 `retryable:false` prevents sequence retries even when `on_error:"retry"` is set.
 Automatic retries require explicit `retryable:true` or a confirmed
