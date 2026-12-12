@@ -41,7 +41,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         if: matrix.profile != 'core'
         with:
-          bun-version: "1.4.4"
+          bun-version: "1.4.5"
 
       - name: Install host fixture dependencies
         if: matrix.profile != 'core'

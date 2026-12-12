@@ -1,9 +1,11 @@
-# Tier 2 e2e runner. tests/bds/e2e.ts talks to the MCP server over plain
-# fetch (via tests/helpers/mcp-client.ts) — no third-party deps — so this
-# image needs no `bun install`, keeping it tiny and build-fast.
-FROM oven/bun:1.4.4-alpine
+# The core fixtures use the bridge's result schema to validate paged responses.
+FROM oven/bun:1.4.5-alpine
 WORKDIR /app
 
+COPY package.json bun.lock ./
+RUN bun install --production --frozen-lockfile
+
+COPY src/ ./src/
 COPY tests/helpers/ ./tests/helpers/
 COPY tests/bds/ ./tests/bds/
 COPY .agents/skills/local-test-world/scripts/scene.ts ./.agents/skills/local-test-world/scripts/scene.ts

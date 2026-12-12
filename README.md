@@ -12,7 +12,7 @@ MCP client → Bun bridge → HTTP polling → Bedrock behavior pack
 
 The supported, tested deployment uses **Bedrock Dedicated Server (BDS)** with
 cheats and the **Beta APIs** experiment enabled. The current pack uses experimental
-`server`, `server-net`, and `server-gametest` APIs; it was tested on BDS 1.26.52.3.
+`server`, `server-net`, and `server-gametest` APIs. It was tested on BDS 1.26.70.3.
 Education Edition compatibility is unverified. There is no `/connect` step.
 
 ## Quick start (persistent world)

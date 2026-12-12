@@ -39,8 +39,8 @@ docker compose -f compose.quickstart.yml exec -T bridge \
 The container reads `.env`; external MCP hosts need the same `MCP_BRIDGE_TOKEN` in their
 own environment. Use the repository's client example and a host supporting
 MCP 2026-07-28. Education Edition and Java Edition are not supported targets.
-BDS 1.26.52.3 is the previously tested version; beta APIs require revalidation
-on upgrades. The container downloads the currently available BDS build by
+The pack was tested on BDS 1.26.70.3. Revalidate beta APIs on upgrades.
+The container downloads the currently available BDS build by
 default because older downloads may disappear.
 
 ### Stop, back up, and upgrade
