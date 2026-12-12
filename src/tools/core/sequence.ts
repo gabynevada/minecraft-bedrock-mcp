@@ -54,6 +54,14 @@ export class SequenceTool extends BaseTool {
   readonly description =
     'Run 1-100 ordered calls as {tool,arguments,...controls}, retaining every result/image. All inputs are validated before execution. Example: [{tool:"world",arguments:{action:"set_time",time:6000}}]. Wait with {type:"wait",wait_time:2}; wait_time on calls delays afterward. Controls: on_error stop (default), continue (overall result still fails), or retry; retry_count is additional attempts. Cancellation stops all policies. Unknown outcomes/non-retryable failures are never retried. Legacy {tool,type,...parameters} is supported. No nested sequences; agent.batch remains available.';
   override readonly nativeInputSchema = sequenceSchema;
+  private binding = new AbortController();
+  override setWorld(world: Parameters<BaseTool["setWorld"]>[0]): void {
+    if (this.world !== world) {
+      this.binding.abort();
+      this.binding = new AbortController();
+    }
+    super.setWorld(world);
+  }
   private readonly schemas = new ToolSchemaCache();
   private toolRegistry = new Map<string, BaseTool>();
   readonly inputSchema: InputSchema = {
@@ -90,7 +98,13 @@ export class SequenceTool extends BaseTool {
     }));
     const invalid = validateSequenceSteps(steps);
     if (invalid) return this.createErrorResponse(invalid);
-    const signal = agentContext.getStore()?.signal;
+    const signal = AbortSignal.any(
+      [
+        this.binding.signal,
+        this.world?.connectionSignal,
+        agentContext.getStore()?.signal,
+      ].filter((s): s is AbortSignal => !!s)
+    );
     if (signal?.aborted) return cancelledResult();
     const prepared = new Map<
       SequenceStep,
@@ -168,7 +182,7 @@ export class SequenceTool extends BaseTool {
             )
           : BaseTool.runValidated(call.tool, call.args);
       },
-      (seconds) => this.delay(seconds),
+      (seconds) => this.delay(seconds, signal),
       signal
     );
   }

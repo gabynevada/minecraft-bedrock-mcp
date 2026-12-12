@@ -457,8 +457,12 @@ export class MinecraftPackMCPServer {
           const started = performance.now();
           let result: ToolCallResult;
           try {
+            const worldSignal = this.bridge.connectionSignal;
+            const signal = this.bridge.isConnected
+              ? AbortSignal.any([worldSignal, requestContext.mcpReq.signal])
+              : requestContext.mcpReq.signal;
             result = await agentContext.run(
-              { ...context, signal: requestContext.mcpReq.signal },
+              { ...context, signal, worldSignal },
               () => BaseTool.runValidated(tool, args)
             );
             if (!result.success)

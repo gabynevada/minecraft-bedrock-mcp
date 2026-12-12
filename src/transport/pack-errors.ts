@@ -13,6 +13,6 @@ export class PackTaskError extends Error {
         : message
     );
     this.name = "PackTaskError";
-    this.retryable = outcome === "not_started";
+    this.retryable = outcome === "not_started" && code !== "WORLD_CHANGED";
   }
 }

@@ -33,18 +33,19 @@ export interface LoadedRegionContext {
 
 let areaSeq = 0;
 
-// Key leases by adapter so shutdown cannot remove areas in another world.
-const ownedAreas = new WeakMap<World, Set<string>>();
+// The bridge reuses its adapter after reconnects.
+const ownedAreas = new WeakMap<World | AbortSignal, Set<string>>();
 export function isAreaTracked(world: World, name: string): boolean {
-  return ownedAreas.get(world)?.has(name) ?? false;
+  return ownedAreas.get(world.connectionSignal ?? world)?.has(name) ?? false;
 }
 export function trackArea(world: World, name: string): void {
-  let names = ownedAreas.get(world);
-  if (!names) ownedAreas.set(world, (names = new Set()));
+  let names = ownedAreas.get(world.connectionSignal ?? world);
+  if (!names)
+    ownedAreas.set(world.connectionSignal ?? world, (names = new Set()));
   names.add(name);
 }
 export function forgetArea(world: World, name: string): void {
-  ownedAreas.get(world)?.delete(name);
+  ownedAreas.get(world.connectionSignal ?? world)?.delete(name);
 }
 
 /** Cancellation must stop retry waits without preventing lease cleanup. */
@@ -108,16 +109,18 @@ export async function waitForRegionReady(
  */
 export async function removeTrackedTickingAreas(world: World): Promise<void> {
   await Promise.all(
-    [...(ownedAreas.get(world) ?? [])].map(async (name) => {
-      try {
-        const result = await world.runCommand(`tickingarea remove ${name}`, {
-          timeout: 2000,
-        });
-        if (result.statusCode >= 0) forgetArea(world, name);
-      } catch {
-        // Keep failed removals tracked for a later cleanup attempt.
+    [...(ownedAreas.get(world.connectionSignal ?? world) ?? [])].map(
+      async (name) => {
+        try {
+          const result = await world.runCommand(`tickingarea remove ${name}`, {
+            timeout: 2000,
+          });
+          if (result.statusCode >= 0) forgetArea(world, name);
+        } catch {
+          // Keep failed removals tracked for a later cleanup attempt.
+        }
       }
-    })
+    )
   );
 }
 
@@ -145,7 +148,11 @@ export async function withLoadedRegion<T>(
   isComplete?: (result: T) => boolean
 ): Promise<T> {
   const context = agentContext.getStore();
-  const signal = context?.signal;
+  const connection = world.connectionSignal;
+  const signal =
+    connection && context?.signal
+      ? AbortSignal.any([connection, context.signal])
+      : (connection ?? context?.signal);
   signal?.throwIfAborted();
   const minX = Math.floor(Math.min(region.minX, region.maxX));
   const minY = Math.floor(Math.min(region.minY, region.maxY));
@@ -239,7 +246,7 @@ export async function withLoadedRegion<T>(
     }
     throw lastErr;
   } finally {
-    if (added || addUncertain) {
+    if (!connection?.aborted && (added || addUncertain)) {
       try {
         // A timed-out add may still have executed. The unique owned name is
         // safe to remove even when the bridge never acknowledged its creation.

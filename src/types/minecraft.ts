@@ -284,6 +284,8 @@ export type PersistOpArgs = OpArgs<"persistOp">;
 
 /** Connected world operations supplied to tools through setWorld. */
 export interface World {
+  /** Snapshot before starting asynchronous work. Aborts on disconnect. */
+  readonly connectionSignal?: AbortSignal;
   // ── Properties ────────────────────────────────────────────────────────────
   readonly name: string;
   readonly connectedAt: Date | number | null;

@@ -13,6 +13,8 @@ export interface AgentContext {
   initialized: boolean;
   closed: boolean;
   sequence?: boolean;
+  /** Remains bound even when cleanup suppresses request cancellation. */
+  worldSignal?: AbortSignal;
   signal?: AbortSignal | undefined;
   /** End this application controller, including its native leases. */
   releaseController?: () => Promise<void>;

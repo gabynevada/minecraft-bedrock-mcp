@@ -173,6 +173,10 @@ export class PackBridge {
   supportsCompactReads = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
+  private connection = new AbortController();
+  get connectionSignal(): AbortSignal {
+    return this.connection.signal;
+  }
   readonly world: PackWorldAdapter;
 
   private httpServer: ReturnType<typeof createServer> | null = null;
@@ -277,6 +281,15 @@ export class PackBridge {
         )
       );
     }
+    const bound = agentContext.getStore()?.worldSignal;
+    if (bound && bound !== this.connectionSignal)
+      return Promise.reject(
+        new PackTaskError(
+          "World connection changed",
+          "not_started",
+          "WORLD_CHANGED"
+        )
+      );
     if (this.pending.has(task.id))
       return Promise.reject(new Error("DUPLICATE_TASK_ID"));
 
@@ -526,15 +539,18 @@ export class PackBridge {
         const body = await readJson<HelloBody>(req);
         this.waitingPoll?.invalidate();
         this.readEpoch++;
-        if (
-          this.agentGeneration &&
-          body.agentGeneration !== this.agentGeneration
-        )
-          this.markDisconnected("world restarted");
         const features = negotiateCapabilities(body.capabilities);
-        this.agentGeneration = features.simulatedPlayer
+        const generation = features.simulatedPlayer
           ? (body.agentGeneration ?? null)
           : null;
+        if (
+          this._connected &&
+          (generation === null ||
+            generation !== this.agentGeneration ||
+            this._worldName !== (body.worldName ?? "Unknown"))
+        )
+          this.markDisconnected("world restarted");
+        this.agentGeneration = generation;
         this._supportsBiomes = features.biomes;
         this.supportsBulkBlockWrites = features.bulkBlockWrites;
         this.supportsSmallWriteBatches = features.smallWriteBatches;
@@ -557,6 +573,8 @@ export class PackBridge {
         this._connectedAt = new Date();
         this._lastPollAt = Date.now();
         if (!this._connected) {
+          this.connection.abort(new Error("World connection changed"));
+          this.connection = new AbortController();
           this._connected = true;
           this.onConnectCb?.();
         }
@@ -865,6 +883,8 @@ export class PackBridge {
       this.finishPending(id, "failed");
     }
     this.taskQueue.length = 0;
+    // Preserve dispatch certainty before cancelling waits and queued reads.
+    this.connection.abort(new Error("World connection changed"));
     this.onDisconnectCb?.();
   }
 }
