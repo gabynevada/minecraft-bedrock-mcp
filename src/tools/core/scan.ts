@@ -1,3 +1,4 @@
+import { VoxelPool } from "../../utils/render/voxel-pool.js";
 import { AIR_BLOCKS } from "../../utils/render/voxel-grid.js";
 import { BaseTool } from "../base/tool.js";
 import type { InputSchema, ToolCallResult } from "../../types.js";
@@ -28,7 +29,6 @@ import { renderHeightmap } from "../../utils/render/heightmap-ascii.js";
 import { renderVolume } from "../../utils/render/volume-ascii.js";
 import {
   renderTerrainViews,
-  renderVoxelViews,
   toToolImages,
   viewCaption,
   TERRAIN_VIEWS,
@@ -131,6 +131,10 @@ export class ScanTool extends BaseTool {
     },
     required: ["action"],
   };
+  private readonly renderer = new VoxelPool();
+  dispose() {
+    this.renderer.dispose();
+  }
   private snapshots = new ScanSnapshots();
   private generation = 0;
   override setWorld(world: World | null): void {
@@ -271,7 +275,14 @@ export class ScanTool extends BaseTool {
           ...(args.render?.format ? { format: args.render.format } : {}),
         });
       }
-      return this.volumeResult(snapshot, historical, args, warnings);
+      const result = await this.volumeResult(
+        snapshot,
+        historical,
+        args,
+        warnings
+      );
+      this.current(world, generation);
+      return result;
     } catch (error) {
       return this.createErrorResponse(
         error instanceof Error ? error.message : String(error)
@@ -407,12 +418,12 @@ export class ScanTool extends BaseTool {
     message += `\nTop-map boxes: magenta=candidate (heuristic); yellow=SITE (unvalidated).\n${views.map((v) => viewCaption(v, "terrain", false)).join("\n")}`;
     return { success: true, message, data, images: toToolImages(images) };
   }
-  private volumeResult(
+  private async volumeResult(
     snapshot: ScanSnapshot,
     historical: boolean,
     args: InspectArgs,
     warnings: string[]
-  ): ToolCallResult {
+  ): Promise<ToolCallResult> {
     const observation = snapshot.observation as PackedVolume;
     const entities = snapshot.scene?.entities ?? [];
     const { min, max } = observation.bounds;
@@ -467,16 +478,19 @@ export class ScanTool extends BaseTool {
       };
     }
     const views = [...new Set(args.render?.views ?? ["iso" as const])];
-    const images = renderVoxelViews({
-      origin: min,
-      size,
-      packed: observation,
-      views,
-      entities,
-      ...(cut !== undefined ? { cutY: cut } : {}),
-    });
+    const images = await this.renderer.render(
+      {
+        origin: min,
+        size,
+        packed: observation,
+        views,
+        entities,
+        ...(cut !== undefined ? { cutY: cut } : {}),
+      },
+      agentContext.getStore()?.signal
+    );
     message += `\n${views.map((v) => viewCaption(v, "voxel", cut !== undefined)).join("\n")}`;
-    return { success: true, message, data, images: toToolImages(images) };
+    return { success: true, message, data, images };
   }
 
   private async scene(

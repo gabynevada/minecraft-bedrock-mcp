@@ -569,7 +569,8 @@ export class MinecraftPackMCPServer {
       await this.mcpHttp.stop();
     }
     for (const tool of this.tools)
-      if (tool instanceof CameraTool) tool.dispose();
+      if (tool instanceof CameraTool || tool instanceof ScanTool)
+        tool.dispose();
     this.resultArtifacts.clear();
     await this.goals.stop();
     await this.agents.stop();

@@ -6,6 +6,22 @@ changes described below on the same machine, Bedrock version and scene.
 
 ## Bridge and pack optimizations (2026-12-12)
 
+### Isometric rendering workers
+
+Run `bun tests/render-performance.ts` to compare direct rendering with the
+worker pool. The fixture checks identical image bytes for every frame and
+measures when a concurrent 1 ms timer gets to run. On Bun 1.4.5, after one
+warmup and five samples, four 32³ isometric views took a median 103.0 ms
+directly and 107.8 ms in the pool. Median timer latency fell from 103.1 ms
+to 1.2 ms. One view took 29.3 ms directly and 30.1 ms in the pool, with
+timer latency falling from 29.3 ms to 1.1 ms. Cold worker startup is excluded.
+
+The bridge offloads packed scans when cell count times isometric view count
+reaches 8,192. Smaller workloads, text and top-only views stay synchronous.
+Two workers serve up to eight queued requests and expire after 30 seconds
+idle. Cancellation removes waiting jobs and discards late replies. A running
+frame finishes before the worker accepts another job.
+
 ### Adaptive volume scheduling
 
 On the same disposable flat scene, one warmup and five timed calls per
