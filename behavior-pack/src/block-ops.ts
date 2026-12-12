@@ -1,3 +1,4 @@
+import { SCAN_LIMITS } from "./scan-limits.js";
 import { surfaceLocations, encodeSurface, ViewRays } from "./compact-reads.js";
 import {
   BlockPermutation,
@@ -24,8 +25,8 @@ import type {
 } from "./task-protocol.js";
 
 // A bounded block-read batch; the bridge awaits each batch before sending more.
-const MAX_SCAN_LOCATIONS = 512;
-const MAX_FIND_VOLUME = 4096;
+const MAX_SCAN_LOCATIONS = SCAN_LIMITS.VOLUME_BATCH;
+const MAX_FIND_VOLUME = SCAN_LIMITS.MAX_FIND_VOLUME;
 
 function loadedBlock(loc: Vec3): Block | undefined {
   try {
@@ -146,7 +147,7 @@ const FACE_INDEX: Record<string, number> = {
 /** Blocks a view ray continues through (at most VIEW_SEE_THROUGH times). */
 const SEE_THROUGH_VIEW = /glass|^minecraft:ice$|iron_bars/;
 const VIEW_SEE_THROUGH = 3;
-const MAX_VIEW_RAYS = 4096;
+const MAX_VIEW_RAYS = SCAN_LIMITS.MAX_VIEW_RAYS;
 /** Ints per ray on the wire: palette+1 (0 = miss), face (+8 if seen through glass), block x, y, z, distance×10. */
 const VIEW_STRIDE = 6;
 

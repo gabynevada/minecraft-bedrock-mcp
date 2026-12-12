@@ -1,5 +1,6 @@
 import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 import { handleBlockQueryOp, handleBlockWriteOp, handleBlockWriteBatch, } from "./block-ops.js";
+import { PACK_CAPABILITIES } from "./task-protocol.js";
 import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { EntityGroups } from "./entity-groups.js";
@@ -657,22 +658,7 @@ async function sendHello() {
     const response = await post("/api/hello", {
         packVersion: PACK_VERSION,
         agentGeneration,
-        capabilities: {
-            simulatedPlayer: true,
-            biomes: true,
-            bulkBlockWrites: true,
-            smallWriteBatches: true,
-            guardedWrites: true,
-            ownedEntityGroups: true,
-            blockWriteModes: true,
-            regionReadiness: true,
-            regionReads: true,
-            regionRanges: true,
-            compactReads: true,
-            agentEvents: true,
-            jobEvents: true,
-            resultReceipts: true,
-        },
+        capabilities: PACK_CAPABILITIES,
         worldName: "BDS World",
         localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
         players: players.map(buildPackPlayer),

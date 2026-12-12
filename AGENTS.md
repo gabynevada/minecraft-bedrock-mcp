@@ -22,7 +22,8 @@ Install dependencies with `bun install --frozen-lockfile`. Use the scripts in
 the change. CI runs all of these after `bun run pack:build` and checks that
 the committed pack output matches its source.
 
-Shared protocol and scheduler sources are canonical in `src/agent/protocol.ts`,
+Shared sources are canonical in `src/transport/task-protocol.ts`,
+`src/utils/constants/scan-limits.ts`, `src/agent/protocol.ts`,
 `src/types/block-writes.ts`, and `src/jobs/{protocol,engine}.ts`.
 `bun run pack:build` generates their pack-compatible copies with
 `scripts/sync-pack-sources.mjs` before compiling.

@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 
 const root = new URL("../", import.meta.url);
 const sources = [
+  ["src/transport/task-protocol.ts", "behavior-pack/src/task-protocol.ts"],
+  ["src/utils/constants/scan-limits.ts", "behavior-pack/src/scan-limits.ts"],
   ["src/agent/protocol.ts", "behavior-pack/src/agent-protocol.ts"],
   ["src/jobs/protocol.ts", "behavior-pack/src/job-protocol.ts"],
   ["src/jobs/engine.ts", "behavior-pack/src/job-engine.ts"],
@@ -18,6 +20,8 @@ let stale = false;
 for (const [source, destination] of sources) {
   const content = readFileSync(new URL(source, root), "utf8")
     .replaceAll('"../agent/protocol.js"', '"./agent-protocol.js"')
+    .replaceAll('"../jobs/protocol.js"', '"./job-protocol.js"')
+    .replaceAll('"../types/block-writes.js"', '"./block-writes.js"')
     .replaceAll('"./protocol.js"', '"./job-protocol.js"');
   const expected = `// Generated from ${source} by scripts/sync-pack-sources.mjs. Do not edit.\n${content}`;
   const target = new URL(destination, root);

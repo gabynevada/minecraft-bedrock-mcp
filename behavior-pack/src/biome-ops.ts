@@ -13,28 +13,11 @@ import {
   type Vector3,
 } from "@minecraft/server";
 
-// Wire type — must match TaskBiomeOp in src/transport/pack-bridge.ts.
-export interface BiomeTask {
-  type: "biomeOp";
-  id: string;
-  op: "list" | "get" | "locate";
-  /** get/locate: origin is this player's location and dimension. */
-  playerName?: string;
-  /** get/locate: explicit origin when no player is given. */
-  location?: Vector3;
-  dimension?: string;
-  /** locate: full biome id, e.g. minecraft:cherry_grove. */
-  biome?: string;
-  /** locate: horizontal edge of the search box, centred on the origin. */
-  size?: number;
-}
-
-interface BiomeResult {
-  id: string;
-  statusCode: number;
-  statusMessage: string;
-  data?: unknown;
-}
+import type {
+  TaskBiomeOp as BiomeTask,
+  TaskResult as BiomeResult,
+} from "./task-protocol.js";
+export type { TaskBiomeOp as BiomeTask } from "./task-protocol.js";
 
 // The engine rejects boxes outside this range ("Invalid bounding box x size").
 export const MIN_LOCATE_SIZE = 128;

@@ -4,7 +4,11 @@ import {
   handleBlockWriteOp,
   handleBlockWriteBatch,
 } from "./block-ops.js";
+import { PACK_CAPABILITIES } from "./task-protocol.js";
 import type {
+  PollResponse,
+  HelloBody,
+  PackPlayer,
   Task,
   TaskResult,
   TaskCmd,
@@ -63,11 +67,6 @@ const BRIDGE_URL = "http://bridge:8059";
 const PACK_VERSION = "1.0.0";
 // Poll when the previous cycle completes; large handlers yield across ticks.
 const POLL_INTERVAL_TICKS = 1; // ~50 ms
-
-interface PollResponse {
-  tasks: Task[];
-  connected: boolean;
-}
 
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 
@@ -733,7 +732,7 @@ async function tick(): Promise<void> {
 
 // ─── Hello / registration ─────────────────────────────────────────────────────
 
-function buildPackPlayer(p: Player): Record<string, unknown> {
+function buildPackPlayer(p: Player): PackPlayer {
   return {
     name: p.name,
     xuid: null, // Entity IDs are not Xbox account IDs.
@@ -754,26 +753,11 @@ async function sendHello(): Promise<void> {
   const response = await post("/api/hello", {
     packVersion: PACK_VERSION,
     agentGeneration,
-    capabilities: {
-      simulatedPlayer: true,
-      biomes: true,
-      bulkBlockWrites: true,
-      smallWriteBatches: true,
-      guardedWrites: true,
-      ownedEntityGroups: true,
-      blockWriteModes: true,
-      regionReadiness: true,
-      regionReads: true,
-      regionRanges: true,
-      compactReads: true,
-      agentEvents: true,
-      jobEvents: true,
-      resultReceipts: true,
-    },
+    capabilities: PACK_CAPABILITIES,
     worldName: "BDS World",
     localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
     players: players.map(buildPackPlayer),
-  });
+  } satisfies HelloBody);
   agentEventToken =
     (JSON.parse(response) as { agentEventToken?: string }).agentEventToken ??
     "";

@@ -1,7 +1,7 @@
-/** Wire types for bridge task dispatch. Keep aligned with src/transport/pack-bridge.ts. */
+// Generated from src/transport/task-protocol.ts by scripts/sync-pack-sources.mjs. Do not edit.
+/** Canonical wire contract. The pack build generates the flat deployment copy. */
 import type { JobTask } from "./job-protocol.js";
 import type { AgentTask } from "./agent-protocol.js";
-import type { BiomeTask } from "./biome-ops.js";
 import type { TaskBlockWriteBatchOp } from "./block-writes.js";
 export type { TaskBlockWriteBatchOp } from "./block-writes.js";
 
@@ -51,6 +51,7 @@ export interface TaskEffectOp {
   op: "add" | "list" | "remove" | "clear";
   playerName: string;
   effect?: string;
+  /** Duration in seconds (converted to ticks pack-side). */
   duration?: number;
   amplifier?: number;
   showParticles?: boolean;
@@ -169,6 +170,21 @@ export interface TaskScoreboardOp {
   player?: string;
 }
 
+export interface TaskBiomeOp {
+  type: "biomeOp";
+  id: string;
+  op: "list" | "get" | "locate";
+  /** get/locate: origin is this player's location and dimension. */
+  playerName?: string;
+  /** get/locate: explicit origin when no player is given. */
+  location?: Vec3;
+  dimension?: string;
+  /** locate: full biome id, e.g. minecraft:cherry_grove. */
+  biome?: string;
+  /** locate: horizontal edge of the search box, centred on the origin. */
+  size?: number;
+}
+
 export type Task =
   | JobTask
   | AgentTask
@@ -184,12 +200,107 @@ export type Task =
   | TaskBlockWriteOp
   | TaskBlockWriteBatchOp
   | TaskScoreboardOp
-  | BiomeTask;
+  | TaskBiomeOp;
+
+// ─── Rich operation result shapes (data field of TaskResult) ─────────────────
+
+export interface EffectInfo {
+  type: string;
+  duration: number;
+  amplifier: number;
+}
+
+export interface EntityInfo {
+  id: string;
+  typeId: string;
+  location: Vec3;
+  nameTag: string;
+}
+
+export interface BlockInfo {
+  x: number;
+  y: number;
+  z: number;
+  block: string;
+  states: Record<string, string | number | boolean>;
+}
 
 export interface TaskResult {
   id: string;
   statusCode: number;
   statusMessage: string;
+  /** Extra structured data for rich operations (playerOp, dimQuery). */
   data?: unknown;
   detailUnavailable?: boolean;
+  /** Handler wall time, including cooperative yields; not exclusive CPU. */
+  executionMs?: number;
+}
+
+export interface PackPlayer {
+  name: string;
+  xuid: string | null;
+  isLocalPlayer: boolean;
+  isValid: boolean;
+  isLoaded: boolean;
+  rawName: string;
+  uniqueId: string | null;
+  uuid: string | null;
+  deviceId: string | null;
+}
+
+export interface HelloBody {
+  agentGeneration?: string;
+  capabilities?: Partial<PackCapabilities>;
+  packVersion: string;
+  worldName: string;
+  localPlayer: PackPlayer | null;
+  players: PackPlayer[];
+}
+
+export interface EventBody {
+  player?: PackPlayer;
+  type: "playerJoin" | "playerUpdate" | "playerLeave" | "chat";
+  playerName?: string;
+  sender?: string;
+  message?: string;
+}
+
+export const PACK_CAPABILITIES = {
+  simulatedPlayer: true,
+  biomes: true,
+  bulkBlockWrites: true,
+  smallWriteBatches: true,
+  guardedWrites: true,
+  ownedEntityGroups: true,
+  blockWriteModes: true,
+  regionReadiness: true,
+  regionReads: true,
+  regionRanges: true,
+  compactReads: true,
+  agentEvents: true,
+  jobEvents: true,
+  resultReceipts: true,
+} satisfies Record<string, boolean>;
+export type PackCapabilities = Record<keyof typeof PACK_CAPABILITIES, boolean>;
+
+/** Missing flags, malformed values and incomplete feature combinations
+ * select legacy behavior on every registration. */
+export function negotiateCapabilities(
+  raw: Partial<PackCapabilities> = {}
+): PackCapabilities {
+  const c = {} as PackCapabilities;
+  for (const key of Object.keys(
+    PACK_CAPABILITIES
+  ) as (keyof PackCapabilities)[])
+    c[key] = raw?.[key] === true;
+  c.smallWriteBatches &&= c.bulkBlockWrites;
+  c.guardedWrites &&= c.bulkBlockWrites;
+  c.regionRanges &&= c.regionReads;
+  c.jobEvents &&= c.agentEvents;
+  return c;
+}
+
+export interface PollResponse {
+  tasks: Task[];
+  connected: boolean;
 }
