@@ -127,7 +127,15 @@ async function castView(task) {
     const rowStart = task.rowStart ?? 0;
     const rowEnd = Math.min(task.rowEnd ?? height, height);
     const maxDistance = Math.min(task.maxDistance ?? 64, 160);
-    if (!eye || !f || !r || !u || !width || !height || rowEnd <= rowStart)
+    if (!eye ||
+        !f ||
+        !r ||
+        !u ||
+        ![width, height, rowStart, rowEnd].every(Number.isSafeInteger) ||
+        width < 1 ||
+        height < 1 ||
+        rowStart < 0 ||
+        rowEnd <= rowStart)
         return fail(task.id, "view requires eye, forward, right, up, width, height");
     if (width * (rowEnd - rowStart) > MAX_VIEW_RAYS)
         return fail(task.id, `view capped at ${MAX_VIEW_RAYS} rays per call`);
@@ -137,7 +145,15 @@ async function castView(task) {
     const palette = [];
     const paletteIndex = new Map();
     const output = new ViewRays(task.compact);
+    // Preserve the exact projection and ray count, including glass passes.
+    // The horizontal contribution is identical across rows of this slice.
+    const columns = Array.from({ length: width }, (_, i) => {
+        const sx = ((2 * (i + 0.5)) / width - 1) * tanX;
+        return { x: f.x + sx * r.x, y: f.y + sx * r.y, z: f.z + sx * r.z };
+    });
     for (let j = rowStart; j < rowEnd; j++) {
+        const sy = (1 - (2 * (j + 0.5)) / height) * tanY;
+        const ux = sy * u.x, uy = sy * u.y, uz = sy * u.z;
         for (let i = 0; i < width; i++) {
             // Checking the native clock for every ray is itself significant work.
             // At most 16 primary rays (64 glass passes) run between checkpoints.
@@ -146,11 +162,8 @@ async function castView(task) {
                 if (pause)
                     await pause;
             }
-            const sx = ((2 * (i + 0.5)) / width - 1) * tanX;
-            const sy = (1 - (2 * (j + 0.5)) / height) * tanY;
-            let dx = f.x + sx * r.x + sy * u.x;
-            let dy = f.y + sx * r.y + sy * u.y;
-            let dz = f.z + sx * r.z + sy * u.z;
+            const column = columns[i];
+            let dx = column.x + ux, dy = column.y + uy, dz = column.z + uz;
             const len = Math.hypot(dx, dy, dz) || 1;
             dx /= len;
             dy /= len;

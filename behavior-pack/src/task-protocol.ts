@@ -73,6 +73,8 @@ export interface TaskEntityOp {
   entityType?: string;
   location?: Vec3;
   maxDistance?: number;
+  /** Internal scan bounds. X/Z maxima are exclusive, Y is inclusive. */
+  sceneBounds?: { min: Vec3; max: Vec3 };
   closest?: number;
   tags?: string[];
   tagName?: string;

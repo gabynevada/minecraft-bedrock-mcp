@@ -51,7 +51,7 @@ export interface SurfaceObservation {
   readCalls: number;
   columns: HeightmapColumn[];
 }
-export type Observation = VolumeObservation | SurfaceObservation;
+export type Observation = PackedVolume | SurfaceObservation;
 
 export interface StructureCandidate {
   id: string;

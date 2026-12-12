@@ -769,7 +769,18 @@ export class FakeWorld {
     }
     const origin = task.location ??
       this.players[0]?.location ?? { x: 0, y: 0, z: 0 };
-    if (task.maxDistance !== undefined) {
+    if (task.op === "query" && task.sceneBounds) {
+      const { min, max } = task.sceneBounds;
+      pool = pool.filter(
+        ({ location: { x, y, z } }) =>
+          x >= min.x &&
+          x < max.x &&
+          y >= min.y &&
+          y <= max.y &&
+          z >= min.z &&
+          z < max.z
+      );
+    } else if (task.maxDistance !== undefined) {
       pool = pool.filter(
         (e) => dist(e.location, origin) <= (task.maxDistance as number)
       );

@@ -135,8 +135,13 @@ baseline uncertain. Untracked edits are treated as conflicts.
 
 `restore` requires an explicit `conflict_policy`. `abort` reads the current
 volume and refuses every write if any permutation differs from the tracked
-baseline, or if that baseline is uncertain. `overwrite` deliberately restores
-all captured permutations despite conflicts. Both verify restoration afterward.
+baseline, or if that baseline is uncertain. `overwrite` permits restoration
+despite conflicts. Both policies compare the entire volume with the original
+checkpoint and write only changed cells plus any linked halves of doors or
+beds affected by the edits or their supports. Counts reflect these writes.
+If the volume already matches, the fresh read verifies it and the tool reports
+zero writes. After any successful placement, the tool verifies the entire
+checkpoint again, including untouched cells.
 The read/check/write cycle is **not atomic** against player actions or other
 builders, and native block updates can affect neighboring cells.
 

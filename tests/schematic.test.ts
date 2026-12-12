@@ -5,7 +5,7 @@ import { BuildShapeTool } from "../src/tools/advanced/building/build-shape.js";
 import { SequenceTool } from "../src/tools/core/sequence.js";
 import { agentContext } from "../src/agent/context.js";
 import { SchematicCheckpoints } from "../src/tools/core/schematic-checkpoints.js";
-import type { VolumeObservation } from "../src/scan/types.js";
+import type { PackedVolume } from "../src/scan/types.js";
 import { PackTaskError } from "../src/transport/pack-errors.js";
 import { transformStates } from "../src/tools/core/schematic-transform.js";
 import type {
@@ -693,6 +693,106 @@ describe("stateful schematic capture and placement", () => {
     expect(f.blocks.get("0,64,0")?.block).toBe("minecraft:dirt");
     expect(f.blocks.get("1,64,0")?.block).toBe("minecraft:air");
   });
+  test("restore skips untouched permutations, verifies the entire grid and writes nothing on repeat", async () => {
+    const f = fixture();
+    f.blocks.set("0,64,0", {
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "x" },
+    });
+    f.blocks.set("1,64,0", {
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "z" },
+    });
+    const id = await checkpoint(f);
+    f.blocks.set("0,64,0", {
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "z" },
+    });
+    const request = {
+      action: "restore",
+      checkpoint_id: id,
+      conflict_policy: "overwrite",
+    } as const;
+    const restored = await f.schematic.execute(request);
+    expect(restored.data).toMatchObject({
+      requestedTotal: 1,
+      placedTotal: 1,
+      conflictCount: 1,
+      verified: true,
+    });
+    expect(f.writes).toEqual([
+      {
+        x: 0,
+        y: 64,
+        z: 0,
+        block: "minecraft:oak_log",
+        states: { pillar_axis: "x" },
+      },
+    ]);
+    expect(
+      (await f.schematic.execute({ ...request, conflict_policy: "abort" })).data
+    ).toMatchObject({ requestedTotal: 0, fillOps: 0, verified: true });
+    expect(f.writes).toHaveLength(1);
+    const original = f.world.setBlock.bind(f.world);
+    f.world.setBlock = async (...args) => {
+      await original(...args);
+      f.blocks.set("1,64,0", { block: "minecraft:gold_block", states: {} });
+    };
+    f.blocks.delete("0,64,0");
+    expect(await f.schematic.execute(request)).toMatchObject({
+      success: false,
+      outcome: "partial",
+    });
+  });
+  test("restoring one door half also replaces its partner in order, leaving other columns untouched", async () => {
+    const f = fixture();
+    for (const y of [64, 65])
+      f.blocks.set("0," + y + ",0", {
+        block: "minecraft:wooden_door",
+        states: { upper_block_bit: y === 65 },
+      });
+    const cp = await f.schematic.execute({
+      action: "checkpoint",
+      bounds: { ...checkpointBounds, max: { x: 1, y: 65, z: 0 } },
+    });
+    f.blocks.delete("0,64,0");
+    const restored = await f.schematic.execute({
+      action: "restore",
+      checkpoint_id: (cp.data as { checkpoint_id: string }).checkpoint_id,
+      conflict_policy: "overwrite",
+    });
+    expect(restored.data).toMatchObject({ requestedTotal: 2, verified: true });
+    expect(f.writes.map((p) => [p.x, p.y])).toEqual([
+      [0, 64],
+      [0, 65],
+    ]);
+  });
+  test("restore places a west-facing bed foot before its head when support changes", async () => {
+    const f = fixture();
+    for (const x of [0, 1]) {
+      f.blocks.set(x + ",64,0", { block: "minecraft:stone", states: {} });
+      f.blocks.set(x + ",65,0", {
+        block: "minecraft:bed",
+        states: { head_piece_bit: x === 0, direction: 1 },
+      });
+    }
+    const cp = await f.schematic.execute({
+      action: "checkpoint",
+      bounds: { ...checkpointBounds, max: { x: 1, y: 65, z: 0 } },
+    });
+    f.blocks.delete("0,64,0");
+    const restored = await f.schematic.execute({
+      action: "restore",
+      checkpoint_id: (cp.data as { checkpoint_id: string }).checkpoint_id,
+      conflict_policy: "overwrite",
+    });
+    expect(restored.data).toMatchObject({ requestedTotal: 3, verified: true });
+    expect(f.writes.map((p) => [p.x, p.y])).toEqual([
+      [0, 64],
+      [1, 65],
+      [0, 65],
+    ]);
+  });
   test("checkpoint baseline rejects a concurrent edit during post-write readback", async () => {
     const f = fixture();
     const id = await checkpoint(f);
@@ -845,8 +945,8 @@ describe("stateful schematic capture and placement", () => {
   test("checkpoint cache enforces retention capacity and expiration", () => {
     const store = new SchematicCheckpoints();
     const observation = {
-      points: Array.from({ length: 32768 }, () => ({})),
-    } as VolumeObservation;
+      indices: new Uint16Array(32768),
+    } as PackedVolume;
     const entries = Array.from({ length: 4 }, () =>
       store.create(observation, 300)
     );

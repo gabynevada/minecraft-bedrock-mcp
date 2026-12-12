@@ -16,13 +16,13 @@ import type {
   BlockWriteReceipt,
 } from "../types/block-writes.js";
 import { readAdmissionSnapshot } from "../utils/bounded-reads.js";
-import { takeTasks, TaskPerformance } from "./task-performance.js";
+import { readCost, takeTasks, TaskPerformance } from "./task-performance.js";
 import { OperationReceipts, receiptOwner } from "./operation-receipts.js";
 /**
  * PackBridge — HTTP-polling bridge between the Bun MCP server and a Minecraft
  * behavior pack running inside BDS.
  *
- * The behavior pack polls GET /api/poll every ~50 ms (1 tick), executes the
+ * The behavior pack holds one bounded GET /api/poll while idle, executes the
  * returned tasks using @minecraft/server scripting API or runCommand, then
  * POSTs all results back via POST /api/results.  Events (playerJoin, etc.)
  * arrive via POST /api/event.  The pack registers on startup via POST /api/hello.
@@ -107,6 +107,8 @@ export interface TaskEntityOp {
   entityType?: string;
   location?: Vec3;
   maxDistance?: number;
+  /** Internal scan bounds. X/Z maxima are exclusive, Y is inclusive. */
+  sceneBounds?: { min: Vec3; max: Vec3 };
   closest?: number;
   tags?: string[];
   tagName?: string;
@@ -331,6 +333,35 @@ interface Pending {
 
 export class PackBridge {
   private taskQueue: Task[] = [];
+  /** Exports may join a queued read only before a dispatch or ordering barrier. */
+  readEpoch = 0;
+  private waitingPoll?:
+    | { wake: () => void; invalidate: () => void }
+    | undefined;
+
+  /** At most one held response. Do not take tasks for a closed or superseded
+   * poll. Briefly collect siblings so rolling scans can fill one dispatch. */
+  private waitForTasks(res: ServerResponse): Promise<boolean> {
+    return new Promise((resolve) => {
+      let flush: ReturnType<typeof setTimeout> | undefined;
+      const finish = (valid: boolean) => {
+        clearTimeout(timeout);
+        clearTimeout(flush);
+        res.off("close", invalidate);
+        this.waitingPoll = undefined;
+        resolve(valid);
+      };
+      const invalidate = () => finish(false);
+      const timeout = setTimeout(() => finish(true), 400);
+      this.waitingPoll = {
+        invalidate,
+        wake: () => {
+          flush ??= setTimeout(() => finish(true), 4);
+        },
+      };
+      res.once("close", invalidate);
+    });
+  }
   private readonly dispatchState: { lastOwner?: string } = {};
   readonly operationReceipts = new OperationReceipts();
   private supportsResultReceipts = false;
@@ -582,7 +613,9 @@ export class PackBridge {
         timer,
       });
       this.pendingBytes += bytes;
+      if (readCost(task) === undefined) this.readEpoch++;
       this.taskQueue.push(task);
+      this.waitingPoll?.wake();
     });
   }
 
@@ -724,6 +757,8 @@ export class PackBridge {
     try {
       if (method === "POST" && url === "/api/hello") {
         const body = await readJson<HelloBody>(req);
+        this.waitingPoll?.invalidate();
+        this.readEpoch++;
         if (
           this.agentGeneration &&
           body.agentGeneration !== this.agentGeneration
@@ -765,7 +800,23 @@ export class PackBridge {
       }
 
       if (method === "GET" && url === "/api/poll") {
+        // Old packs continue to receive an immediate response. An obsolete
+        // token cannot consume tasks after the next world has registered.
+        const token = req.headers["x-mcp-poll"];
+        if (token !== undefined && token !== this.eventToken) {
+          json({ tasks: [], connected: false });
+          return;
+        }
         this._lastPollAt = Date.now();
+        this.waitingPoll?.invalidate();
+        if (token && this._connected && this.taskQueue.length === 0) {
+          const valid = await this.waitForTasks(res);
+          if (res.destroyed) return;
+          if (!valid || !this._connected || token !== this.eventToken) {
+            json({ tasks: [], connected: false });
+            return;
+          }
+        }
         const tasks = takeTasks(
           this.taskQueue,
           (id) => this.pending.get(id)?.enqueuedAt ?? Date.now(),
@@ -776,6 +827,7 @@ export class PackBridge {
             state: this.dispatchState,
           }
         );
+        if (tasks.length) this.readEpoch++;
         for (const task of tasks) {
           const pending = this.pending.get(task.id);
           if (pending) pending.dispatchedAt = Date.now();
@@ -1000,6 +1052,8 @@ export class PackBridge {
   }
 
   private markDisconnected(reason: string): void {
+    this.waitingPoll?.invalidate();
+    this.readEpoch++;
     this.eventToken = randomUUID();
     this.agentEvents.reset();
     if (!this._connected) return;

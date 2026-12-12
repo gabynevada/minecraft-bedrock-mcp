@@ -296,6 +296,8 @@ export interface EntityOpArgs {
   entityType?: string;
   location?: Vector3;
   maxDistance?: number;
+  /** Internal scan bounds. X/Z maxima are exclusive, Y is inclusive. */
+  sceneBounds?: { min: Vector3; max: Vector3 };
   closest?: number;
   tags?: string[];
   tagName?: string;
@@ -423,6 +425,8 @@ export interface World {
   effectOp(args: EffectOpArgs): Promise<PackOpResult>;
   entityOp(args: EntityOpArgs): Promise<PackOpResult>;
   readonly supportsGuardedWrites?: boolean;
+  /** Changes on every dispatch, mutation enqueue, disconnect and registration. */
+  readonly readEpoch?: number;
   readonly supportsRegionReads?: boolean;
   readonly supportsCompactReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;

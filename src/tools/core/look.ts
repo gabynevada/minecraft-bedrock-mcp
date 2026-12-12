@@ -9,7 +9,10 @@ import type { AgentSnapshot } from "../../agent/protocol.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import type { Player, PlayerQueryResult } from "../../types/minecraft.js";
-import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
+import {
+  withLoadedRegion,
+  isRegionReady,
+} from "../../utils/integration/ensure-loaded.js";
 import { readBatches } from "../../utils/bounded-reads.js";
 import {
   cameraBasis,
@@ -412,18 +415,30 @@ export class LookTool extends BaseTool {
         await cast();
       } else {
         const r = Math.min(maxDistance, LOAD_RADIUS);
-        await withLoadedRegion(
-          this.world,
-          {
-            minX: eye.x - r,
-            minY: Math.max(-64, eye.y - 32),
-            minZ: eye.z - r,
-            maxX: eye.x + r,
-            maxY: Math.min(319, eye.y + 32),
-            maxZ: eye.z + r,
-          },
-          cast
-        );
+        const min = {
+          x: Math.floor(eye.x - r),
+          y: Math.max(-64, Math.floor(eye.y - 32)),
+          z: Math.floor(eye.z - r),
+        };
+        const max = {
+          x: Math.floor(eye.x + r),
+          y: Math.min(319, Math.floor(eye.y + 32)),
+          z: Math.floor(eye.z + r),
+        };
+        if (await isRegionReady(this.world, min, max)) await cast();
+        else
+          await withLoadedRegion(
+            this.world,
+            {
+              minX: min.x,
+              minY: min.y,
+              minZ: min.z,
+              maxX: max.x,
+              maxY: max.y,
+              maxZ: max.z,
+            },
+            cast
+          );
       }
 
       if (this.visibleEntities && !selfView)

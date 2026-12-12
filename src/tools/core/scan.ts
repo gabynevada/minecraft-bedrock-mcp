@@ -1,12 +1,13 @@
+import { volumePosition } from "../../scan/grid.js";
 import { BaseTool } from "../base/tool.js";
 import type { InputSchema, ToolCallResult } from "../../types.js";
-import type { World } from "../../types/minecraft.js";
+import type { Vector3, World } from "../../types/minecraft.js";
 import { agentContext } from "../../agent/context.js";
 import { scanSchema, type ScanArgs } from "../../scan/schema.js";
 import { ScanSnapshots, type ScanSnapshot } from "../../scan/snapshots.js";
 import {
   readSurface,
-  readVolume,
+  readPackedVolume,
   validateBounds2,
   validateBounds3,
 } from "../../scan/reader.js";
@@ -21,10 +22,13 @@ import type {
   Observation,
   SurfaceObservation,
   SurveyAnalysis,
-  VolumeObservation,
+  PackedVolume,
 } from "../../scan/types.js";
 import { renderHeightmap } from "../../utils/render/heightmap-ascii.js";
-import { renderVolume } from "../../utils/render/volume-ascii.js";
+import {
+  renderVolume,
+  type VoxelCell,
+} from "../../utils/render/volume-ascii.js";
 import {
   renderTerrainViews,
   renderVoxelViews,
@@ -180,7 +184,7 @@ export class ScanTool extends BaseTool {
           ...(args.exclude ? { exclude: args.exclude.map(logicalBounds) } : {}),
           ...(args.setback !== undefined ? { setback: args.setback } : {}),
         };
-        const observation = await readVolume(
+        const observation = await readPackedVolume(
           world,
           siteReadBounds(requirements)
         );
@@ -204,7 +208,7 @@ export class ScanTool extends BaseTool {
       let historical = false;
       const warnings: string[] = [];
       if ("bounds" in args) {
-        const observation = await readVolume(
+        const observation = await readPackedVolume(
           world,
           validateBounds3(args.bounds)
         );
@@ -247,7 +251,7 @@ export class ScanTool extends BaseTool {
             warnings.push(
               "The candidate touched the survey boundary; its full horizontal extent is unknown."
             );
-          const observation = await readVolume(world, bounds);
+          const observation = await readPackedVolume(world, bounds);
           this.current(world, generation);
           snapshot = this.snapshots.put(owner(), observation);
           snapshot.scene = await this.scene(world, observation);
@@ -411,7 +415,7 @@ export class ScanTool extends BaseTool {
     args: InspectArgs,
     warnings: string[]
   ): ToolCallResult {
-    const observation = snapshot.observation as VolumeObservation;
+    const observation = snapshot.observation as PackedVolume;
     const entities = snapshot.scene?.entities ?? [];
     const { min, max } = observation.bounds;
     const size: [number, number, number] = [
@@ -419,14 +423,17 @@ export class ScanTool extends BaseTool {
       max.y - min.y + 1,
       max.z - min.z + 1,
     ];
-    const cells = observation.points
-      .filter((p) => p.loaded && p.block !== null && !AIR.has(p.block))
-      .map((p) => ({ ...p, block: p.block! }));
-    const unknown = observation.points
-      .filter((p) => !p.loaded)
-      .map(({ x, y, z }) => ({ x, y, z }));
+    const cells: VoxelCell[] = [];
+    const unknown: Vector3[] = [];
     const counts: Record<string, number> = {};
-    for (const c of cells) counts[c.block] = (counts[c.block] ?? 0) + 1;
+    for (let i = 0; i < observation.indices.length; i++) {
+      const sample = observation.palette[observation.indices[i]! - 1];
+      if (!sample) unknown.push(volumePosition(observation.bounds, i));
+      else if (!AIR.has(sample.block)) {
+        cells.push({ ...volumePosition(observation.bounds, i), ...sample });
+        counts[sample.block] = (counts[sample.block] ?? 0) + 1;
+      }
+    }
     const materials = Object.entries(counts)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 12)
@@ -511,11 +518,17 @@ export class ScanTool extends BaseTool {
     try {
       const response = await world.entityOp({
         op: "query",
+        // New packs filter the box before truncating. Keep a covering
+        // sphere and the final location check for older packs.
+        sceneBounds: {
+          min: { x: bounds.min.x, y: y0 - 2, z: bounds.min.z },
+          max: { x: bounds.max.x + 1, y: y1 + 1, z: bounds.max.z + 1 },
+        },
         location: center,
         maxDistance: Math.ceil(
           Math.hypot(
             (bounds.max.x - bounds.min.x + 1) / 2,
-            (y1 - y0 + 1) / 2,
+            (y1 - y0 + 1) / 2 + 2,
             (bounds.max.z - bounds.min.z + 1) / 2
           )
         ),

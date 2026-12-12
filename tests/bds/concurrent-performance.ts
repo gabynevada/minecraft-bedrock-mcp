@@ -1,7 +1,7 @@
 /**
  * Bounded concurrency and bulk-write regression fixture for local-test-world.
  * Run after bds.sh up --scene: bun tests/bds/concurrent-performance.ts
- * Mutations are confined to a checkpointed 32³ volume outside the scene.
+ * Block edits use a checkpointed 32³ volume outside the scene. Owned entity groups are removed by handle.
  * Status metrics are cumulative counters/recent samples, not isolated CPU time.
  * Normal-terrain biome searches and managed-agent load require separate world
  * and agent profiles; this fixture deliberately records them as untested.
@@ -228,6 +228,10 @@ async function check(name: string, run: () => Promise<void>): Promise<void> {
     save();
   }
 }
+function completed(snapshot: Data, task: string): number {
+  const tasks = object(object(snapshot["performance"])["tasks"]);
+  return Number(object(tasks[task] ?? {})["completed"] ?? 0);
+}
 function assertRead(data: Data, cells: number, block?: string): void {
   const coverage = object(data["coverage"]);
   assert.equal(coverage["complete"], true);
@@ -277,10 +281,6 @@ try {
     assert.equal(result.data["blocksPlaced"], 32768);
     assert.equal(result.data["fullyPlaced"], true);
     const after = await status("dense-fill");
-    function completed(snapshot: Data, task: string): number {
-      const tasks = object(object(snapshot["performance"])["tasks"]);
-      return Number(object(tasks[task] ?? {})["completed"] ?? 0);
-    }
     for (const task of ["cmd", "blockQueryOp.loaded", "blockWriteBatchOp"]) {
       assert.equal(
         completed(after, task) - completed(before, task),
@@ -626,6 +626,97 @@ try {
         readbacks.map((r) => r.data["block"]),
         ["minecraft:diamond_block", "minecraft:air", "minecraft:gold_block"]
       );
+    }
+  );
+
+  await check(
+    "warm camera uses exact rays and no additional lease",
+    async () => {
+      const start = await status("camera-ready");
+      const view = await call(
+        "look",
+        {
+          x: 96,
+          y: -57,
+          z: 96,
+          distance: 8,
+          quality: "low",
+          yaw: 0,
+          pitch: 45,
+        },
+        "warm-camera"
+      );
+      assert.equal(view.row.imageCount, 1);
+      const end = await status("camera-done");
+      assert.equal(completed(end, "cmd"), completed(start, "cmd"));
+      assert.equal(
+        completed(end, "blockQueryOp.loaded") -
+          completed(start, "blockQueryOp.loaded"),
+        1
+      );
+      const rays = (s: Data) =>
+        Number(
+          object(
+            object(object(s["performance"])["tasks"])["blockQueryOp.view"]
+          )["workUnits"]
+        );
+      assert.equal(rays(end) - rays(start), 96 * 54);
+    }
+  );
+
+  await check(
+    "scan filters out-of-bounds entities before truncation",
+    async () => {
+      const handles: string[] = [];
+      try {
+        for (const [x, count] of [
+          [99, 65],
+          [96, 1],
+        ] as const) {
+          const spawn = await call(
+            "entities",
+            {
+              op: "spawn",
+              entityType: "minecraft:armor_stand",
+              x,
+              y: -60,
+              z: 90,
+              radius: 0,
+              count,
+              owned: true,
+            },
+            "spawn-" + count
+          );
+          handles.push(String(spawn.data["group_id"]));
+          assert.equal(spawn.data["spawned"], count);
+        }
+        const scan = await call(
+          "scan",
+          {
+            action: "inspect",
+            bounds: {
+              min: { x: 95, y: -60, z: 83 },
+              max: { x: 97, y: -57, z: 97 },
+            },
+            render: { format: "text" },
+          },
+          "crowded-scan"
+        );
+        const entities = scan.data["entities"] as Data[];
+        assert.equal(entities.length, 1);
+        assert.equal(entities[0]!["typeId"], "minecraft:armor_stand");
+        assert(Number(entities[0]!["x"]) < 98);
+      } finally {
+        await drain(
+          handles.map((group_id, i) =>
+            call(
+              "entities",
+              { op: "group_remove", group_id },
+              "remove-group-" + i
+            )
+          )
+        );
+      }
     }
   );
 

@@ -1,3 +1,4 @@
+import { volumePosition, volumeIndex } from "./grid.js";
 import { agentContext } from "../agent/context.js";
 import type { World } from "../types/minecraft.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
@@ -266,16 +267,6 @@ export async function readPackedVolume(
   );
 }
 
-export function volumePosition({ min, max }: Bounds3, i: number) {
-  const width = max.x - min.x + 1,
-    depth = max.z - min.z + 1;
-  return {
-    x: min.x + (i % width),
-    y: min.y + Math.floor(i / (width * depth)),
-    z: min.z + (Math.floor(i / width) % depth),
-  };
-}
-
 async function scanVolume(
   world: World,
   bounds: Bounds3
@@ -364,12 +355,7 @@ async function scanVolume(
             }
           );
           for (const sample of accepted.values()) {
-            const { min, max } = bounds;
-            const i =
-              sample.x -
-              min.x +
-              (max.x - min.x + 1) *
-                (sample.z - min.z + (max.z - min.z + 1) * (sample.y - min.y));
+            const i = volumeIndex(bounds, sample.x, sample.y, sample.z);
             indices[i] = intern(sample.block, sample.states);
           }
           return true;
