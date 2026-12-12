@@ -170,7 +170,7 @@ export class JobEngine {
             (op) =>
               op.type !== "command" ||
               typeof op.command !== "string" ||
-              op.command.length > 8192
+              op.command.length > L.commandCharacters
           ))
       )
         throw new Error("INVALID_SUBMISSION");

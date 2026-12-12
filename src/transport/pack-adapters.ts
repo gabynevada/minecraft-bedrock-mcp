@@ -747,8 +747,8 @@ export class PackScoreboardAdapter implements Scoreboard {
   }
 
   async removeObjective(id: string): Promise<boolean> {
-    const r = await this.cmd(`objectives remove ${id}`);
-    return r.statusCode >= 0;
+    requireSuccess(await this.cmd(`objectives remove ${id}`));
+    return true;
   }
 
   async getScore(player: string, objectiveId: string): Promise<number> {

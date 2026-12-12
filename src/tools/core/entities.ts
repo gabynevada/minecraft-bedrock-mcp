@@ -8,8 +8,7 @@ import {
   coordinateGroup,
   type Shape,
 } from "../schema-helpers.js";
-import { SpawnTool } from "./spawn.js";
-import type { World } from "../../types/minecraft.js";
+import { SpawnService } from "./spawn.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 
@@ -133,17 +132,6 @@ function createInputSchema() {
  */
 export class EntitiesTool extends BaseTool {
   readonly name = "entities";
-  private readonly spawner = new SpawnTool();
-  override setWorld(world: World | null): void {
-    super.setWorld(world);
-    this.spawner.setWorld(world);
-  }
-  override setCommandExecutor(
-    executor: (command: string) => Promise<ToolCallResult>
-  ): void {
-    super.setCommandExecutor(executor);
-    this.spawner.setCommandExecutor(executor);
-  }
   readonly description =
     "Query/filter/operate on overworld entities. spawn requires entityType,count,x,y,z; optional radius,pattern:ring/grid/scatter,y_offset,seed. Set owned:true to capture exact IDs and return group_id. group_query/group_remove require that handle and the same credentials; cleanup never uses broad filters. Missing/unloaded IDs remain reported and retained for retry. Groups survive bridge reconnects, not world restarts; 128 retained groups, empty receipts expire after ten minutes. query returns max 64; count counts matches; remove despawns matches (players skipped); tag_add/tag_remove require tagName. Non-group operations require entityType, maxDistance+location, closest, or tags. Search origin defaults to the first player.";
 
@@ -225,7 +213,9 @@ export class EntitiesTool extends BaseTool {
           "spawn requires entityType, count, x, y, z"
         );
       }
-      return this.spawner.execute({
+      return new SpawnService(this.world, (commands) =>
+        this.executeBatch(commands, false)
+      ).execute({
         ...args,
         entity: args.entityType,
         count: args.count,

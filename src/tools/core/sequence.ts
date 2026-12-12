@@ -26,7 +26,6 @@ const stepSchema = z.union([
   z
     .object({
       type: z.literal("wait"),
-      tool: z.string().optional(),
       ...controls,
     })
     .strict(),
@@ -34,8 +33,8 @@ const stepSchema = z.union([
     .object({ tool: z.string().min(1), type: z.string().min(1), ...controls })
     .passthrough()
     .refine(
-      (step) => !("arguments" in step),
-      "Use tool and arguments without legacy type/inline parameters"
+      (step) => step.type !== "wait" && !("arguments" in step),
+      "Use a standalone wait step or tool with arguments"
     ),
 ]);
 const sequenceSchema = z
@@ -111,7 +110,7 @@ export class SequenceTool extends BaseTool {
       { tool: BaseTool; args: Record<string, unknown> }
     >();
     for (const step of steps) {
-      if (step.type === "wait" && !("arguments" in step)) continue;
+      if (step.type === "wait") continue;
       const tool = step.tool ? this.toolRegistry.get(step.tool) : undefined;
       if (!tool)
         return this.createErrorResponse(

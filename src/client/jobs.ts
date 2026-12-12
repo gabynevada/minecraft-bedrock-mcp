@@ -1,3 +1,4 @@
+import { sdkEnvelope } from "./mcp-result.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Client } from "@modelcontextprotocol/client";
@@ -11,7 +12,10 @@ import type {
 export type { JobOperation, JobSummary } from "../jobs/protocol.js";
 export class JobError extends Error {}
 export class JobsClient {
-  constructor(private sdk: Pick<Client, "callTool">) {}
+  constructor(
+    private sdk: Pick<Client, "callTool"> &
+      Partial<Pick<Client, "readResource">>
+  ) {}
   async call<T>(input: JobInput, signal?: AbortSignal): Promise<T> {
     let attempts = 0;
     for (;;) {
@@ -31,12 +35,14 @@ export class JobsClient {
         await delay(Math.min(2000, 200 * 2 ** attempts), undefined, { signal });
         continue;
       }
-      const body = result.structuredContent as
-        | { success?: boolean; message?: string; data?: T }
-        | undefined;
+      const body = result.structuredContent
+        ? await sdkEnvelope(this.sdk, result, "jobs", signal)
+        : undefined;
       if (!body || body.success !== true) {
         if (
           body?.message?.startsWith("JOB_TRANSPORT_UNAVAILABLE") &&
+          !(result.structuredContent as { delivery?: unknown } | undefined)
+            ?.delivery &&
           ++attempts < 5
         ) {
           await delay(Math.min(2000, 200 * 2 ** attempts), undefined, {
@@ -54,7 +60,31 @@ export class JobsClient {
           body?.message ?? (details || "Invalid jobs response")
         );
       }
-      return body.data as T;
+      const data = body.data as
+        | (Partial<JobSummary> & {
+            server_time?: number;
+            results?: JobReceipt[];
+            truncated?: boolean;
+          })
+        | undefined;
+      if (
+        result.isError ||
+        !data ||
+        typeof data.generation !== "string" ||
+        (input.action === "capabilities"
+          ? !Number.isSafeInteger(data.server_time)
+          : !data.job_id ||
+            data.job_id !== input.job_id ||
+            data.generation !== input.generation ||
+            !["completed", "failed", "running", "cancelled", "open"].includes(
+              data.state ?? ""
+            ) ||
+            (input.action === "results" &&
+              (!Array.isArray(data.results) ||
+                typeof data.truncated !== "boolean")))
+      )
+        throw new JobError("Invalid jobs response for " + input.action);
+      return data as T;
     }
   }
   async create(

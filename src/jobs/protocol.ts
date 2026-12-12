@@ -7,6 +7,7 @@ export const JOB_LIMITS = {
   clockSkewMs: 5000,
   operations: 100_000,
   append: 1024,
+  commandCharacters: 8192,
   buffered: 4096,
   bytes: 1_048_576,
   results: 128,
