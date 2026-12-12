@@ -27,12 +27,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [core, agents, recovery]
+        profile: [core, agents, recovery, performance]
     env:
       # Ephemeral, isolated, offline stack — a fixed throwaway token is fine.
       MCP_BRIDGE_TOKEN: e2e-token
       BDS_VERSION: ${{ github.event.inputs.bds_version || 'LATEST' }}
       BDS_TEST_PROFILES: ${{ matrix.profile }}
+      MC_CONCURRENT_SAMPLES: "2"
+      MC_SHARED_SAMPLES: "2"
+      MC_SHARED_LEVELS: "1,4,8"
       MCP_AGENT_MODE: manual
       MCP_AGENT_CREDENTIALS: '{"team":{"token":"access-team-token","max_agents":2},"other":{"token":"access-other-token","max_agents":1}}'
     steps:

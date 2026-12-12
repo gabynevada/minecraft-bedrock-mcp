@@ -238,6 +238,11 @@ function assertRead(data: Data, cells: number, block?: string): void {
   assert.equal(coverage["unknown"], 0);
   assert.equal(coverage["requested"], cells);
   assert.equal(coverage["observed"], cells);
+  const calls = Number(object(object(data["result"])["stats"])["scanCalls"]);
+  assert(
+    calls > 0 && calls <= Math.ceil(cells / 2048),
+    "Loaded region exceeded its slice budget"
+  );
   if (block) {
     const result = object(data["result"]);
     assert.equal(object(result["stats"])["matched"], cells);

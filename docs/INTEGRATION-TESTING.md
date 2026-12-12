@@ -60,12 +60,13 @@ rebuilds the pack on startup; use `bds.sh pack --scene` after pack edits or
 
 The [suite manifest](../tests/bds/suite-manifest.ts) defines independent profiles:
 
-| Profile    | Coverage                                                                        | Prerequisites                                                 |
-| ---------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `core`     | Basic tools, scene, scan, catalog, blocks, owned groups, construction, receipts | Loaded pack; network-player checks may skip                   |
-| `agents`   | Named players, access controls, observation, camera and adapter contracts       | Manual agent mode and test owner credentials                  |
-| `recovery` | Transport and jobs across bridge restarts                                       | Manual agent mode, test owner credentials, host Docker access |
-| `goals`    | Character goal scenarios                                                        | Manual agent mode; inspect fixture model requirements         |
+| Profile       | Coverage                                                                        | Prerequisites                                                 |
+| ------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `core`        | Basic tools, scene, scan, catalog, blocks, owned groups, construction, receipts | Loaded pack; network-player checks may skip                   |
+| `agents`      | Named players, access controls, observation, camera and adapter contracts       | Manual agent mode and test owner credentials                  |
+| `recovery`    | Transport and jobs across bridge restarts                                       | Manual agent mode, test owner credentials, host Docker access |
+| `performance` | Exact region reads, concurrent workloads and independent controllers            | Isolated flat scene, host Bun and Docker with cgroup v2       |
+| `goals`       | Character goal scenarios                                                        | Manual agent mode; inspect fixture model requirements         |
 
 Select profiles explicitly, for example
 `BDS_TEST_PROFILES=core,agents bun tests/bds/run-suites.ts`. A core pass does not
@@ -116,7 +117,7 @@ The one-shot runner stages the committed pack scripts; rebuild those first after
 source edits. Set `BDS_REQUIRE_BOT=1` to require successful network-player checks.
 An optional bot skip is not a pass for player coverage. The
 [nightly/manual workflow](../.github/workflows/bds-e2e.yml) runs independent
-`core`, `agents`, and `recovery` jobs. Real BDS tests are not part of ordinary
+`core`, `agents`, `recovery` and `performance` jobs. Real BDS tests are not part of ordinary
 pull-request CI; model-dependent `goals` remain explicitly selected local runs.
 
 The one-shot runner also accepts `BDS_TEST_PROFILES=agents` or `recovery` with
@@ -124,6 +125,30 @@ the test credentials above. These profiles require host Bun dependencies and
 Docker access, rebuild/start the disposable stack with the local runbook, and
 run fixtures on the host so intentional container restarts do not stop the
 runner. Core keeps its lightweight container runner.
+
+To reproduce the nightly performance profile, run this from a clean, stopped
+disposable stack. It creates the standard scene, runs the three fixtures
+serially, collects evidence and tears the stack down.
+
+```sh
+BDS_TEST_PROFILES=performance MC_CONCURRENT_SAMPLES=2 MC_SHARED_SAMPLES=2 \
+  MC_SHARED_LEVELS=1,4,8 BDS_ARTIFACT_DIR=/tmp/mcp-performance \
+  bun run test:bds:full
+```
+
+Each fixture writes raw calls and correctness checks in `results.json`.
+A successful fixture also produces `performance.json` with its task counter
+deltas, latency percentiles and cgroup memory for both containers. The
+overall percentiles include setup and cleanup calls. Use the workload
+groups and raw calls to compare specific scenarios. Memory snapshots cover
+the entire container, including cache. Where available, `peakBytes` is the
+high-water mark since container startup and can include earlier fixtures.
+
+The job fails on incorrect coverage or materials, excessive slice counts
+for loaded volumes, starvation of cheap reads, timeouts, missing telemetry,
+counter resets or outstanding bridge work. Latency and memory measurements
+are recorded for comparisons on like hardware. Hosted runners vary in
+speed, so the job imposes no fixed millisecond threshold.
 
 Logs, suite receipts and fixture artifacts are copied before containers are
 removed, on success and failure. The default destination is

@@ -81,6 +81,12 @@ export const bdsSuites = [
     requires:
       "host Docker access, manual mode, docs/INTEGRATION-TESTING.md test credentials",
   },
+  ...(["region", "concurrent", "shared"] as const).map((name) => ({
+    id: "performance-" + name,
+    path: "tests/bds/" + name + "-performance.ts",
+    profile: "performance" as const,
+    requires: "isolated flat scene, host Docker access and cgroup v2",
+  })),
   {
     id: "goals",
     path: "tests/bds/agent-goals.ts",
