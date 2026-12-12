@@ -19,9 +19,10 @@ omit the header still receive immediate responses.
 the world/player interfaces and `pack-errors.ts` classifies transport failures.
 On the pack side, `main.ts` dispatches tasks, `block-ops.ts` handles native block
 operations, and `task-context.ts` shares budget and dimension access.
-`agent-registry.ts` handles agent record serialization and restart recovery. The agent
-protocol and job protocol/scheduler have canonical sources under `src/`; the
-pack build generates their deployable copies. See [development](development.md).
+`agent-registry.ts` handles agent record serialization and restart recovery. The bridge and pack share
+wire types, capability flags and scan bounds. Each hello negotiates features
+from scratch. Missing flags and incomplete combinations select legacy paths.
+The pack build generates deployable copies of these and the agent and job sources. See [development](development.md).
 
 ## Contracts and execution
 

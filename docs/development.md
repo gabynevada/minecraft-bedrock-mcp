@@ -59,7 +59,8 @@ needed.
 
 ## Shared bridge and pack sources
 
-Edit the canonical agent protocol at `src/agent/protocol.ts`, block write
+Edit the wire types and capability negotiation in `src/transport/task-protocol.ts`
+and scan bounds in `src/utils/constants/scan-limits.ts`. Edit the agent protocol at `src/agent/protocol.ts`, block write
 protocol at `src/types/block-writes.ts`, and job protocol and scheduler at
 `src/jobs/protocol.ts` and `src/jobs/engine.ts`.
 `scripts/sync-pack-sources.mjs` generates their pack-compatible copies in

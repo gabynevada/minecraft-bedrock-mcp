@@ -1,3 +1,4 @@
+import { SCAN_LIMITS } from "./scan-limits.js";
 export function regionScanLayout(from, to, offset, count) {
     if (!from || !to)
         throw new Error("scan_region requires from/to");
@@ -14,7 +15,7 @@ export function regionScanLayout(from, to, offset, count) {
     const width = to.x - from.x + 1;
     const depth = to.z - from.z + 1;
     const volume = width * depth * (to.y - from.y + 1);
-    if (!Number.isSafeInteger(volume) || volume > 32768)
+    if (!Number.isSafeInteger(volume) || volume > SCAN_LIMITS.MAX_VOLUME_CELLS)
         throw new Error("scan_region volume exceeds 32768 cells");
     if (offset === undefined ||
         count === undefined ||
@@ -22,7 +23,7 @@ export function regionScanLayout(from, to, offset, count) {
         !Number.isSafeInteger(count) ||
         offset < 0 ||
         count < 1 ||
-        count > 2048 ||
+        count > SCAN_LIMITS.REGION_BATCH ||
         offset + count > volume)
         throw new Error("scan_region requires an in-bounds slice of 1..2048 cells");
     return { from, to, width, depth, offset, count };

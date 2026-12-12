@@ -1,3 +1,4 @@
+import type { Task, TaskResult } from "../transport/task-protocol.js";
 /**
  * Minecraft operations exposed by the HTTP bridge adapters.
  * Adapters explicitly implement these interfaces; tools depend only on this
@@ -264,114 +265,20 @@ export interface Scoreboard {
  * `statusCode < 0` means the operation failed; `data` carries the op-specific
  * payload. Implemented by the `*Op` methods on `PackWorldAdapter`.
  */
-export interface PackOpResult {
-  statusCode: number;
-  statusMessage: string;
-  data?: unknown;
-}
-
-export interface EffectOpArgs {
-  op: "add" | "list" | "remove" | "clear";
-  playerName: string;
-  effect?: string;
-  duration?: number;
-  amplifier?: number;
-  showParticles?: boolean;
-}
-
-export interface EntityOpArgs {
-  op:
-    | "query"
-    | "count"
-    | "remove"
-    | "tag_add"
-    | "tag_remove"
-    | "spawn_owned"
-    | "group_query"
-    | "group_remove";
-  /** Server-derived authenticated principal; never a public tool argument. */
-  owner?: string;
-  groupId?: string;
-  positions?: Array<{ x: number; y: number; z: number }>;
-  entityType?: string;
-  location?: Vector3;
-  maxDistance?: number;
-  /** Internal scan bounds. X/Z maxima are exclusive, Y is inclusive. */
-  sceneBounds?: { min: Vector3; max: Vector3 };
-  closest?: number;
-  tags?: string[];
-  tagName?: string;
-}
-
-export interface BlockQueryOpArgs {
-  op:
-    | "get"
-    | "scan"
-    | "scan_region"
-    | "find"
-    | "heightmap"
-    | "view"
-    | "loaded"
-    | "describe"
-    | "catalog";
-  prefix?: string;
-  /** scan_region: x-fastest linear slice; catalog: result offset. */
-  offset?: number;
-  /** Optional sorted [relative offset, length] runs within this slice. */
-  ranges?: [number, number][];
-  /** scan_region: at most 2048 cells in this slice. */
-  count?: number;
-  x?: number;
-  y?: number;
-  z?: number;
-  locations?: Vector3[];
-  from?: Vector3;
-  to?: Vector3;
-  blockType?: string;
-  compact?: boolean;
-  columns?: Array<{ x: number; z: number }>;
-  yMax?: number;
-  /** view: camera eye + orthonormal basis and frustum, one ray per pixel. */
-  eye?: Vector3;
-  forward?: Vector3;
-  right?: Vector3;
-  up?: Vector3;
-  /** view: tan(half FOV) horizontally / vertically. */
-  tanX?: number;
-  tanY?: number;
-  /** view: full frame size in rays; this task casts rows [rowStart, rowEnd). */
-  width?: number;
-  height?: number;
-  rowStart?: number;
-  rowEnd?: number;
-  maxDistance?: number;
-}
-
-export interface SoundOpArgs {
-  op: "play_player" | "play_world";
-  playerName?: string;
-  sound: string;
-  volume?: number;
-  pitch?: number;
-  location?: Vector3;
-}
-
-export interface BiomeOpArgs {
-  op: "list" | "get" | "locate";
-  playerName?: string;
-  location?: Vector3;
-  dimension?: string;
-  biome?: string;
-  size?: number;
-}
-
-export interface PersistOpArgs {
-  op: "get" | "set" | "delete" | "list_keys";
-  scope: "world" | "player";
-  key?: string;
-  value?: string | number | boolean;
-  playerName?: string;
-}
+export type PackOpResult = Pick<
+  TaskResult,
+  "statusCode" | "statusMessage" | "data"
+>;
+type OpArgs<T extends Task["type"]> = Omit<
+  Extract<Task, { type: T }>,
+  "type" | "id"
+>;
+export type EffectOpArgs = OpArgs<"effectOp">;
+export type EntityOpArgs = OpArgs<"entityOp">;
+export type BlockQueryOpArgs = OpArgs<"blockQueryOp">;
+export type SoundOpArgs = OpArgs<"soundOp">;
+export type BiomeOpArgs = OpArgs<"biomeOp">;
+export type PersistOpArgs = OpArgs<"persistOp">;
 
 // ─── World ───────────────────────────────────────────────────────────────────
 

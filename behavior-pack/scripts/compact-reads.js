@@ -1,3 +1,4 @@
+import { SCAN_LIMITS } from "./scan-limits.js";
 import { regionLocation, regionScanLayout } from "./region-scan.js";
 /** A compact heightmap is one horizontal slice in x-fastest order.
  * Sparse retries continue to carry explicit coordinates. */
@@ -7,8 +8,8 @@ export function surfaceLocations(task) {
     const layout = regionScanLayout(task.from, task.to, task.offset, task.count);
     if (layout.from.y !== layout.to.y ||
         layout.from.y !== task.yMax ||
-        layout.width * layout.depth > 4096 ||
-        layout.count > 512)
+        layout.width * layout.depth > SCAN_LIMITS.MAX_HEIGHTMAP_COLUMNS ||
+        layout.count > SCAN_LIMITS.COMPACT_SURFACE_BATCH)
         throw new Error("Invalid heightmap slice");
     return Array.from({ length: layout.count }, (_, i) => regionLocation(layout, i));
 }
