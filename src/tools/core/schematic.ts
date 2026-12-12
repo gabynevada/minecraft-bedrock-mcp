@@ -260,11 +260,15 @@ export class SchematicTool extends BaseTool {
   };
   override readonly nativeInputSchema = schematicSchema;
   private readonly checkpoints = new SchematicCheckpoints();
+  // The runtime registry belongs to one connected world. Cache only
+  // successful lookups, never a caller's cancellable in-flight request.
+  private readonly registryDefaults = new Map<string, BlockStates>();
   private worldEpoch = 0;
   override setWorld(world: World | null): void {
     if (world !== this.world) {
       this.worldEpoch++;
       this.checkpoints.clear();
+      this.registryDefaults.clear();
     }
     super.setWorld(world);
   }
@@ -402,6 +406,7 @@ export class SchematicTool extends BaseTool {
     const isSkip = (b: string) =>
       !b || b === "skip" || (args.air_mode !== "place" && AIR_IDS.has(b));
     let expandedCells = 0;
+    let resolvedOverlaps = false;
 
     // ---- Parse input ----
     try {
@@ -425,14 +430,10 @@ export class SchematicTool extends BaseTool {
         if (independentBoxes(regions)) {
           for (const { spec, rect } of regions) groupFor(spec).boxes.push(rect);
         } else {
-          // A transform can swap axis priorities and merge material defaults.
-          // Keep the original point optimizer for those operations. A compressed
-          // traversal visits no more cells than the bounded input and iterates
-          // only each region, never the Cartesian product of the full grid.
-          const compressed =
-            !hasTransform(args.transform) && !checkpoint
-              ? compressRegions(regions)
-              : undefined;
+          // Resolve last-wins overlaps in source space. Only surviving
+          // materials need runtime validation, including after rotation.
+          const compressed = compressRegions(regions);
+          resolvedOverlaps = true;
           const finalCells = new Map<
             string,
             { point: Position; spec: BlockSpec }
@@ -440,7 +441,7 @@ export class SchematicTool extends BaseTool {
           for (const {
             spec,
             rect: { from, to },
-          } of compressed?.regions ?? regions) {
+          } of compressed.regions) {
             for (let x = from.x; x <= to.x; x++)
               for (let y = from.y; y <= to.y; y++)
                 for (let z = from.z; z <= to.z; z++)
@@ -451,13 +452,11 @@ export class SchematicTool extends BaseTool {
           }
           for (const { point, spec } of finalCells.values())
             groupFor(spec).points.push(point);
-          if (compressed) {
-            for (const group of byBlock.values()) {
-              group.boxes = optimizeBlocks(group.points).rectangles.map(
-                compressed.expand
-              );
-              group.points = [];
-            }
+          for (const group of byBlock.values()) {
+            group.boxes = optimizeBlocks(group.points).rectangles.map(
+              compressed.expand
+            );
+            group.points = [];
           }
         }
       } else if (
@@ -523,15 +522,26 @@ export class SchematicTool extends BaseTool {
       const defaults = new Map<string, BlockStates>();
       const groups = [...byBlock.values()];
       const materials = [...new Set(groups.map(({ spec }) => spec.block))];
-      // Read each material once per invocation using the shared bounded pool.
-      // Keep the captured adapter and epoch even across a reconnect.
+      const missing = materials.filter((block) => {
+        const cached = this.registryDefaults.get(block);
+        if (cached) defaults.set(block, cached);
+        return !cached;
+      });
       await readBatches(
-        materials,
+        missing,
         1,
         async ([block]) => {
           if (this.worldEpoch !== epoch)
             throw new Error("World changed before schematic lookup");
-          defaults.set(block!, await this.runtimeStates(world, block!));
+          const states = await this.runtimeStates(world, block!);
+          if (this.worldEpoch !== epoch)
+            throw new Error("World changed during schematic lookup");
+          if (this.registryDefaults.size >= 512)
+            this.registryDefaults.delete(
+              this.registryDefaults.keys().next().value!
+            );
+          this.registryDefaults.set(block!, states);
+          defaults.set(block!, states);
           return true;
         },
         { scope: world }
@@ -581,7 +591,12 @@ export class SchematicTool extends BaseTool {
       }
     }
 
-    if (args.voxels)
+    // Re-optimize in destination axis order when rotation or runtime
+    // defaults can change which neighboring boxes coalesce.
+    if (
+      args.voxels ||
+      (resolvedOverlaps && (hasTransform(args.transform) || checkpoint))
+    )
       for (const group of byBlock.values())
         group.boxes = mergeRunBoxes(group.boxes);
 

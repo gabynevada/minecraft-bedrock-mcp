@@ -35,6 +35,40 @@ export function regionLocation(layout, index) {
         z: layout.from.z + (Math.floor(linear / layout.width) % layout.depth),
     };
 }
+/** Validate the entire selection before the first native read. */
+export function regionSelection(count, ranges) {
+    if (ranges === undefined)
+        return undefined;
+    if (!Array.isArray(ranges) || !ranges.length || ranges.length > count)
+        throw new Error("Invalid region ranges");
+    const selected = [];
+    let end = 0;
+    for (const pair of ranges) {
+        if (!Array.isArray(pair) || pair.length !== 2)
+            throw new Error("Invalid region range");
+        const [start, length] = pair;
+        if (!Number.isSafeInteger(start) ||
+            !Number.isSafeInteger(length) ||
+            start < end ||
+            length < 1 ||
+            start + length > count)
+            throw new Error("Invalid region range");
+        end = start + length;
+        for (let i = start; i < end; i++)
+            selected.push(i);
+    }
+    return selected;
+}
+/** Only a slice covering its entire bounding box can use a box predicate. */
+export function regionBox(layout) {
+    const from = regionLocation(layout, 0), to = regionLocation(layout, layout.count - 1);
+    if (from.x > to.x ||
+        from.z > to.z ||
+        (to.x - from.x + 1) * (to.y - from.y + 1) * (to.z - from.z + 1) !==
+            layout.count)
+        return undefined;
+    return { from, to };
+}
 export class RegionPalette {
     constructor() {
         this.palette = [];

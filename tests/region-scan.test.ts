@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   regionScanLayout,
+  regionSelection,
+  regionBox,
   regionLocation,
   RegionPalette,
 } from "../behavior-pack/src/region-scan.js";
@@ -235,3 +237,79 @@ describe("compact region scans", () => {
     }
   });
 });
+
+test("native box predicates only apply to complete cuboids", () => {
+  expect(regionBox(regionScanLayout(bounds.min, bounds.max, 0, 2048))).toEqual({
+    from: bounds.min,
+    to: { x: 23, y: 65, z: 23 },
+  });
+  expect(
+    regionBox(regionScanLayout(bounds.min, bounds.max, 13, 2048))
+  ).toBeUndefined();
+  expect(regionBox(regionScanLayout(bounds.min, bounds.max, 32, 64))).toEqual({
+    from: { x: -8, y: 64, z: -7 },
+    to: { x: 23, y: 64, z: -6 },
+  });
+});
+test("sparse region selections require sorted non-overlapping in-bounds runs", () => {
+  expect(
+    regionSelection(7, [
+      [0, 2],
+      [4, 3],
+    ])
+  ).toEqual([0, 1, 4, 5, 6]);
+  for (const ranges of [
+    [],
+    [[1, 0]],
+    [[-1, 2]],
+    [[1, 7]],
+    [
+      [0, 3],
+      [2, 1],
+    ],
+    [
+      [2, 1],
+      [0, 1],
+    ],
+    [[1.5, 2]],
+    [[1, 2, 3]],
+  ])
+    expect(() => regionSelection(7, ranges as [number, number][])).toThrow();
+});
+for (const malformed of [false, true])
+  test(
+    "mixed range replies preserve known slots, malformed=" + malformed,
+    async () => {
+      const box = { min: small.min, max: { ...small.max, x: 1023 } };
+      const f = fixture((args, fake) => {
+        if (!args.ranges)
+          return {
+            offset: 0,
+            count: 1024,
+            palette: [{ block: "minecraft:stone", states: {} }],
+            indices: Array.from({ length: 1024 }, (_, i) =>
+              i === 17 || i === 1010 ? 0 : -1
+            ),
+          };
+        const data = fake.executeTask({
+          type: "blockQueryOp",
+          id: "test",
+          ...args,
+        }).data!;
+        return malformed ? { ...(data as object), ranges: [[0, 1022]] } : data;
+      });
+      Object.defineProperty(f.world, "supportsRegionRanges", { value: true });
+      const result = await readVolume(f.world, box);
+      expect(f.calls).toHaveLength(2);
+      expect(f.calls[1]?.ranges).toEqual([
+        [0, 17],
+        [18, 992],
+        [1011, 13],
+      ]);
+      expect(result.coverage.observed).toBe(malformed ? 2 : 1024);
+      for (const index of [17, 1010])
+        expect(result.points[index]?.block).toBe("minecraft:stone");
+      for (const index of [0, 16, 18, 1009, 1011, 1023])
+        expect(result.points[index]?.loaded).toBe(!malformed);
+    }
+  );

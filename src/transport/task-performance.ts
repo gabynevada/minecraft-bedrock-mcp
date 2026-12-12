@@ -118,7 +118,12 @@ interface TaskStats {
 export function taskWorkUnits(task: Task): number {
   if (task.type === "blockWriteBatchOp") return task.operations.length;
   if (task.type !== "blockQueryOp") return 1;
-  if (task.op === "scan_region") return task.count ?? 0;
+  if (task.op === "scan_region")
+    return (
+      task.ranges?.reduce((sum, [, length]) => sum + length, 0) ??
+      task.count ??
+      0
+    );
   if (task.locations) return task.locations.length;
   if (task.columns) return task.columns.length;
   if (task.op === "heightmap") return task.count ?? 0;

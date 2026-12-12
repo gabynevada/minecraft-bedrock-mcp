@@ -353,7 +353,7 @@ describe("stateful schematic capture and placement", () => {
     });
   });
 
-  test("parallel default lookups are bounded, distinct and per invocation", async () => {
+  test("default lookups are bounded, distinct and scoped to a connected world", async () => {
     const f = fixture();
     const calls: string[] = [];
     let active = 0,
@@ -391,6 +391,18 @@ describe("stateful schematic capture and placement", () => {
       expect(result.success).toBe(true);
     }
     expect(peak).toBe(4);
+    expect(calls).toHaveLength(6);
+    f.schematic.setWorld(null);
+    f.schematic.setWorld(f.world);
+    expect(
+      (
+        await f.schematic.execute({
+          action: "plan",
+          transform: { rotation: 90 },
+          regions,
+        })
+      ).success
+    ).toBe(true);
     expect(calls).toHaveLength(12);
     expect(calls.filter((b) => b === "minecraft:oak_log")).toHaveLength(2);
     expect(f.writes).toHaveLength(0);
@@ -1388,4 +1400,121 @@ describe("stateful schematic capture and placement", () => {
       }).success
     ).toBe(false);
   });
+});
+
+test("nested region transforms match single-cell plans and writes after alias resolution", async () => {
+  for (const rotation of [0, 90, 180, 270] as const) {
+    const boxes = fixture(true),
+      cells = fixture(true);
+    const common = {
+      transform: { rotation, mirror: "x" as const },
+      origin: { x: -10, y: 65, z: 8 },
+    };
+    const a = await boxes.schematic.execute({
+      ...common,
+      regions: [
+        { x: 0, y: 0, z: 0, x2: 6, y2: 3, z2: 4, block: "oak_log" },
+        { x: 5, y: 3, z: 3, x2: 1, y2: 1, z2: 1, block: "stone" },
+        {
+          x: 0,
+          y: 2,
+          z: 2,
+          x2: 3,
+          y2: 3,
+          z2: 3,
+          block: "oak_log",
+          states: { pillar_axis: "y" },
+        },
+        {
+          x: 0,
+          y: 2,
+          z: 3,
+          x2: 0,
+          y2: 2,
+          z2: 3,
+          block: "oak_log",
+          states: { pillar_axis: "x" },
+        },
+      ],
+    });
+    const voxels = Array.from({ length: 140 }, (_, i) => {
+      const x = i % 7,
+        y = Math.floor(i / 35),
+        z = Math.floor(i / 7) % 5;
+      const stone = x >= 1 && x <= 5 && y >= 1 && z >= 1 && z <= 3;
+      const overlay = x <= 3 && y >= 2 && z >= 2 && z <= 3;
+      return [
+        1,
+        x === 0 && y === 2 && z === 3 ? 3 : overlay ? 2 : stone ? 1 : 0,
+      ];
+    });
+    const b = await cells.schematic.execute({
+      ...common,
+      size: [7, 4, 5],
+      palette: ["oak_log", "stone", "oak_log", "oak_log"],
+      paletteStates: [{}, {}, { pillar_axis: "y" }, { pillar_axis: "x" }],
+      voxels,
+    });
+    expect(a.success).toBe(true);
+    expect(b.success).toBe(true);
+    expect(boxes.blocks).toEqual(cells.blocks);
+    // Palette order can differ. Compare the ordered rectangles per permutation.
+    for (const block of ["minecraft:stone", "minecraft:oak_log"]) {
+      const ops = (f: ReturnType<typeof fixture>) =>
+        f.batches.flat().filter((op) => op.blockId === block);
+      expect(ops(boxes)).toEqual(ops(cells));
+    }
+  }
+});
+
+test("checkpoint placements resolve overlapping regions before full readback", async () => {
+  const f = fixture(true);
+  const capture = await f.schematic.execute({
+    action: "checkpoint",
+    bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 31, y: 64, z: 0 } },
+  });
+  const checkpoint_id = (capture.data as { checkpoint_id: string })
+    .checkpoint_id;
+  const result = await f.schematic.execute({
+    checkpoint_id,
+    regions: [
+      { x: 0, x2: 31, y: 64, z: 0, block: "stone" },
+      { x: 3, x2: 28, y: 64, z: 0, block: "dirt" },
+      { x: 10, x2: 20, y: 64, z: 0, block: "stone" },
+    ],
+  });
+  expect(result.data).toMatchObject({
+    checkpointVerified: true,
+    placedTotal: 32,
+    fillOps: 5,
+  });
+  expect(f.blocks.get("10,64,0")?.block).toBe("minecraft:stone");
+  expect(f.blocks.get("9,64,0")?.block).toBe("minecraft:dirt");
+  expect(
+    (
+      await f.schematic.execute({
+        action: "restore",
+        checkpoint_id,
+        conflict_policy: "abort",
+      })
+    ).success
+  ).toBe(true);
+});
+test("failed registry lookups never poison the next plan", async () => {
+  const f = fixture();
+  let calls = 0;
+  const original = f.world.blockQueryOp.bind(f.world);
+  f.world.blockQueryOp = async (args) =>
+    ++calls === 1
+      ? { statusCode: -1, statusMessage: "unavailable" }
+      : original(args);
+  const request = {
+    action: "plan" as const,
+    transform: { rotation: 90 as const },
+    regions: [{ x: 0, y: 64, z: 0, block: "oak_log" }],
+  };
+  expect((await f.schematic.execute(request)).success).toBe(false);
+  expect((await f.schematic.execute(request)).success).toBe(true);
+  expect((await f.schematic.execute(request)).success).toBe(true);
+  expect(calls).toBe(2);
 });

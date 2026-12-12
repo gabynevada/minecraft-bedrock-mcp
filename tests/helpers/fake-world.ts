@@ -5,6 +5,7 @@ import {
 } from "../../behavior-pack/src/compact-reads.js";
 import {
   regionScanLayout,
+  regionSelection,
   regionLocation,
   RegionPalette,
 } from "../../behavior-pack/src/region-scan.js";
@@ -901,14 +902,16 @@ export class FakeWorld {
             task.offset,
             task.count
           );
+          const selected = regionSelection(layout.count, task.ranges);
           const result = new RegionPalette();
-          for (let i = 0; i < layout.count; i++) {
-            const p = regionLocation(layout, i);
+          for (let i = 0; i < (selected?.length ?? layout.count); i++) {
+            const p = regionLocation(layout, selected?.[i] ?? i);
             result.add(this.getBlockDirect(p.x, p.y, p.z));
           }
           return ok(task.id, {
             offset: layout.offset,
             count: layout.count,
+            ...(task.ranges ? { ranges: task.ranges } : {}),
             palette: result.palette,
             indices: result.indices,
           });

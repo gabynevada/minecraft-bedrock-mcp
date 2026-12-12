@@ -24,7 +24,39 @@ const rssMiB = () => {
   return Math.round(process.memoryUsage().rss / 1048576);
 };
 
-if (mode === "plan" || mode === "layers") {
+if (mode === "rotated") {
+  const tool = new SchematicTool();
+  let lookups = 0;
+  tool.setWorld({
+    async blockQueryOp({ op }: BlockQueryOpArgs) {
+      assert.equal(op, "describe");
+      lookups++;
+      return {
+        statusCode: 0,
+        statusMessage: "",
+        data: { example: { states: {} } },
+      };
+    },
+  } as World);
+  const times = [];
+  for (let i = 0; i < 8; i++) {
+    const start = performance.now();
+    const result = await tool.execute({
+      action: "plan",
+      transform: { rotation: 90 },
+      regions: [
+        { x: 0, y: 0, z: 0, x2: 63, y2: 63, z2: 63, block: "stone" },
+        { x: 16, y: 16, z: 16, x2: 47, y2: 47, z2: 47, block: "dirt" },
+      ],
+    });
+    if (i) times.push(performance.now() - start);
+    assert(result.success, result.message ?? "Plan failed");
+    const data = result.data as { uniqueCells: number; fillOps: number };
+    assert.equal(data.uniqueCells, 262144);
+    assert.equal(data.fillOps, 11);
+  }
+  console.log({ lookups, medianMs: median(times), times });
+} else if (mode === "plan" || mode === "layers") {
   const tool = new SchematicTool();
   // This plan must be computable without any world operations.
   tool.setWorld({} as World);
@@ -266,6 +298,6 @@ if (mode === "plan" || mode === "layers") {
   console.log({ medianMs: median(times), times });
 } else {
   throw new Error(
-    "Run bun tests/bds/bridge-workloads.ts plan|layers|queue|survey|packed|points|cube|cube-points|receipts|full|fragmented|validate|validate-points"
+    "Run bun tests/bds/bridge-workloads.ts plan|rotated|layers|queue|survey|packed|points|cube|cube-points|receipts|full|fragmented|validate|validate-points"
   );
 }

@@ -6,6 +6,62 @@ changes described below on the same machine, Bedrock version and scene.
 
 ## Bridge and pack optimizations (2026-12-12)
 
+### Transformed overlays, batch reads and region recovery
+
+The rotated planning benchmark covers a 64³ stone box with a 32³ dirt overlay.
+Both revisions produced 11 fills for 262,144 unique cells. With immediate
+simulated registry lookups, the median fell from 431.94 ms on `1c8a36b` to
+0.38 ms on Bun 1.4.5. Run `bun tests/bds/bridge-workloads.ts rotated` using the
+same benchmark file on both revisions. It warms up once and measures seven plans.
+
+The following client medians use the same baseline and disposable Bedrock
+1.26.70.3 flat worlds. Each case used one warmup. The batch comparison covers
+the same 12 locations read serially with `get` and together with `get_many`.
+The plan uses six distinct materials with a warm registry. The search covers
+a loaded 16³ air volume. The 32³ air read uses RLE.
+
+| Workload                   | Samples per version | Baseline |  Updated |
+| -------------------------- | ------------------- | -------: | -------: |
+| Twelve scattered positions | 3 serial, 5 batched | 2,358 ms |   203 ms |
+| Repeated rotated plan      | 5                   |   396 ms |     4 ms |
+| Find stone                 | 5                   |   260 ms |   200 ms |
+| Loaded 32³ air read        | 3                   | 2,575 ms | 2,385 ms |
+| Back-to-back single reads  | 15                  |   196 ms |   201 ms |
+
+Short samples include game tick variation. Single reads were effectively flat.
+The pack checks loaded rectangular slices of at least 128 cells with a native
+filter excluding ordinary air. Only a confirmed empty result skips permutation
+reads. Loaded searches of at least 128 cells use a native type filter and sort
+matches in the original order. Both paths require strict chunk coverage and
+fall back to per-cell reads on unavailable chunks or native errors.
+
+In one [region fixture](../tests/bds/region-performance.ts) run per revision,
+512 cells were already known and 7,680 needed recovery. The initial four
+region reads were unchanged. Retry tasks fell from 15 to four. Total scan
+request bytes fell from 247,908 to 1,882, excluding lease and readiness tasks,
+responses and HTTP framing. End-to-end elapsed time was 2,113 ms and 1,831 ms.
+
+Run these checks separately on the disposable stack with the standard scene.
+
+```sh
+MC_PERF_FILTER='^(single-block|get-many-12|plan-cached-defaults|read-air-32768)$' bun tests/bds/tool-performance.ts
+bun tests/bds/region-performance.ts
+```
+
+### Separate delivery experiment
+
+A temporary prototype attached the next batch of block queries to the final
+result acknowledgement, waiting up to 12 ms for new work and chaining at most
+eight batches. Median back-to-back reads took 100 ms across 15 runs, down from
+201 ms with the same five optimizations above. A 32³ air read took 1,652 ms
+across three runs. All 13 mixed-workload checks passed.
+
+A simulated lost reply exposed a delivery gap. Once the bridge dispatched
+the follow-up read, retrying the previous results returned a bare acknowledgement.
+The next poll was empty and the read timed out. The prototype is excluded from
+the deployed protocol. Further work needs a way to recover the same dispatch
+after a lost reply without replaying mutations or crossing world generations.
+
 ### Concurrent exports, loaded cameras and packed grids
 
 With region reads available, concurrent `block_query.read` and
@@ -71,8 +127,11 @@ Recovery keeps compact offsets for wholly unknown and untouched slices,
 including slices skipped after a failed request. When the first slice of a
 volume larger than four slices is entirely unloaded, the bridge drains
 in-flight reads and requests a temporary ticking area before continuing.
-Mixed and malformed slices retry missing coordinates individually. Known
-air and previously observed states survive recovery. Failed lease removal
+For mixed slices with more than 512 missing cells, packs advertising
+`regionRanges` accept sorted runs of relative offsets and lengths. The bridge
+checks the echoed runs and index count before mapping any reply into a grid.
+Small gaps and older packs use explicit coordinate batches. Known air and
+previously observed states survive recovery. Failed lease removal
 remains tracked by world for a final attempt at graceful shutdown.
 
 Packs advertising `guardedWrites` check all intersecting chunks and vertical
@@ -172,13 +231,15 @@ validation rules remain unchanged.
 
 The schematic planner preserves isolated cuboids and splits each contiguous
 voxel run into at most five boxes. It merges adjacent pieces after transforms
-and material resolution. Ordinary overlapping regions use coordinate
+and material resolution. Overlapping regions use coordinate
 compression. The planner divides space at region boundaries, lets later
 regions overwrite earlier ones, then expands the optimized rectangles to
-world coordinates. Voxel inputs with more than one run per four cells and
-overlapping transformed or checkpointed regions still use individual points.
-When runtime defaults are needed, each distinct material is queried once per
-invocation, up to four in parallel under the shared permit budget.
+world coordinates. After a transform or checkpoint material lookup, the planner
+merges boxes again in destination axis order. Voxel inputs with more than one
+run per four cells still use individual points. The schematic tool caches up to
+512 successful runtime default lookups per connected world. Disconnects and
+world changes clear the cache. Misses run up to four at a time under the
+shared permit budget.
 
 Both exact read tools support [RLE-only export](tools.md) and keep the full
 format by default. On a synthetic 4,096-cell stone cube, the serialized

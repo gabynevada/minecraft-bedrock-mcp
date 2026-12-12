@@ -317,6 +317,8 @@ export interface BlockQueryOpArgs {
   prefix?: string;
   /** scan_region: x-fastest linear slice; catalog: result offset. */
   offset?: number;
+  /** Optional sorted [relative offset, length] runs within this slice. */
+  ranges?: [number, number][];
   /** scan_region: at most 2048 cells in this slice. */
   count?: number;
   x?: number;
@@ -428,6 +430,7 @@ export interface World {
   /** Changes on every dispatch, mutation enqueue, disconnect and registration. */
   readonly readEpoch?: number;
   readonly supportsRegionReads?: boolean;
+  readonly supportsRegionRanges?: boolean;
   readonly supportsCompactReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;
   soundOp(args: SoundOpArgs): Promise<PackOpResult>;

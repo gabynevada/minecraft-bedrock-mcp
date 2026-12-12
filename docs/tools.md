@@ -19,7 +19,7 @@ The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `ag
 - `look` - First-person view: what a player standing somewhere would see (from a player's eyes or any point; sees through glass, marks visible mobs)
 - `effects` - Apply/query/remove status effects on a player
 - `entities` - Query/filter/remove/tag entities; `op:"spawn"` arranges mobs in a ring, grid or scatter pattern
-- `block_query` - `get` reads one block, `find` locates a block type, and `read` returns an exact bounded volume with full permutation states and explicit coverage.
+- `block_query` - `get` reads one block, `get_many` checks scattered positions, `find` locates a block type, and `read` returns an exact bounded volume with full permutation states and explicit coverage.
 - `biome` - Locate the nearest biome by name (from the world seed, so unexplored chunks work), read the biome at a point, or list biome ids. Read-only; it never moves players
 - `sounds` - Play a sound to a player or at a world location
 - `persistent_data` - Read/write key-value data that persists in the world save
@@ -31,6 +31,29 @@ The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `ag
 - `execute_command` - Execute a single raw command, preserving failures and success counts.
 - `batch` - Execute multiple raw commands with native scheduling, loading assistance, and failure summaries.
 - `jobs` - Stream large ordered operation sets with progress, bounded buffers, cancellation, and reconnectable receipts.
+
+### Checking scattered blocks
+
+Use `block_query` with `op:"get_many"` to check 1–512 integer positions in a
+single pack request. The bridge reads each distinct location once and returns
+`data.blocks` in input order, including duplicates. Each entry contains
+`x`, `y`, `z`, `block`, `states` and `loaded`. The counts in `data.coverage`
+include repeated positions.
+
+```json
+{
+  "op": "get_many",
+  "locations": [
+    { "x": 3, "y": 64, "z": 8 },
+    { "x": 42, "y": 70, "z": -5 }
+  ]
+}
+```
+
+Like `get`, this operation leaves unloaded chunks alone. Incomplete coverage
+returns a tool error with the observed blocks and explicit unknown entries
+(`loaded:false`, `block:null`). Known air has `loaded:true`. Use `read` for a
+contiguous volume that needs automatic chunk loading.
 
 ### Schematic plans, transforms and checkpoints
 
