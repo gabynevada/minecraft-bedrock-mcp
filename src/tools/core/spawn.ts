@@ -1,3 +1,5 @@
+import type { World } from "../../types/minecraft.js";
+import { failureDetails } from "../../transport/pack-errors.js";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { agentContext } from "../../agent/context.js";
@@ -64,11 +66,29 @@ export class SpawnTool extends BaseTool {
   readonly description =
     "Bulk-spawn entities in one call. Summons `count` of `entity` arranged around a center point (ring/grid/scatter). Replaces issuing many individual summon commands. Example: spawn 60 zombies in a ring of radius 8 around (100,64,200).";
 
-  /** Hard safety cap to avoid accidentally crashing the server. */
-  private static readonly MAX_COUNT = 200;
-
   override readonly nativeInputSchema = z.object(inputFields);
   readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
+
+  async execute(args: Parameters<SpawnService["execute"]>[0]) {
+    return new SpawnService(this.world, (commands) =>
+      this.executeBatch(commands, false)
+    ).execute(args);
+  }
+}
+
+export class SpawnService {
+  constructor(
+    private readonly world: World | null,
+    private readonly run: (commands: string[]) => Promise<ToolCallResult>
+  ) {}
+  private createErrorResponse(
+    message: string,
+    error?: unknown
+  ): ToolCallResult {
+    return { success: false, message, ...failureDetails(error) };
+  }
+  /** Hard safety cap to avoid accidentally crashing the server. */
+  private static readonly MAX_COUNT = 200;
 
   async execute(args: {
     entity: string;
@@ -97,7 +117,7 @@ export class SpawnTool extends BaseTool {
     if (!Number.isFinite(requested) || requested < 1) {
       return this.createErrorResponse("count must be a positive number");
     }
-    const count = Math.min(requested, SpawnTool.MAX_COUNT);
+    const count = Math.min(requested, SpawnService.MAX_COUNT);
     const clamped = count < requested;
 
     const radius = args.radius !== undefined ? Math.max(0, args.radius) : 6;
@@ -118,7 +138,7 @@ export class SpawnTool extends BaseTool {
         );
       if (!this.world) return this.createErrorResponse("World not available");
       const groupId = randomUUID();
-      const bounds = SpawnTool.boundsOf(points)!;
+      const bounds = SpawnService.boundsOf(points)!;
       try {
         const result = await withLoadedRegion(this.world, bounds, () =>
           this.world!.entityOp({
@@ -177,8 +197,8 @@ export class SpawnTool extends BaseTool {
     // Keep the spawn footprint chunk-loaded for the duration of the batch so
     // a wave summoned away from any player actually appears. stopOnError=false:
     // a partial wave is still useful; report the tally.
-    const runBatch = () => this.executeBatch(commands, false);
-    const bounds = SpawnTool.boundsOf(points);
+    const runBatch = () => this.run(commands);
+    const bounds = SpawnService.boundsOf(points);
     const batch =
       this.world && bounds
         ? await withLoadedRegion(this.world, bounds, runBatch)
@@ -197,18 +217,41 @@ export class SpawnTool extends BaseTool {
     const failed =
       typeof data.failed === "number" ? data.failed : batch.success ? 0 : count;
 
+    if (
+      batch.outcome === "unknown" ||
+      batch.outcome === "not_started" ||
+      batch.outcome === "cancelled"
+    ) {
+      return {
+        ...batch,
+        success: false,
+        retryable: batch.outcome === "not_started" && batch.retryable === true,
+        data: {
+          ...data,
+          entity,
+          requested,
+          spawned: successful,
+          pattern,
+          radius,
+        },
+      };
+    }
     let message = `Spawned ${successful}/${count} ${entity} (${pattern}, radius ${radius}) around (${cx}, ${cy}, ${cz}).`;
     if (failed > 0) {
       message += ` ${failed} failed (likely unloaded chunk or invalid entity).`;
     }
     if (clamped) {
-      message += ` NOTE: requested ${requested} clamped to safety cap ${SpawnTool.MAX_COUNT}.`;
+      message += ` NOTE: requested ${requested} clamped to safety cap ${SpawnService.MAX_COUNT}.`;
     }
 
     return {
-      success: successful > 0,
+      success: batch.success && successful === count,
+      ...(!batch.success || successful !== count
+        ? { outcome: "partial" as const, retryable: false }
+        : {}),
       message,
       data: {
+        ...data,
         entity,
         requested,
         spawned: successful,

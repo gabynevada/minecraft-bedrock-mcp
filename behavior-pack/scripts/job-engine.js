@@ -123,7 +123,7 @@ export class JobEngine {
                     a.operations.length > SUBMIT_LIMIT ||
                     a.operations.some((op) => op.type !== "command" ||
                         typeof op.command !== "string" ||
-                        op.command.length > 8192)))
+                        op.command.length > L.commandCharacters)))
                 throw new Error("INVALID_SUBMISSION");
             const signature = JSON.stringify([
                 a.kind,

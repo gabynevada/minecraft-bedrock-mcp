@@ -1,3 +1,4 @@
+import { sdkEnvelope } from "../client/mcp-result.js";
 import { MinecraftClient } from "../client/minecraft-client.js";
 import type {
   AgentInput,
@@ -45,17 +46,20 @@ export class McpCharacterTransport implements ControlTransport {
       { name, arguments: input },
       { timeout: 5000, ...(signal ? { signal } : {}) }
     );
-    const body = r.structuredContent as
-      | { success?: boolean; data?: T }
+    const body = await sdkEnvelope(this.client.sdk, r, name, signal);
+    const data = body.data as
+      | Partial<AgentObservation & AgentSnapshot>
       | undefined;
     if (
-      name === "agent" &&
-      (body?.data as AgentSnapshot | undefined)?.action?.state === "failed"
+      !data ||
+      typeof data.generation !== "string" ||
+      (name === "observe" && (!data.self || !Number.isFinite(data.tick)))
     )
-      return body!.data!;
-    if (r.isError || !body?.success || !body.data)
-      throw new Error("MCP_OPERATION_FAILED");
-    return body.data;
+      throw new Error(body.message ?? "MCP_OPERATION_FAILED");
+    if (name === "agent" && data.action?.state === "failed") return data as T;
+    if (r.isError || !body.success)
+      throw new Error(body.message ?? "MCP_OPERATION_FAILED");
+    return data as T;
   }
   observe(signal?: AbortSignal) {
     return this.call<AgentObservation>(

@@ -18,8 +18,9 @@ const agentOperation = z.strictObject({
   type: z.literal("agent"),
   input: agentJobStepSchema,
 });
+export const commandSchema = z.string().max(JOB_LIMITS.commandCharacters);
 const operation = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("command"), command: z.string().max(8192) }),
+  z.strictObject({ type: z.literal("command"), command: commandSchema }),
   z.strictObject({ type: z.literal("set"), position: point, block, states }),
   z
     .strictObject({

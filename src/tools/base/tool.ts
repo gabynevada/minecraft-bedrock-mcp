@@ -260,6 +260,7 @@ export abstract class BaseTool implements Tool {
     const failures: Array<{ i: number; message: string }> = [];
     let succeeded = 0;
     let hasError = false;
+    let unknown = 0;
     const totalCommands = commands.length;
     const batchSize = 50; // Split into smaller batch sizes
 
@@ -289,9 +290,11 @@ export abstract class BaseTool implements Tool {
 
         if (!result.success) {
           hasError = true;
+          if (result.outcome === "unknown") unknown++;
 
           if (stopOnError) {
             return {
+              ...result,
               success: false,
               message: `Batch execution failed at command ${globalIndex + 1}: ${result.message}`,
             };
@@ -325,9 +328,10 @@ export abstract class BaseTool implements Tool {
     }
 
     const successful = succeeded;
-    const failed = totalCommands - succeeded;
+    const failed = totalCommands - succeeded - unknown;
 
     let message = `Batch execution completed. Successful: ${successful}, Failed: ${failed}`;
+    if (unknown) message += `, Unknown: ${unknown}`;
     if (failures.length === BaseTool.BATCH_FAILURE_LIST_CAP) {
       message += ` (failure list truncated to first ${BaseTool.BATCH_FAILURE_LIST_CAP})`;
     }
@@ -342,11 +346,13 @@ export abstract class BaseTool implements Tool {
 
     return {
       success: !hasError,
+      ...(unknown ? { outcome: "unknown" as const, retryable: false } : {}),
       message,
       data: {
         successful,
         failed,
         totalCommands,
+        ...(unknown ? { unknown } : {}),
         failures,
         ...(totalCommands <= BaseTool.BATCH_DETAIL_LIMIT
           ? { results: resultsData }

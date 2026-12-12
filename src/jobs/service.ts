@@ -5,6 +5,7 @@ import type { AgentService } from "../agent/service.js";
 import type { PackBridge } from "../transport/pack-bridge.js";
 import type { ToolCallResult } from "../types.js";
 import {
+  JOB_LIMITS,
   operationBytes,
   SUBMIT_LIMIT,
   type PackJobInput,
@@ -99,8 +100,13 @@ export class JobService {
   /** Existing batch/build tools use the same native scheduler. */
   async commands(commands: string[], stop: boolean): Promise<ToolCallResult> {
     // Reject invalid commands before sending any prefix to a running job.
-    if (commands.some((command) => command.length > 8192))
-      return { success: false, message: "Command exceeds 8192 characters" };
+    if (
+      commands.some((command) => command.length > JOB_LIMITS.commandCharacters)
+    )
+      return {
+        success: false,
+        message: `Command exceeds ${JOB_LIMITS.commandCharacters} characters`,
+      };
     const cap = await this.execute({ action: "capabilities" });
     if (!cap.success) return cap;
     const key = {

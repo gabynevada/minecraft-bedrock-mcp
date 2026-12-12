@@ -1,3 +1,4 @@
+import { commandSchema } from "../../jobs/schema.js";
 import { z } from "zod";
 import { toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool } from "../base/tool.js";
@@ -12,7 +13,9 @@ const MAX_COMMANDS = 1000;
 
 const inputFields = {
   commands: z
-    .array(z.string().describe('A single Minecraft command (no leading "/")'))
+    .array(
+      commandSchema.describe('A single Minecraft command (no leading "/")')
+    )
     .min(1)
     .max(MAX_COMMANDS)
     .describe(
@@ -167,6 +170,10 @@ export class BatchTool extends BaseTool {
       );
     }
 
+    if (!inputFields.commands.safeParse(commands).success)
+      return this.createErrorResponse(
+        "Invalid batch command or command too long"
+      );
     if (this.batchExecutor) {
       const bounds = BatchTool.boundsOf(commands);
       const run = () =>

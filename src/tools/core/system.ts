@@ -253,7 +253,9 @@ export class SystemTool extends BaseTool {
                 args.display_name
               )
             : await scoreboard.addObjective(args.objective_id);
-        result = created ? created.toJSON() : null;
+        if (!created)
+          return this.createErrorResponse("Objective creation rejected");
+        result = created.toJSON();
         message = `Objective ${args.objective_id} created`;
         break;
       }
@@ -265,6 +267,8 @@ export class SystemTool extends BaseTool {
             message: "objective_id required for remove_objective",
           };
         result = await scoreboard.removeObjective(args.objective_id);
+        if (!result)
+          return this.createErrorResponse("Objective removal rejected");
         message = `Objective ${args.objective_id} removed`;
         break;
 
