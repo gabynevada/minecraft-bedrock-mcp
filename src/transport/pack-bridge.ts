@@ -548,9 +548,10 @@ export class PackBridge {
   }
 
   private supportsReadDispatch = false;
+  private initialReadDispatch = false;
   // Only one batch may be in transit. Keep the same Pending task references
   // so recovery does not charge them twice or resurrect cancelled work.
-  private offered: { parent: string; dispatch: ReadDispatch } | undefined;
+  private offered: { parent?: string; dispatch: ReadDispatch } | undefined;
 
   private recoverDispatch() {
     if (!this.offered) return;
@@ -649,6 +650,7 @@ export class PackBridge {
         this.supportsJobEvents = features.jobEvents;
         this.supportsResultReceipts = features.resultReceipts;
         this.supportsReadDispatch = features.readDispatch && !!generation;
+        this.initialReadDispatch = features.initialReadDispatch && !!generation;
         this._worldName = body.worldName ?? "Unknown";
         this._localPlayer = body.localPlayer ?? null;
         this._players = body.players ?? [];
@@ -697,6 +699,24 @@ export class PackBridge {
           }
         }
         const tasks = this.dispatchTasks(this.taskQueue);
+        if (
+          token &&
+          this.initialReadDispatch &&
+          this.agentGeneration &&
+          tasks.length &&
+          tasks.every((task) => task.type === "blockQueryOp") &&
+          tasks.reduce((sum, t) => sum + this.pending.get(t.id)!.bytes, 0) <=
+            256 * 1024
+        ) {
+          const dispatch = {
+            generation: this.agentGeneration,
+            dispatchId: randomUUID(),
+            tasks,
+          };
+          this.offered = { dispatch };
+          json({ tasks: [], connected: true, dispatch });
+          return;
+        }
         json({ tasks, connected: this._connected });
         return;
       }
@@ -728,6 +748,8 @@ export class PackBridge {
             (r) =>
               !r ||
               typeof r.id !== "string" ||
+              (r.notStarted !== undefined &&
+                (r.notStarted !== true || r.statusCode >= 0)) ||
               typeof r.statusCode !== "number" ||
               !Number.isFinite(r.statusCode) ||
               typeof r.statusMessage !== "string"
@@ -750,7 +772,8 @@ export class PackBridge {
           this.offered = undefined;
         let parent: string | undefined;
         for (const r of results) {
-          this.operationReceipts.complete(r, generation);
+          if (r.notStarted) this.operationReceipts.settle(r.id, "not_started");
+          else this.operationReceipts.complete(r, generation);
           const p = this.pending.get(r.id);
           if (p) {
             if (p.dispatchedAt !== undefined) parent = r.id;
@@ -770,7 +793,16 @@ export class PackBridge {
               r.executionMs,
               r.data
             );
-            if (r.detailUnavailable)
+            if (r.notStarted)
+              p.reject(
+                new PackTaskError(
+                  r.statusMessage,
+                  "not_started",
+                  "PACK_BATCH_INTERRUPTED",
+                  r.id
+                )
+              );
+            else if (r.detailUnavailable)
               p.reject(
                 new PackTaskError(
                   "Native operation responded, but its result exceeded retention capacity; request smaller reads or reconcile world state",

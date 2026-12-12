@@ -224,3 +224,52 @@ test("an oversized query remains at the front for ordinary polling", async () =>
   await post(packet("large", "small"));
   await Promise.all([large, small]);
 });
+
+test("only pure initial read batches are recoverable and skipped writes are never replayed", async () => {
+  bridge = new PackBridge(9979);
+  bridge.start();
+  const res = await fetch(url + "hello", {
+    method: "POST",
+    body: JSON.stringify({
+      agentGeneration: "one",
+      capabilities: {
+        simulatedPlayer: true,
+        resultReceipts: true,
+        readDispatch: true,
+        initialReadDispatch: true,
+      },
+    }),
+  });
+  const { agentEventToken: token } = (await res.json()) as {
+    agentEventToken: string;
+  };
+  const first = query("r1");
+  const dispatch = (await poll(token)).dispatch!;
+  expect(dispatch.tasks.map((t) => t.id)).toEqual(["r1"]);
+  expect((await poll(token)).dispatch).toEqual(dispatch);
+  await post(packet("r1"), "", dispatch.dispatchId);
+  await first;
+  const write = bridge
+    .enqueueTask({ type: "cmd", cmd: "time set day", id: "w" })
+    .catch((e) => e);
+  const read = query("r2");
+  expect((await poll(token)).tasks.map((t) => t.id)).toEqual(["w", "r2"]);
+  await post(
+    JSON.stringify({
+      generation: "one",
+      results: [
+        { ...result("w"), notStarted: true, statusCode: -1 },
+        result("r2"),
+      ],
+    })
+  );
+  expect(await write).toMatchObject({
+    outcome: "not_started",
+    retryable: false,
+  });
+  await read;
+  expect(
+    bridge.operationReceipts.read("w", JSON.stringify(["admin", "admin"]))
+      ?.outcome
+  ).toBe("not_started");
+});
