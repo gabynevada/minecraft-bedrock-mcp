@@ -1,8 +1,9 @@
+import { PACK_LIMITS } from "./task-protocol.js";
 /** In-memory receipts for this pack generation. Retry delivery, never execution. */
 export class ResultOutbox {
     constructor(now = Date.now, limits = {
-        entries: 512,
-        bytes: 8 * 1024 * 1024,
+        entries: PACK_LIMITS.results,
+        bytes: PACK_LIMITS.resultBytes,
         ttlMs: 300000,
     }, compact) {
         this.now = now;

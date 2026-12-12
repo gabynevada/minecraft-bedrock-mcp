@@ -1,3 +1,4 @@
+import { PackSession } from "./pack-session.js";
 import { PackWorldAdapter } from "./pack-adapters.js";
 import { PackTaskError } from "./pack-errors.js";
 export {
@@ -13,7 +14,7 @@ import { agentContext } from "../agent/context.js";
 import { AgentEvents, type AgentChange } from "../agent/events.js";
 import type { BlockWriteReceipt } from "../types/block-writes.js";
 import {
-  negotiateCapabilities,
+  PACK_LIMITS,
   type EventBody,
   type HelloBody,
   type PackMetrics,
@@ -47,7 +48,7 @@ import { OperationReceipts, receiptOwner } from "./operation-receipts.js";
  * arrive via POST /api/event.  The pack registers on startup via POST /api/hello.
  *
  * Typed world/player adapters live in pack-adapters.ts; this module owns
- * transport, task delivery, connection state and capability negotiation.
+ * transport, task delivery, and event callbacks. PackSession owns registration and liveness.
  */
 
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
@@ -103,10 +104,12 @@ export class PackBridge {
   }
   private readonly dispatchState: { lastOwner?: string } = {};
   readonly operationReceipts = new OperationReceipts();
-  private supportsResultReceipts = false;
-  agentGeneration: string | null = null;
-  supportsAgentEvents = false;
-  supportsJobEvents = false;
+  private readonly session = new PackSession();
+  get agentGeneration() {
+    return this.session.features.simulatedPlayer
+      ? this.session.generation
+      : null;
+  }
   async waitForJob(
     id: string,
     scope: string,
@@ -116,13 +119,13 @@ export class PackBridge {
   ) {
     if (
       !this.supportsJobEvents ||
-      !this._connected ||
+      !this.session.connected ||
       generation !== this.agentGeneration
     )
       return;
     await this.agentEvents.waitForJob(id, scope, timeoutMs, signal);
   }
-  private eventToken = randomUUID();
+
   private readonly agentEvents = new AgentEvents();
   agentEventVersion(agent: string, owner: string, actionId?: string): number {
     return this.agentEvents.version(agent, owner, actionId);
@@ -139,7 +142,7 @@ export class PackBridge {
     signal?: AbortSignal,
     actionId?: string
   ): Promise<void> {
-    if (!this._connected || generation !== this.agentGeneration) return;
+    if (!this.session.connected || generation !== this.agentGeneration) return;
     await this.agentEvents.wait(
       agent,
       owner,
@@ -154,32 +157,50 @@ export class PackBridge {
   private readonly budget = new DispatchBudget();
   private readonly performance = new TaskPerformance();
 
-  // State cache — updated by hello + events
-  private _worldName = "Unknown";
-  private _connectedAt: Date | null = null;
-  private _localPlayer: PackPlayer | null = null;
-  private _players: PackPlayer[] = [];
-  private _connected = false;
-  private _lastPollAt = 0;
-  private _supportsBiomes = false;
-  supportsBulkBlockWrites = false;
-  supportsSmallWriteBatches = false;
-  supportsGuardedWrites = false;
-  supportsOwnedEntityGroups = false;
-  supportsBlockWriteModes = false;
-  private supportsRegionReadiness = false;
-  supportsRegionReads = false;
-  supportsRegionRanges = false;
-  supportsMaterialDefaults = false;
-  supportsUniformRegions = false;
-  supportsSparseRegions = false;
-  supportsGuardedViews = false;
-  supportsCompactReads = false;
-
-  // Adapters are created once and reused; their behaviour reflects _connected.
-  private connection = new AbortController();
+  get supportsAgentEvents() {
+    return this.session.features.agentEvents;
+  }
+  get supportsJobEvents() {
+    return this.session.features.jobEvents;
+  }
+  get supportsBulkBlockWrites() {
+    return this.session.features.bulkBlockWrites;
+  }
+  get supportsSmallWriteBatches() {
+    return this.session.features.smallWriteBatches;
+  }
+  get supportsGuardedWrites() {
+    return this.session.features.guardedWrites;
+  }
+  get supportsOwnedEntityGroups() {
+    return this.session.features.ownedEntityGroups;
+  }
+  get supportsBlockWriteModes() {
+    return this.session.features.blockWriteModes;
+  }
+  get supportsRegionReads() {
+    return this.session.features.regionReads;
+  }
+  get supportsRegionRanges() {
+    return this.session.features.regionRanges;
+  }
+  get supportsMaterialDefaults() {
+    return this.session.features.materialDefaults;
+  }
+  get supportsUniformRegions() {
+    return this.session.features.uniformRegions;
+  }
+  get supportsSparseRegions() {
+    return this.session.features.sparseRegions;
+  }
+  get supportsGuardedViews() {
+    return this.session.features.guardedViews;
+  }
+  get supportsCompactReads() {
+    return this.session.features.compactReads;
+  }
   get connectionSignal(): AbortSignal {
-    return this.connection.signal;
+    return this.session.connection.signal;
   }
   readonly world: PackWorldAdapter;
 
@@ -219,9 +240,9 @@ export class PackBridge {
     // Detect pack going offline: if no poll arrives within pollTimeoutSec
     this.heartbeatTimer = setInterval(() => {
       if (
-        this._connected &&
-        this._lastPollAt > 0 &&
-        Date.now() - this._lastPollAt > this.pollTimeoutSec * 1000
+        this.session.connected &&
+        this.session.lastPollAt > 0 &&
+        Date.now() - this.session.lastPollAt > this.pollTimeoutSec * 1000
       ) {
         this.markDisconnected("poll timeout");
       }
@@ -238,23 +259,23 @@ export class PackBridge {
   }
 
   get isConnected(): boolean {
-    return this._connected;
+    return this.session.connected;
   }
 
   get worldName(): string {
-    return this._worldName;
+    return this.session.worldName;
   }
 
   get connectedAt(): Date | null {
-    return this._connectedAt;
+    return this.session.connectedAt;
   }
 
   get localPlayerData(): PackPlayer | null {
-    return this._localPlayer;
+    return this.session.localPlayer;
   }
 
   get playersData(): PackPlayer[] {
-    return [...this._players];
+    return [...this.session.players];
   }
 
   onConnect(cb: ConnectCb): void {
@@ -276,7 +297,7 @@ export class PackBridge {
   // ── Task dispatch ─────────────────────────────────────────────────────────
 
   enqueueTask(task: Task): Promise<TaskResult> {
-    if (!this._connected) {
+    if (!this.session.connected) {
       return Promise.reject(
         new PackTaskError(
           "Pack not connected",
@@ -319,7 +340,7 @@ export class PackBridge {
       this.operationReceipts.start(
         task.id,
         receiptOwner(agentContext.getStore()?.access),
-        this.agentGeneration,
+        this.session.generation,
         readOnly
       );
       const cleanup = (): void => signal?.removeEventListener("abort", abort);
@@ -464,7 +485,7 @@ export class PackBridge {
         statusMessage:
           "Connected behavior pack does not support material defaults",
       });
-    if (args.op === "loaded" && !this.supportsRegionReadiness)
+    if (args.op === "loaded" && !this.session.features.regionReadiness)
       return Promise.resolve({
         id: "",
         statusCode: -1,
@@ -517,7 +538,7 @@ export class PackBridge {
 
   biomeOp(args: Omit<TaskBiomeOp, "type" | "id">): Promise<TaskResult> {
     // Older packs drop unknown task types, which would surface as a timeout.
-    if (this._connected && !this._supportsBiomes)
+    if (this.session.connected && !this.session.features.biomes)
       return Promise.resolve({
         id: "",
         statusCode: -1,
@@ -547,8 +568,6 @@ export class PackBridge {
     return tasks;
   }
 
-  private supportsReadDispatch = false;
-  private initialReadDispatch = false;
   // Only one batch may be in transit. Keep the same Pending task references
   // so recovery does not charge them twice or resurrect cancelled work.
   private offered: { parent?: string; dispatch: ReadDispatch } | undefined;
@@ -565,12 +584,13 @@ export class PackBridge {
   }
 
   private async offerReads(res: ServerResponse, token: string, parent: string) {
-    if (this.waitingPoll || !this._connected || !this.agentGeneration) return;
+    if (this.waitingPoll || !this.session.connected || !this.session.generation)
+      return;
     if (!this.taskQueue.length && !(await this.waitForTasks(res, 12))) return;
     if (
       res.destroyed ||
-      !this._connected ||
-      token !== this.eventToken ||
+      !this.session.connected ||
+      token !== this.session.token ||
       this.offered
     )
       return;
@@ -589,7 +609,7 @@ export class PackBridge {
     const tasks = this.dispatchTasks(prefix) as TaskBlockQueryOp[];
     this.taskQueue.unshift(...prefix);
     const dispatch = {
-      generation: this.agentGeneration,
+      generation: this.session.generation,
       dispatchId: randomUUID(),
       tasks,
     };
@@ -605,6 +625,9 @@ export class PackBridge {
   ): Promise<void> {
     const url = req.url ?? "/";
     const method = req.method ?? "GET";
+    const arrivalToken = this.session.token;
+    const accepts = (generation?: string) =>
+      this.session.accepts(arrivalToken, req.headers.authorization, generation);
 
     const json = (data: unknown, status = 200): void => {
       const body = JSON.stringify(data);
@@ -617,54 +640,23 @@ export class PackBridge {
 
     try {
       if (method === "POST" && url === "/api/hello") {
-        const body = await readJson<HelloBody>(req);
+        const epoch = this.session.epoch;
+        const body = await readJson<HelloBody>(req, PACK_LIMITS.controlBytes);
+        if (epoch !== this.session.epoch)
+          return json({ error: "superseded registration" }, 409);
+        const registration = this.session.register(body, () =>
+          this.markDisconnected("world restarted")
+        );
+        if (!registration)
+          return json({ error: "unsupported registration" }, 400);
         this.waitingPoll?.invalidate();
         this.readEpoch++;
-        const features = negotiateCapabilities(body.capabilities);
-        const generation = features.simulatedPlayer
-          ? (body.agentGeneration ?? null)
-          : null;
-        const sameWorld =
-          typeof generation === "string" &&
-          generation.length > 0 &&
-          generation === this.agentGeneration &&
-          this._worldName === (body.worldName ?? "Unknown");
-        if (this._connected && !sameWorld)
-          this.markDisconnected("world restarted");
-        this.agentGeneration = generation;
-        this._supportsBiomes = features.biomes;
-        this.supportsBulkBlockWrites = features.bulkBlockWrites;
-        this.supportsSmallWriteBatches = features.smallWriteBatches;
-        this.supportsGuardedWrites = features.guardedWrites;
-        this.supportsOwnedEntityGroups = features.ownedEntityGroups;
-        this.supportsBlockWriteModes = features.blockWriteModes;
-        this.supportsRegionReadiness = features.regionReadiness;
-        this.supportsRegionReads = features.regionReads;
-        this.supportsRegionRanges = features.regionRanges;
-        this.supportsMaterialDefaults = features.materialDefaults;
-        this.supportsUniformRegions = features.uniformRegions;
-        this.supportsSparseRegions = features.sparseRegions;
-        this.supportsGuardedViews = features.guardedViews;
-        this.supportsCompactReads = features.compactReads;
-        this.supportsAgentEvents = features.agentEvents;
-        this.supportsJobEvents = features.jobEvents;
-        this.supportsResultReceipts = features.resultReceipts;
-        this.supportsReadDispatch = features.readDispatch && !!generation;
-        this.initialReadDispatch = features.initialReadDispatch && !!generation;
-        this._worldName = body.worldName ?? "Unknown";
-        this._localPlayer = body.localPlayer ?? null;
-        this._players = body.players ?? [];
-        this._connectedAt = new Date();
-        this._lastPollAt = Date.now();
-        if (!this._connected) {
-          const previous = this.connectionSignal;
-          this.connection.abort(new Error("World connection changed"));
-          this.connection = new AbortController();
-          this._connected = true;
-          if (sameWorld) recoverTrackedAreas(this.world, previous);
+        if (registration.opened) {
+          if (registration.sameWorld)
+            recoverTrackedAreas(this.world, registration.previous);
           this.onConnectCb?.();
         }
-        json({ ok: true, agentEventToken: this.eventToken });
+        json(registration.reply);
         return;
       }
 
@@ -672,15 +664,19 @@ export class PackBridge {
         // Old packs continue to receive an immediate response. An obsolete
         // token cannot consume tasks after the next world has registered.
         const token = req.headers["x-mcp-poll"];
-        if (token !== undefined && token !== this.eventToken) {
+        if (
+          !this.session.connected ||
+          ((this.session.modern || token !== undefined) &&
+            token !== this.session.token)
+        ) {
           json({ tasks: [], connected: false });
           return;
         }
-        this._lastPollAt = Date.now();
+        this.session.touch();
         this.waitingPoll?.invalidate();
         const dispatch = this.recoverDispatch();
         if (dispatch) {
-          if (!token || !this.supportsReadDispatch) {
+          if (!token || !this.session.features.readDispatch) {
             json({ tasks: [], connected: false });
             return;
           }
@@ -690,10 +686,14 @@ export class PackBridge {
           }
           this.offered = undefined;
         }
-        if (token && this._connected && this.taskQueue.length === 0) {
+        if (token && this.session.connected && this.taskQueue.length === 0) {
           const valid = await this.waitForTasks(res);
           if (res.destroyed) return;
-          if (!valid || !this._connected || token !== this.eventToken) {
+          if (
+            !valid ||
+            !this.session.connected ||
+            token !== this.session.token
+          ) {
             json({ tasks: [], connected: false });
             return;
           }
@@ -701,15 +701,15 @@ export class PackBridge {
         const tasks = this.dispatchTasks(this.taskQueue);
         if (
           token &&
-          this.initialReadDispatch &&
-          this.agentGeneration &&
+          this.session.features.initialReadDispatch &&
+          this.session.generation &&
           tasks.length &&
           tasks.every((task) => task.type === "blockQueryOp") &&
           tasks.reduce((sum, t) => sum + this.pending.get(t.id)!.bytes, 0) <=
             256 * 1024
         ) {
           const dispatch = {
-            generation: this.agentGeneration,
+            generation: this.session.generation,
             dispatchId: randomUUID(),
             tasks,
           };
@@ -717,25 +717,25 @@ export class PackBridge {
           json({ tasks: [], connected: true, dispatch });
           return;
         }
-        json({ tasks, connected: this._connected });
+        json({ tasks, connected: this.session.connected });
         return;
       }
 
       if (method === "POST" && url === "/api/results") {
-        this._lastPollAt = Date.now();
         const body = await readJson<
           TaskResult[] | { generation: string; results: TaskResult[] }
-        >(req, 8 * 1024 * 1024);
+        >(req, PACK_LIMITS.resultBytes);
         if (!body || typeof body !== "object") {
           json({ error: "invalid results" }, 400);
           return;
         }
         const generation = Array.isArray(body)
-          ? this.agentGeneration
+          ? this.session.generation
           : body.generation;
         if (
-          (Array.isArray(body) && this.supportsResultReceipts) ||
-          generation !== this.agentGeneration
+          !accepts(Array.isArray(body) ? undefined : body.generation) ||
+          (Array.isArray(body) && this.session.features.resultReceipts) ||
+          generation !== this.session.generation
         ) {
           json({ error: "stale or missing generation" }, 409);
           return;
@@ -743,7 +743,7 @@ export class PackBridge {
         const results = Array.isArray(body) ? body : body.results;
         if (
           !Array.isArray(results) ||
-          results.length > 512 ||
+          results.length > PACK_LIMITS.results ||
           results.some(
             (r) =>
               !r ||
@@ -759,10 +759,11 @@ export class PackBridge {
           return;
         }
         const next = req.headers["x-mcp-next"];
-        if (next !== undefined && next !== this.eventToken) {
+        if (next !== undefined && next !== this.session.token) {
           json({ error: "stale registration" }, 409);
           return;
         }
+        this.session.touch();
         const offered = this.offered?.dispatch;
         if (
           offered &&
@@ -814,7 +815,11 @@ export class PackBridge {
             else p.resolve(r);
           }
         }
-        if (next && this.supportsReadDispatch && this._connected) {
+        if (
+          next &&
+          this.session.features.readDispatch &&
+          this.session.connected
+        ) {
           const existing = this.recoverDispatch();
           if (existing && results.some((r) => r.id === this.offered?.parent)) {
             json({ ok: true, dispatch: existing });
@@ -831,26 +836,30 @@ export class PackBridge {
       }
 
       if (method === "POST" && url === "/api/metrics") {
-        const body = await readJson<PackMetrics>(req);
-        // Keep legacy samples for diagnostics, but only the current registered
-        // pack can adjust the dispatch budget.
+        const body = await readJson<PackMetrics>(req, PACK_LIMITS.controlBytes);
+        if (!accepts(body.generation))
+          return json({ error: "stale registration" }, 409);
         if (
-          this._connected &&
-          req.headers["authorization"] === `Bearer ${this.eventToken}`
+          !Array.isArray(body.tickIntervalsMs) ||
+          body.tickIntervalsMs.length > 256 ||
+          body.tickIntervalsMs.some((ms) => !Number.isFinite(ms) || ms < 0) ||
+          (this.session.modern &&
+            body.players !== undefined &&
+            !this.session.snapshot(body.players, body.rosterRevision))
         )
-          this.budget.observe(body, Date.now());
-        if (Array.isArray(body.tickIntervalsMs))
-          this.performance.ticks(body.tickIntervalsMs);
-        this._lastPollAt = Date.now();
+          return json({ error: "invalid metrics" }, 400);
+        if (req.headers.authorization) this.budget.observe(body, Date.now());
+        this.performance.ticks(body.tickIntervalsMs);
+        this.session.touch();
         json({ ok: true });
         return;
       }
 
       if (method === "POST" && url === "/api/agent-events") {
         if (
-          !this._connected ||
+          !this.session.connected ||
           !this.supportsAgentEvents ||
-          req.headers["authorization"] !== `Bearer ${this.eventToken}`
+          req.headers["authorization"] !== `Bearer ${this.session.token}`
         ) {
           json({ error: "unauthorized" }, 401);
           return;
@@ -860,7 +869,10 @@ export class PackBridge {
           changes: AgentChange[];
           jobs?: Array<{ id: string; scope: string }>;
         }>(req, 131072);
-        if (body.generation !== this.agentGeneration) {
+        if (
+          !accepts(body.generation) ||
+          body.generation !== this.session.generation
+        ) {
           json({ error: "stale generation" }, 409);
           return;
         }
@@ -905,13 +917,27 @@ export class PackBridge {
       }
 
       if (method === "POST" && url === "/api/event") {
-        const ev = await readJson<EventBody>(req);
-        this.handlePackEvent(ev);
+        const ev = await readJson<EventBody>(req, PACK_LIMITS.controlBytes);
+        if (!accepts(ev.generation))
+          return json({ error: "stale registration" }, 409);
+        if (this.session.applyEvent(ev)) {
+          if (ev.type === "playerJoin" && ev.playerName)
+            this.onPlayerJoinCb?.(ev.playerName);
+          if (ev.type === "playerLeave" && ev.playerName)
+            this.onPlayerLeaveCb?.(ev.playerName);
+          if (ev.type === "chat" && ev.sender && ev.message)
+            this.onChatCb?.(ev.sender, ev.message);
+        }
         json({ ok: true });
         return;
       }
 
       if (method === "POST" && url === "/api/disconnect") {
+        const body = this.session.modern
+          ? await readJson<{ generation: string }>(req, 1024)
+          : undefined;
+        if (!accepts(body?.generation))
+          return json({ error: "stale registration" }, 409);
         this.markDisconnected("pack signalled disconnect");
         json({ ok: true });
         return;
@@ -919,9 +945,9 @@ export class PackBridge {
 
       if (method === "GET" && url === "/api/status") {
         json({
-          connected: this._connected,
-          worldName: this._worldName,
-          playerCount: this._players.length,
+          connected: this.session.connected,
+          worldName: this.session.worldName,
+          playerCount: this.session.players.length,
           queueDepth: this.taskQueue.length,
           pendingCount: this.pending.size,
           pendingBytes: this.pendingBytes,
@@ -948,64 +974,18 @@ export class PackBridge {
     }
   }
 
-  private handlePackEvent(ev: EventBody): void {
-    switch (ev.type) {
-      case "playerJoin":
-      case "playerUpdate":
-        if (ev.playerName) {
-          this._players = this._players.filter((p) => p.name !== ev.playerName);
-          const joined: PackPlayer = ev.player ?? {
-            name: ev.playerName,
-            xuid: null,
-            isLocalPlayer: false,
-            isValid: true,
-            isLoaded: true,
-            rawName: ev.playerName,
-            uniqueId: null,
-            uuid: null,
-            deviceId: null,
-          };
-          this._players.push(joined);
-          // hello may arrive before any player is online, leaving localPlayer
-          // null forever. Adopt the first player to join so tools that default
-          // to "the connected player" work in the common single-player case.
-          if (!this._localPlayer || this._localPlayer.name === joined.name)
-            this._localPlayer = joined;
-          if (ev.type === "playerJoin") this.onPlayerJoinCb?.(ev.playerName);
-        }
-        break;
-      case "playerLeave":
-        if (ev.playerName) {
-          this._players = this._players.filter((p) => p.name !== ev.playerName);
-          if (this._localPlayer?.name === ev.playerName) {
-            this._localPlayer = this._players[0] ?? null;
-          }
-          this.onPlayerLeaveCb?.(ev.playerName);
-        }
-        break;
-      case "chat":
-        if (ev.sender && ev.message) {
-          this.onChatCb?.(ev.sender, ev.message);
-        }
-        break;
-    }
-  }
-
   private markDisconnected(reason: string): void {
     this.offered = undefined;
     this.waitingPoll?.invalidate();
     this.readEpoch++;
-    this.eventToken = randomUUID();
     this.agentEvents.reset();
     this.budget.reset();
     delete this.dispatchState.lastOwner;
-    if (!this._connected) return;
+    if (!this.session.connected) return;
     if (process.stdin.isTTY !== false) {
       console.error(`Pack disconnected: ${reason}`);
     }
-    this._connected = false;
-    this._localPlayer = null;
-    this._players = [];
+    this.session.disconnect();
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(
@@ -1024,7 +1004,7 @@ export class PackBridge {
     }
     this.taskQueue.length = 0;
     // Preserve dispatch certainty before cancelling waits and queued reads.
-    this.connection.abort(new Error("World connection changed"));
+    this.session.connection.abort(new Error("World connection changed"));
     this.onDisconnectCb?.();
   }
 }

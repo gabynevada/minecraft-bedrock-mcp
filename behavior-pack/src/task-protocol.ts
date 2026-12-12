@@ -257,7 +257,38 @@ export interface PackPlayer {
   deviceId: string | null;
 }
 
+export const PACK_REVISION = 2;
+export const PACK_LIMITS = {
+  resultBytes: 8 * 1024 * 1024,
+  results: 512,
+  roster: 256,
+  controlBytes: 512 * 1024,
+} as const;
+
+export interface HelloResponse {
+  agentEventToken?: string;
+  protocolRevision?: number;
+  capabilities?: PackCapabilities;
+  limits?: typeof PACK_LIMITS;
+}
+
+/** Both endpoints must support the full revision before enabling it. */
+export function supportsRevision(
+  body: Pick<HelloResponse, "protocolRevision" | "limits">
+) {
+  return (
+    body.protocolRevision === PACK_REVISION &&
+    (Object.keys(PACK_LIMITS) as (keyof typeof PACK_LIMITS)[]).every(
+      (key) => body.limits?.[key] === PACK_LIMITS[key]
+    )
+  );
+}
+
 export interface HelloBody {
+  generation?: string;
+  protocolRevision?: number;
+  limits?: typeof PACK_LIMITS;
+  rosterRevision?: number;
   agentGeneration?: string;
   capabilities?: Partial<PackCapabilities>;
   packVersion: string;
@@ -267,6 +298,8 @@ export interface HelloBody {
 }
 
 export interface EventBody {
+  generation?: string;
+  rosterRevision?: number;
   player?: PackPlayer;
   type: "playerJoin" | "playerUpdate" | "playerLeave" | "chat";
   playerName?: string;
@@ -301,7 +334,8 @@ export type PackCapabilities = Record<keyof typeof PACK_CAPABILITIES, boolean>;
 /** Missing flags, malformed values and incomplete feature combinations
  * select legacy behavior on every registration. */
 export function negotiateCapabilities(
-  raw: Partial<PackCapabilities> = {}
+  raw: Partial<PackCapabilities> = {},
+  worldGeneration = false
 ): PackCapabilities {
   const c = {} as PackCapabilities;
   for (const key of Object.keys(
@@ -315,7 +349,7 @@ export function negotiateCapabilities(
   c.sparseRegions &&= c.uniformRegions;
   c.guardedViews &&= c.compactReads && c.regionReadiness;
   c.jobEvents &&= c.agentEvents;
-  c.readDispatch &&= c.simulatedPlayer && c.resultReceipts;
+  c.readDispatch &&= (worldGeneration || c.simulatedPlayer) && c.resultReceipts;
   c.initialReadDispatch &&= c.readDispatch;
   return c;
 }
@@ -336,6 +370,9 @@ export interface SparseRegion {
   exceptions: Array<[number, BlockDefaults]>;
 }
 export interface PackMetrics {
+  generation?: string;
+  rosterRevision?: number;
+  players?: PackPlayer[];
   tickIntervalsMs: number[];
   work?: {
     activeJobs: number;

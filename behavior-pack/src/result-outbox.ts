@@ -1,3 +1,5 @@
+import { PACK_LIMITS } from "./task-protocol.js";
+
 /** In-memory receipts for this pack generation. Retry delivery, never execution. */
 export class ResultOutbox<R extends { id: string }> {
   private readonly entries = new Map<
@@ -9,9 +11,13 @@ export class ResultOutbox<R extends { id: string }> {
 
   constructor(
     private readonly now: () => number = Date.now,
-    private readonly limits = {
-      entries: 512,
-      bytes: 8 * 1024 * 1024,
+    private readonly limits: {
+      entries: number;
+      bytes: number;
+      ttlMs: number;
+    } = {
+      entries: PACK_LIMITS.results,
+      bytes: PACK_LIMITS.resultBytes,
       ttlMs: 300_000,
     },
     private readonly compact?: (result: R) => R
