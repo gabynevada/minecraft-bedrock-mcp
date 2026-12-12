@@ -19,7 +19,12 @@ export class ObserveTool extends BaseTool {
     "See through your named character's eyes. Always returns a native snapshot: tick/generation, self, sampled visible blocks with states, crosshair, visible entities with positions/bearings, inventory and short-step affordances. Missing samples are UNKNOWN, not air. image:false uses one fast request. image:true (default) adds an optional image and render capture timing, then refreshes the snapshot; image and snapshot are not atomic. Use the snapshot for action guards. Render failure preserves the snapshot with render.status:unavailable. Overworld only. No remote camera or hidden entities.";
   readonly inputSchema: InputSchema = { type: "object", properties: {} };
   override readonly nativeInputSchema = observeSchema;
-  constructor(private readonly agents: AgentService) {
+  constructor(
+    private readonly agents: Pick<
+      AgentService,
+      "observe" | "selfState" | "visibleEntities"
+    >
+  ) {
     super();
   }
   async execute(args: Record<string, unknown>): Promise<ToolCallResult> {

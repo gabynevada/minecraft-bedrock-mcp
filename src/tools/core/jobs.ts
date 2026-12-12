@@ -9,7 +9,7 @@ export class JobsTool extends BaseTool {
   readonly inputSchema: InputSchema = { type: "object", properties: {} };
   override readonly nativeInputSchema;
   constructor(
-    private service: JobService,
+    private readonly service: Pick<JobService, "execute">,
     restricted = false
   ) {
     super();

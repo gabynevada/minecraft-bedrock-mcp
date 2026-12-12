@@ -1,4 +1,4 @@
-import { ResultText, RETAINED_BYTES } from "./sequence-results.js";
+import { ResultText } from "./sequence-results.js";
 import { randomUUID } from "node:crypto";
 import {
   ResourceNotFoundError,
@@ -6,47 +6,15 @@ import {
   type TextResourceContents,
   type BlobResourceContents,
 } from "@modelcontextprotocol/server";
-import { z } from "zod";
 import type { ToolCallResult, ToolImage } from "../types.js";
 
-export const RESULT_LIMITS = {
-  inlineJsonBytes: 32768,
-  inlineImages: 4,
-  inlineImageBytes: 2 * 1024 * 1024,
-  pageCharacters: 16384,
-  pageBytes: 32768,
-  retainedBytes: RETAINED_BYTES,
-  entries: 16,
-  ttlMs: 5 * 60 * 1000,
-} as const;
+import {
+  RESULT_LIMITS,
+  toolResultSchema,
+  type Envelope,
+} from "../contracts/tool-result.js";
+export { RESULT_LIMITS, toolResultSchema } from "../contracts/tool-result.js";
 
-/** The common wire contract; data remains specific to each tool/action. */
-export const toolResultSchema = z
-  .object({
-    success: z.boolean(),
-    message: z.string().optional(),
-    data: z.unknown().optional(),
-    error: z.string().optional(),
-    code: z.string().optional(),
-    outcome: z
-      .enum(["completed", "not_started", "partial", "unknown", "cancelled"])
-      .optional(),
-    retryable: z.boolean().optional(),
-    delivery: z
-      .object({
-        data: z.enum(["inline", "resource", "unavailable"]),
-        imagesReturned: z.number().int().nonnegative(),
-        imagesTotal: z.number().int().nonnegative(),
-        uri: z.string().optional(),
-        expiresAt: z.number().optional(),
-        reason: z.string().optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
-
-type Envelope = z.infer<typeof toolResultSchema>;
 interface Entry {
   owner: string;
   text: ResultText;

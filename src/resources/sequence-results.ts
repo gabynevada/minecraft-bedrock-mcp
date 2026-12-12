@@ -1,9 +1,9 @@
 import type { ToolCallResult, ToolImage } from "../types.js";
 import type { SequenceStep } from "../tools/base/tool.js";
-
 import { RECEIPT_BYTES, type ReserveSequenceBytes } from "./sequence-budget.js";
+import { RESULT_LIMITS } from "../contracts/tool-result.js";
 
-export const RETAINED_BYTES = 32 * 1024 * 1024;
+export const RETAINED_BYTES = RESULT_LIMITS.retainedBytes;
 // Reserve space for up to 100 compact receipts, delimiters and envelope fields.
 const DETAIL_BYTES = RETAINED_BYTES - RECEIPT_BYTES;
 const entries = new WeakMap<

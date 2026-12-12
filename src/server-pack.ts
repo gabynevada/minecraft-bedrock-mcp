@@ -1,13 +1,9 @@
 import { failureDetails } from "./transport/pack-errors.js";
 import { removeTrackedTickingAreas } from "./utils/integration/ensure-loaded.js";
 import { GoalService } from "./controller/goals.js";
-import { AgentGoalTool } from "./tools/core/agent-goal.js";
 import { JobService } from "./jobs/service.js";
-import { JobsTool } from "./tools/core/jobs.js";
 import { httpLifecycleFromEnv } from "./transport/mcp-http-config.js";
 import { AgentService } from "./agent/service.js";
-import { ObserveTool } from "./tools/core/observe.js";
-import { AgentTool } from "./tools/core/agent.js";
 import { agentContext, type AgentContext } from "./agent/context.js";
 /**
  * server-pack.ts — MCP server using the behavior-pack transport.
@@ -42,28 +38,7 @@ import { PackBridge, PackTaskError } from "./transport/pack-bridge.js";
 import { McpHttpServer, type AgentCredentials } from "./transport/mcp-http.js";
 import type { ToolCallResult } from "./types.js";
 
-import { BuildShapeTool } from "./tools/advanced/building/build-shape.js";
-
-// Core tools
-import { ExecuteCommandTool } from "./tools/core/execute-command.js";
-import { WorldTool } from "./tools/core/world.js";
-import { PlayerTool } from "./tools/core/player.js";
-import { BlocksTool } from "./tools/core/blocks.js";
-import { SystemTool } from "./tools/core/system.js";
-import { CameraTool } from "./tools/core/camera.js";
-import { SequenceTool } from "./tools/core/sequence.js";
-import { BatchTool } from "./tools/core/batch.js";
-import { SchematicTool } from "./tools/core/schematic.js";
-import { ScanTool } from "./tools/core/scan.js";
-import { LookTool } from "./tools/core/look.js";
-import { MinecraftWikiTool } from "./tools/core/minecraft-wiki.js";
-import { EffectsTool } from "./tools/core/effects.js";
-import { EntitiesTool } from "./tools/core/entities.js";
-import { BlockQueryTool } from "./tools/core/block-query.js";
-import { BiomeTool } from "./tools/core/biome.js";
-import { SoundsTool } from "./tools/core/sounds.js";
-import { PersistentDataTool } from "./tools/core/persistent-data.js";
-
+import { createToolCatalog, type ToolCatalog } from "./tools/catalog.js";
 import { BaseTool } from "./tools/base/tool.js";
 import {
   initializeLocale,
@@ -96,8 +71,7 @@ function readNumber(
 
 export class MinecraftPackMCPServer {
   private bridge: PackBridge;
-  private tools: BaseTool[] = [];
-  private gameplayTools: BaseTool[] = [];
+  private catalog!: ToolCatalog;
   private readonly toolSchemas = new ToolSchemaCache();
   private readonly sequenceBudget = new SequenceBudget();
   private readonly resultArtifacts = new ToolResults();
@@ -129,7 +103,12 @@ export class MinecraftPackMCPServer {
     initializeLocale(locale);
 
     // Build the shared tool set ONCE; all MCP requests delegate to it.
-    this.initializeTools();
+    this.catalog = createToolCatalog({
+      agents: this.agents,
+      goals: this.goals,
+      jobs: new JobService(this.bridge, this.agents),
+      command: (command) => this.executeCommand(command),
+    });
 
     // Start the Streamable HTTP MCP listener. registerTools is invoked once
     // per request with a fresh McpServer; register the authenticated role
@@ -160,7 +139,7 @@ export class MinecraftPackMCPServer {
       console.error("Behavior pack connected — AI tools are now available.");
 
       // Update all (shared) tools with the bridge's world adapter.
-      this.updateToolsWithBridgeAdapters();
+      this.catalog.setWorld(this.bridge.world);
       void this.agents.sync();
 
       void this.bridge.world
@@ -170,7 +149,7 @@ export class MinecraftPackMCPServer {
 
     this.bridge.onDisconnect(() => {
       console.error("Behavior pack disconnected.");
-      [...this.tools, ...this.gameplayTools].forEach((t) => t.setWorld(null));
+      this.catalog.setWorld(null);
     });
 
     this.bridge.onPlayerJoin((name: string) => {
@@ -191,68 +170,6 @@ export class MinecraftPackMCPServer {
     console.error(
       `PackBridge listening on port ${this.port} — deploy the behavior pack to connect.`
     );
-  }
-
-  private updateToolsWithBridgeAdapters(): void {
-    const world = this.bridge.world;
-    [...this.tools, ...this.gameplayTools].forEach((t) => t.setWorld(world));
-  }
-
-  private initializeTools(): void {
-    const jobs = new JobService(this.bridge, this.agents);
-    this.tools = [
-      new AgentTool(this.agents),
-      new AgentGoalTool(this.goals),
-      new JobsTool(jobs),
-      new ExecuteCommandTool(),
-      new WorldTool(),
-      new PlayerTool(),
-      new BlocksTool(),
-      new SystemTool(),
-      new CameraTool(),
-      new SequenceTool(),
-      new BatchTool(),
-      new SchematicTool(),
-      new ScanTool(),
-      new LookTool(),
-      new MinecraftWikiTool(),
-      new EffectsTool(),
-      new EntitiesTool(),
-      new BlockQueryTool(),
-      new BiomeTool(),
-      new SoundsTool(),
-      new PersistentDataTool(),
-      new BuildShapeTool(),
-    ];
-
-    this.gameplayTools = [
-      new AgentTool(this.agents, true),
-      new AgentGoalTool(this.goals),
-      new ObserveTool(this.agents),
-      new JobsTool(jobs, true),
-    ];
-
-    const commandExecutor = (command: string): Promise<ToolCallResult> =>
-      this.executeCommand(command);
-
-    this.tools.forEach((t) => {
-      t.setCommandExecutor(commandExecutor);
-      t.setBatchExecutor((commands, stop) => jobs.commands(commands, stop));
-      if (t instanceof PlayerTool)
-        t.setSelfResolver((selector) => this.agents.self(selector));
-      if (t instanceof LookTool)
-        t.setSelfResolver((selector) => this.agents.selfState(selector));
-      t.setWorld(null); // will be set when pack connects
-    });
-
-    const sequenceTool = this.tools.find((t) => t.name === "sequence") as
-      | SequenceTool
-      | undefined;
-    if (sequenceTool) {
-      const registry = new Map<string, BaseTool>();
-      this.tools.forEach((t) => registry.set(t.name, t));
-      sequenceTool.setToolRegistry(registry);
-    }
   }
 
   private resultOwner(context: AgentContext): string {
@@ -435,7 +352,7 @@ export class MinecraftPackMCPServer {
 
   /**
    * Register the authenticated role's tool set onto the supplied McpServer. Called once per new
-   * MCP request by McpHttpServer. The McpServer is per-request; `this.tools`
+   * MCP request by McpHttpServer. The McpServer is per-request; `this.catalog`
    * and `this.bridge` are shared singletons, so handlers naturally share state.
    */
   private registerAllTools(mcp: McpServer, context: AgentContext): void {
@@ -444,8 +361,7 @@ export class MinecraftPackMCPServer {
   }
 
   private registerModularTools(mcp: McpServer, context: AgentContext): void {
-    const registered =
-      context.access?.role === "agent" ? this.gameplayTools : this.tools;
+    const registered = this.catalog.forRole(context.access?.role ?? "admin");
     registered.forEach((tool) => {
       mcp.registerTool(
         tool.name,
@@ -577,9 +493,7 @@ export class MinecraftPackMCPServer {
     if (this.mcpHttp) {
       await this.mcpHttp.stop();
     }
-    for (const tool of this.tools)
-      if (tool instanceof CameraTool || tool instanceof ScanTool)
-        tool.dispose();
+    this.catalog.dispose();
     this.resultArtifacts.clear();
     await this.goals.stop();
     await this.agents.stop();

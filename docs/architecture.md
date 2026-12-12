@@ -283,3 +283,20 @@ During bridge recovery, the SDK gives job status and result queries up to
 12 attempts with capped backoff. Uploads keep their original sequence and
 retry budget. Pack HTTP timeouts bound how long a dead connection can hold
 up registration. Native commands are never rerun to retrieve results.
+
+### Tool composition and module boundaries
+
+The production tool catalog creates separate administrator and gameplay
+instances once per bridge. Each MCP request registers its authenticated
+role's catalog. Shared services own character and job state. The admin
+factory binds both command executors, player resolution and the sequence
+registry. The catalog handles world changes and closes tool-owned resources
+once at shutdown.
+
+The SDK and server share the result schema in `src/contracts/tool-result.ts`.
+Only the server owns result storage. CI checks the committed pack sources
+before generation, then runs the architecture tests with the full Bun suite.
+Those tests scan static runtime imports for cycles, platform dependencies in
+shared pack code and server dependencies in the client. They also exercise
+both production catalogs and the sequence execution path. Type-only imports
+and computed module paths are outside the runtime scan.

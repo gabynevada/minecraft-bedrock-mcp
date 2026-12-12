@@ -210,7 +210,7 @@ export class CameraTool extends BaseTool {
   private readonly operations = new Set<Ownership>();
 
   /** Stop deferred work when the server closes. Does not mutate the world. */
-  dispose(): void {
+  override dispose(): void {
     for (const owner of this.operations) this.release(owner);
   }
 
