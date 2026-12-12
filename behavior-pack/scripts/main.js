@@ -1,7 +1,7 @@
 import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 import { handleBlockQueryOp, handleBlockWriteOp, handleBlockWriteBatch, } from "./block-ops.js";
 import { PACK_CAPABILITIES } from "./task-protocol.js";
-import { handleJob } from "./job-runtime.js";
+import { handleJob, jobs as jobEngine } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { EntityGroups } from "./entity-groups.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
@@ -48,7 +48,7 @@ async function postJson(path, body) {
     req.method = HttpRequestMethod.Post;
     req.body = body;
     req.headers = [new HttpHeader("Content-Type", "application/json")];
-    if (path === "/api/agent-events")
+    if (path === "/api/agent-events" || path === "/api/metrics")
         req.headers.push(new HttpHeader("Authorization", `Bearer ${agentEventToken}`));
     const response = await http.request(req);
     if (response.status < 200 || response.status >= 300)
@@ -729,7 +729,10 @@ system.runInterval(() => {
         const sample = tickIntervals;
         tickIntervals = [];
         metricsPosting = true;
-        void post("/api/metrics", { tickIntervalsMs: sample })
+        void post("/api/metrics", {
+            tickIntervalsMs: sample,
+            work: { ...jobEngine.workload(), yields: workBudget.yields },
+        })
             .catch(() => {
             /* diagnostics are best-effort; polling owns reconnect */
         })

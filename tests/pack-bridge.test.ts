@@ -856,3 +856,46 @@ test("bridge bounds queued bytes and releases capacity when requests cancel", as
     bridge.stop();
   }
 });
+
+test("only current pack telemetry can change dispatch and it resets at disconnect", async () => {
+  const registration = (await (await packHello()).json()) as {
+    agentEventToken: string;
+  };
+  const sample = async (token: string) => {
+    for (let i = 0; i < 2; i++)
+      await fetch(BASE + "/api/metrics", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token },
+        body: JSON.stringify({
+          tickIntervalsMs: Array<number>(100).fill(80),
+          work: {
+            activeJobs: 2,
+            bufferedOperations: 12,
+            bufferedBytes: 100,
+            yields: 7,
+            identity: "omit",
+          },
+        }),
+      });
+  };
+  const status = async () =>
+    (
+      (await (await fetch(BASE + "/api/status")).json()) as {
+        performance: { dispatch: { budget: number; pack: unknown } };
+      }
+    ).performance.dispatch;
+  await sample("old");
+  expect((await status()).budget).toBe(80);
+  await sample(registration.agentEventToken);
+  expect((await status()).budget).toBe(40);
+  expect((await status()).pack).toEqual({
+    activeJobs: 2,
+    bufferedOperations: 12,
+    bufferedBytes: 100,
+    yields: 7,
+  });
+  await fetch(BASE + "/api/disconnect", { method: "POST" });
+  await packHello();
+  await sample(registration.agentEventToken);
+  expect(await status()).toMatchObject({ budget: 80, pack: null });
+});

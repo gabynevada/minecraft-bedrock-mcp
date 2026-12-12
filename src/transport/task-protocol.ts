@@ -306,6 +306,15 @@ export interface BlockDefaults {
   block: string;
   states: BlockInfo["states"];
 }
+export interface PackMetrics {
+  tickIntervalsMs: number[];
+  work?: {
+    activeJobs: number;
+    bufferedOperations: number;
+    bufferedBytes: number;
+    yields: number;
+  };
+}
 export interface PollResponse {
   tasks: Task[];
   connected: boolean;

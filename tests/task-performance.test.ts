@@ -1,3 +1,4 @@
+import { DispatchBudget } from "../src/transport/work-policy.js";
 import { expect, test } from "bun:test";
 import type { Task } from "../src/transport/pack-bridge.js";
 import {
@@ -284,4 +285,45 @@ test("two large native mutations share a dispatch while later reads stay after t
     "after",
   ]);
   expect(queue).toEqual([]);
+});
+
+test("dispatch backs off only after sustained slow ticks and recovers with hysteresis", () => {
+  const budget = new DispatchBudget();
+  const sample = (slow: number, now: number) =>
+    budget.observe(
+      {
+        tickIntervalsMs: Array.from({ length: 100 }, (_, i) =>
+          i < slow ? 90 : 50
+        ),
+      },
+      now
+    );
+  sample(100, 5000);
+  expect(budget.current(5000)).toBe(80);
+  sample(12, 10000);
+  sample(20, 15000);
+  expect(budget.current(15000)).toBe(80);
+  sample(20, 20000);
+  expect(budget.current(20000)).toBe(40);
+  sample(5, 25000);
+  expect(budget.current(25000)).toBe(40);
+  sample(0, 30000);
+  expect(budget.current(30000)).toBe(80);
+  sample(50, 35000);
+  sample(50, 40000);
+  expect(budget.current(40000)).toBe(40);
+  expect(budget.current(61000)).toBe(80);
+});
+
+test("invalid or short samples cannot throttle dispatch", () => {
+  const budget = new DispatchBudget();
+  for (let i = 0; i < 3; i++) {
+    budget.observe({ tickIntervalsMs: [100] }, i);
+    budget.observe(
+      { tickIntervalsMs: [NaN, ...Array<number>(100).fill(100)] },
+      i
+    );
+    budget.observe({ tickIntervalsMs: Array<number>(300).fill(100) }, i);
+  }
+  expect(budget.current(5)).toBe(80);
 });

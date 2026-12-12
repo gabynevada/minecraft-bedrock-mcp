@@ -5,6 +5,9 @@
 // A work unit/native call may overshoot; this is cooperative, not preemption.
 export const WORK_LIMITS = { tickBudgetMs: 24, stepsPerTick: 512 };
 export class WorkBudget {
+    get yields() {
+        return this.pauses;
+    }
     constructor(currentTick, now, nextTick, limits = WORK_LIMITS) {
         this.currentTick = currentTick;
         this.now = now;
@@ -13,6 +16,7 @@ export class WorkBudget {
         this.tick = -1;
         this.started = 0;
         this.steps = 0;
+        this.pauses = 0;
     }
     /** Check before a work unit. Fast path allocates no promises/microtasks. */
     checkpoint() {
@@ -25,6 +29,7 @@ export class WorkBudget {
         }
         if (this.steps >= this.limits.stepsPerTick ||
             (this.steps > 0 && now - this.started >= this.limits.tickBudgetMs)) {
+            this.pauses++;
             return this.nextTick().then(() => {
                 this.tick = this.currentTick();
                 this.started = this.now();

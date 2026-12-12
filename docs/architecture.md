@@ -197,3 +197,23 @@ entry maps to a visual style or text class once per request. Unknown cells
 retain a separate marker. Multiple isometric perspectives share visible faces,
 terrain boxes and entity geometry within the call. Each view computes its own
 projection and draw order. No geometry survives the request.
+
+### Admission and dispatch
+
+`src/transport/work-policy.ts` defines read weights, queue limits and poll
+capacity. Admission and dispatch charge one permit per 512 cells, 256 columns,
+2,048 rays or 64 defaults. Controllers rotate within a read segment. Aged reads
+take priority and mutations remain ordering barriers. At most 20 tasks share
+the normal 80-point poll budget. Large work always makes progress.
+
+Two consecutive pack reports with at least 20% of tick intervals above 75 ms
+reduce the next poll budget to 40 points. Two reports at or below 5% restore
+the normal budget. Disconnects or 20 seconds without a valid report reset it.
+Only the current pack token can adjust dispatch. Older packs still report
+diagnostics. These wall-clock intervals include game simulation and host load.
+
+`/api/status` exposes the current budget, limits and aggregate native workload
+under `performance.dispatch`. Jobs retain their own round-robin scheduler,
+64 operations and 3 ms per tick. Interactive handlers yield cooperatively at
+512 steps or 24 ms. Job completion and cancellation remain independent of
+interactive requests.

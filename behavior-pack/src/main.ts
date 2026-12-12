@@ -7,6 +7,7 @@ import {
 import { PACK_CAPABILITIES } from "./task-protocol.js";
 import type {
   PollResponse,
+  PackMetrics,
   HelloBody,
   PackPlayer,
   Task,
@@ -21,7 +22,7 @@ import type {
   TaskPersistOp,
   TaskScoreboardOp,
 } from "./task-protocol.js";
-import { handleJob } from "./job-runtime.js";
+import { handleJob, jobs as jobEngine } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { EntityGroups } from "./entity-groups.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
@@ -79,7 +80,7 @@ async function postJson(path: string, body: string): Promise<string> {
   req.method = HttpRequestMethod.Post;
   req.body = body;
   req.headers = [new HttpHeader("Content-Type", "application/json")];
-  if (path === "/api/agent-events")
+  if (path === "/api/agent-events" || path === "/api/metrics")
     req.headers.push(
       new HttpHeader("Authorization", `Bearer ${agentEventToken}`)
     );
@@ -840,7 +841,10 @@ system.runInterval(() => {
     const sample = tickIntervals;
     tickIntervals = [];
     metricsPosting = true;
-    void post("/api/metrics", { tickIntervalsMs: sample })
+    void post("/api/metrics", {
+      tickIntervalsMs: sample,
+      work: { ...jobEngine.workload(), yields: workBudget.yields },
+    } satisfies PackMetrics)
       .catch(() => {
         /* diagnostics are best-effort; polling owns reconnect */
       })

@@ -1,3 +1,4 @@
+import { WORK_POLICY, NORMAL_BUDGET, readPermits } from "./work-policy.js";
 import { Samples } from "../utils/samples.js";
 import type { Task } from "./pack-bridge.js";
 
@@ -8,23 +9,21 @@ export function readCost(task: Task): number | undefined {
     case "blockQueryOp":
       if (task.op === "get") return 1;
       if (task.op === "loaded") return 2;
-      if (task.op === "scan_region")
-        return Math.max(10, Math.ceil((task.count ?? 512) / 512) * 10);
-      if (task.op === "scan")
-        return Math.max(
-          10,
-          Math.ceil((task.locations?.length ?? 512) / 512) * 10
-        );
-      if (task.op === "heightmap")
-        return Math.max(
-          10,
-          Math.ceil((task.columns?.length ?? task.count ?? 256) / 256) * 10
-        );
-      if (task.op === "view")
-        return Math.max(10, Math.ceil(taskWorkUnits(task) / 2048) * 10);
-      if (task.op === "find")
-        return Math.max(10, Math.ceil(taskWorkUnits(task) / 512) * 10);
-      return 10;
+      // Selected ranges are charged for the whole slice at admission and
+      // dispatch. Completion telemetry counts only the selected positions.
+      return (
+        WORK_POLICY.costPerPermit *
+        readPermits(
+          task.op === "view"
+            ? "rays"
+            : task.op === "heightmap"
+              ? "columns"
+              : task.op === "defaults"
+                ? "materials"
+                : "cells",
+          task.op === "scan_region" ? (task.count ?? 0) : taskWorkUnits(task)
+        )
+      );
     case "worldOp":
     case "playerOp":
     case "scoreboardOp":
@@ -53,7 +52,7 @@ export function takeTasks(
   queue: Task[],
   queuedAt: (id: string) => number,
   now: number,
-  limit = 20,
+  limit: number = WORK_POLICY.maxTasksPerPoll,
   options: {
     ownerOf?: (id: string) => string;
     state?: DispatchState;
@@ -64,7 +63,7 @@ export function takeTasks(
   const state = options.state ?? {};
   // Two full region slices, four view batches or two extended write groups
   // fit. Grouped writes still form ordering barriers, just like other mutations.
-  const budget = options.budget ?? 80;
+  const budget = options.budget ?? NORMAL_BUDGET;
   const ownerOf = options.ownerOf ?? (() => "");
   let spent = 0;
   while (result.length < limit && queue.length > 0) {
@@ -73,7 +72,9 @@ export function takeTasks(
       let end = 0;
       while (end < queue.length && readCost(queue[end]!) !== undefined) end++;
       const prefix = queue.slice(0, end);
-      const aged = prefix.findIndex((task) => now - queuedAt(task.id) >= 1000);
+      const aged = prefix.findIndex(
+        (task) => now - queuedAt(task.id) >= WORK_POLICY.agePriorityMs
+      );
       if (aged >= 0) {
         index = aged;
       } else {
@@ -94,7 +95,7 @@ export function takeTasks(
     const task = queue[index]!;
     const cost =
       task.type === "blockWriteBatchOp" && task.smallWrites
-        ? 40
+        ? WORK_POLICY.groupedWriteCost
         : (readCost(task) ?? 1);
     // Always admit one task, even if its estimate exceeds the whole budget.
     if (result.length > 0 && spent + cost > budget) break;
