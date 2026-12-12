@@ -758,6 +758,7 @@ async function sendHello(): Promise<void> {
       simulatedPlayer: true,
       biomes: true,
       bulkBlockWrites: true,
+      smallWriteBatches: true,
       guardedWrites: true,
       ownedEntityGroups: true,
       blockWriteModes: true,

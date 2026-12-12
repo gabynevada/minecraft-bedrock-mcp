@@ -142,6 +142,39 @@ export function transformPosition(
   };
 }
 
+/** Transform a fragmented RLE grid in local coordinates, merging palette
+ * slots whose states have become identical. A quarter turn or reflection
+ * has fixed signed strides, so derive them once with the point transform. */
+export function transformVoxelGrid(
+  grid: Uint32Array,
+  [width, height, depth]: [number, number, number],
+  transform: SchematicTransform,
+  slots: Uint32Array
+): { grid: Uint32Array; size: [number, number, number] } {
+  const swap = transform.rotation === 90 || transform.rotation === 270;
+  const stride = swap ? depth : width;
+  const bounds = {
+    min: { x: 0, y: 0, z: 0 },
+    max: { x: width - 1, y: height - 1, z: depth - 1 },
+  };
+  const index = (x: number, z: number) => {
+    const p = transformPosition({ x, y: 0, z }, bounds, transform);
+    return p.x + p.z * stride;
+  };
+  const start = index(0, 0);
+  const dx = index(1, 0) - start;
+  const dz = index(0, 1) - start;
+  const output = new Uint32Array(grid.length);
+  let source = 0;
+  for (let y = 0; y < height; y++)
+    for (let z = 0; z < depth; z++) {
+      let dest = y * width * depth + start + z * dz;
+      for (let x = 0; x < width; x++, dest += dx)
+        output[dest] = slots[grid[source++]!]!;
+    }
+  return { grid: output, size: [stride, height, swap ? width : depth] };
+}
+
 /** Unknown state semantics must fail before any transformed block is written. */
 export function transformStates(
   block: string,

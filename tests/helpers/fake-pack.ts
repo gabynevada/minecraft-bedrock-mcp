@@ -135,6 +135,7 @@ export class FakePack {
         capabilities: {
           biomes: true,
           bulkBlockWrites: true,
+          smallWriteBatches: true,
           guardedWrites: true,
           blockWriteModes: true,
           regionReadiness: true,

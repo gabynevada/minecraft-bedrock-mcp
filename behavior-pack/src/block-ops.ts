@@ -7,12 +7,11 @@ import {
 } from "@minecraft/server";
 import { describeBlock, searchBlocks } from "./block-catalog.js";
 import { resolveBlockPermutation } from "./block-permutation.js";
+import { validWriteBatch } from "./block-writes.js";
 import {
   regionScanLayout,
-  regionBox,
   regionSelection,
-  regionLocation,
-  RegionPalette,
+  readRegionSlice,
 } from "./region-scan.js";
 import { probeLoadedRegion } from "./region-readiness.js";
 import { getOverworld, workBudget, ok, fail } from "./task-context.js";
@@ -396,23 +395,13 @@ export async function handleBlockQueryOp(
           task.count
         );
         const selected = regionSelection(layout.count, task.ranges);
-        const box =
-          !selected && layout.count >= 128 ? regionBox(layout) : undefined;
-        if (box && (await onlyAir(box.from, box.to)))
-          return ok(task.id, {
-            offset: layout.offset,
-            count: layout.count,
-            palette: [{ block: "minecraft:air", states: {} }],
-            indices: Array<number>(layout.count).fill(0),
-          });
-        const result = new RegionPalette();
-        for (let i = 0; i < (selected?.length ?? layout.count); i++) {
-          if (i % 16 === 0) {
-            const pause = workBudget.checkpoint();
-            if (pause) await pause;
-          }
-          result.add(readBlock(regionLocation(layout, selected?.[i] ?? i)));
-        }
+        const result = await readRegionSlice(
+          layout,
+          selected,
+          onlyAir,
+          readBlock,
+          () => workBudget.checkpoint()
+        );
         return ok(task.id, {
           offset: layout.offset,
           count: layout.count,
@@ -690,12 +679,8 @@ export async function handleBlockWriteOp(
 export async function handleBlockWriteBatch(
   task: TaskBlockWriteBatchOp
 ): Promise<TaskResult> {
-  if (
-    !Array.isArray(task.operations) ||
-    task.operations.length === 0 ||
-    task.operations.length > 64
-  )
-    return fail(task.id, "Block write batch capped at 64 operations");
+  if (!validWriteBatch(task.operations, task.smallWrites === true))
+    return fail(task.id, "Invalid block write batch size or volume");
   if (task.requireLoaded) {
     // Probe the actual batch bounds, including vertical sections, before
     // issuing any mutation. Only this explicit refusal permits a lease retry.

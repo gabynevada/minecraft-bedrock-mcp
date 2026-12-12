@@ -212,7 +212,11 @@ another world read. Set `render.views` (up to four), `render.cut_y`, and
 `render.format` (`image`, `text`, or `plans`). Survey supports `image` or `text`
 and terrain views. Snapshots are historical, scoped to their caller, limited to
 16 entries / 131,072 cells, and expire after 30 seconds. Candidate inspection
-reads a fresh inferred volume; site validation always reads fresh. Responses
+reads a fresh volume covering the candidate and a one-column margin. It starts
+16 blocks below the candidate or one below the lowest surveyed ground within
+that box, whichever is lower, clipped to the world floor. Use explicit bounds
+for deeper foundations or a structure that extends beyond the survey.
+Site validation always reads fresh. Responses
 include capture intervals and coverage. Unread voxels are magenta in images
 and `!` in text plans.
 

@@ -168,6 +168,60 @@ export function optimizeBlocks(positions: Position[]): OptimizationResult {
   };
 }
 
+/** Consume an X-fastest, then Z, then Y grid of material slots, skipping zero.
+ * Grow each cuboid in optimizeBlocks order. Starts in different materials
+ * cannot interfere, so one sweep gives the same order within each material.
+ * Returns false if the caller's optional output limit truncated the sweep. */
+export function consumeGrid(
+  grid: Uint32Array,
+  [width, height, depth]: [number, number, number],
+  visit: (
+    slot: number,
+    x: number,
+    y: number,
+    z: number,
+    x2: number,
+    y2: number,
+    z2: number
+  ) => void,
+  limit = Infinity
+): boolean {
+  const plane = width * depth;
+  let count = 0;
+  for (let x = 0; x < width; x++)
+    for (let y = 0; y < height; y++)
+      for (let z = 0; z < depth; z++) {
+        const start = x + y * plane + z * width;
+        const slot = grid[start]!;
+        if (!slot) continue;
+        if (++count > limit) return false;
+        let x2 = x,
+          y2 = y,
+          z2 = z;
+        while (x2 + 1 < width && grid[start + x2 + 1 - x] === slot) x2++;
+        rows: while (y2 + 1 < height) {
+          const row = (y2 + 1) * plane + z * width;
+          for (let i = x; i <= x2; i++) if (grid[row + i] !== slot) break rows;
+          y2++;
+        }
+        layers: while (z2 + 1 < depth) {
+          for (let j = y; j <= y2; j++) {
+            const row = j * plane + (z2 + 1) * width;
+            for (let i = x; i <= x2; i++)
+              if (grid[row + i] !== slot) break layers;
+          }
+          z2++;
+        }
+        visit(slot, x, y, z, x2, y2, z2);
+        for (let j = y; j <= y2; j++)
+          for (let k = z; k <= z2; k++) {
+            const row = j * plane + k * width;
+            grid.fill(0, row + x, row + x2 + 1);
+          }
+      }
+  return true;
+}
+
 /**
  * Calculates the volume of a cuboid.
  */

@@ -1,4 +1,4 @@
-import type { Position } from "../utils/block-optimizer.js";
+import { consumeGrid, type Position } from "../utils/block-optimizer.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
 import { volumeIndex, volumePosition } from "./grid.js";
 import type { BlockSample, VolumeObservation, PackedVolume } from "./types.js";
@@ -215,52 +215,27 @@ export function exportSchematic(
  * Once the advisory region limit is exceeded no remaining work is useful. */
 function gridRegions(
   grid: Uint32Array,
-  [width, height, depth]: SchematicExport["size"],
+  size: SchematicExport["size"],
   palette: string[],
   states: States[]
 ): SchematicExport["regions"] {
-  const plane = width * depth;
   const groups: NonNullable<SchematicExport["regions"]>[] = [];
-  let count = 0;
-  for (let x = 0; x < width; x++)
-    for (let y = 0; y < height; y++)
-      for (let z = 0; z < depth; z++) {
-        const start = x + y * plane + z * width;
-        const slot = grid[start]!;
-        if (!slot) continue;
-        if (++count > SCAN_LIMITS.MAX_ECHOED_REGIONS) return undefined;
-        let x2 = x,
-          y2 = y,
-          z2 = z;
-        while (x2 + 1 < width && grid[start + x2 + 1 - x] === slot) x2++;
-        rows: while (y2 + 1 < height) {
-          const row = (y2 + 1) * plane + z * width;
-          for (let i = x; i <= x2; i++) if (grid[row + i] !== slot) break rows;
-          y2++;
-        }
-        layers: while (z2 + 1 < depth) {
-          for (let j = y; j <= y2; j++) {
-            const row = j * plane + (z2 + 1) * width;
-            for (let i = x; i <= x2; i++)
-              if (grid[row + i] !== slot) break layers;
-          }
-          z2++;
-        }
-        (groups[slot] ??= []).push({
-          x,
-          y,
-          z,
-          x2,
-          y2,
-          z2,
-          block: palette[slot]!,
-          states: states[slot]!,
-        });
-        for (let j = y; j <= y2; j++)
-          for (let k = z; k <= z2; k++) {
-            const row = j * plane + k * width;
-            grid.fill(0, row + x, row + x2 + 1);
-          }
-      }
-  return groups.flat();
+  const complete = consumeGrid(
+    grid,
+    size,
+    (slot, x, y, z, x2, y2, z2) => {
+      (groups[slot] ??= []).push({
+        x,
+        y,
+        z,
+        x2,
+        y2,
+        z2,
+        block: palette[slot]!,
+        states: states[slot]!,
+      });
+    },
+    SCAN_LIMITS.MAX_ECHOED_REGIONS
+  );
+  return complete ? groups.flat() : undefined;
 }

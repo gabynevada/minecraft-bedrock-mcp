@@ -2,7 +2,8 @@ import { surfaceLocations, encodeSurface, ViewRays } from "./compact-reads.js";
 import { BlockPermutation, BlockVolume, } from "@minecraft/server";
 import { describeBlock, searchBlocks } from "./block-catalog.js";
 import { resolveBlockPermutation } from "./block-permutation.js";
-import { regionScanLayout, regionBox, regionSelection, regionLocation, RegionPalette, } from "./region-scan.js";
+import { validWriteBatch } from "./block-writes.js";
+import { regionScanLayout, regionSelection, readRegionSlice, } from "./region-scan.js";
 import { probeLoadedRegion } from "./region-readiness.js";
 import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 // A bounded block-read batch; the bridge awaits each batch before sending more.
@@ -301,23 +302,7 @@ export async function handleBlockQueryOp(task) {
             case "scan_region": {
                 const layout = regionScanLayout(task.from, task.to, task.offset, task.count);
                 const selected = regionSelection(layout.count, task.ranges);
-                const box = !selected && layout.count >= 128 ? regionBox(layout) : undefined;
-                if (box && (await onlyAir(box.from, box.to)))
-                    return ok(task.id, {
-                        offset: layout.offset,
-                        count: layout.count,
-                        palette: [{ block: "minecraft:air", states: {} }],
-                        indices: Array(layout.count).fill(0),
-                    });
-                const result = new RegionPalette();
-                for (let i = 0; i < (selected?.length ?? layout.count); i++) {
-                    if (i % 16 === 0) {
-                        const pause = workBudget.checkpoint();
-                        if (pause)
-                            await pause;
-                    }
-                    result.add(readBlock(regionLocation(layout, selected?.[i] ?? i)));
-                }
+                const result = await readRegionSlice(layout, selected, onlyAir, readBlock, () => workBudget.checkpoint());
                 return ok(task.id, {
                     offset: layout.offset,
                     count: layout.count,
@@ -557,10 +542,8 @@ export async function handleBlockWriteOp(task) {
     }
 }
 export async function handleBlockWriteBatch(task) {
-    if (!Array.isArray(task.operations) ||
-        task.operations.length === 0 ||
-        task.operations.length > 64)
-        return fail(task.id, "Block write batch capped at 64 operations");
+    if (!validWriteBatch(task.operations, task.smallWrites === true))
+        return fail(task.id, "Invalid block write batch size or volume");
     if (task.requireLoaded) {
         // Probe the actual batch bounds, including vertical sections, before
         // issuing any mutation. Only this explicit refusal permits a lease retry.

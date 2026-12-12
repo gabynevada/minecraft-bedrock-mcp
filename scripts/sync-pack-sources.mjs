@@ -11,6 +11,7 @@ const sources = [
   ["src/agent/protocol.ts", "behavior-pack/src/agent-protocol.ts"],
   ["src/jobs/protocol.ts", "behavior-pack/src/job-protocol.ts"],
   ["src/jobs/engine.ts", "behavior-pack/src/job-engine.ts"],
+  ["src/types/block-writes.ts", "behavior-pack/src/block-writes.ts"],
 ];
 const check = process.argv.includes("--check");
 let stale = false;

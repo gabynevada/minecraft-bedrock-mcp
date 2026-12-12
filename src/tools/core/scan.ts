@@ -47,6 +47,21 @@ const AIR = new Set([
 ]);
 type InspectArgs = Extract<ScanArgs, { action: "inspect" }>;
 type SurveyArgs = Extract<ScanArgs, { action: "survey" }>;
+
+/** Infer depth only from the footprint and its one-column inspection margin.
+ * Keep the minimum depth below the candidate even on an incomplete survey. */
+function candidateBounds(surface: SurfaceObservation, { min, max }: Bounds3) {
+  const from = { x: min.x - 1, y: min.y - 16, z: min.z - 1 };
+  const to = { x: max.x + 1, y: Math.min(319, max.y + 1), z: max.z + 1 };
+  for (const { x, z, y, groundY } of surface.columns) {
+    if (y === null || x < from.x || x > to.x || z < from.z || z > to.z)
+      continue;
+    from.y = Math.min(from.y, (groundY ?? y) - 1);
+  }
+  from.y = Math.max(-64, from.y);
+  return validateBounds3({ min: from, max: to });
+}
+
 /** Logical exclusion/reference bounds are not constrained by the read budget. */
 function logicalBounds(b: Bounds3): Bounds3 {
   return {
@@ -226,26 +241,12 @@ export class ScanTool extends BaseTool {
           );
           if (!candidate)
             throw new Error("Unknown candidate_id for this survey snapshot.");
-          const heights = snapshot.observation.columns.flatMap((c) =>
-            c.y === null ? [] : [c.groundY ?? c.y]
+          const bounds = candidateBounds(
+            snapshot.observation,
+            candidate.bounds
           );
-          const low = heights.length
-            ? Math.min(...heights)
-            : candidate.bounds.min.y;
-          const bounds = validateBounds3({
-            min: {
-              x: candidate.bounds.min.x - 1,
-              y: Math.max(-64, Math.min(low - 1, candidate.bounds.min.y - 16)),
-              z: candidate.bounds.min.z - 1,
-            },
-            max: {
-              x: candidate.bounds.max.x + 1,
-              y: Math.min(319, candidate.bounds.max.y + 1),
-              z: candidate.bounds.max.z + 1,
-            },
-          });
           warnings.push(
-            "Candidate membership and lower extent are inferred from a historical surface survey. This volume may include other objects or clip buried/tall structures; use explicit bounds for more depth."
+            "Candidate membership and depth are inferred from the historical survey within the footprint and its one-column margin. This volume may include other objects or clip buried or tall structures. Use explicit bounds for more depth."
           );
           if (candidate.clipped)
             warnings.push(

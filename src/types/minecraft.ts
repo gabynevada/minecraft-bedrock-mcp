@@ -427,6 +427,7 @@ export interface World {
   effectOp(args: EffectOpArgs): Promise<PackOpResult>;
   entityOp(args: EntityOpArgs): Promise<PackOpResult>;
   readonly supportsGuardedWrites?: boolean;
+  readonly supportsSmallWriteBatches?: boolean;
   /** Changes on every dispatch, mutation enqueue, disconnect and registration. */
   readonly readEpoch?: number;
   readonly supportsRegionReads?: boolean;

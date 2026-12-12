@@ -62,8 +62,8 @@ export function takeTasks(
 ): Task[] {
   const result: Task[] = [];
   const state = options.state ?? {};
-  // Two full region slices or four view batches fit. Only reads have weighted costs; mutation
-  // barriers retain the historical 20-task cap and serial cooperative execution.
+  // Two full region slices, four view batches or two extended write groups
+  // fit. Grouped writes still form ordering barriers, just like other mutations.
   const budget = options.budget ?? 80;
   const ownerOf = options.ownerOf ?? (() => "");
   let spent = 0;
@@ -92,7 +92,10 @@ export function takeTasks(
       }
     }
     const task = queue[index]!;
-    const cost = readCost(task) ?? 1;
+    const cost =
+      task.type === "blockWriteBatchOp" && task.smallWrites
+        ? 40
+        : (readCost(task) ?? 1);
     // Always admit one task, even if its estimate exceeds the whole budget.
     if (result.length > 0 && spent + cost > budget) break;
     queue.splice(index, 1);
