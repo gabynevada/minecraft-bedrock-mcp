@@ -3,7 +3,7 @@
 [Project overview](../README.md) · [Documentation index](README.md)
 
 This project is **pure ESM** (`"type": "module"`) and runs on the **Bun** runtime.
-Use Bun **1.4.4 or newer**; CI and Docker images pin the tested version.
+Use Bun **1.4.4 or newer**. CI and Docker images pin **1.4.5**.
 
 ```bash
 bun run dev      # run TypeScript source directly (no build step)
@@ -21,12 +21,25 @@ behavior-pack build still use `tsc` to emit JavaScript and declaration files.
 [`bun fmt`](https://bun.com/docs/format), which reads the existing
 `.oxfmtrc.json` options and exclusions without an `oxfmt` dependency.
 `bun fmt --changed=origin/main` can format only changes from the main branch.
-`bun run lint` uses Oxlint with type-aware rules; the built-in
-[`bun lint`](https://bun.com/docs/lint) is not available in stable Bun 1.4.4.
+`bun run lint` uses Oxlint with type-aware rules.
 
 After switching revisions that remove or rename source files, remove `dist/`
 before running `bun run build`. TypeScript emits current modules but does not
 delete obsolete output from earlier builds.
+
+## Dependency updates
+
+Keep the three `@minecraft` packages on matching `-beta.<version>-stable`
+builds for the current stable Bedrock Dedicated Server. The pack requires
+Beta APIs, and the npm `latest` and `beta` tags can target different server
+versions. Rebuild the pack and run the [real-server tests](INTEGRATION-TESTING.md)
+when changing these pins.
+
+The root `overrides` address advisories in the `bedrock-protocol` test bot.
+Both pins exceed the versions requested by their consumers. When updating
+them, check that `raknet-native` compiles with `cmake-js` and that
+`@azure/msal-node` can generate a GUID with `uuid`. Remove each override
+when the upstream dependency resolves to a patched version on its own.
 
 ## Module conventions
 

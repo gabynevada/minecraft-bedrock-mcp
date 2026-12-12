@@ -450,9 +450,6 @@ export class FakeWorld {
           z: Math.max(z1, z2),
         };
         let n = 0;
-        const sx = hi.x - lo.x;
-        const sy = hi.y - lo.y;
-        const sz = hi.z - lo.z;
         for (let bx = lo.x; bx <= hi.x; bx++) {
           for (let by = lo.y; by <= hi.y; by++) {
             for (let bz = lo.z; bz <= hi.z; bz++) {
@@ -478,9 +475,6 @@ export class FakeWorld {
             }
           }
         }
-        void sx;
-        void sy;
-        void sz;
         return n > 0 ? n : 1;
       }
       case "tickingarea":
