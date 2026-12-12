@@ -171,6 +171,7 @@ export class PackBridge {
   supportsRegionRanges = false;
   supportsMaterialDefaults = false;
   supportsUniformRegions = false;
+  supportsSparseRegions = false;
   supportsGuardedViews = false;
   supportsCompactReads = false;
 
@@ -446,6 +447,8 @@ export class PackBridge {
       });
     if (
       (args.probeUniform && !this.supportsUniformRegions) ||
+      (args.probeSparse &&
+        (!args.probeUniform || !this.supportsSparseRegions)) ||
       (args.guard && !this.supportsGuardedViews)
     )
       return Promise.resolve({
@@ -569,6 +572,7 @@ export class PackBridge {
         this.supportsRegionRanges = features.regionRanges;
         this.supportsMaterialDefaults = features.materialDefaults;
         this.supportsUniformRegions = features.uniformRegions;
+        this.supportsSparseRegions = features.sparseRegions;
         this.supportsGuardedViews = features.guardedViews;
         this.supportsCompactReads = features.compactReads;
         this.supportsAgentEvents = features.agentEvents;

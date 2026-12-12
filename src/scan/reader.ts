@@ -405,6 +405,7 @@ async function scanVolume(
     if (initial) for (const slice of slices) compactMissing.add(slice.offset);
     const readSlice = async ([slice]: RegionSlice[]) => {
       const probe = probeUniform && slice!.offset === 0;
+      const sparse = probe && world.supportsSparseRegions === true;
       checkCancellation();
       const { offset: start, count, selection, ranges } = slice!;
       const expected = selection?.length ?? count;
@@ -413,6 +414,7 @@ async function scanVolume(
         const response = await world.blockQueryOp({
           op: "scan_region",
           ...(probe ? { probeUniform: true } : {}),
+          ...(sparse ? { probeSparse: true } : {}),
           ...(ranges ? { ranges } : {}),
           from: bounds.min,
           to: bounds.max,
@@ -422,6 +424,50 @@ async function scanVolume(
         checkCancellation();
         if (response.statusCode < 0) return false;
         const data = object(response.data);
+        if (data && ("base" in data || "exceptions" in data)) {
+          const base = object(data.base),
+            baseStates = states(base?.states);
+          if (
+            !sparse ||
+            data.offset !== 0 ||
+            data.count !== indices.length ||
+            Object.keys(data).length !== 4 ||
+            !base ||
+            Object.keys(base).length !== 2 ||
+            !blockId(base.block) ||
+            !baseStates ||
+            !Array.isArray(data.exceptions) ||
+            data.exceptions.length < 1 ||
+            data.exceptions.length > SCAN_LIMITS.MAX_REGION_EXCEPTIONS
+          )
+            return false;
+          // Validate every offset before publishing any coverage or palette.
+          const changes: Array<[number, string, BlockSample["states"]]> = [];
+          let previous = -1;
+          for (const pair of data.exceptions) {
+            if (!Array.isArray(pair) || pair.length !== 2) return false;
+            const [at, value] = pair;
+            const item = object(value),
+              stateMap = states(item?.states);
+            if (
+              !Number.isSafeInteger(at) ||
+              at <= previous ||
+              at >= indices.length ||
+              !item ||
+              Object.keys(item).length !== 2 ||
+              !blockId(item.block) ||
+              !stateMap
+            )
+              return false;
+            changes.push([at, item.block, stateMap]);
+            previous = at;
+          }
+          indices.fill(intern(base.block, baseStates));
+          for (const [at, id, stateMap] of changes)
+            indices[at] = intern(id, stateMap);
+          compactMissing.clear();
+          return false;
+        }
         if (data && "uniform" in data) {
           const entry = object(data.uniform);
           const stateMap = states(entry?.states);
@@ -521,7 +567,8 @@ async function scanVolume(
   };
   await sweep(true);
   checkCancellation();
-  if (strategy && !indices.includes(0)) strategy.observed(palette.length > 1);
+  if (strategy && !indices.includes(0))
+    strategy.observed(readCalls > 1 && palette.length > 1);
   await retryLoaded(
     world,
     bounds,

@@ -482,6 +482,7 @@ try {
     [8191, 1],
     [1, 2],
   ]);
+  assert.equal(axes.stats.scanCalls, 1);
   assert.equal(axes.paletteStates[1]?.["pillar_axis"], "x");
   assert.equal(axes.paletteStates[2]?.["pillar_axis"], "z");
   await command("fill -194 -56 80 -163 -49 111 air", "seed-air");
@@ -495,6 +496,7 @@ try {
     [8191, 1],
     [1, 2],
   ]);
+  assert.equal(edgeStone.stats.scanCalls, 1);
   assert.equal(edgeStone.stats.air, 8191);
   assert.equal(edgeStone.palette[2], "minecraft:stone");
   checks.push(

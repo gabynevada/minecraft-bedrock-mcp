@@ -345,6 +345,7 @@ export interface World {
   readonly supportsRegionRanges?: boolean;
   readonly supportsMaterialDefaults?: boolean;
   readonly supportsUniformRegions?: boolean;
+  readonly supportsSparseRegions?: boolean;
   readonly supportsGuardedViews?: boolean;
   readonly supportsCompactReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;

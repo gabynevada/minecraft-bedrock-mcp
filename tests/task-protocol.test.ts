@@ -17,6 +17,7 @@ test("capabilities require explicit true and their underlying protocol", () => {
     guardedWrites: true,
     regionRanges: true,
     uniformRegions: true,
+    sparseRegions: true,
     guardedViews: true,
     jobEvents: true,
     compactReads: "true" as unknown as boolean,
