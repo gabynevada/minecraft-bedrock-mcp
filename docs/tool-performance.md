@@ -6,6 +6,19 @@ changes described below on the same machine, Bedrock version and scene.
 
 ## Bridge and pack optimizations (2026-12-12)
 
+### Adaptive volume scheduling
+
+On the same disposable flat scene, one warmup and five timed calls per
+scenario measured a mixed 32³ median of 2,652 ms before this change and
+2,515 ms afterward. Uniform air still used one native request (205 ms and
+190 ms respectively). These are local measurements with tick variation.
+
+After a complete mixed scan, the bridge can start the ordinary slice window
+immediately for the next eight reads of those bounds by the same principal.
+A one-minute timeout, a potentially mutating bridge task, a world change or
+a single-material result restores the initial proof. At most 128 hints live
+per connection. No block data is reused across reads.
+
 ### Shared queries, packed rendering and guarded views
 
 The read benchmarks compare `464290c` with the six-phase update on the

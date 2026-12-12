@@ -370,6 +370,9 @@ export class PackWorldAdapter implements World {
     return this.bridge.supportsCompactReads;
   }
 
+  get mutationEpoch(): number {
+    return this.bridge.mutationEpoch;
+  }
   get readEpoch(): number {
     return this.bridge.readEpoch;
   }

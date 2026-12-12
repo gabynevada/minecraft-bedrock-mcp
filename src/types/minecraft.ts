@@ -339,6 +339,8 @@ export interface World {
   readonly supportsSmallWriteBatches?: boolean;
   /** Changes on every dispatch, mutation enqueue, disconnect and registration. */
   readonly readEpoch?: number;
+  /** Invalidates scan strategy hints when potentially mutating tasks queue. */
+  readonly mutationEpoch?: number;
   readonly supportsRegionReads?: boolean;
   readonly supportsRegionRanges?: boolean;
   readonly supportsMaterialDefaults?: boolean;
