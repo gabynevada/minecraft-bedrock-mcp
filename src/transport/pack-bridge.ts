@@ -71,6 +71,7 @@ export class PackBridge {
   private taskQueue: Task[] = [];
   /** Exports may join a queued read only before a dispatch or ordering barrier. */
   readEpoch = 0;
+  mutationEpoch = 0;
   private waitingPoll?:
     | { wake: () => void; invalidate: () => void }
     | undefined;
@@ -372,7 +373,10 @@ export class PackBridge {
         timer,
       });
       this.pendingBytes += bytes;
-      if (readCost(task) === undefined) this.readEpoch++;
+      if (readCost(task) === undefined) {
+        this.readEpoch++;
+        this.mutationEpoch++;
+      }
       this.taskQueue.push(task);
       this.waitingPoll?.wake();
     });

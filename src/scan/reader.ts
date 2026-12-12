@@ -1,5 +1,9 @@
 import { readPermits } from "../transport/work-policy.js";
-import { planVolumeReads, type RegionSlice } from "./planner.js";
+import {
+  planVolumeReads,
+  volumeStrategy,
+  type RegionSlice,
+} from "./planner.js";
 import { object, blockId, states } from "./block-data.js";
 import { volumePosition, volumeIndex } from "./grid.js";
 import { agentContext } from "../agent/context.js";
@@ -344,6 +348,7 @@ async function scanVolume(
     }
     return slot;
   };
+  let strategy: ReturnType<typeof volumeStrategy> | undefined;
   const compactMissing = new Set<number>();
   let readCalls = 0;
   const sweep = async (initial = false) => {
@@ -354,7 +359,14 @@ async function scanVolume(
       initial ? undefined : compactMissing
     );
     compactMissing.clear();
-    if (slices.length) await compactSweep(slices, initial, probeUniform);
+    if (initial && probeUniform)
+      strategy = volumeStrategy(world, bounds, agentContext.getStore()?.access);
+    if (slices.length)
+      await compactSweep(
+        slices,
+        initial,
+        probeUniform && !(initial && strategy?.parallel)
+      );
     await readBatches(
       locations,
       SCAN_LIMITS.VOLUME_BATCH,
@@ -508,6 +520,8 @@ async function scanVolume(
     );
   };
   await sweep(true);
+  checkCancellation();
+  if (strategy && !indices.includes(0)) strategy.observed(palette.length > 1);
   await retryLoaded(
     world,
     bounds,

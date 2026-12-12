@@ -1,3 +1,4 @@
+import { volumeStrategy } from "../src/scan/planner.js";
 import { describe, expect, test } from "bun:test";
 import {
   regionScanLayout,
@@ -509,4 +510,67 @@ test("partial coverage never gets replaced by a later uniform proof", async () =
   expect(result.indices[0]).toBe(1);
   expect(f.calls.filter((a) => a.probeUniform)).toHaveLength(1);
   expect(f.calls.find((a) => a.ranges)?.ranges).toEqual([[1, 2047]]);
+});
+
+test("adaptive scheduling reads live cells and restores uniform proofs after a change", async () => {
+  let mixed = true;
+  const f = fixture((a) => {
+    if (!mixed && a.probeUniform)
+      return {
+        offset: 0,
+        count: 32768,
+        uniform: { block: "minecraft:air", states: {} },
+      };
+    return {
+      offset: a.offset,
+      count: a.count,
+      palette: [
+        {
+          block: mixed && a.offset ? "minecraft:stone" : "minecraft:air",
+          states: {},
+        },
+      ],
+      indices: Array<number>(a.count!).fill(0),
+    };
+  });
+  Object.assign(f.world, { supportsUniformRegions: true });
+  const read = async (probe: boolean, count: number) => {
+    f.calls.length = 0;
+    const volume = await readPackedVolume(f.world, {
+      min: bounds.max,
+      max: bounds.min,
+    });
+    expect(volume.coverage.complete).toBe(true);
+    expect(f.calls).toHaveLength(count);
+    expect(!!f.calls[0]?.probeUniform).toBe(probe);
+    expect(volume.palette).toHaveLength(mixed ? 2 : 1);
+  };
+  await read(true, 16);
+  for (let i = 0; i < 8; i++) await read(false, 16);
+  await read(true, 16);
+  mixed = false;
+  await read(false, 16);
+  await read(true, 1);
+  mixed = true;
+  await read(true, 16);
+  Object.assign(f.world, { mutationEpoch: 1 });
+  await read(true, 16);
+  Object.assign(f.world, { connectionSignal: new AbortController().signal });
+  await read(true, 16);
+});
+
+test("scheduling hints stay scoped and bounded", () => {
+  const world = fixture().world;
+  const a = { role: "admin", principal: "a" };
+  const b = { role: "admin", principal: "b" };
+  volumeStrategy(world, bounds, a).observed(true);
+  expect(volumeStrategy(world, bounds, b).parallel).toBe(false);
+  expect(volumeStrategy(world, bounds, a).parallel).toBe(true);
+  for (let i = 0; i < 128; i++)
+    volumeStrategy(
+      world,
+      { ...bounds, max: { ...bounds.max, x: i + 100 } },
+      a
+    ).observed(true);
+  expect(volumeStrategy(world, bounds, a).parallel).toBe(false);
 });
