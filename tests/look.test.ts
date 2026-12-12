@@ -199,11 +199,11 @@ describe("LookTool", () => {
     const res = await tool.execute({ x: 0, y: 70, z: 0, quality: "high" });
     expect(res.success).toBe(true);
     expect(res.images).toHaveLength(1);
-    // 240×135 at ≤4000 rays/call → 16 rows per call → 9 calls.
-    expect(calls).toHaveLength(9);
+    // 240×135 at ≤4096 rays/call → 17 rows per call → 8 calls.
+    expect(calls).toHaveLength(8);
     expect(
       calls.every(
-        (c) => (c.width ?? 0) * ((c.rowEnd ?? 0) - (c.rowStart ?? 0)) <= 4000
+        (c) => (c.width ?? 0) * ((c.rowEnd ?? 0) - (c.rowStart ?? 0)) <= 4096
       )
     ).toBe(true);
     expect(calls[calls.length - 1]?.rowEnd).toBe(135);

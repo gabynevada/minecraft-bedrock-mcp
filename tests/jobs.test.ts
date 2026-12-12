@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { JobEngine } from "../src/jobs/engine.js";
+import { JOB_LIMITS } from "../src/jobs/protocol.js";
 import { jobSchema } from "../src/jobs/schema.js";
 import { coalesceSets, JobsClient } from "../src/client/jobs.js";
 import type {
@@ -431,4 +432,137 @@ test("client preserves MCP schema error details when structured content is absen
   await expect(client.call({ action: "capabilities" })).rejects.toThrow(
     "Invalid arguments: kind must be agent"
   );
+});
+
+test("64 retained receipts cannot starve jobs, evict active work or permit replay", () => {
+  const f = fixture();
+  f.call({ action: "create", kind: "commands" });
+  f.call({ action: "append", sequence: 0, operations: [command("wait")] });
+  const id = (i: number) => `1800000005000_fastjob-${i}`;
+  for (let i = 0; i < 80; i++) {
+    const job_id = id(i);
+    expect(f.call({ action: "create", kind: "commands", job_id }).success).toBe(
+      true
+    );
+    f.call({
+      action: "append",
+      sequence: 0,
+      operations: [command("once")],
+      job_id,
+    });
+    f.call({ action: "seal", job_id });
+    f.engine.tick();
+  }
+  expect(f.ran).toHaveLength(80);
+  expect(summary(f.call({})).state).toBe("running");
+  expect(f.call({ job_id: id(15) }).message).toContain("JOB_NOT_FOUND");
+  expect(summary(f.call({ job_id: id(16) })).state).toBe("completed");
+  f.advance(35_000);
+  expect(
+    f.call({ job_id: id(0), action: "create", kind: "commands" }).message
+  ).toBe("JOB_ID_EXPIRED");
+  f.advance(1);
+  expect(
+    f.call({ job_id: id(0), action: "create", kind: "commands" }).message
+  ).toBe("JOB_ID_EXPIRED");
+  for (let i = 0; i < 8; i++) {
+    const result = f.call({
+      action: "create",
+      job_id: `1800000035001_activejob-${i}`,
+      kind: "commands",
+    });
+    if (i < 7) expect(result.success).toBe(true);
+    else expect(result.message).toBe("JOB_CAPACITY");
+  }
+});
+
+test("replay protection bounds ID storage and frees capacity only after the creation window", () => {
+  const f = fixture();
+  for (let i = 0; i < JOB_LIMITS.recentIds; i++) {
+    const job_id = `1800000000000_completed-${i}`;
+    expect(f.call({ action: "create", kind: "commands", job_id }).success).toBe(
+      true
+    );
+    expect(f.call({ action: "cancel", job_id }).success).toBe(true);
+  }
+  f.advance(JOB_LIMITS.createWindowMs + JOB_LIMITS.clockSkewMs);
+  const next = {
+    action: "create",
+    kind: "commands",
+    job_id: "1800000035000_new-job-1",
+  } as const;
+  expect(f.call(next).message).toBe("JOB_CAPACITY");
+  f.advance(1);
+  expect(f.call(next).success).toBe(true);
+});
+
+test("SDK waits for completion on capable bridges, with explicit polling and legacy fallback", async () => {
+  for (const [capable, pollMs] of [
+    [true, undefined],
+    [true, 1],
+    [false, undefined],
+  ] as const) {
+    const requests: JobInput[] = [];
+    const sdk = {
+      callTool: async (args: Parameters<Client["callTool"]>[0]) => {
+        requests.push(args.arguments as unknown as JobInput);
+        return {
+          content: [],
+          structuredContent: {
+            success: true,
+            data: {
+              generation: "g",
+              job_id: "id",
+              completion_events: capable,
+              sealed: true,
+              state: requests.length === 1 ? "running" : "completed",
+            },
+          },
+        };
+      },
+    };
+    const client = new JobsClient(sdk);
+    const job = await client.resume({ generation: "g", job_id: "id" });
+    expect((await job.wait(pollMs ? { pollMs } : {})).state).toBe("completed");
+    expect(requests[1]!.wait_ms).toBe(capable && !pollMs ? 1000 : undefined);
+  }
+});
+
+test("aborting an event wait cancels only the pending status request without retries", async () => {
+  const abort = new AbortController();
+  let calls = 0;
+  const sdk = {
+    callTool: async (
+      args: Parameters<Client["callTool"]>[0],
+      options?: { signal?: AbortSignal }
+    ) => {
+      calls++;
+      if (calls === 1)
+        return {
+          content: [],
+          structuredContent: {
+            success: true,
+            data: {
+              generation: "g",
+              job_id: "id",
+              completion_events: true,
+              sealed: true,
+              state: "running",
+            },
+          },
+        };
+      expect(args.arguments).toMatchObject({ action: "status", wait_ms: 1000 });
+      expect(options?.signal).toBe(abort.signal);
+      abort.abort(new Error("cancel wait"));
+      throw new Error("SDK disconnected");
+    },
+  };
+  const job = await new JobsClient(sdk).resume({
+    generation: "g",
+    job_id: "id",
+  });
+  await expect(job.wait({ signal: abort.signal })).rejects.toThrow(
+    "cancel wait"
+  );
+  expect(calls).toBe(2);
 });

@@ -1,3 +1,4 @@
+import { surfaceLocations, encodeSurface, ViewRays } from "./compact-reads.js";
 import {
   BlockPermutation,
   BlockVolume,
@@ -173,7 +174,7 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
   const dim = getOverworld();
   const palette: string[] = [];
   const paletteIndex = new Map<string, number>();
-  const rays: number[] = [];
+  const output = new ViewRays(task.compact);
 
   for (let j = rowStart; j < rowEnd; j++) {
     for (let i = 0; i < width; i++) {
@@ -194,10 +195,10 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
       dz /= len;
       const dir = { x: dx, y: dy, z: dz };
 
-      let origin = { x: eye.x, y: eye.y, z: eye.z };
+      let origin = eye;
       let travelled = 0;
       let throughGlass = 0;
-      let result: number[] = [0, 0, 0, 0, 0, 0];
+      let found = false;
       for (let pass = 0; pass <= VIEW_SEE_THROUGH; pass++) {
         let hit: BlockRaycastHit | undefined;
         try {
@@ -248,21 +249,27 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
           palette.push(typeId);
           paletteIndex.set(typeId, pi);
         }
-        result = [
+        found = true;
+        output.hit(
           pi + 1,
           (FACE_INDEX[hit.face] ?? 0) + throughGlass,
           b.x,
           b.y,
           b.z,
-          Math.round((travelled + seg) * 10),
-        ];
+          Math.round((travelled + seg) * 10)
+        );
         break;
       }
-      if (result[0] === 0 && throughGlass) result[1] = throughGlass;
-      for (const v of result) rays.push(v);
+      if (!found) output.miss(throughGlass);
     }
   }
-  return ok(task.id, { palette, rays, stride: VIEW_STRIDE, rowStart, rowEnd });
+  return ok(task.id, {
+    palette,
+    rays: output.flush(),
+    stride: VIEW_STRIDE,
+    rowStart,
+    rowEnd,
+  });
 }
 
 export async function handleBlockQueryOp(
@@ -404,7 +411,7 @@ export async function handleBlockQueryOp(
       case "view":
         return await castView(task);
       case "heightmap": {
-        const cols = task.columns ?? [];
+        const cols = surfaceLocations(task);
         if (cols.length === 0)
           return fail(task.id, "heightmap requires columns");
         const yMax = task.yMax ?? 320;
@@ -414,7 +421,10 @@ export async function handleBlockQueryOp(
           if (pause) await pause;
           columns.push(surfaceColumn(x, z, yMax));
         }
-        return ok(task.id, { columns });
+        return ok(
+          task.id,
+          task.compact ? encodeSurface(columns, task.offset!) : { columns }
+        );
       }
     }
   } catch (e) {

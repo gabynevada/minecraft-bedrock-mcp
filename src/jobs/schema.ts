@@ -83,7 +83,12 @@ function makeJobSchema(restricted: boolean) {
         .max(JOB_LIMITS.append),
     }),
     z.strictObject({
-      action: z.enum(["seal", "status", "cancel"]),
+      action: z.enum(["seal", "cancel"]),
+      ...identity,
+    }),
+    z.strictObject({
+      action: z.literal("status"),
+      wait_ms: z.number().int().min(0).max(1000).optional(),
       ...identity,
     }),
     z.strictObject({

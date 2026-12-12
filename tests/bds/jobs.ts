@@ -117,10 +117,12 @@ try {
     }
     await write;
     await job.seal();
-    const result = await job.wait();
+    let statusReads = 0;
+    const result = await job.wait({ onProgress: () => statusReads++ });
     probing = false;
     await probe;
     assert.equal(result.state, "completed", JSON.stringify(result));
+    assert.equal(result.completion_events, true);
     assert.equal(result.succeeded, count);
     await cmd(`scoreboard players test counter jobbench ${count} ${count}`);
     latency.sort((a, b) => a - b);
@@ -130,6 +132,7 @@ try {
       {
         ms,
         opsPerSecond: (count * 1000) / ms,
+        statusReads,
         p95ProbeMs: latency[Math.floor(latency.length * 0.95)],
         result,
       }

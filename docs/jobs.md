@@ -52,20 +52,37 @@ Independent jobs may progress concurrently; character jobs claim one character
 for their lifetime. Close/disconnect does **not** cancel a job: use `job.cancel()`.
 An unsealed job with no requests for two minutes is cancelled automatically.
 
-Limits: 100,000 operations/job, 1,024 operations/append, 4,096 buffered operations
-and 1 MiB conservative encoded size/job, eight active jobs globally, 64 retained
-jobs. A round-robin scheduler executes at most 64 operations or three milliseconds
+When a summary advertises `completion_events: true`, the TypeScript client's
+`job.wait()` uses `status` with `wait_ms: 1000` for sealed, running jobs. A
+completion notification wakes the request early. The bridge always checks
+the pack for the actual state, including when a notification is lost. The
+optional wait accepts 0–1,000 ms and defaults to zero. Pass `pollMs` to
+`job.wait()` for a specific polling interval. Aborting the wait leaves the
+job running.
+
+The pack accepts 100,000 operations per job and 1,024 per append. Each job
+buffers up to 4,096 operations and 1 MiB of conservatively estimated data.
+The client writer and internal command batches split uploads at 200,000
+estimated bytes. The pack schedules up to eight active jobs globally.
+A round-robin scheduler executes at most 64 operations or three milliseconds
 per tick. The bridge also bounds pending transport work to 512 tasks / 8 MiB,
-with a 2 MiB maximum task. One expensive Minecraft command cannot be preempted; use small typed
-fills for predictable workloads. Polling, character lease heartbeats, and other
+with a 2 MiB maximum task. One expensive Minecraft command cannot be preempted.
+Use small typed fills for predictable workloads. Polling, character lease heartbeats, and other
 jobs continue between ticks. Native gameplay advances at its normal tick rate.
 
 `results` returns a rolling 128-operation window with an `after` cursor and
 `truncated` flag. Summaries retain exact tallies and the first 50 failures. Append
 receipts retain 128 sequence/hash pairs; older append numbers are rejected,
-never replayed. Terminal jobs remain queryable for ten minutes. Creation IDs
-combine the `server_time` from `capabilities` with a UUID, preventing an expired
-job ID from being reused. The TypeScript helper manages these details.
+never replayed. The pack retains the **64 most recently finished jobs** for
+up to ten minutes, including jobs created by batch and build tools. Further
+completions evict the oldest finished job. Active jobs have separate capacity.
+Save results promptly if you need them later.
+
+Creation IDs combine the `server_time` from `capabilities` with a UUID. The
+pack remembers up to 4,096 accepted IDs for 35 seconds to prevent replay
+after early eviction. If this buffer fills, new jobs receive `JOB_CAPACITY`
+until space becomes available. After that window the timestamp itself
+prevents reuse. The TypeScript helper manages ID generation.
 
 Jobs and receipts survive **bridge restarts**, but are not persisted across a
 world/script restart. Save both fields of `job.key` and use
@@ -89,4 +106,6 @@ history bounds; use jobs for sustained streams.
 Run `bun tests/bds/jobs.ts` against the local test stack for 1k/10k/50k command
 benchmarks, non-idempotent retry and bridge-restart checks, cancellation, remote
 block readback, restricted access, and 4,200 physical character steps. Results
-are written to `/tmp/jobs-live-results.json`.
+are written to `/tmp/jobs-live-results.json`. Run
+`bun tests/bds/batch-performance.ts` separately to check 65 consecutive
+batches and 512 long commands on the same disposable stack.

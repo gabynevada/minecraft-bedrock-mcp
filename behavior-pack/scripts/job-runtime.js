@@ -2,6 +2,7 @@ import { gameplayPolicyError } from "./agent-protocol.js";
 import { resolveBlockPermutation } from "./block-permutation.js";
 import { world, system, BlockVolume } from "@minecraft/server";
 import { acquireAgentJob, handleAgent, agentGeneration, } from "./agent-controller.js";
+import { notifyJobCompletion } from "./agent-events.js";
 import { JobEngine } from "./job-engine.js";
 const dimension = () => world.getDimension("overworld");
 function actorCall(c, op, input = c.actor.input, ephemeral = false) {
@@ -69,6 +70,7 @@ function loaded(points) {
 }
 let sequence = 0;
 const runtime = {
+    completed: notifyJobCompletion,
     acquire(task) {
         const c = {
             area: `mcpjob_${sequence++}`,

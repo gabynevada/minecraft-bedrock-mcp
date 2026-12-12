@@ -77,7 +77,7 @@ interface MaterialBox {
 /** Every cell between consecutive cuts has the same ordered set of covering
  * regions. Resolve and optimize once per interval rather than once per block.
  * Regions are inclusive so their upper cuts are one past the last cell. */
-function compressRegions(regions: MaterialBox[]) {
+function compressRegions<T extends { rect: Rectangle }>(regions: T[]) {
   const axis = (key: keyof Position) => {
     const cuts = [
       ...new Set(
@@ -101,15 +101,54 @@ function compressRegions(regions: MaterialBox[]) {
     z: z.cuts[p.z + end]! - end,
   });
   return {
-    regions: regions.map(({ spec, rect }) => ({
-      spec,
-      rect: { from: compress(rect.from, 0), to: compress(rect.to, 1) },
+    regions: regions.map((region) => ({
+      ...region,
+      rect: {
+        from: compress(region.rect.from, 0),
+        to: compress(region.rect.to, 1),
+      },
     })),
     expand: (rect: Rectangle) => ({
       from: expand(rect.from, 0),
       to: expand(rect.to, 1),
     }),
   };
+}
+
+/** A contiguous x/z/y interval has at most two partial rows, two
+ * partial layers and a rectangular stack of whole layers. */
+function addRun(
+  boxes: Rectangle[],
+  start: number,
+  end: number,
+  width: number,
+  layer: number,
+  point: (index: number) => Position
+) {
+  while (start < end) {
+    let next: number;
+    if (start % layer === 0 && end - start >= layer) next = end - (end % layer);
+    else if (start % width === 0 && end - start >= width)
+      next = Math.min(end - (end % width), start + layer - (start % layer));
+    else next = Math.min(end, start + width - (start % width));
+    boxes.push({ from: point(start), to: point(next - 1) });
+    start = next;
+  }
+}
+
+/** Runs do not overlap. Merge adjacent pieces after transforming coordinates
+ * and resolving any aliases so the greedy fill order stays X/Y/Z. */
+function mergeRunBoxes(boxes: Rectangle[]): Rectangle[] {
+  if (boxes.length < 2) return boxes;
+  const grid = compressRegions(boxes.map((rect) => ({ rect })));
+  const points: Position[] = [];
+  for (const {
+    rect: { from, to },
+  } of grid.regions)
+    for (let x = from.x; x <= to.x; x++)
+      for (let y = from.y; y <= to.y; y++)
+        for (let z = from.z; z <= to.z; z++) points.push({ x, y, z });
+  return optimizeBlocks(points).rectangles.map(grid.expand);
 }
 
 /** Keep isolated boxes intact. Bound pairwise work on fragmented inputs.
@@ -442,10 +481,11 @@ export class SchematicTool extends BaseTool {
             block: this.normalizeBlockId(raw),
             states: args.paletteStates?.[pi] ?? {},
           });
-          // A single run spans the complete volume, including captured solids.
-          if (args.voxels.length === 1)
-            group.boxes.push({ from: point(start), to: point(idx - 1) });
-          else for (let i = start; i < idx; i++) group.points.push(point(i));
+          // For highly fragmented data the point path avoids storing a box
+          // and coordinate cuts for almost every individual voxel.
+          if (args.voxels.length > 1 && args.voxels.length * 4 > expandedCells)
+            for (let i = start; i < idx; i++) group.points.push(point(i));
+          else addRun(group.boxes, start, idx, sx, sx * sz, point);
         }
       } else {
         return this.createErrorResponse(
@@ -538,6 +578,10 @@ export class SchematicTool extends BaseTool {
           target.boxes.push(orderedBox(convert(from), convert(to)));
       }
     }
+
+    if (args.voxels)
+      for (const group of byBlock.values())
+        group.boxes = mergeRunBoxes(group.boxes);
 
     // ---- Optimize each block group, split oversized boxes ----
     const jobs: Array<{ key: string; spec: BlockSpec; rect: Rectangle }> = [];

@@ -22,3 +22,16 @@ export function takeAgentChanges(): AgentChange[] {
   pending.clear();
   return changes;
 }
+
+// Keep completion traffic separate from the bounded agent event queue.
+const completedJobs = new Map<string, string>();
+export function notifyJobCompletion(id: string, scope: string): void {
+  completedJobs.set(id, scope);
+  if (completedJobs.size > 64)
+    completedJobs.delete(completedJobs.keys().next().value!);
+}
+export function takeJobCompletions() {
+  const jobs = Array.from(completedJobs, ([id, scope]) => ({ id, scope }));
+  completedJobs.clear();
+  return jobs;
+}

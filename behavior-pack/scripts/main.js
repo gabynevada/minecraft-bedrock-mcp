@@ -4,7 +4,7 @@ import { handleJob } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { EntityGroups } from "./entity-groups.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
-import { takeAgentChanges } from "./agent-events.js";
+import { takeAgentChanges, takeJobCompletions } from "./agent-events.js";
 import { handleBiomeOp } from "./biome-ops.js";
 import { runTaskBatch, flushBeforeTask } from "./task-results.js";
 import { ResultOutbox } from "./result-outbox.js";
@@ -631,7 +631,9 @@ async function sendHello() {
             blockWriteModes: true,
             regionReadiness: true,
             regionReads: true,
+            compactReads: true,
             agentEvents: true,
+            jobEvents: true,
             resultReceipts: true,
         },
         worldName: "BDS World",
@@ -678,9 +680,14 @@ system.runInterval(() => {
     // the very receipt that wakes the controller. Failures reconcile by polling.
     if (registered && agentEventToken && !agentEventsPosting) {
         const changes = takeAgentChanges();
-        if (changes.length) {
+        const jobs = takeJobCompletions();
+        if (changes.length || jobs.length) {
             agentEventsPosting = true;
-            void post("/api/agent-events", { generation: agentGeneration, changes })
+            void post("/api/agent-events", {
+                generation: agentGeneration,
+                changes,
+                jobs,
+            })
                 .catch(() => {
                 /* bounded heartbeat reconciles a dropped hint */
             })

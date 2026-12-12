@@ -330,6 +330,10 @@ export class PackWorldAdapter implements World {
     return this.bridge.entityOp(args);
   }
 
+  get supportsCompactReads(): boolean {
+    return this.bridge.supportsCompactReads;
+  }
+
   get supportsRegionReads(): boolean {
     return this.bridge.supportsRegionReads;
   }

@@ -23,10 +23,14 @@ in-progress cells, so actual memory also depends on the block states, other
 tools and retained results.
 
 All admitted scans and views still share eight weighted dispatch permits.
-Compact region reads can refill a free slot while other slices are running,
+Region reads, surveys and camera views refill slots as batches complete,
 up to four outstanding batches per invocation. A transport failure stops
 refills and skips pending slices that have yet to start. Running reads drain
-before sparse recovery. Other read types continue to use fixed windows.
+before sparse recovery. Packs advertising `compactReads` accept 512-column
+heightmap slices with a palette and x-fastest offsets. Each costs two
+permits. Unknown columns retry with explicit coordinates. Compact views
+encode runs of empty sky while preserving glass flags and hit details.
+Older packs retain explicit heightmap coordinates and full ray records.
 The bridge retains the original ordering barriers between reads and writes.
 
 `GET /api/status` exposes `performance.readAdmission`. The `smallScans`,
@@ -46,11 +50,12 @@ validation rules remain unchanged.
 
 ### Planning, export and observation
 
-The schematic planner preserves isolated cuboids and single-run voxel
-volumes through fill splitting. Ordinary overlapping regions use coordinate
+The schematic planner preserves isolated cuboids and splits each contiguous
+voxel run into at most five boxes. It merges adjacent pieces after transforms
+and material resolution. Ordinary overlapping regions use coordinate
 compression. The planner divides space at region boundaries, lets later
 regions overwrite earlier ones, then expands the optimized rectangles to
-world coordinates. Multi-run voxel inputs and
+world coordinates. Voxel inputs with more than one run per four cells and
 overlapping transformed or checkpointed regions still use individual points.
 When runtime defaults are needed, each distinct material is queried once per
 invocation, up to four in parallel under the shared permit budget.
@@ -103,6 +108,41 @@ single-block query during four concurrent maximum reads took 656 and 654 ms.
 A separate eight-controller run exercised both cell queues and all permits
 returned to idle. These short runs check progress and correctness. They do
 not establish production throughput or tail latency.
+
+### Layered schematics, compact reads and command batches
+
+The following comparisons use revision `b34c8a4` as the baseline. Run the
+same version of the layered fixture in a separate Bun process for each build.
+On macOS ARM64 with Bun 1.4.5, a 100³ schematic split into two equal runs
+of stone and dirt took 872 ms on the baseline and 0.40 ms with the update
+(median of three plans after warmup). Peak process RSS dropped from 476 MiB
+to 23 MiB. Both plans
+covered one million cells with 32 fills. Fragmented inputs can save less.
+
+On the disposable Bedrock 1.26.70.3 flat scene, the same three workloads
+ran on both builds after a warmup. These are median client times over five
+samples per workload on an emulated amd64 server. They are local estimates
+and include bridge and game tick latency.
+
+| Workload                  | Baseline |  Updated |
+| ------------------------- | -------: | -------: |
+| 4,096-column text survey  | 1,758 ms | 1,246 ms |
+| High-quality view         | 2,796 ms | 2,519 ms |
+| Batch of 100 time queries | 1,485 ms | 1,046 ms |
+
+```sh
+bun tests/bds/bridge-workloads.ts layers
+# Run the following separately on the disposable stack with the standard scene.
+MC_PERF_SAMPLES=5 MC_PERF_FILTER='^(survey-4096-text|look-high|batch-100-time-queries)$' bun tests/bds/tool-performance.ts
+bun tests/bds/concurrent-performance.ts
+bun tests/bds/batch-performance.ts
+```
+
+The concurrency fixture checks that a single-block query finishes before
+each larger read, survey and view. The batch fixture exercises job history
+eviction and long command uploads. Batches request detailed receipts only
+for 25 commands or fewer and skip cancellation once the outcome is known.
+See [streaming jobs](jobs.md) for completion notifications and retention.
 
 ## Shared-agent optimization design (2026-10-22)
 

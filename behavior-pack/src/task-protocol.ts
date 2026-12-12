@@ -103,6 +103,7 @@ export interface TaskBlockQueryOp {
   from?: Vec3;
   to?: Vec3;
   blockType?: string;
+  compact?: boolean;
   columns?: Array<{ x: number; z: number }>;
   yMax?: number;
   /** view: camera eye + orthonormal basis and frustum, one ray per pixel. */

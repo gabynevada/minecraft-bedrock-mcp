@@ -1,5 +1,5 @@
 // Generated from src/jobs/engine.ts by scripts/sync-pack-sources.mjs. Do not edit.
-import { JOB_LIMITS as L } from "./job-protocol.js";
+import { JOB_LIMITS as L, operationBytes } from "./job-protocol.js";
 import type {
   JobOperation,
   JobReceipt,
@@ -13,6 +13,7 @@ export interface RunningOperation {
 }
 export interface JobRuntime {
   acquire(task: JobTask): unknown;
+  completed?(id: string, scope: string): void;
   heartbeat?(context: unknown): void;
   start(
     operation: JobOperation,
@@ -48,7 +49,21 @@ interface Job {
 }
 /** Pure pack-resident scheduler. No promises or transport lifetime owns a job. */
 export class JobEngine {
-  private jobs = new Map<string, Job>();
+  private readonly active = new Map<string, Job>();
+  private readonly history = new Map<string, Job>();
+  // Preserve replay protection even when rapid completions displace receipts.
+  // IDs are admitted in server-time order, with a fixed worst-case lifetime.
+  private readonly recentIds = new Map<string, number>();
+  private prune(now: number) {
+    for (const [id, job] of this.history) {
+      if (now - job.ended! <= L.retentionMs) break;
+      this.history.delete(id);
+    }
+    for (const [id, expires] of this.recentIds) {
+      if (now <= expires) break;
+      this.recentIds.delete(id);
+    }
+  }
   private rotation = 0;
   constructor(
     readonly generation: string,
@@ -90,6 +105,12 @@ export class JobEngine {
     if (reason) j.reason = reason;
     j.queue = [];
     j.bytes = 0;
+    j.context = undefined;
+    this.active.delete(j.id);
+    this.history.set(j.id, j);
+    if (this.history.size > L.retained)
+      this.history.delete(this.history.keys().next().value!);
+    this.runtime.completed?.(j.id, j.scope);
   }
   private record(j: Job, result: OperationResult): void {
     const entry = j.queue.shift()!;
@@ -126,7 +147,9 @@ export class JobEngine {
         "WORLD_RESTARTED: outcome unknown; do not replay mutations"
       );
     if (!a.job_id) throw new Error("JOB_ID_REQUIRED");
-    let j = this.jobs.get(a.job_id);
+    const now = this.now();
+    this.prune(now);
+    let j = this.active.get(a.job_id) ?? this.history.get(a.job_id);
     if (j && j.scope !== task.scope) throw new Error("JOB_NOT_FOUND");
     if (a.action === "create") {
       const signature = JSON.stringify([
@@ -143,15 +166,12 @@ export class JobEngine {
       const born = Number(a.job_id.split("_")[0]);
       if (
         !/^\d{13}_[a-zA-Z0-9-]{8,64}$/.test(a.job_id) ||
-        this.now() - born > 30_000 ||
-        born > this.now() + 5000
+        now - born > L.createWindowMs ||
+        born > now + L.clockSkewMs ||
+        this.recentIds.has(a.job_id)
       )
         throw new Error("JOB_ID_EXPIRED");
-      if (
-        this.jobs.size >= L.retained ||
-        [...this.jobs.values()].filter((x) => !this.terminal(x)).length >=
-          L.active
-      )
+      if (this.active.size >= L.active || this.recentIds.size >= L.recentIds)
         throw new Error("JOB_CAPACITY");
       const context = this.runtime.acquire(task);
       j = {
@@ -176,7 +196,8 @@ export class JobEngine {
         created: this.now(),
         touched: this.now(),
       };
-      this.jobs.set(j.id, j);
+      this.active.set(j.id, j);
+      this.recentIds.set(j.id, now + L.createWindowMs + L.clockSkewMs);
       return this.summary(j);
     }
     if (!j)
@@ -202,10 +223,9 @@ export class JobEngine {
         throw new Error("JOB_OPERATION_LIMIT");
       if (ops.some((op) => (op.type === "agent") !== (j!.kind === "agent")))
         throw new Error("OPERATION_FORBIDDEN");
-      // Conservative UTF-8 bound, including surrogate pairs, on both runtimes.
       const entries = ops.map((op) => ({
         op,
-        bytes: JSON.stringify(op).length * 3,
+        bytes: operationBytes(op),
       }));
       const bytes = entries.reduce((n, x) => n + x.bytes, 0);
       if (bytes > L.bytes) throw new Error("APPEND_BYTES_LIMIT");
@@ -233,11 +253,9 @@ export class JobEngine {
   }
   tick(): void {
     const start = this.now();
-    const jobs: Job[] = [];
-    for (const j of this.jobs.values()) {
-      if (!this.terminal(j)) jobs.push(j);
-      else if (this.now() - j.ended! > L.retentionMs) this.jobs.delete(j.id);
-    }
+    this.prune(start);
+    if (!this.active.size) return;
+    const jobs = [...this.active.values()];
     let count = 0;
     let operations = 0;
     // Round-robin visits preserve per-job order without starving other jobs or poll traffic.

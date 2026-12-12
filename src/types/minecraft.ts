@@ -324,6 +324,7 @@ export interface BlockQueryOpArgs {
   from?: Vector3;
   to?: Vector3;
   blockType?: string;
+  compact?: boolean;
   columns?: Array<{ x: number; z: number }>;
   yMax?: number;
   /** view: camera eye + orthonormal basis and frustum, one ray per pixel. */
@@ -422,6 +423,7 @@ export interface World {
   effectOp(args: EffectOpArgs): Promise<PackOpResult>;
   entityOp(args: EntityOpArgs): Promise<PackOpResult>;
   readonly supportsRegionReads?: boolean;
+  readonly supportsCompactReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;
   soundOp(args: SoundOpArgs): Promise<PackOpResult>;
   persistOp(args: PersistOpArgs): Promise<PackOpResult>;

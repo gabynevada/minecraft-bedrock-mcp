@@ -18,7 +18,7 @@ export function readCost(task: Task): number | undefined {
       if (task.op === "heightmap")
         return Math.max(
           10,
-          Math.ceil((task.columns?.length ?? 256) / 256) * 10
+          Math.ceil((task.columns?.length ?? task.count ?? 256) / 256) * 10
         );
       if (task.op === "view")
         return Math.max(10, Math.ceil(taskWorkUnits(task) / 2048) * 10);
@@ -121,6 +121,7 @@ export function taskWorkUnits(task: Task): number {
   if (task.op === "scan_region") return task.count ?? 0;
   if (task.locations) return task.locations.length;
   if (task.columns) return task.columns.length;
+  if (task.op === "heightmap") return task.count ?? 0;
   if (task.op === "view")
     return (task.width ?? 0) * ((task.rowEnd ?? 0) - (task.rowStart ?? 0));
   if (task.from && task.to)

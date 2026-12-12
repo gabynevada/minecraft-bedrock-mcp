@@ -16,17 +16,27 @@ const rssMiB = () => {
   return Math.round(process.memoryUsage().rss / 1048576);
 };
 
-if (mode === "plan") {
+if (mode === "plan" || mode === "layers") {
   const tool = new SchematicTool();
   // This plan must be computable without any world operations.
   tool.setWorld({} as World);
   const plan = (end: number) =>
-    tool.execute({
-      action: "plan",
-      regions: [
-        { x: 0, y: 0, z: 0, x2: end, y2: end, z2: end, block: "stone" },
-      ],
-    });
+    mode === "layers"
+      ? tool.execute({
+          action: "plan",
+          size: [end + 1, end + 1, end + 1],
+          palette: ["stone", "dirt"],
+          voxels: [
+            [(end + 1) ** 3 / 2, 0],
+            [(end + 1) ** 3 / 2, 1],
+          ],
+        })
+      : tool.execute({
+          action: "plan",
+          regions: [
+            { x: 0, y: 0, z: 0, x2: end, y2: end, z2: end, block: "stone" },
+          ],
+        });
   await plan(11);
   const startMiB = rssMiB();
   const times = [];
@@ -118,5 +128,7 @@ if (mode === "plan") {
   }
   console.log({ medianMs: median(times), times });
 } else {
-  throw new Error("Run bun tests/bds/bridge-workloads.ts plan|queue|survey");
+  throw new Error(
+    "Run bun tests/bds/bridge-workloads.ts plan|layers|queue|survey"
+  );
 }

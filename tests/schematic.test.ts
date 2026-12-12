@@ -207,6 +207,66 @@ describe("stateful schematic capture and placement", () => {
     expect(f.writes).toHaveLength(0);
   });
 
+  test("multi-run layers retain the same bounded plan as boxes", async () => {
+    const f = fixture();
+    const layered = await f.schematic.execute({
+      action: "plan",
+      size: [100, 100, 100],
+      palette: ["stone", "dirt"],
+      voxels: [
+        [100_000, 0],
+        [400_000, 0],
+        [500_000, 1],
+      ],
+    });
+    const boxes = await f.schematic.execute({
+      action: "plan",
+      regions: [
+        { x: 0, y: 0, z: 0, x2: 99, y2: 49, z2: 99, block: "stone" },
+        { x: 0, y: 50, z: 0, x2: 99, y2: 99, z2: 99, block: "dirt" },
+      ],
+    });
+    expect(layered.success).toBe(true);
+    expect(layered.data).toEqual(boxes.data);
+    expect(layered.data).toMatchObject({ uniqueCells: 1_000_000, fillOps: 32 });
+  });
+
+  test("RLE partial rows and layers match the point optimizer across skips, aliases and rotations", async () => {
+    for (const rotation of [0, 90, 180, 270] as const) {
+      const compact = fixture(true),
+        expanded = fixture(true);
+      const input = {
+        origin: { x: -23, y: 45, z: 7 },
+        size: [7, 5, 4],
+        palette: ["skip", "oak_log", "oak_log", "air"],
+        paletteStates: [{}, {}, { pillar_axis: "y" }, {}],
+        air_mode: "place" as const,
+        transform: { rotation, mirror: "x" as const },
+      };
+      const voxels = [
+        [3, 0],
+        [65, 1],
+        [7, 2],
+        [13, 3],
+        [2, 0],
+        [50, 2],
+      ];
+      const singles = voxels.flatMap(([n, id]) =>
+        Array.from({ length: n! }, () => [1, id!])
+      );
+      const first = await compact.schematic.execute({ ...input, voxels });
+      const second = await expanded.schematic.execute({
+        ...input,
+        voxels: singles,
+      });
+      expect(first.success).toBe(true);
+      expect(second.success).toBe(true);
+      expect(compact.blocks.size).toBe(135);
+      expect(compact.blocks).toEqual(expanded.blocks);
+      expect(compact.batches).toEqual(expanded.batches);
+    }
+  });
+
   test("large nested overlays preserve insertion order, gaps and exact split volumes", async () => {
     const f = fixture();
     const regions = [
