@@ -15,6 +15,7 @@ import type {
   BlockWriteOperation,
   BlockWriteReceipt,
 } from "../types/block-writes.js";
+import { readAdmissionSnapshot } from "../utils/bounded-reads.js";
 import { takeTasks, TaskPerformance } from "./task-performance.js";
 import { OperationReceipts, receiptOwner } from "./operation-receipts.js";
 /**
@@ -897,7 +898,10 @@ export class PackBridge {
           queueDepth: this.taskQueue.length,
           pendingCount: this.pending.size,
           pendingBytes: this.pendingBytes,
-          performance: this.performance.snapshot(),
+          performance: {
+            ...this.performance.snapshot(),
+            readAdmission: readAdmissionSnapshot(this.world),
+          },
         });
         return;
       }

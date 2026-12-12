@@ -17,7 +17,7 @@ const MAX_FIND_VOLUME = 4096;
 export class BlockQueryTool extends BaseTool {
   readonly name = "block_query";
   readonly description =
-    "Read exact block types and permutation states. Ops: get(one block at x,y,z), find(search from→to, volume ≤4096, for blockType), read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. For spatial summaries and building-site checks use scan.";
+    "Read exact block types and permutation states. Ops: get(one block at x,y,z), find(search from→to, volume ≤4096, for blockType), read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. Use format:rle to omit advisory cells and regions. For spatial summaries and building-site checks use scan.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -32,6 +32,12 @@ export class BlockQueryTool extends BaseTool {
         description:
           "Exact inclusive integer min/max corners (read). Y -64..319.",
       } as unknown as Property,
+      format: {
+        type: "string",
+        enum: ["full", "rle"],
+        description:
+          "Use rle to omit advisory cells and regions from read. Defaults to full.",
+      },
       palette: {
         type: "array",
         description:
@@ -73,6 +79,7 @@ export class BlockQueryTool extends BaseTool {
     z
       .object({
         op: z.literal("read"),
+        format: z.enum(["full", "rle"]).optional(),
         bounds: bounds3Schema,
         palette: z
           .array(z.string().regex(/^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/))
@@ -128,6 +135,7 @@ export class BlockQueryTool extends BaseTool {
     blockType?: string;
     bounds?: Bounds3;
     palette?: string[];
+    format?: "full" | "rle";
   }): Promise<ToolCallResult> {
     if (!this.world) {
       return {
@@ -144,30 +152,16 @@ export class BlockQueryTool extends BaseTool {
         return this.createErrorResponse(validated.error.message);
       const op = args.op;
 
-      if (op === "read") {
-        const parsed = this.nativeInputSchema.safeParse(args);
-        if (!parsed.success)
-          return this.createErrorResponse(parsed.error.message);
-        if (!args.bounds)
-          return this.createErrorResponse(
-            "read requires bounds {min:{x,y,z},max:{x,y,z}}"
-          );
-        if (
-          [args.x, args.y, args.z, args.from, args.to, args.blockType].some(
-            (value) => value !== undefined
-          )
-        )
-          return this.createErrorResponse(
-            "read accepts bounds and optional palette; do not mix get/find coordinates."
-          );
-        validatePalette(args.palette);
-        const observation = await readVolume(this.world, args.bounds);
+      if (validated.data.op === "read") {
+        const { bounds, palette, format } = validated.data;
+        validatePalette(palette);
+        const observation = await readVolume(this.world, bounds);
         return {
           success: observation.coverage.complete,
           message: `Read ${observation.coverage.observed}/${observation.coverage.requested} cells${observation.coverage.complete ? "." : `; ${observation.coverage.unknown} unknown cells remain skip.`}`,
           data: {
             op,
-            result: exportSchematic(observation, args.palette),
+            result: exportSchematic(observation, palette, format),
             coverage: observation.coverage,
             capture: observation.capture,
             bounds: observation.bounds,

@@ -64,22 +64,65 @@ export function validatePalette(palette?: string[]): Set<string> | null {
 /** State-preserving RLE export. Unknown and filtered cells are always skip. */
 export function exportSchematic(
   observation: VolumeObservation,
-  filterPalette?: string[]
+  filterPalette?: string[],
+  format: "full" | "rle" = "full"
 ): SchematicExport {
   const filter = validatePalette(filterPalette);
   const { min, max } = observation.bounds;
-  const points = observation.points.map((point) => ({
-    ...point,
-    block:
-      point.loaded && point.block && (!filter || filter.has(point.block))
-        ? point.block
-        : null,
-  }));
+  const size: [number, number, number] = [
+    max.x - min.x + 1,
+    max.y - min.y + 1,
+    max.z - min.z + 1,
+  ];
+  const stats = {
+    cells: observation.coverage.requested,
+    scanCalls: observation.readCalls,
+    matched: 0,
+    air: 0,
+    filtered: 0,
+    unknown: 0,
+  };
+  // The reader already emits x-fastest, then z, then y. Normalize sparse or
+  // reordered observations only when necessary, keeping holes as skip.
+  const volume = size[0] * size[1] * size[2];
+  const offset = (p: BlockSample) => {
+    if (
+      !Number.isSafeInteger(p.x) ||
+      !Number.isSafeInteger(p.y) ||
+      !Number.isSafeInteger(p.z) ||
+      p.x < min.x ||
+      p.x > max.x ||
+      p.y < min.y ||
+      p.y > max.y ||
+      p.z < min.z ||
+      p.z > max.z
+    )
+      return -1;
+    return p.x - min.x + size[0] * (p.z - min.z + size[2] * (p.y - min.y));
+  };
+  let points: Array<BlockSample | undefined> = observation.points;
+  if (
+    points.length !== volume ||
+    observation.points.some((p, i) => offset(p) !== i)
+  ) {
+    points = Array.from({ length: volume });
+    for (const p of observation.points) {
+      const i = offset(p);
+      if (i >= 0) points[i] = p;
+    }
+  }
+  for (const point of points) {
+    if (!point?.loaded || !point.block) stats.unknown++;
+    else if (AIR_IDS.has(point.block)) stats.air++;
+    else if (filter && !filter.has(point.block)) stats.filtered++;
+    else stats.matched++;
+  }
   const palette = [""];
   const paletteStates: States[] = [{}];
   const paletteIndex = new Map<string, number>();
   const indexOf = (point: BlockSample | undefined): number => {
-    if (!point?.block) return 0;
+    if (!point?.loaded || !point.block || (filter && !filter.has(point.block)))
+      return 0;
     const key = JSON.stringify([
       point.block,
       Object.entries(point.states).sort(([a], [b]) => a.localeCompare(b)),
@@ -92,33 +135,38 @@ export function exportSchematic(
     paletteIndex.set(key, index);
     return index;
   };
-  const byLocation = new Map(
-    points.map((point) => [`${point.x},${point.y},${point.z}`, point])
-  );
   const voxels: Array<[number, number]> = [];
+  const byPermutation = new Map<number, Position[]>();
   let runIndex = -1;
   let runCount = 0;
-  for (let y = min.y; y <= max.y; y++)
-    for (let z = min.z; z <= max.z; z++)
-      for (let x = min.x; x <= max.x; x++) {
-        const index = indexOf(byLocation.get(`${x},${y},${z}`));
-        if (index === runIndex) runCount++;
-        else {
-          if (runCount > 0) voxels.push([runCount, runIndex]);
-          runIndex = index;
-          runCount = 1;
-        }
-      }
-  if (runCount > 0) voxels.push([runCount, runIndex]);
-  const byPermutation = new Map<number, Position[]>();
   for (const point of points) {
-    if (!point.block) continue;
     const index = indexOf(point);
-    const group = byPermutation.get(index);
-    const position = { x: point.x, y: point.y, z: point.z };
-    if (group) group.push(position);
-    else byPermutation.set(index, [position]);
+    if (index === runIndex) runCount++;
+    else {
+      if (runCount > 0) voxels.push([runCount, runIndex]);
+      runIndex = index;
+      runCount = 1;
+    }
+    if (format === "full" && point && index !== 0) {
+      const group = byPermutation.get(index);
+      if (group) group.push(point);
+      else byPermutation.set(index, [point]);
+    }
   }
+  if (runCount > 0) voxels.push([runCount, runIndex]);
+  const result = {
+    origin: { ...min },
+    palette,
+    paletteStates,
+    air_mode: "place" as const,
+    size,
+    voxels,
+    stats,
+  };
+  // Truncation flags also prevent deferred consumers treating omitted
+  // advisory geometry as a complete alternative to the authoritative runs.
+  if (format === "rle")
+    return { ...result, regionsTruncated: true, cellsTruncated: true };
   const regions: NonNullable<SchematicExport["regions"]> = [];
   let regionsTruncated = false;
   for (const [index, positions] of byPermutation) {
@@ -140,56 +188,25 @@ export function exportSchematic(
     }
     if (regionsTruncated) break;
   }
-  const kept = points.filter(
-    (point) => point.block && !AIR_IDS.has(point.block)
-  );
-  const cellsTruncated = kept.length > SCAN_LIMITS.MAX_ECHOED_CELLS;
-  const cellGroups = new Map<
-    number,
-    NonNullable<SchematicExport["cells"]>[number]
-  >();
+  const cellsTruncated = stats.matched > SCAN_LIMITS.MAX_ECHOED_CELLS;
+  const cells: NonNullable<SchematicExport["cells"]> = [];
   if (!cellsTruncated) {
-    for (const point of kept) {
-      const index = indexOf(point);
-      let group = cellGroups.get(index);
-      if (!group) {
-        group = {
-          block: palette[index]!,
-          positions: [],
-          ...(Object.keys(paletteStates[index]!).length
-            ? { states: paletteStates[index]! }
-            : {}),
-        };
-        cellGroups.set(index, group);
-      }
-      group.positions.push([point.x, point.y, point.z]);
+    for (const [index, positions] of byPermutation) {
+      const block = palette[index]!;
+      if (AIR_IDS.has(block)) continue;
+      const states = paletteStates[index]!;
+      cells.push({
+        block,
+        positions: positions.map(({ x, y, z }) => [x, y, z]),
+        ...(Object.keys(states).length ? { states } : {}),
+      });
     }
   }
-  const stats = {
-    cells: observation.coverage.requested,
-    scanCalls: observation.readCalls,
-    matched: 0,
-    air: 0,
-    filtered: 0,
-    unknown: 0,
-  };
-  for (const point of observation.points) {
-    if (!point.loaded || !point.block) stats.unknown++;
-    else if (AIR_IDS.has(point.block)) stats.air++;
-    else if (filter && !filter.has(point.block)) stats.filtered++;
-    else stats.matched++;
-  }
   return {
-    origin: { ...min },
-    palette,
-    paletteStates,
-    air_mode: "place",
-    size: [max.x - min.x + 1, max.y - min.y + 1, max.z - min.z + 1],
-    voxels,
+    ...result,
     ...(regionsTruncated ? {} : { regions }),
     regionsTruncated,
-    ...(cellsTruncated ? {} : { cells: [...cellGroups.values()] }),
+    ...(cellsTruncated ? {} : { cells }),
     cellsTruncated,
-    stats,
   };
 }

@@ -168,6 +168,213 @@ describe("stateful schematic capture and placement", () => {
     expect(f.writes).toHaveLength(0);
   });
 
+  test("solid boxes stay exact through bounded splitting and clipped preview", async () => {
+    const f = fixture();
+    const origin = { x: -120, y: -64, z: 30 };
+    const plan = await f.schematic.execute({
+      action: "plan",
+      origin,
+      regions: [{ x: 99, x2: 0, y: 99, y2: 0, z: 99, z2: 0, block: "stone" }],
+    });
+    const rle = await f.schematic.execute({
+      action: "plan",
+      origin,
+      size: [100, 100, 100],
+      palette: ["stone"],
+      voxels: [[1_000_000, 0]],
+    });
+    expect(plan.success).toBe(true);
+    expect(plan.data).toEqual(rle.data);
+    expect(plan.data).toMatchObject({
+      bounds: {
+        minX: -120,
+        maxX: -21,
+        minY: -64,
+        maxY: 35,
+        minZ: 30,
+        maxZ: 129,
+      },
+      expandedCells: 1_000_000,
+      uniqueCells: 1_000_000,
+      overlapCells: 0,
+      fillOps: 32,
+      preview: {
+        origin,
+        rows: Array.from({ length: 32 }, () => "0".repeat(32)),
+        truncated: true,
+      },
+    });
+    expect(f.writes).toHaveLength(0);
+  });
+
+  test("large nested overlays preserve insertion order, gaps and exact split volumes", async () => {
+    const f = fixture();
+    const regions = [
+      { x: 0, y: 0, z: 0, x2: 99, y2: 99, z2: 99, block: "stone" },
+      { x: 9, y: 99, z: 9, x2: 0, y2: 90, z2: 0, block: "dirt" },
+      { x: 0, y: 99, z: 0, block: "stone" },
+      { x: 2000, y: 64, z: 0, block: "air" },
+    ];
+    const plan = await f.schematic.execute({ action: "plan", regions });
+    expect(plan.data).toMatchObject({
+      expandedCells: 1_001_002,
+      overlapCells: 1_001,
+      uniqueCells: 1_000_001,
+      perBlock: [
+        { block: "minecraft:stone", requested: 999_001 },
+        { block: "minecraft:dirt", requested: 999 },
+        { block: "minecraft:air", requested: 1 },
+      ],
+    });
+    expect((plan.data as { preview: { rows: string[] } }).preview.rows[0]).toBe(
+      "0" + "1".repeat(9) + "0".repeat(22)
+    );
+    const writes: BlockWriteOperation[] = [];
+    f.world.writeBlocks = async (operations) => {
+      writes.push(...operations);
+      return operations.map(({ from, to }) => {
+        const placed =
+          (to.x - from.x + 1) * (to.y - from.y + 1) * (to.z - from.z + 1);
+        expect(placed).toBeGreaterThan(0);
+        expect(placed).toBeLessThanOrEqual(32768);
+        return { success: true, placed };
+      });
+    };
+    const placed = await f.schematic.execute({ regions });
+    expect(placed.success).toBe(true);
+    expect(placed.data).toMatchObject({
+      requestedTotal: 1_000_001,
+      placedTotal: 1_000_001,
+    });
+    for (const [i, { from, to }] of writes.entries()) {
+      expect(to.x <= 99 || (from.x === 2000 && to.x === 2000)).toBe(true);
+      for (const other of writes.slice(0, i))
+        expect(
+          from.x > other.to.x ||
+            from.y > other.to.y ||
+            from.z > other.to.z ||
+            to.x < other.from.x ||
+            to.y < other.from.y ||
+            to.z < other.from.z
+        ).toBe(true);
+    }
+  });
+
+  test("transformed boxes preview the highest face and preserve states and placement", async () => {
+    const f = fixture();
+    const args = {
+      origin: { x: 10, y: 60, z: -5 },
+      transform: { rotation: 90 as const, mirror: "x" as const },
+      regions: [
+        { x: 3, x2: 0, y: 0, z: 0, z2: 2, block: "stone" },
+        {
+          x: 1,
+          x2: 2,
+          y: 1,
+          z: 0,
+          z2: 1,
+          block: "oak_log",
+          states: { pillar_axis: "x" },
+        },
+      ],
+    };
+    const plan = await f.schematic.execute({ ...args, action: "plan" });
+    expect(plan.data).toMatchObject({
+      preview: { rows: ["000", "011", "011", "000"] },
+      uniqueCells: 16,
+      fillOps: 2,
+    });
+    const result = await f.schematic.execute(args);
+    expect(result.success).toBe(true);
+    expect(f.writes).toHaveLength(16);
+    expect(f.blocks.get("11,61,-4")).toEqual({
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "z" },
+    });
+  });
+
+  test("parallel default lookups are bounded, distinct and per invocation", async () => {
+    const f = fixture();
+    const calls: string[] = [];
+    let active = 0,
+      peak = 0;
+    const original = f.world.blockQueryOp.bind(f.world);
+    f.world.blockQueryOp = async (args) => {
+      calls.push(args.blockType!);
+      active++;
+      peak = Math.max(active, peak);
+      await Promise.resolve();
+      active--;
+      return original(args);
+    };
+    const regions = [
+      "oak_log",
+      "stone",
+      "dirt",
+      "air",
+      "glass",
+      "sand",
+      "oak_log",
+    ].map((block, x) => ({
+      x,
+      y: 64,
+      z: 0,
+      block,
+      ...(x === 6 ? { states: { pillar_axis: "x" } } : {}),
+    }));
+    for (let i = 0; i < 2; i++) {
+      const result = await f.schematic.execute({
+        action: "plan",
+        transform: { rotation: 90 },
+        regions,
+      });
+      expect(result.success).toBe(true);
+    }
+    expect(peak).toBe(4);
+    expect(calls).toHaveLength(12);
+    expect(calls.filter((b) => b === "minecraft:oak_log")).toHaveLength(2);
+    expect(f.writes).toHaveLength(0);
+  });
+
+  test("RLE-only capture omits geometry and round trips states, skips and explicit air", async () => {
+    const f = fixture();
+    f.blocks.set("0,64,0", {
+      block: "minecraft:oak_log",
+      states: { pillar_axis: "x" },
+    });
+    f.blocks.set("1,64,0", { block: "minecraft:dirt", states: {} });
+    const capture = await f.schematic.execute({
+      action: "capture",
+      format: "rle",
+      palette: ["oak_log", "air"],
+      bounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 2, y: 64, z: 0 } },
+    });
+    expect(capture.success).toBe(true);
+    const exported = (capture.data as { result: Record<string, unknown> })
+      .result;
+    expect(exported).toMatchObject({
+      palette: ["", "minecraft:oak_log", "minecraft:air"],
+      paletteStates: [{}, { pillar_axis: "x" }, {}],
+      voxels: [
+        [1, 1],
+        [1, 0],
+        [1, 2],
+      ],
+      regionsTruncated: true,
+      cellsTruncated: true,
+    });
+    expect(exported).not.toHaveProperty("regions");
+    expect(exported).not.toHaveProperty("cells");
+    const placement = await f.schematic.execute({
+      ...exported,
+      origin: { x: 10, y: 64, z: 0 },
+    });
+    expect(placement.success).toBe(true);
+    expect(f.blocks.get("10,64,0")).toEqual(f.blocks.get("0,64,0"));
+    expect(f.blocks.has("11,64,0")).toBe(false);
+    expect(f.blocks.get("12,64,0")?.block).toBe("minecraft:air");
+  });
+
   test("clockwise transforms rotate coordinates, defaults, axes and cardinals together", async () => {
     const f = fixture();
     const result = await f.schematic.execute({

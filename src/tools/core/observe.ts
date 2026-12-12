@@ -27,14 +27,21 @@ export class ObserveTool extends BaseTool {
     if (!parsed.success)
       return { success: false, message: parsed.error.message };
     const { image, ...selector } = parsed.data;
-    const target = {
+    let target = {
       ...(selector.agent ? { agent: selector.agent } : {}),
       ...(selector.agent_id ? { agent_id: selector.agent_id } : {}),
     };
     if (!image) return this.agents.observe(target);
-    const view = new LookTool(true, () => this.agents.visibleEntities(target));
+    const view = new LookTool(true, (state) =>
+      this.agents.visibleEntities(state)
+    );
     view.setWorld(this.world);
-    view.setSelfResolver((s) => this.agents.selfState(s));
+    view.setSelfResolver(async (s) => {
+      const state = await this.agents.selfState(s);
+      // A rename during rendering must not redirect the refresh to a new agent.
+      if (state.agent_id) target = { agent_id: state.agent_id };
+      return state;
+    });
     const startedAt = Date.now();
     const started = performance.now();
     const result = await view.execute({

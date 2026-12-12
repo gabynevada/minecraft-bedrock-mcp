@@ -8,7 +8,7 @@ import {
 import type { AgentSnapshot } from "../../agent/protocol.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
-import type { Player } from "../../types/minecraft.js";
+import type { Player, PlayerQueryResult } from "../../types/minecraft.js";
 import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
 import { readBatches } from "../../utils/bounded-reads.js";
 import {
@@ -150,7 +150,9 @@ function createInputSchema() {
 export class LookTool extends BaseTool {
   constructor(
     private readonly characterOnly = false,
-    private readonly visibleEntities?: () => Promise<SceneEntity[]>
+    private readonly visibleEntities?: (
+      state: AgentSnapshot
+    ) => Promise<SceneEntity[]>
   ) {
     super();
   }
@@ -256,22 +258,24 @@ export class LookTool extends BaseTool {
       if (explicitEye) {
         eye = { x: args.x!, y: args.y!, z: args.z! };
       } else {
-        const feet = await player!.getLocation();
-        eye = selfView?.head_position ?? {
-          x: feet.x,
-          y: feet.y + EYE_HEIGHT,
-          z: feet.z,
-        };
-        fromPlayer = true;
-      }
-      if (player && !explicitEye) {
-        try {
-          const rot = await player.query();
-          yaw = selfView?.rotation?.y ?? rot.yRot;
-          pitch = selfView?.rotation?.x ?? rot.xRot;
-        } catch {
-          /* keep defaults */
+        // The authorized character snapshot already contains a same-tick pose.
+        // For ordinary players, current packs return feet and rotation together.
+        let pose: PlayerQueryResult | undefined;
+        if (!selfView?.rotation) {
+          try {
+            pose = await player!.query();
+          } catch {
+            // Older players may only support getLocation.
+          }
         }
+        if (selfView?.head_position) eye = selfView.head_position;
+        else {
+          const feet = pose?.location ?? (await player!.getLocation());
+          eye = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
+        }
+        yaw = selfView?.rotation?.y ?? pose?.yRot ?? 0;
+        pitch = selfView?.rotation?.x ?? pose?.xRot ?? 0;
+        fromPlayer = true;
       }
       const lookAt =
         args.look_at_x !== undefined &&
@@ -377,8 +381,10 @@ export class LookTool extends BaseTool {
         );
       }
 
+      if (this.visibleEntities && !selfView)
+        throw new Error("AGENT_TARGET_REQUIRED");
       const entities = this.visibleEntities
-        ? await this.visibleEntities()
+        ? await this.visibleEntities(selfView!)
         : await this.nearbyEntities(eye, maxDistance, fromPlayer);
       const heading = facingName(yaw);
       const tilt = Math.round(pitch);

@@ -40,9 +40,12 @@ const POLL_INTERVAL_TICKS = 1; // ~50 ms
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 let agentEventToken = "";
 async function post(path, body) {
+    return postJson(path, JSON.stringify(body));
+}
+async function postJson(path, body) {
     const req = new HttpRequest(`${BRIDGE_URL}${path}`);
     req.method = HttpRequestMethod.Post;
-    req.body = JSON.stringify(body);
+    req.body = body;
     req.headers = [new HttpHeader("Content-Type", "application/json")];
     if (path === "/api/agent-events")
         req.headers.push(new HttpHeader("Authorization", `Bearer ${agentEventToken}`));
@@ -549,7 +552,7 @@ const resultOutbox = new ResultOutbox(Date.now, undefined, (result) => ({
     statusMessage: result.statusMessage.slice(0, 1024),
     detailUnavailable: true,
 }));
-const deliverResults = (results) => post("/api/results", { generation: agentGeneration, results });
+const deliverResults = () => resultOutbox.flush(agentGeneration, (body) => postJson("/api/results", body));
 /**
  * One self-healing cycle: (re)register with the bridge if needed, then poll
  * and execute tasks.
@@ -577,7 +580,7 @@ async function tick() {
         }
         // Recover acknowledgements before accepting more work. The outbox lives
         // across reconnects, but is naturally reset when the world generation ends.
-        await resultOutbox.flush(deliverResults);
+        await deliverResults();
         const res = await poll();
         if (res === null || !res.connected) {
             // Bridge gone, or a new bridge container that hasn't seen our hello.
@@ -590,7 +593,7 @@ async function tick() {
             const started = Date.now();
             const result = await executeTask(task);
             return { ...result, executionMs: Date.now() - started };
-        }, async () => resultOutbox.flush(deliverResults), () => Date.now(), flushBeforeTask, (result) => resultOutbox.retain(result));
+        }, deliverResults, () => Date.now(), flushBeforeTask, (result) => resultOutbox.retain(result));
     }
     catch {
         // Any unexpected failure: force re-registration on the next tick.

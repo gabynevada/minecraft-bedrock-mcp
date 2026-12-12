@@ -26,10 +26,14 @@ export class ResultOutbox {
         this.prune();
         // Three bytes per UTF-16 code unit is a conservative UTF-8 bound and
         // does not require Node or TextEncoder in the Bedrock scripting runtime.
-        let bytes = JSON.stringify(result).length * 3;
+        // Retain the exact bytes measured here. Retrying delivery must not
+        // re-serialize large ray arrays or observe later changes to task data.
+        let json = JSON.stringify(result);
+        let bytes = json.length * 3;
         if (bytes > this.limits.bytes && this.compact) {
             result = this.compact(result);
-            bytes = JSON.stringify(result).length * 3;
+            json = JSON.stringify(result);
+            bytes = json.length * 3;
         }
         if (bytes > this.limits.bytes)
             throw new Error("RESULT_OUTBOX_BYTES_LIMIT");
@@ -42,28 +46,29 @@ export class ResultOutbox {
             this.remove(oldest);
         }
         this.entries.set(result.id, {
-            result,
+            json,
             bytes,
             expiresAt: this.now() + this.limits.ttlMs,
         });
         this.bytes += bytes;
     }
-    flush(post) {
+    flush(generation, post) {
         if (this.sending)
             return this.sending;
-        this.sending = this.drain(post).finally(() => {
+        this.sending = this.drain(generation, post).finally(() => {
             this.sending = undefined;
         });
         return this.sending;
     }
-    async drain(post) {
+    async drain(generation, post) {
         this.prune();
         while (this.entries.size) {
-            const batch = [...this.entries.values()].slice(0, 20);
-            await post(batch.map((entry) => entry.result));
-            for (const entry of batch)
-                if (this.entries.get(entry.result.id) === entry)
-                    this.remove(entry.result.id);
+            const batch = [...this.entries].slice(0, 20);
+            const rows = batch.map(([, entry]) => entry.json).join(",");
+            await post(`{"generation":${JSON.stringify(generation)},"results":[${rows}]}`);
+            for (const [id, entry] of batch)
+                if (this.entries.get(id) === entry)
+                    this.remove(id);
             this.prune();
         }
     }

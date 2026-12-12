@@ -238,6 +238,31 @@ describe("bounded scan reader", () => {
     ]);
   });
 
+  test("RLE export rejects out-of-bounds aliases and recovers reordered samples", async () => {
+    const f = fixture((args) => ({
+      blocks: args.locations!.map((p) => ({
+        ...p,
+        loaded: true,
+        block: p.x ? "minecraft:air" : "minecraft:stone",
+        states: {},
+      })),
+    }));
+    const result = await readVolume(f.world, box(2));
+    const expected = exportSchematic(result, undefined, "rle");
+    result.points.reverse();
+    expect(exportSchematic(result, undefined, "rle")).toEqual(expected);
+    result.points.reverse();
+    result.points[0]!.x = 2;
+    result.points[0]!.z = -1;
+    const compact = exportSchematic(result, undefined, "rle");
+    expect(compact.voxels).toEqual([
+      [1, 0],
+      [1, 1],
+    ]);
+    expect(compact.palette).toEqual(["", "minecraft:air"]);
+    expect(compact.stats.unknown).toBe(1);
+  });
+
   test("cancellation stops reads and removes its lease without the cancelled signal", async () => {
     const controller = new AbortController();
     const commands: string[] = [];

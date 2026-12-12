@@ -96,6 +96,31 @@ describe("compact region scans", () => {
     expect(palette.palette).toHaveLength(3);
   });
 
+  test("palette preserves keys, value types, and indices across the variant cache limit", () => {
+    const result = new RegionPalette();
+    const block = "test:custom";
+    const variants = [
+      { a: 1 },
+      { b: 1 },
+      { a: true },
+      { a: "1" },
+      { a: 1, b: false },
+      {},
+      ...Array.from({ length: 10 }, (_, i) => ({ a: i + 2, b: false })),
+    ] satisfies Record<string, string | boolean | number>[];
+    for (const states of variants) {
+      result.add({ block, states });
+      result.add({
+        block,
+        states: Object.fromEntries(Object.entries(states).reverse()),
+      });
+    }
+    expect(result.indices).toEqual(variants.flatMap((_, i) => [i, i]));
+    expect(result.palette.map(({ states }) => states)).toEqual(variants);
+    result.add({ block, states: { b: false, a: 1 } });
+    expect(result.indices[result.indices.length - 1]).toBe(4);
+  });
+
   test("32768 cells use sixteen compact calls and preserve coordinate order", async () => {
     const f = fixture();
     const result = await readVolume(f.world, bounds);

@@ -40,11 +40,28 @@ export class RegionPalette {
         this.palette = [];
         this.indices = [];
         this.keys = new Map();
+        this.variants = new Map();
     }
     add(sample) {
         if (!sample) {
             this.indices.push(-1);
             return;
+        }
+        // Most terrain has very few permutations per type. Compare the complete
+        // state map directly before sorting or serializing. Fall back to the
+        // canonical key once a type has too many variants for a short scan.
+        const variants = this.variants.get(sample.block) ?? [];
+        if (variants.length < 8) {
+            const names = Object.keys(sample.states);
+            for (const variant of variants) {
+                if (names.length !== variant.stateCount)
+                    continue;
+                const states = this.palette[variant.index].states;
+                if (names.every((name) => sample.states[name] === states[name])) {
+                    this.indices.push(variant.index);
+                    return;
+                }
+            }
         }
         const states = Object.fromEntries(Object.entries(sample.states).sort(([a], [b]) => a.localeCompare(b)));
         const key = JSON.stringify([sample.block, states]);
@@ -53,6 +70,10 @@ export class RegionPalette {
             index = this.palette.length;
             this.keys.set(key, index);
             this.palette.push({ block: sample.block, states });
+            if (variants.length < 8) {
+                variants.push({ index, stateCount: Object.keys(states).length });
+                this.variants.set(sample.block, variants);
+            }
         }
         this.indices.push(index);
     }

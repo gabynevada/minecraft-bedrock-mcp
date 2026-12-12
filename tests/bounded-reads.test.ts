@@ -1,6 +1,10 @@
 import { expect, test, spyOn } from "bun:test";
 import { agentContext } from "../src/agent/context.js";
-import { readBatches } from "../src/utils/bounded-reads.js";
+import {
+  readBatches,
+  readAdmissionSnapshot,
+  withScanCapacity,
+} from "../src/utils/bounded-reads.js";
 
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -245,4 +249,109 @@ test("four standard view batches fit globally without multiplying by callers", a
   await Promise.all([first, second]);
   expect(maximum).toBe(4);
   expect(active).toBe(0);
+});
+
+test("rolling reads refill free slots, stop at failure and drain outstanding siblings", async () => {
+  const world = {};
+  const completions: Array<(ok: boolean) => void> = [];
+  const started: number[] = [];
+  let settled = false;
+  const run = readBatches(
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    1,
+    async ([i]) => {
+      started.push(i!);
+      return new Promise<boolean>((resolve) => completions.push(resolve));
+    },
+    { scope: world, rolling: true }
+  ).then(() => {
+    settled = true;
+  });
+  await turn();
+  expect(started).toEqual([0, 1, 2, 3]);
+  completions.shift()!(true);
+  await turn();
+  expect(started).toEqual([0, 1, 2, 3, 4]);
+  completions.shift()!(false);
+  await turn();
+  expect(settled).toBe(false);
+  for (const complete of completions) complete(true);
+  await run;
+  expect(started).toEqual([0, 1, 2, 3, 4]);
+  expect(readAdmissionSnapshot(world).permits).toMatchObject({
+    inUse: 0,
+    waiting: 0,
+  });
+});
+
+test("rolling reads skip waiting work after a thrown error and release permits", async () => {
+  const scope = {};
+  const started: number[] = [];
+  await expect(
+    readBatches(
+      [0, 1, 2, 3, 4],
+      1,
+      async ([i]) => {
+        started.push(i!);
+        throw new Error("bad slice");
+      },
+      { scope, cost: () => 8, rolling: true }
+    )
+  ).rejects.toThrow("bad slice");
+  expect(started).toEqual([0]);
+  expect(readAdmissionSnapshot(scope).permits).toMatchObject({
+    inUse: 0,
+    waiting: 0,
+  });
+});
+
+test("admission telemetry is bounded, anonymous and measures waits before enqueue", async () => {
+  const scope = {};
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const run = controllerRun("private-controller-key", () =>
+    readBatches(
+      Array.from({ length: 300 }, (_, i) => i),
+      1,
+      async ([i]) => {
+        if (i === 0) await blocked;
+        return true;
+      },
+      { scope, cost: () => 8 }
+    )
+  );
+  await turn();
+  const pending = readAdmissionSnapshot(scope);
+  expect(pending.permits).toMatchObject({ capacity: 8, inUse: 8, waiting: 3 });
+  expect(JSON.stringify(pending)).not.toContain("private-controller-key");
+  release();
+  await run;
+  const done = readAdmissionSnapshot(scope);
+  expect(done.permits.waitMs).toMatchObject({ count: 300, recentSamples: 256 });
+  expect(done.permits.waitMs.max).toBeGreaterThan(0);
+});
+
+test("aborting just after cell admission or throwing in a scan releases capacity", async () => {
+  const world = {};
+  const abort = new AbortController();
+  let invoked = false;
+  const run = controllerRun(
+    "cancel",
+    () =>
+      withScanCapacity(world, 32768, async () => {
+        invoked = true;
+      }),
+    abort.signal
+  );
+  abort.abort(new Error("cancelled scan"));
+  await expect(run).rejects.toThrow("cancelled scan");
+  expect(invoked).toBe(false);
+  await expect(
+    withScanCapacity(world, 32768, async () => {
+      throw new Error("failed scan");
+    })
+  ).rejects.toThrow("failed scan");
+  expect(readAdmissionSnapshot(world).largeScans.inUse).toBe(0);
 });

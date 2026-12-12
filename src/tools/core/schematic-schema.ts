@@ -195,6 +195,12 @@ export const schematicSchema = z.union([
   z
     .object({
       action: z.literal("capture"),
+      format: z
+        .enum(["full", "rle"])
+        .optional()
+        .describe(
+          "Use rle to omit advisory cells and regions. Defaults to full."
+        ),
       bounds: bounds3Schema,
       palette: z.array(blockId).max(24).optional(),
     })

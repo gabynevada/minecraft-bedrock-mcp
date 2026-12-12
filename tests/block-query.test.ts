@@ -180,6 +180,41 @@ describe("BlockQueryTool", () => {
     expect(calls.every((call) => call.op === "scan")).toBe(true);
   });
 
+  test("RLE format omits coordinate echoes and keeps authoritative stateful runs", async () => {
+    const { tool } = makeTool((args) => ({
+      statusCode: 0,
+      statusMessage: "",
+      data: {
+        blocks: args.locations!.map((p) => ({
+          ...p,
+          loaded: true,
+          block: "minecraft:oak_log",
+          states: { pillar_axis: "x" },
+        })),
+      },
+    }));
+    const args = {
+      op: "read",
+      bounds: { min: { x: 80, y: -60, z: 80 }, max: { x: 95, y: -45, z: 95 } },
+    };
+    const compact = await tool.execute({ ...args, format: "rle" });
+    const full = await tool.execute(args);
+    expect(compact.success).toBe(true);
+    const read = (data: unknown) =>
+      (data as { result: Record<string, unknown> }).result;
+    const { regions, cells, ...fields } = read(full.data);
+    expect(regions).toBeDefined();
+    expect(cells).toBeDefined();
+    expect(read(compact.data)).toEqual({
+      ...fields,
+      regionsTruncated: true,
+      cellsTruncated: true,
+    });
+    expect(read(compact.data).voxels).toEqual([[4096, 1]]);
+    expect(JSON.stringify(compact.data).length).toBeLessThan(1000);
+    expect(JSON.stringify(full.data).length).toBeGreaterThan(32768);
+  });
+
   test("read rejects partial, fractional, unsupported or mixed inputs before acquisition", async () => {
     const { tool, calls } = makeTool(() => ({
       statusCode: 0,

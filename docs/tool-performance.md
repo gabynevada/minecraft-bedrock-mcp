@@ -4,6 +4,106 @@ Baseline measured on 2026-10-04 at revision
 `82a5fa302693d99bdaa692828ed54d3ec882b42d`; the follow-up measures the working-tree
 changes described below on the same machine, Bedrock version and scene.
 
+## Bridge and pack optimizations (2026-12-12)
+
+### Scan admission and terrain analysis
+
+The bridge reserves space for a scan **before** allocating its observation
+array. Each World has two independent budgets, shared across controllers.
+
+- Volume and surface scans of at most 4,096 cells or columns share 16,384
+  units. This keeps space available for small requests during large scans.
+- Larger volumes share 131,072 cells, enough for four maximum-size scans.
+
+A scan holds its reservation through recovery and ticking-area cleanup.
+Recovery reuses the reservation. Lease commands and single-block reads do
+not acquire one. Completed observations pass to their callers, with separate
+retention limits for snapshots and checkpoints. These budgets govern
+in-progress cells, so actual memory also depends on the block states, other
+tools and retained results.
+
+All admitted scans and views still share eight weighted dispatch permits.
+Compact region reads can refill a free slot while other slices are running,
+up to four outstanding batches per invocation. A transport failure stops
+refills and skips pending slices that have yet to start. Running reads drain
+before sparse recovery. Other read types continue to use fixed windows.
+The bridge retains the original ordering barriers between reads and writes.
+
+`GET /api/status` exposes `performance.readAdmission`. The `smallScans`,
+`largeScans` and `permits` pools report `capacity`, `inUse`, `waiting`,
+`cancelled` and `waitMs`. Capacity and usage count cells, columns or weighted
+permits. Waiting counts queued acquisitions and cancelled counts withdrawals
+while queued. Wait times cover successful admissions, including immediate
+ones. Counts, means and maxima are cumulative. Percentiles use up to 256
+recent admissions. Neither allocation nor permit waiting contributes to
+the per-task `queueMs`, which begins at bridge enqueue.
+
+For a requested footprint, survey analysis scans each row once to find
+consecutive stretches of level, known, natural ground. It counts consecutive
+rows that support the full width at the same height, using scratch space
+proportional to row width. Ranking, setback, exclusion and fresh site
+validation rules remain unchanged.
+
+### Planning, export and observation
+
+The schematic planner preserves isolated cuboids and single-run voxel
+volumes through fill splitting. Ordinary overlapping regions use coordinate
+compression. The planner divides space at region boundaries, lets later
+regions overwrite earlier ones, then expands the optimized rectangles to
+world coordinates. Multi-run voxel inputs and
+overlapping transformed or checkpointed regions still use individual points.
+When runtime defaults are needed, each distinct material is queried once per
+invocation, up to four in parallel under the shared permit budget.
+
+Both exact read tools support [RLE-only export](tools.md) and keep the full
+format by default. On a synthetic 4,096-cell stone cube, the serialized
+`data.result` was 49,579 bytes in full format and 279 bytes with
+`format:"rle"`. Material variation affects compression. The native region
+fixture checks both forms against 4,624 cells, including stairs, doors, logs
+and slabs. Both compact results fit inline and round-tripped through planning.
+
+Image observations reuse the authorized head position, rotation and stable
+character ID. The pack rechecks access for perception, and a fresh native
+snapshot still follows rendering. A low-quality frame now uses five tasks
+instead of eight. Text-only observations still use one. The pack also reads
+only type IDs for `find`, compares common block states before sorting palette
+keys and retains serialized task results for delivery and receipt retries.
+
+### Reproducing the measurements
+
+Compare the same benchmark file against revision `9cc51a2` and the updated
+sources in separate Bun processes. The local measurements used Bun 1.4.5
+on macOS ARM64. They exclude native world operations.
+
+```sh
+bun tests/bds/bridge-workloads.ts plan
+bun tests/bds/bridge-workloads.ts queue
+bun tests/bds/bridge-workloads.ts survey
+```
+
+| Workload                                                          | Baseline | Updated |
+| ----------------------------------------------------------------- | -------: | ------: |
+| One solid 100³ box, median of three plans                         | 1,368 ms | 0.37 ms |
+| 64 maximum-volume reads waiting for a simulated pack, process RSS |  307 MiB |  40 MiB |
+| 32×32 footprint on a level 64×64 surface, median of nine analyses |  95.3 ms |  3.2 ms |
+
+Both planners produced 32 fills. The queue case uses a shared adapter and
+samples resident memory after garbage collection while the first two pack
+tasks are blocked. It bypasses HTTP controller limits. Each read subsequently
+completes with full coverage. The survey timings isolate site analysis.
+
+The disposable Bedrock 1.26.70.3 stack used an emulated amd64 server and
+the Bun 1.4.4 bridge image. Over five measured low-quality image observations
+after a warmup on flat terrain, median client time fell from 1,636 to
+1,007 ms. The saved warmup frames matched byte for byte.
+With `MC_SHARED_LEVELS=1,4 MC_SHARED_SAMPLES=2`, the
+`tests/bds/shared-performance.ts` fixture recorded 2.71 and 3.03 completed
+4,096-cell reads per second at four controllers, respectively. The slowest
+single-block query during four concurrent maximum reads took 656 and 654 ms.
+A separate eight-controller run exercised both cell queues and all permits
+returned to idle. These short runs check progress and correctness. They do
+not establish production throughput or tail latency.
+
 ## Shared-agent optimization design (2026-10-22)
 
 The third pass targets work shared by all MCP callers. Scheduling, transport,

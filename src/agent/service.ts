@@ -417,16 +417,25 @@ export class AgentService {
       throw new Error(r.message ?? "NOT_JOINED");
     return s;
   }
-  async visibleEntities(selector: {
-    agent?: string;
-    agent_id?: string;
-  }): Promise<import("../utils/render/views.js").SceneEntity[]> {
-    // selfState checks initialization and access even for this internal read.
-    const state = await this.selfState(selector);
-    const ctx = agentContext.getStore()!;
+  async visibleEntities(
+    state: AgentSnapshot
+  ): Promise<import("../utils/render/views.js").SceneEntity[]> {
+    // Use the camera's stable identity. The pack checks the caller's current
+    // access and the character's lifecycle again when executing perception.
+    const ctx = agentContext.getStore();
+    if (
+      !ctx?.initialized ||
+      ctx.closed ||
+      !this.controllers.has(ctx.controllerKey)
+    )
+      throw new Error("SESSION_NOT_INITIALIZED");
+    ctx.signal?.throwIfAborted();
+    if (!state.agent_id || !state.player_name) throw new Error("NOT_JOINED");
+    if (state.generation !== this.bridge.agentGeneration)
+      throw new Error("WORLD_RESTARTED");
     const r = await this.send(ctx, "perception", {
       action: "status",
-      agent_id: state.agent_id!,
+      agent_id: state.agent_id,
     });
     if (!r.success) throw new Error(r.message ?? "PERCEPTION_FAILED");
     return (

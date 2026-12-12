@@ -191,6 +191,67 @@ describe("survey analysis", () => {
     }
   );
 
+  test("ranked footprints match exhaustive checks across ledges, holes and mixed ground", () => {
+    const bounds = { min: { x: -5, z: -4 }, max: { x: 5, z: 4 } };
+    const observation = surface(bounds, (x, z) => {
+      if (x === -2 && z === 2) return { y: null, blockName: null };
+      if (x === 3 && z === -3) return { blockName: "custom:stone" };
+      if (x === 4 && z === 2) return { groundY: 62 };
+      if (x === 0 && z === 0) return { y: 318 };
+      return {
+        y: x < 0 ? -10 : z < 0 ? 0 : 63,
+        blockName: (x + z) % 2 ? "minecraft:grass_block" : "stone",
+      };
+    });
+    for (let width = 1; width <= 6; width++)
+      for (let depth = 1; depth <= 6; depth++) {
+        const matches: Bounds3[] = [];
+        for (const { x, y, z } of observation.columns) {
+          if (y === null || y + 3 > 319) continue;
+          const within = observation.columns.filter(
+            (c) => c.x >= x && c.x < x + width && c.z >= z && c.z < z + depth
+          );
+          if (
+            within.length === width * depth &&
+            within.every(
+              (c) =>
+                c.y === y &&
+                c.groundY === undefined &&
+                (c.blockName === "minecraft:grass_block" ||
+                  c.blockName === "stone")
+            )
+          )
+            matches.push({
+              min: { x, y: y + 1, z },
+              max: { x: x + width - 1, y: y + 3, z: z + depth - 1 },
+            });
+        }
+        const distance = (b: Bounds3) =>
+          (b.min.x + b.max.x) ** 2 + (b.min.z + b.max.z) ** 2;
+        // Stable sort preserves row order for equal distances to the origin.
+        matches.sort((a, b) => distance(a) - distance(b));
+        const expected: Bounds3[] = [];
+        for (const b of matches) {
+          if (
+            expected.every(
+              (c) =>
+                c.max.x < b.min.x ||
+                c.min.x > b.max.x ||
+                c.max.z < b.min.z ||
+                c.min.z > b.max.z
+            )
+          )
+            expected.push(b);
+          if (expected.length === 5) break;
+        }
+        expect(
+          analyzeSurvey(observation, { width, depth, height: 3 }).sites.map(
+            (s) => s.bounds
+          )
+        ).toEqual(expected);
+      }
+  });
+
   test("missing and conflicting columns remain unknown despite claimed complete coverage", () => {
     const observation = surface({ min: { x: 0, z: 0 }, max: { x: 2, z: 2 } });
     observation.columns.pop();
