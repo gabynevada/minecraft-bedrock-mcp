@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { agentContext } from "../../agent/context.js";
-import { agentSchema } from "../../agent/schema.js";
 import { z } from "zod";
 import { BaseTool, type SequenceStep } from "../base/tool.js";
 import type { ToolCallResult, InputSchema } from "../../types.js";
-import { compileToolInputSchema } from "../../utils/tool-schema-cache.js";
+import { ToolSchemaCache } from "../../utils/tool-schema-cache.js";
 import {
   cancelledResult,
   runSequence,
@@ -55,6 +54,7 @@ export class SequenceTool extends BaseTool {
   readonly description =
     'Run 1-100 ordered calls as {tool,arguments,...controls}, retaining every result/image. All inputs are validated before execution. Example: [{tool:"world",arguments:{action:"set_time",time:6000}}]. Wait with {type:"wait",wait_time:2}; wait_time on calls delays afterward. Controls: on_error stop (default), continue (overall result still fails), or retry; retry_count is additional attempts. Cancellation stops all policies. Unknown outcomes/non-retryable failures are never retried. Legacy {tool,type,...parameters} is supported. No nested sequences; agent.batch remains available.';
   override readonly nativeInputSchema = sequenceSchema;
+  private readonly schemas = new ToolSchemaCache();
   private toolRegistry = new Map<string, BaseTool>();
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -78,7 +78,13 @@ export class SequenceTool extends BaseTool {
       return this.createErrorResponse(
         `Invalid sequence: ${parsedPlan.error.message}`
       );
-    const steps: GlobalSequenceStep[] = parsedPlan.data.steps.map((step) => ({
+    return this.executeParsed(parsedPlan.data);
+  }
+
+  protected override async executeParsed(
+    args: z.infer<typeof sequenceSchema>
+  ): Promise<ToolCallResult> {
+    const steps: GlobalSequenceStep[] = args.steps.map((step) => ({
       ...step,
       type: "type" in step ? step.type : "execute",
     }));
@@ -125,7 +131,7 @@ export class SequenceTool extends BaseTool {
         input["category"] === "sequence"
       )
         return this.createErrorResponse("Nested sequences are not supported");
-      const schema = compileToolInputSchema(tool)["~standard"];
+      const schema = this.schemas.get(tool)["~standard"];
       let parsed = await schema.validate(input);
       // Native-only tools may omit legacy InputSchema metadata; let their
       // canonical validator identify the legacy action/op discriminator.
@@ -146,15 +152,8 @@ export class SequenceTool extends BaseTool {
           `Invalid ${step.tool} step: ${JSON.stringify(parsed.issues)}`
         );
       const validated = parsed.value;
-      if (tool.name === "agent") {
-        const agent = agentSchema.safeParse(validated);
-        if (!agent.success)
-          return this.createErrorResponse(
-            `Invalid agent step: ${agent.error.message}`
-          );
-        if (agent.data.action !== "status")
-          validated["request_id"] ??= randomUUID();
-      }
+      if (tool.name === "agent" && validated["action"] !== "status")
+        validated["request_id"] ??= randomUUID();
       prepared.set(step, { tool, args: validated });
     }
     return runSequence(
@@ -165,9 +164,9 @@ export class SequenceTool extends BaseTool {
         const context = agentContext.getStore();
         return context
           ? agentContext.run({ ...context, sequence: true }, () =>
-              call.tool.execute(call.args)
+              BaseTool.runValidated(call.tool, call.args)
             )
-          : call.tool.execute(call.args);
+          : BaseTool.runValidated(call.tool, call.args);
       },
       (seconds) => this.delay(seconds),
       signal

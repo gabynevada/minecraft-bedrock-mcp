@@ -26,7 +26,13 @@ export class ObserveTool extends BaseTool {
     const parsed = this.nativeInputSchema.safeParse(args);
     if (!parsed.success)
       return { success: false, message: parsed.error.message };
-    const { image, ...selector } = parsed.data;
+    return this.executeParsed(parsed.data);
+  }
+
+  protected override async executeParsed(
+    args: z.infer<typeof observeSchema>
+  ): Promise<ToolCallResult> {
+    const { image, ...selector } = args;
     let target = {
       ...(selector.agent ? { agent: selector.agent } : {}),
       ...(selector.agent_id ? { agent_id: selector.agent_id } : {}),

@@ -25,6 +25,12 @@ export class AgentTool extends BaseTool {
     const parsed = this.nativeInputSchema.safeParse(args);
     if (!parsed.success)
       return { success: false, message: parsed.error.message };
-    return this.service.execute(parsed.data as AgentInput);
+    return this.executeParsed(parsed.data as AgentInput);
+  }
+
+  protected override async executeParsed(
+    args: AgentInput
+  ): Promise<ToolCallResult> {
+    return this.service.execute(args);
   }
 }

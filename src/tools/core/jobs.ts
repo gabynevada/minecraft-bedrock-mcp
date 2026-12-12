@@ -1,5 +1,5 @@
 import { BaseTool } from "../base/tool.js";
-import type { InputSchema } from "../../types.js";
+import type { ToolCallResult, InputSchema } from "../../types.js";
 import { jobSchema, gameplayJobSchema } from "../../jobs/schema.js";
 import type { JobService } from "../../jobs/service.js";
 export class JobsTool extends BaseTool {
@@ -23,6 +23,12 @@ export class JobsTool extends BaseTool {
     const parsed = this.nativeInputSchema.safeParse(args);
     if (!parsed.success)
       return { success: false, message: parsed.error.message };
-    return this.service.execute(parsed.data);
+    return this.executeParsed(parsed.data);
+  }
+
+  protected override async executeParsed(
+    args: Parameters<JobService["execute"]>[0]
+  ): Promise<ToolCallResult> {
+    return this.service.execute(args);
   }
 }

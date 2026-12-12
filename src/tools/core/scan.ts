@@ -159,7 +159,12 @@ export class ScanTool extends BaseTool {
       return this.createErrorResponse(
         `Invalid scan arguments: ${parsed.error.message}`
       );
-    const args = parsed.data;
+    return this.executeParsed(parsed.data as ScanArgs);
+  }
+
+  protected override async executeParsed(
+    args: ScanArgs
+  ): Promise<ToolCallResult> {
     const world = this.world;
     if (!world)
       return this.createErrorResponse(
