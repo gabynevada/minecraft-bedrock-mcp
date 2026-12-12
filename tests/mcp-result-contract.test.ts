@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { BlockQueryTool } from "../src/tools/core/block-query.js";
+import { BaseTool } from "../src/tools/base/tool.js";
 import { startHarness, type Harness } from "./helpers/harness.js";
 
 let h: Harness;
@@ -122,10 +122,9 @@ describe("MCP tool result contract", () => {
   });
 
   test("uncaught tool exceptions are protocol errors", async () => {
-    const stub = spyOn(
-      BlockQueryTool.prototype,
-      "execute"
-    ).mockRejectedValueOnce(new Error("contract test failure"));
+    const stub = spyOn(BaseTool, "runValidated").mockRejectedValueOnce(
+      new Error("contract test failure")
+    );
     try {
       const out = await h.client.callTool("block_query", {
         op: "get",
@@ -149,10 +148,7 @@ describe("MCP tool result contract", () => {
   });
 
   test("images remain content blocks without duplicating base64 in structuredContent", async () => {
-    const stub = spyOn(
-      BlockQueryTool.prototype,
-      "execute"
-    ).mockResolvedValueOnce({
+    const stub = spyOn(BaseTool, "runValidated").mockResolvedValueOnce({
       success: true,
       message: "Rendered",
       data: { width: 1 },

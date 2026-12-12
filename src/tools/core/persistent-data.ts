@@ -64,6 +64,12 @@ export class PersistentDataTool extends BaseTool {
     } catch {
       return this.createErrorResponse("Value must be serializable JSON");
     }
+    return this.executeParsed(args);
+  }
+
+  protected override async executeParsed(
+    args: z.infer<typeof persistentDataSchema>
+  ): Promise<ToolCallResult> {
     if (!this.world) {
       return {
         success: false,

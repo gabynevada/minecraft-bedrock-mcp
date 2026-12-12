@@ -58,6 +58,41 @@ function cameraFixture() {
 }
 
 describe("sequence contracts", () => {
+  test("preflight applies defaults and transformations once and reuses the parsed input on retry", async () => {
+    let validations = 0;
+    const values: number[] = [];
+    class ParsedTool extends BaseTool {
+      readonly name = "parsed";
+      readonly description = "test";
+      readonly inputSchema: InputSchema = { type: "object", properties: {} };
+      readonly nativeInputSchema = z.strictObject({
+        value: z
+          .number()
+          .default(4)
+          .transform((n) => {
+            validations++;
+            return n + 1;
+          }),
+      });
+      async execute(): Promise<ToolCallResult> {
+        throw new Error("unexpected raw dispatch");
+      }
+      protected override async executeParsed({ value }: { value: number }) {
+        values.push(value);
+        return { success: values.length > 1 };
+      }
+    }
+    const sequence = new SequenceTool();
+    sequence.setToolRegistry(new Map([["parsed", new ParsedTool()]]));
+    const result = await sequence.execute({
+      steps: [
+        { tool: "parsed", arguments: {}, on_error: "retry", retry_count: 1 },
+      ],
+    });
+    expect(result.success).toBe(true);
+    expect(validations).toBe(1);
+    expect(values).toEqual([5, 5]);
+  });
   test.each([
     { commands: [] },
     { commands: Array.from({ length: 1001 }, () => "say too-many") },

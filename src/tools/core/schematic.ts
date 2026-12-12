@@ -280,7 +280,12 @@ export class SchematicTool extends BaseTool {
       return this.createErrorResponse(
         `Invalid schematic: ${parsed.error.message}`
       );
-    const args = parsed.data as SchematicArgs;
+    return this.executeParsed(parsed.data as SchematicArgs);
+  }
+
+  protected override async executeParsed(
+    args: SchematicArgs
+  ): Promise<ToolCallResult> {
     if (!this.world) {
       return {
         success: false,

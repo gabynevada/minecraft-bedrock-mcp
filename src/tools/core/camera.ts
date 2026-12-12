@@ -268,7 +268,12 @@ export class CameraTool extends BaseTool {
       return this.createErrorResponse(
         `Invalid camera input: ${parsed.error.message}`
       );
-    const args = parsed.data as CameraArgs;
+    return this.executeParsed(parsed.data as CameraArgs);
+  }
+
+  protected override async executeParsed(
+    args: CameraArgs
+  ): Promise<ToolCallResult> {
     const signal = agentContext.getStore()?.signal;
     if (signal?.aborted)
       return cancelledResult("Camera cancelled before execution");

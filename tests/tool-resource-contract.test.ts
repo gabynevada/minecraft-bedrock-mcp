@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
-import { BlockQueryTool } from "../src/tools/core/block-query.js";
 import { startHarness, type Harness } from "./helpers/harness.js";
 let h: Harness;
 beforeAll(async () => {
@@ -54,9 +53,12 @@ test("native operation receipts are available through authenticated MCP resource
 
 test("oversized MCP result is retrievable as bounded resources and measured", async () => {
   const value = "exact".repeat(12000);
-  const stub = spyOn(BlockQueryTool.prototype, "execute").mockResolvedValueOnce(
-    { success: true, data: { value } }
-  );
+  const stub = spyOn(h.world, "executeTask").mockImplementationOnce((task) => ({
+    id: task.id,
+    statusCode: 0,
+    statusMessage: "",
+    data: { block: "minecraft:stone", value },
+  }));
   try {
     const response = await h.client.callTool("block_query", {
       op: "get",

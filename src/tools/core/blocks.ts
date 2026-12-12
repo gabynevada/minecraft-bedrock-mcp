@@ -127,11 +127,16 @@ export class BlocksTool extends BaseTool {
   async execute(input: unknown): Promise<ToolCallResult> {
     const parsed = blocksSchema.safeParse(input);
     if (!parsed.success) return this.createErrorResponse(parsed.error.message);
+    return this.executeParsed(parsed.data);
+  }
+
+  protected override async executeParsed(
+    args: z.infer<typeof blocksSchema>
+  ): Promise<ToolCallResult> {
     if (!this.world)
       return this.createErrorResponse(
         "World not available. Ensure Minecraft is connected."
       );
-    const args = parsed.data;
     try {
       if (args.action === "sequence")
         return await this.executeSequence(args.steps as SequenceStep[]);

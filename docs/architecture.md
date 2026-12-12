@@ -29,8 +29,10 @@ The pack build generates deployable copies of these and the agent and job source
 Every tool owns a required `BaseTool.nativeInputSchema`. The schema cache passes
 it to MCP registration through `nativeObjectSchema`, which preserves an object
 root, strict alternatives and reusable `$defs`. The same schema validates MCP
-calls and sequence preflight. Internal handler calls must validate their inputs
-through this schema when they accept untrusted data. Tool-specific variants live beside their handlers;
+calls and sequence preflight. Both pass the parsed value to `BaseTool.runValidated`.
+Handlers can implement `executeParsed` to reuse that result, including on retries.
+Direct callers use `execute` and still validate raw input. Authorization, world
+checks and cancellation run at execution time. Tool-specific variants live beside their handlers;
 shared helpers construct strict branches and selectors. Legacy `inputSchema`
 metadata supports inline sequence dispatch, but does not supply discovery or
 validation. There is no tool-name-based contract lookup or JSON-to-Zod fallback.

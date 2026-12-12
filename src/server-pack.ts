@@ -63,7 +63,7 @@ import { BiomeTool } from "./tools/core/biome.js";
 import { SoundsTool } from "./tools/core/sounds.js";
 import { PersistentDataTool } from "./tools/core/persistent-data.js";
 
-import type { BaseTool } from "./tools/base/tool.js";
+import { BaseTool } from "./tools/base/tool.js";
 import {
   initializeLocale,
   SupportedLocale,
@@ -459,7 +459,7 @@ export class MinecraftPackMCPServer {
           try {
             result = await agentContext.run(
               { ...context, signal: requestContext.mcpReq.signal },
-              () => tool.execute(args)
+              () => BaseTool.runValidated(tool, args)
             );
             if (!result.success)
               result = {

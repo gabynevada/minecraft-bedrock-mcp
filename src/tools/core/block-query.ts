@@ -10,7 +10,7 @@ import { SCAN_LIMITS } from "../../utils/constants/scan-limits.js";
 import { bounds3Schema, point3 } from "../../scan/schema.js";
 
 const locations = z.array(point3).min(1).max(SCAN_LIMITS.VOLUME_BATCH);
-const MAX_FIND_VOLUME = 4096;
+const MAX_FIND_VOLUME = SCAN_LIMITS.MAX_FIND_VOLUME;
 
 /**
  * Read the actual block type + permutation state at coordinates via
@@ -146,25 +146,28 @@ export class BlockQueryTool extends BaseTool {
     palette?: string[];
     format?: "full" | "rle";
   }): Promise<ToolCallResult> {
-    if (!this.world) {
-      return {
-        success: false,
-        message: "World not available. Ensure Minecraft is connected.",
-      };
-    }
+    if (!["get", "get_many", "find", "read"].includes(args?.op))
+      return this.createErrorResponse(`Unknown op: ${args?.op}`);
+    const validated = this.nativeInputSchema.safeParse(args);
+    if (!validated.success)
+      return this.createErrorResponse(validated.error.message);
+    return this.executeParsed(validated.data);
+  }
 
+  protected override async executeParsed(
+    args: z.infer<BlockQueryTool["nativeInputSchema"]>
+  ): Promise<ToolCallResult> {
+    if (!this.world)
+      return this.createErrorResponse(
+        "World not available. Ensure Minecraft is connected."
+      );
     try {
-      if (!["get", "get_many", "find", "read"].includes(args.op))
-        return this.createErrorResponse(`Unknown op: ${args.op}`);
-      const validated = this.nativeInputSchema.safeParse(args);
-      if (!validated.success)
-        return this.createErrorResponse(validated.error.message);
       const op = args.op;
 
-      if (validated.data.op === "get_many") {
+      if (args.op === "get_many") {
         const { blocks, coverage } = await readLocations(
           this.world,
-          validated.data.locations
+          args.locations
         );
         return {
           success: coverage.complete,
@@ -173,8 +176,8 @@ export class BlockQueryTool extends BaseTool {
         };
       }
 
-      if (validated.data.op === "read") {
-        const { bounds, palette, format } = validated.data;
+      if (args.op === "read") {
+        const { bounds, palette, format } = args;
         validatePalette(palette);
         const observation = await readExportVolume(this.world, bounds);
         return {
@@ -191,13 +194,6 @@ export class BlockQueryTool extends BaseTool {
       }
 
       if (op === "get") {
-        if (
-          args.x === undefined ||
-          args.y === undefined ||
-          args.z === undefined
-        ) {
-          return this.createErrorResponse("get requires x, y, z");
-        }
         const r = await this.world.blockQueryOp({
           op: "get",
           x: args.x,
@@ -229,46 +225,28 @@ export class BlockQueryTool extends BaseTool {
         };
       }
 
-      if (op === "find") {
-        if (!args.from || !args.to || !args.blockType) {
-          return this.createErrorResponse(
-            "find requires from, to, and blockType"
-          );
-        }
-        const volume =
-          (Math.abs(args.to.x - args.from.x) + 1) *
-          (Math.abs(args.to.y - args.from.y) + 1) *
-          (Math.abs(args.to.z - args.from.z) + 1);
-        if (volume > MAX_FIND_VOLUME) {
-          return this.createErrorResponse(
-            `find volume ${volume} exceeds ${MAX_FIND_VOLUME}. Shrink the box.`
-          );
-        }
-        const r = await this.world.blockQueryOp({
-          op: "find",
-          from: args.from,
-          to: args.to,
-          blockType: this.normalizeBlockId(args.blockType),
-        });
-        if (r.statusCode < 0) {
-          return this.createErrorResponse(
-            r.statusMessage || "block_query find failed"
-          );
-        }
-        const data = (r.data ?? {}) as Record<string, unknown>;
-        const unknown = Number(data["unknown"] ?? 0);
-        return {
-          success: unknown === 0,
-          message:
-            `Found ${Number(data["count"] ?? 0)} ${args.blockType} block(s)` +
-            (unknown > 0
-              ? `; incomplete search: ${unknown} unloaded blocks are unknown. Load the region and retry.`
-              : ""),
-          data: { op, ...data, timestamp: Date.now() },
-        };
+      const r = await this.world.blockQueryOp({
+        op: "find",
+        from: args.from,
+        to: args.to,
+        blockType: this.normalizeBlockId(args.blockType),
+      });
+      if (r.statusCode < 0) {
+        return this.createErrorResponse(
+          r.statusMessage || "block_query find failed"
+        );
       }
-
-      return { success: false, message: `Unknown op: ${args.op}` };
+      const data = (r.data ?? {}) as Record<string, unknown>;
+      const unknown = Number(data["unknown"] ?? 0);
+      return {
+        success: unknown === 0,
+        message:
+          `Found ${Number(data["count"] ?? 0)} ${args.blockType} block(s)` +
+          (unknown > 0
+            ? `; incomplete search: ${unknown} unloaded blocks are unknown. Load the region and retry.`
+            : ""),
+        data: { op, ...data, timestamp: Date.now() },
+      };
     } catch (error) {
       return {
         success: false,

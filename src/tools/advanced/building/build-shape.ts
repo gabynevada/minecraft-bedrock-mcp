@@ -108,6 +108,12 @@ export class BuildShapeTool extends BaseTool {
       return this.createErrorResponse(
         `Invalid shape input: ${validated.error.message}`
       );
+    return this.executeParsed(validated.data);
+  }
+
+  protected override async executeParsed(
+    args: z.infer<BuildShapeTool["nativeInputSchema"]>
+  ): Promise<ToolCallResult> {
     const tool = this.shapes.get(args.shape)!;
     if (args.action === "describe") {
       return this.createSuccessResponse(`Parameters for ${args.shape}`, {
@@ -116,6 +122,6 @@ export class BuildShapeTool extends BaseTool {
         schema: z.toJSONSchema(this.parameterSchemas.get(args.shape)!),
       });
     }
-    return tool.execute({ ...validated.data.params, action: "build" });
+    return tool.execute({ ...args.params, action: "build" });
   }
 }

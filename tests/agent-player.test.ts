@@ -409,7 +409,8 @@ describe("named agents", () => {
       agent: "Builder",
       yaw: 0,
       request_id: "retry",
-      wait_ms: 1,
+      // Leave time to enter the poll loop even across a clock tick.
+      wait_ms: 50,
     });
     expect(h.calls[h.calls.length - 1]?.input).toEqual({
       action: "status",

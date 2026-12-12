@@ -117,6 +117,20 @@ export abstract class BaseTool implements Tool {
    */
   abstract execute(args: unknown): Promise<ToolCallResult>;
 
+  /** @internal Only MCP registration and whole-sequence preflight can supply
+   * the output of this exact instance's native schema. No wire option can
+   * select this path. Direct callers continue to use execute(raw). */
+  static runValidated(
+    tool: BaseTool,
+    args: Record<string, unknown>
+  ): Promise<ToolCallResult> {
+    return tool.executeParsed(args);
+  }
+
+  protected executeParsed(args: unknown): Promise<ToolCallResult> {
+    return this.execute(args);
+  }
+
   /**
    * Validates the tool arguments
    *
