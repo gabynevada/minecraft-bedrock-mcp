@@ -58,6 +58,9 @@ function fixture(failSeal = false, legacy = false, loseSubmit = false) {
       },
     },
     {
+      captureTransfer: () => {
+        throw Error("Unexpected agent transfer");
+      },
       jobActor: () => {
         throw Error("Unexpected agent job");
       },

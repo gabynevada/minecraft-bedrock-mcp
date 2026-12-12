@@ -11,6 +11,7 @@ import {
   type PackJobInput,
   UPLOAD_PAGE_BYTES,
   type JobInput,
+  type JobCreation,
   type JobOperation,
   type JobSummary,
 } from "./protocol.js";
@@ -21,7 +22,7 @@ export class JobService {
       PackBridge,
       "enqueueTask" | "supportsJobEvents" | "waitForJob"
     >,
-    private agents: Pick<AgentService, "jobActor">
+    private agents: Pick<AgentService, "jobActor" | "captureTransfer">
   ) {}
   async execute(raw: unknown): Promise<ToolCallResult> {
     const parsed = jobSchema.safeParse(raw);
@@ -46,6 +47,7 @@ export class JobService {
       input.action === "create" && input.kind === "agent"
         ? this.agents.jobActor(input)
         : undefined;
+    const transferred = actor && this.agents.captureTransfer(actor);
     const scope = `${context.access.role}:${context.access.principal}`;
     try {
       // A hint only shortens the wait. Always read authoritative, scoped
@@ -76,6 +78,17 @@ export class JobService {
             }
           : {}),
       });
+      let data = r.data;
+      if (transferred && r.statusCode >= 0 && data) {
+        const { transferred_agent_id, ...summary } = data as JobCreation;
+        if (
+          transferred_agent_id &&
+          summary.generation === input.generation &&
+          summary.job_id === input.job_id
+        )
+          transferred(transferred_agent_id);
+        data = summary;
+      }
       return {
         success: r.statusCode >= 0,
         message: r.statusMessage,
@@ -83,8 +96,8 @@ export class JobService {
           this.bridge.supportsJobEvents &&
           r.statusCode >= 0 &&
           input.action !== "capabilities"
-            ? { ...(r.data as JobSummary), completion_events: true }
-            : r.data,
+            ? { ...(data as JobSummary), completion_events: true }
+            : data,
       };
     } catch (e) {
       return {

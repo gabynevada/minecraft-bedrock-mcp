@@ -221,7 +221,88 @@ test("principal isolation, mixed operations, buffer and idle bounds", () => {
   ).toBe("BACKPRESSURE");
   f.advance(120_001);
   f.engine.tick();
+  expect(summary(f.call({}))).toMatchObject({
+    state: "running",
+    buffered: 4096,
+  });
+  f.advance(JOB_LIMITS.uploadIdleMs + 1);
+  f.engine.tick();
+  expect(f.cancelled).toHaveLength(0);
+  f.call({ action: "cancel" });
+});
+test("status and duplicate uploads do not retain empty slots, but draining starts a fresh grace period", () => {
+  const f = fixture();
+  f.call({ action: "create", kind: "commands" });
+  const page = {
+    action: "append",
+    sequence: 0,
+    operations: [command("once")],
+  } as const;
+  f.call({ ...page, operations: [...page.operations] });
+  f.advance(JOB_LIMITS.uploadIdleMs + 1);
+  f.engine.tick();
+  expect(f.ran).toEqual(["once"]);
+  for (let i = 0; i < 3; i++) {
+    f.advance(40001);
+    f.call({});
+    f.call({ action: "results" });
+    f.call({ ...page, operations: [...page.operations] });
+    f.engine.tick();
+  }
   expect(summary(f.call({})).reason).toBe("UPLOAD_IDLE");
+  expect(f.ran).toEqual(["once"]);
+});
+test("one restricted principal cannot occupy the world and polling cannot pin eight empty jobs", () => {
+  const f = fixture();
+  const create = (i: number, scope = "agent:one") =>
+    f.call(
+      { action: "create", kind: "agent", job_id: f.key.job_id + i },
+      scope
+    );
+  for (let i = 0; i < 4; i++) expect(create(i).success).toBe(true);
+  expect(create(4).message).toBe("JOB_PRINCIPAL_CAPACITY");
+  expect(create(0).success).toBe(true);
+  for (let i = 4; i < 8; i++) expect(create(i, "agent:two").success).toBe(true);
+  expect(create(8, "agent:three").message).toBe("JOB_CAPACITY");
+  for (let turn = 0; turn < 5; turn++) {
+    f.advance(30000);
+    for (let i = 0; i < 8; i++)
+      f.call({ job_id: f.key.job_id + i }, i < 4 ? "agent:one" : "agent:two");
+    f.engine.tick();
+  }
+  expect(f.engine.workload().activeJobs).toBe(0);
+  expect(create(0).data).toMatchObject({
+    state: "cancelled",
+    reason: "UPLOAD_IDLE",
+  });
+});
+test("only the initial acquisition reports native job ownership transfer", () => {
+  const engine = new JobEngine(
+    "g",
+    {
+      acquire: () => ({}),
+      transferredAgent: () => "abc",
+      release: () => {},
+      start: () => {
+        throw Error("unused");
+      },
+    },
+    () => 1800000000000
+  );
+  const create = () =>
+    engine.handle({
+      type: "jobOp",
+      scope: "agent:one",
+      id: "id",
+      input: {
+        action: "create",
+        job_id: "1800000000000_agentjob",
+        kind: "agent",
+        generation: "g",
+      },
+    });
+  expect(create().data).toHaveProperty("transferred_agent_id", "abc");
+  expect(create().data).not.toHaveProperty("transferred_agent_id");
 });
 test("schemas reject selectors, nested lifecycle escapes, huge fills and malformed actions before upload", () => {
   for (const input of [

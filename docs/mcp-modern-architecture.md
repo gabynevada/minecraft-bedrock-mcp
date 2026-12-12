@@ -83,8 +83,10 @@ writes. Both bridge and pack enforce the execution boundary.
 A job belongs to an authenticated principal and role, independently of an HTTP
 controller. Character jobs acquire an exclusive native lease and renew it in the
 pack. Controller expiry, explicit controller release, and bridge restarts do not
-cancel accepted jobs. Use `jobs cancel`; unsealed jobs expire after two minutes
-without requests. World/script restarts discard jobs and change the generation,
+cancel accepted jobs. Use `jobs cancel` to stop a job. An unsealed job expires
+after two minutes with no buffered or executing operations, even when polled.
+Each restricted principal can use four of the eight global slots.
+World/script restarts discard jobs and change the generation,
 so old handles report an unknown outcome instead of replaying world mutations.
 
 Uploads carry monotonic sequence numbers and content hashes. Retained receipts
@@ -148,3 +150,16 @@ References: [MCP transport](https://modelcontextprotocol.io/specification/2026-0
   installation and VMware script syntax checks pass.
 - The disposable local stack was updated. Production deployment and upgrades to
   third-party MCP host binaries are separate rollout steps.
+
+### Controller and goal lifetimes
+
+A goal can have up to 64 simultaneous waiters. Additional waits return
+`GOAL_WAITER_CAPACITY`. Zero-duration waits read the current state directly.
+Timeout, abort, pause and terminal transitions remove subscriptions. A start
+request ID stays bound to its goal until the retained record expires.
+
+Every three seconds the bridge renews owned characters independently, with
+up to 32 renewals in flight and oldest attempts first. A delayed response
+only affects the lease that submitted it. An ownership rejection or a
+confirmed job transfer retires that lease. An ambiguous response leaves
+reconciliation to the next renewal and the native watchdog.

@@ -557,3 +557,112 @@ test("internal protection behaviors cannot be injected through the public agent 
     }).success
   ).toBe(false);
 });
+
+test("slow renewal is isolated, obsolete rejections cannot retire a reacquisition, and definitive loss stops renewals", async () => {
+  const h = setup();
+  const original = h.bridge.enqueueTask;
+  const peer = { ...h.ctx, controllerKey: "other" };
+  h.service.opened(peer);
+  let complete!: (r: TaskResult) => void;
+  let old = 0,
+    other = 0;
+  h.bridge.enqueueTask = async (task) => {
+    if (task.type !== "agentOp" || task.op !== "lease") return original(task);
+    if (task.owner === "other") {
+      other++;
+      return original(task);
+    }
+    old++;
+    if (old === 1)
+      return new Promise((resolve) => {
+        complete = resolve;
+      });
+    if (old === 2) throw Error("lost");
+    return { id: task.id, statusCode: -1, statusMessage: "CONTROL_IN_USE" };
+  };
+  const turn = {
+    action: "turn",
+    agent: "Builder",
+    yaw: 0,
+    wait_ms: 0,
+  } as const;
+  await h.invoke(turn);
+  await agentContext.run(peer, () => h.service.execute(turn));
+  const first = h.service.sync();
+  await Bun.sleep(0);
+  await h.service.sync();
+  expect([old, other]).toEqual([1, 2]);
+  await h.invoke(turn);
+  complete({ id: "old", statusCode: -1, statusMessage: "CONTROL_IN_USE" });
+  await first;
+  await h.service.sync();
+  await h.service.sync();
+  await h.service.sync();
+  expect([old, other]).toEqual([3, 5]);
+  h.bridge.agentGeneration = "replacement";
+  await h.service.sync();
+  await h.service.stop();
+  expect([old, other]).toEqual([3, 5]);
+  expect(h.calls.some((c) => c.op === "release")).toBe(false);
+});
+test("a job transfer only retires the lease present at submission", async () => {
+  const h = setup();
+  const turn = {
+    action: "turn",
+    agent: "Builder",
+    yaw: 0,
+    wait_ms: 0,
+  } as const;
+  await h.invoke(turn);
+  const prepare = () =>
+    agentContext.run(h.ctx, () =>
+      h.service.captureTransfer(h.service.jobActor({ agent: "Builder" }))
+    );
+  const old = prepare();
+  await h.invoke(turn);
+  old("id");
+  await h.service.sync();
+  expect(h.calls.filter((c) => c.op === "lease")).toHaveLength(1);
+  prepare()("id");
+  await h.service.sync();
+  await h.service.stop();
+  expect(
+    h.calls.filter((c) => c.op === "lease" || c.op === "release")
+  ).toHaveLength(1);
+});
+test("renewal fanout is bounded and waiting owners get the next turn", async () => {
+  const h = setup();
+  const send = h.bridge.enqueueTask;
+  let resume!: () => void;
+  const delayed = new Promise<void>((r) => {
+    resume = r;
+  });
+  const renewed: string[] = [];
+  h.bridge.enqueueTask = async (task) => {
+    if (task.type === "agentOp" && task.op === "lease") {
+      renewed.push(task.owner);
+      await delayed;
+    }
+    return send(task);
+  };
+  for (let i = 0; i < 40; i++) {
+    const ctx = { ...h.ctx, controllerKey: String(i) };
+    h.service.opened(ctx);
+    await agentContext.run(ctx, () =>
+      h.service.execute({
+        action: "turn",
+        agent: "Builder",
+        yaw: 0,
+        wait_ms: 0,
+      })
+    );
+  }
+  const pending = h.service.sync();
+  await h.service.sync();
+  expect(renewed.length).toBe(32);
+  resume();
+  await pending;
+  await h.service.sync();
+  expect(new Set(renewed.slice(0, 40)).size).toBe(40);
+  await h.service.stop();
+});

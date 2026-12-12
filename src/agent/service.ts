@@ -26,14 +26,24 @@ export function observationFailureReason(error: unknown): string {
   return "OBSERVATION_UNAVAILABLE";
 }
 
+interface Lease {
+  generation: string;
+  renewing: boolean;
+  lastTurn: number;
+}
+interface Controller {
+  context: AgentContext;
+  agents: Map<string, Lease>;
+  closed: AbortController;
+}
+const MAX_RENEWALS = 32;
+
 /** Application controllers own control leases; the world owns named player records. */
 export class AgentService {
-  private readonly controllers = new Map<
-    string,
-    { context: AgentContext; agents: Set<string>; closed: AbortController }
-  >();
+  private readonly controllers = new Map<string, Controller>();
   private timer: ReturnType<typeof setInterval> | null = null;
-  private syncing = false;
+  private renewing = 0;
+  private turn = 0;
   private readonly profiles: Record<string, AgentProfile>;
   private readonly defaults: AgentProfile;
   constructor(
@@ -68,9 +78,33 @@ export class AgentService {
   opened(context: AgentContext): void {
     this.controllers.set(context.controllerKey, {
       context,
-      agents: new Set(),
+      agents: new Map(),
       closed: new AbortController(),
     });
+  }
+  private track(
+    controller: Controller | undefined,
+    id: string,
+    generation: string
+  ) {
+    if (controller && generation === this.bridge.agentGeneration)
+      controller.agents.set(id, { generation, renewing: false, lastTurn: 0 });
+  }
+  /** Capture ownership before native dispatch. Late acknowledgements must
+   * never retire a new lease for the same character. */
+  captureTransfer(task: AgentTask) {
+    const controller = this.controllers.get(task.owner);
+    const before = new Map(controller?.agents);
+    return (id: string) => {
+      const lease = before.get(id);
+      if (
+        controller &&
+        lease &&
+        lease.generation === task.generation &&
+        controller.agents.get(id) === lease
+      )
+        controller.agents.delete(id);
+    };
   }
   private profile(ctx: AgentContext): AgentProfile {
     if (ctx.access?.role === "agent")
@@ -129,9 +163,11 @@ export class AgentService {
     if (!this.bridge.isConnected || !this.bridge.agentGeneration)
       return { success: false, message: "WORLD_UNAVAILABLE" };
     const task = this.jobActor(selector);
+    const transferred = this.captureTransfer(task);
+    const targetController = this.controllers.get(target.controllerKey);
     // Track before submission so an unknown handoff outcome is still released.
     if (selector.agent_id)
-      this.controllers.get(target.controllerKey)?.agents.add(selector.agent_id);
+      this.track(targetController, selector.agent_id, task.generation);
     const r = await this.bridge.enqueueTask({
       ...task,
       op: "delegate",
@@ -139,8 +175,8 @@ export class AgentService {
     });
     const snapshot = r.data as AgentSnapshot | undefined;
     if (r.statusCode >= 0 && snapshot?.agent_id) {
-      this.controllers.get(ctx.controllerKey)?.agents.delete(snapshot.agent_id);
-      this.controllers.get(target.controllerKey)?.agents.add(snapshot.agent_id);
+      transferred(snapshot.agent_id);
+      this.track(targetController, snapshot.agent_id, task.generation);
     }
     return {
       success: r.statusCode >= 0,
@@ -217,7 +253,8 @@ export class AgentService {
     if (!session) return;
     session.closed.abort();
     await Promise.all(
-      [...session.agents].map(async (agent_id) => {
+      [...session.agents].map(async ([agent_id, lease]) => {
+        if (lease.generation !== this.bridge.agentGeneration) return;
         try {
           await this.send(ctx, "release", { action: "status", agent_id });
         } catch {
@@ -227,26 +264,49 @@ export class AgentService {
     );
   }
   async sync(): Promise<void> {
-    if (this.syncing || !this.bridge.isConnected) return;
-    this.syncing = true;
-    try {
-      await Promise.all(
-        [...this.controllers.values()].flatMap((s) =>
-          [...s.agents].map(async (agent_id) => {
-            try {
-              await this.send(s.context, "lease", {
-                action: "status",
-                agent_id,
-              });
-            } catch {
-              /* bounded pack watchdog */
-            }
-          })
-        )
-      );
-    } finally {
-      this.syncing = false;
+    if (!this.bridge.isConnected) return;
+    const candidates: { controller: Controller; id: string; lease: Lease }[] =
+      [];
+    for (const controller of this.controllers.values()) {
+      for (const [id, lease] of controller.agents) {
+        if (lease.generation !== this.bridge.agentGeneration)
+          controller.agents.delete(id);
+        else if (!lease.renewing) candidates.push({ controller, id, lease });
+      }
     }
+    // Each timer pass admits independent renewals, oldest attempt first.
+    // One late reply occupies one slot, never a global synchronization lock.
+    candidates.sort((a, b) => a.lease.lastTurn - b.lease.lastTurn);
+    const started = candidates.slice(0, MAX_RENEWALS - this.renewing);
+    await Promise.all(
+      started.map(async ({ controller, id, lease }) => {
+        lease.renewing = true;
+        lease.lastTurn = ++this.turn;
+        this.renewing++;
+        try {
+          const result = await this.send(controller.context, "lease", {
+            action: "status",
+            agent_id: id,
+          });
+          if (
+            !result.success &&
+            [
+              "CONTROL_IN_USE",
+              "AGENT_NOT_FOUND",
+              "AGENT_ACCESS_DENIED",
+            ].includes(result.message ?? "") &&
+            controller.agents.get(id) === lease &&
+            lease.generation === this.bridge.agentGeneration
+          )
+            controller.agents.delete(id);
+        } catch {
+          // An unavailable transport gives no evidence of ownership loss.
+        } finally {
+          this.renewing--;
+          lease.renewing = false;
+        }
+      })
+    );
   }
   async execute(input: AgentInput): Promise<ToolCallResult> {
     const ctx = agentContext.getStore();
@@ -280,6 +340,7 @@ export class AgentService {
         : {}),
     };
     const generation = this.bridge.agentGeneration;
+    const controller = this.controllers.get(ctx.controllerKey);
     try {
       // Capture before submission: a short action can complete before its
       // initial queued/running snapshot reaches the server.
@@ -298,9 +359,10 @@ export class AgentService {
         result.success &&
         !["status", "list", "inventory"].includes(input.action)
       ) {
-        const owned = this.controllers.get(ctx.controllerKey)?.agents;
-        if (input.action === "remove") owned?.delete(snapshot.agent_id);
-        else owned?.add(snapshot.agent_id);
+        if (input.action === "remove")
+          controller?.agents.delete(snapshot.agent_id);
+        else if (generation)
+          this.track(controller, snapshot.agent_id, generation);
       }
       if (ctx.closed || !this.controllers.has(ctx.controllerKey)) {
         if (snapshot?.agent_id)

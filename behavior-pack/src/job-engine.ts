@@ -18,6 +18,7 @@ export interface RunningOperation {
 }
 export interface JobRuntime {
   acquire(task: JobTask): unknown;
+  transferredAgent?(context: unknown): string | undefined;
   completed?(id: string, scope: string): void;
   heartbeat?(context: unknown): void;
   start(
@@ -48,7 +49,7 @@ interface Job {
   current?: RunningOperation | undefined;
   context?: unknown;
   created: number;
-  touched: number;
+  emptySince: number;
   ended?: number;
   reason?: string;
 }
@@ -196,6 +197,12 @@ export class JobEngine {
         throw new Error("JOB_ID_EXPIRED");
       if (this.active.size >= L.active || this.recentIds.size >= L.recentIds)
         throw new Error("JOB_CAPACITY");
+      if (
+        task.scope.startsWith("agent:") &&
+        [...this.active.values()].filter((job) => job.scope === task.scope)
+          .length >= L.perAgentPrincipal
+      )
+        throw new Error("JOB_PRINCIPAL_CAPACITY");
       // Validate the complete page before acquiring a slot or executing any prefix.
       const queue = submit
         ? a.operations.map((op) => ({ op, bytes: operationBytes(op) }))
@@ -223,17 +230,19 @@ export class JobEngine {
         failures: [],
         context,
         created: this.now(),
-        touched: this.now(),
+        emptySince: this.now(),
       };
       this.active.set(j.id, j);
       this.recentIds.set(j.id, now + L.createWindowMs + L.clockSkewMs);
-      return this.summary(j);
+      const transferred = this.runtime.transferredAgent?.(context);
+      return transferred
+        ? { ...this.summary(j), transferred_agent_id: transferred }
+        : this.summary(j);
     }
     if (!j)
       throw new Error(
         "JOB_NOT_FOUND: expired or lost; outcome unknown, do not replay"
       );
-    j.touched = this.now();
     if (a.action === "append") {
       const seq = a.sequence!;
       if (!Number.isSafeInteger(seq) || seq < 0 || !task.hash)
@@ -311,7 +320,12 @@ export class JobEngine {
         if (++count >= jobs.length) break;
         continue;
       }
-      if (!j.sealed && this.now() - j.touched > L.uploadIdleMs) {
+      if (
+        !j.sealed &&
+        !j.current &&
+        !j.queue.length &&
+        this.now() - j.emptySince > L.uploadIdleMs
+      ) {
         this.end(j, "cancelled", "UPLOAD_IDLE");
         continue;
       }
@@ -329,6 +343,7 @@ export class JobEngine {
         if (result) {
           operations++;
           this.record(j, result);
+          if (!j.queue.length) j.emptySince = this.now();
           j.current = undefined;
           if (!result.success && j.stop)
             this.end(j, "failed", result.message ?? "OPERATION_FAILED");
