@@ -166,6 +166,18 @@ try {
     conflict_policy: "overwrite",
   });
   assert.equal(restored["verified"], true);
+  assert.equal(
+    restored["requestedTotal"],
+    2,
+    "The third cell was never edited"
+  );
+  const unchanged = await call("schematic", {
+    action: "restore",
+    checkpoint_id,
+    conflict_policy: "abort",
+  });
+  assert.equal(unchanged["verified"], true);
+  assert.equal(unchanged["fillOps"], 0);
   assert.equal((await block(44))["block"], "minecraft:oak_log");
   assert.equal(object((await block(44))["states"])["pillar_axis"], "x");
   assert.equal((await block(45))["block"], "minecraft:dirt");

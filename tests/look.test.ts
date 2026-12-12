@@ -209,3 +209,54 @@ describe("LookTool", () => {
     expect(calls[calls.length - 1]?.rowEnd).toBe(135);
   });
 });
+
+test("coordinate cameras avoid leases only for confirmed loaded regions", async () => {
+  for (const ready of [true, false, undefined]) {
+    const tool = new LookTool();
+    const calls: string[] = [];
+    const world = {
+      getPlayers: async () => [],
+      blockQueryOp: async (args) => {
+        if (args.op === "loaded") {
+          calls.push("probe");
+          expect(args.from).toEqual({ x: -9, y: -64, z: -8 });
+          expect(args.to).toEqual({ x: 7, y: -27, z: 8 });
+          return {
+            statusCode: 0,
+            statusMessage: "",
+            data: { loaded: calls.length > 1 ? true : ready },
+          };
+        }
+        calls.push("view");
+        return {
+          statusCode: 0,
+          statusMessage: "",
+          data: {
+            palette: [],
+            rays: Array<number>(
+              args.width! * (args.rowEnd! - args.rowStart!) * VIEW_STRIDE
+            ).fill(0),
+          },
+        };
+      },
+      runCommand: async (cmd) => {
+        calls.push(cmd.split(" ")[1]!);
+        return { statusCode: 0, statusMessage: "" };
+      },
+    } satisfies Partial<World>;
+    tool.setWorld(world as unknown as World);
+    const result = await tool.execute({
+      x: -0.5,
+      y: -58.5,
+      z: 0,
+      distance: 8,
+      quality: "low",
+    });
+    expect(result.success).toBe(true);
+    expect(calls).toEqual(
+      ready
+        ? ["probe", "view", "view"]
+        : ["probe", "add", "probe", "view", "view", "remove"]
+    );
+  }
+});

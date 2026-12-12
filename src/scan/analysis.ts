@@ -1,3 +1,4 @@
+import { volumeIndex } from "./grid.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
 import type { HeightmapColumn } from "../utils/render/heightmap-ascii.js";
 import type {
@@ -13,6 +14,7 @@ import type {
   SurfaceObservation,
   SurveyAnalysis,
   VolumeObservation,
+  PackedVolume,
 } from "./types.js";
 
 const MIN_Y = -64;
@@ -516,13 +518,13 @@ function sameSample(a: BlockSample, b: BlockSample): boolean {
 }
 
 export function validateSite(
-  observation: VolumeObservation,
+  observation: VolumeObservation | PackedVolume,
   requirements: SiteRequirements
 ): SiteValidation {
   const checkedBounds = siteReadBounds(requirements);
   validateBounds(observation.bounds, "observation bounds");
   const samples = new Map<string, BlockSample | null>();
-  for (const point of observation.points) {
+  for (const point of "points" in observation ? observation.points : []) {
     if (
       ![point.x, point.y, point.z].every(Number.isSafeInteger) ||
       !inside2(point, observation.bounds) ||
@@ -566,7 +568,22 @@ export function validateSite(
   };
   const inspect = (x: number, y: number, z: number, support: boolean) => {
     requested++;
-    const sample = samples.get(key3(x, y, z));
+    const { min, max } = observation.bounds;
+    const sample =
+      "indices" in observation
+        ? observation.dimension === "minecraft:overworld" &&
+          observation.resolution === 1 &&
+          x >= min.x &&
+          x <= max.x &&
+          y >= min.y &&
+          y <= max.y &&
+          z >= min.z &&
+          z <= max.z
+          ? observation.palette[
+              observation.indices[volumeIndex(observation.bounds, x, y, z)]! - 1
+            ]
+          : undefined
+        : samples.get(key3(x, y, z));
     const check = support ? "support" : "clearance";
     if (!sample?.block) {
       checks[check] = false;

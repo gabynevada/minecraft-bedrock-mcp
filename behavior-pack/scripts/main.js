@@ -63,6 +63,9 @@ async function poll() {
     try {
         const req = new HttpRequest(`${BRIDGE_URL}/api/poll`);
         req.method = HttpRequestMethod.Get;
+        // Older bridges ignore this opt-in header and reply immediately.
+        if (agentEventToken)
+            req.headers = [new HttpHeader("X-MCP-Poll", agentEventToken)];
         const res = await http.request(req);
         if (res.status !== 200)
             return null;
@@ -321,20 +324,51 @@ async function handleEntityOp(task) {
             opts.maxDistance = task.maxDistance;
         if (task.closest !== undefined)
             opts.closest = task.closest;
+        const box = task.op === "query" ? task.sceneBounds : undefined;
+        if (box) {
+            const { min, max } = box;
+            opts.location = min;
+            opts.volume = { x: max.x - min.x, y: max.y - min.y, z: max.z - min.z };
+            delete opts.maxDistance;
+        }
         const entities = getOverworld().getEntities(opts);
         if (task.op === "count") {
             return ok(task.id, { count: entities.length });
         }
         if (task.op === "query") {
-            const truncated = entities.length > MAX_ENTITIES;
-            const list = entities.slice(0, MAX_ENTITIES).map((e) => ({
-                id: e.id,
-                typeId: e.typeId,
-                location: { x: e.location.x, y: e.location.y, z: e.location.z },
-                nameTag: e.nameTag,
-                visual: entityVisual(e),
-            }));
-            return ok(task.id, { entities: list, count: entities.length, truncated });
+            // Native volume queries intersect hitboxes. Match the exact point
+            // convention of the scan before applying the response limit.
+            const list = [];
+            let count = 0;
+            for (const e of entities) {
+                if (!box && count === MAX_ENTITIES) {
+                    count = entities.length;
+                    break;
+                }
+                const { x, y, z } = e.location;
+                if (box &&
+                    (x < box.min.x ||
+                        x >= box.max.x ||
+                        y < box.min.y ||
+                        y > box.max.y ||
+                        z < box.min.z ||
+                        z >= box.max.z))
+                    continue;
+                count++;
+                if (count <= MAX_ENTITIES)
+                    list.push({
+                        id: e.id,
+                        typeId: e.typeId,
+                        location: { x, y, z },
+                        nameTag: e.nameTag,
+                        visual: entityVisual(e),
+                    });
+            }
+            return ok(task.id, {
+                entities: list,
+                count,
+                truncated: count > MAX_ENTITIES,
+            });
         }
         if (task.op === "remove") {
             let count = 0;

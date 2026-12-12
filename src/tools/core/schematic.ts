@@ -1,11 +1,14 @@
+import { readExportVolume } from "../../scan/shared-export.js";
 import { BaseTool } from "../base/tool.js";
 import { agentContext } from "../../agent/context.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import { schematicSchema } from "./schematic-schema.js";
-import type { BlockSample, Bounds3 } from "../../scan/types.js";
+import type { Bounds3 } from "../../scan/types.js";
 import type { World } from "../../types/minecraft.js";
 import {
   SchematicCheckpoints,
+  differences,
+  restoreSelection,
   type SchematicCheckpoint,
 } from "./schematic-checkpoints.js";
 import {
@@ -16,7 +19,8 @@ import {
   type SchematicTransform,
 } from "./schematic-transform.js";
 import { readBatches } from "../../utils/bounded-reads.js";
-import { readVolume, readPackedVolume } from "../../scan/reader.js";
+import { volumeIndex, volumePosition } from "../../scan/grid.js";
+import { readPackedVolume } from "../../scan/reader.js";
 import { exportSchematic, validatePalette } from "../../scan/export.js";
 import {
   calculateVolume,
@@ -300,7 +304,7 @@ export class SchematicTool extends BaseTool {
       if (args.action === "checkpoint") {
         const world = this.world;
         const epoch = this.worldEpoch;
-        const observation = await readVolume(world, args.bounds!);
+        const observation = await readPackedVolume(world, args.bounds!);
         if (this.worldEpoch !== epoch)
           throw new Error("World changed during checkpoint capture");
         if (!observation.coverage.complete)
@@ -321,7 +325,7 @@ export class SchematicTool extends BaseTool {
             checkpoint_id: entry.id,
             expires_at: entry.expiresAt,
             bounds: observation.bounds,
-            cells: observation.points.length,
+            cells: observation.indices.length,
             capture: observation.capture,
             tracked_baseline: "captured",
             atomic: false,
@@ -357,7 +361,7 @@ export class SchematicTool extends BaseTool {
         if (!args.bounds)
           return this.createErrorResponse("Capture bounds required");
         validatePalette(args.palette);
-        const observation = await readPackedVolume(world, args.bounds);
+        const observation = await readExportVolume(world, args.bounds);
         if (this.worldEpoch !== epoch)
           throw new Error("World changed during schematic capture");
         return {
@@ -614,21 +618,15 @@ export class SchematicTool extends BaseTool {
       });
     }
 
-    // Clear known air first, place supporting solids bottom-up, then linked
-    // two-high blocks lower-before-upper. Per-state groups must not reorder
-    // upper halves ahead of their supporting lower halves.
-    const phase = (spec: BlockSpec) =>
-      AIR_IDS.has(spec.block)
-        ? 0
-        : "upper_block_bit" in spec.states
-          ? spec.states["upper_block_bit"]
-            ? 3
-            : 2
-          : 1;
-    if (
-      args.air_mode === "place" ||
-      jobs.some((job) => "upper_block_bit" in job.spec.states)
-    ) {
+    // Clear air, place supports bottom-up, then lower halves and bed feet
+    // before their partners, regardless of the order of palette entries.
+    const phase = ({ block, states }: BlockSpec) => {
+      if (AIR_IDS.has(block)) return 0;
+      const second = states.upper_block_bit ?? states.head_piece_bit;
+      if (second === undefined) return 1;
+      return second ? 3 : 2;
+    };
+    if (args.air_mode === "place" || jobs.some((job) => phase(job.spec) > 1)) {
       jobs.sort(
         (a, b) => phase(a.spec) - phase(b.spec) || a.rect.from.y - b.rect.from.y
       );
@@ -810,31 +808,33 @@ export class SchematicTool extends BaseTool {
       },
     };
     if (checkpoint && result.success) {
-      const intended = new Map(
-        checkpoint.expected.points.map((point) => [
-          this.positionKey(point),
-          point,
-        ])
-      );
-      // The checkpoint bounds cap verification at 32,768 cells.
+      // Overlay the intended edits on a private copy. Never mutate the
+      // captured baseline before full readback confirms the placement.
+      const expected = checkpoint.expected;
+      const intended = {
+        ...expected,
+        indices: expected.indices.slice(),
+        palette: [...expected.palette],
+      };
+      const slots = new Map<string, number>();
       for (const {
+        key,
         spec,
         rect: { from, to },
-      } of jobs)
-        for (let x = from.x; x <= to.x; x++)
-          for (let y = from.y; y <= to.y; y++)
-            for (let z = from.z; z <= to.z; z++)
-              intended.set(`${x},${y},${z}`, {
-                x,
-                y,
-                z,
-                ...spec,
-                loaded: true,
-              });
-      const readback = await readVolume(world, checkpoint.original.bounds);
-      const mismatches = readback.points.filter(
-        (point) => !this.sameBlock(point, intended.get(this.positionKey(point)))
-      );
+      } of jobs) {
+        let slot = slots.get(key);
+        if (!slot) {
+          slot = intended.palette.push(spec);
+          slots.set(key, slot);
+        }
+        for (let y = from.y; y <= to.y; y++)
+          for (let z = from.z; z <= to.z; z++) {
+            const start = volumeIndex(intended.bounds, from.x, y, z);
+            intended.indices.fill(slot, start, start + to.x - from.x + 1);
+          }
+      }
+      const readback = await readPackedVolume(world, expected.bounds);
+      const mismatches = differences(readback, intended);
       if (
         this.worldEpoch !== epoch ||
         !readback.coverage.complete ||
@@ -864,25 +864,6 @@ export class SchematicTool extends BaseTool {
       };
     }
     return result;
-  }
-
-  private positionKey(point: Position): string {
-    return `${point.x},${point.y},${point.z}`;
-  }
-
-  private sameBlock(actual: BlockSample, expected?: BlockSample): boolean {
-    return (
-      !!expected &&
-      actual.loaded &&
-      expected.loaded &&
-      actual.block === expected.block &&
-      JSON.stringify(
-        Object.entries(actual.states).sort(([a], [b]) => a.localeCompare(b))
-      ) ===
-        JSON.stringify(
-          Object.entries(expected.states).sort(([a], [b]) => a.localeCompare(b))
-        )
-    );
   }
 
   private async runtimeStates(
@@ -992,7 +973,7 @@ export class SchematicTool extends BaseTool {
         outcome: "not_started",
         retryable: false,
       };
-    const current = await readVolume(world, checkpoint.original.bounds);
+    const current = await readPackedVolume(world, checkpoint.original.bounds);
     if (this.worldEpoch !== epoch)
       throw new Error("World changed during restore validation");
     if (!current.coverage.complete)
@@ -1003,15 +984,7 @@ export class SchematicTool extends BaseTool {
         retryable: false,
         data: { coverage: current.coverage },
       };
-    const expected = new Map(
-      checkpoint.expected.points.map((point) => [
-        this.positionKey(point),
-        point,
-      ])
-    );
-    const conflicts = current.points.filter(
-      (point) => !this.sameBlock(point, expected.get(this.positionKey(point)))
-    );
+    const conflicts = differences(current, checkpoint.expected);
     if (conflicts.length && policy === "abort")
       return {
         success: false,
@@ -1021,30 +994,56 @@ export class SchematicTool extends BaseTool {
         data: {
           checkpoint_id: checkpoint.id,
           conflictCount: conflicts.length,
-          conflicts: conflicts.slice(0, 64).map(({ x, y, z }) => ({ x, y, z })),
+          conflicts: conflicts
+            .slice(0, 64)
+            .map((i) => volumePosition(current.bounds, i)),
           atomic: false,
         },
       };
+    // A new or fully restored checkpoint already uses the original baseline.
+    const changes =
+      checkpoint.expected === checkpoint.original
+        ? conflicts
+        : differences(current, checkpoint.original);
+    if (!changes.length) {
+      // The fresh conflict check already proved the entire original grid.
+      checkpoint.expected = checkpoint.original;
+      checkpoint.uncertain = false;
+      return {
+        success: true,
+        message: "Checkpoint already matches the world.",
+        data: {
+          checkpoint_id: checkpoint.id,
+          conflict_policy: policy,
+          conflictCount: conflicts.length,
+          verified: true,
+          atomic: false,
+          blockTypes: 0,
+          requestedTotal: 0,
+          placedTotal: 0,
+          missing: 0,
+          fillOps: 0,
+          bounds: null,
+          perBlock: [],
+          failures: [],
+        },
+      };
+    }
+    const selected = restoreSelection(checkpoint.original, current, changes);
     checkpoint.uncertain = true;
     const result = await this.executePlacement({
-      ...exportSchematic(checkpoint.original, undefined, "rle"),
+      ...exportSchematic(selected, undefined, "rle"),
       action: "place",
     });
     if (result.success) {
-      const restored = await readVolume(world, checkpoint.original.bounds);
-      const original = new Map(
-        checkpoint.original.points.map((point) => [
-          this.positionKey(point),
-          point,
-        ])
+      const restored = await readPackedVolume(
+        world,
+        checkpoint.original.bounds
       );
       if (
         this.worldEpoch !== epoch ||
         !restored.coverage.complete ||
-        restored.points.some(
-          (point) =>
-            !this.sameBlock(point, original.get(this.positionKey(point)))
-        )
+        differences(restored, checkpoint.original).length
       )
         return {
           ...result,
@@ -1054,7 +1053,7 @@ export class SchematicTool extends BaseTool {
           message:
             "Restore ran but readback differs from captured block permutations; checkpoint remains uncertain",
         };
-      checkpoint.expected = restored;
+      checkpoint.expected = checkpoint.original;
       checkpoint.uncertain = false;
     }
     return {

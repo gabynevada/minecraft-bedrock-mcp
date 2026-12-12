@@ -1,3 +1,4 @@
+import { optimizeBlocks, type Position } from "../src/utils/block-optimizer.js";
 import { describe, expect, test } from "bun:test";
 import { agentContext } from "../src/agent/context.js";
 import {
@@ -550,4 +551,71 @@ test("a cold leading slice stops new dispatch until loading and retries untouche
   expect(
     [...before.filter((n) => n !== 0), ...after].sort((a, b) => a - b)
   ).toEqual(Array.from({ length: 16 }, (_, i) => i * 2048));
+});
+
+test("direct region extraction matches ordered greedy fills across holes, filters and state variants", () => {
+  const palette = [
+    { block: "minecraft:air", states: {} },
+    { block: "minecraft:oak_log", states: { pillar_axis: "x" } },
+    { block: "minecraft:oak_log", states: { pillar_axis: "z" } },
+    { block: "minecraft:stone", states: {} },
+  ];
+  let seed = 402;
+  for (const [width, height, depth] of [
+    [1, 4, 7],
+    [9, 1, 6],
+    [4, 8, 1],
+    [7, 5, 9],
+  ] as const) {
+    const n = width * height * depth;
+    for (let pass = 0; pass < 6; pass++) {
+      const indices = Uint16Array.from({ length: n }, () => {
+        seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+        return seed % 5;
+      });
+      const grid = {
+        kind: "volume",
+        dimension: "minecraft:overworld",
+        resolution: 1,
+        bounds: {
+          min: { x: -8, y: 2, z: 9 },
+          max: { x: width - 9, y: height + 1, z: depth + 8 },
+        },
+        coverage: { requested: n, observed: n, unknown: 0, complete: true },
+        capture: { startedAt: 0, completedAt: 0 },
+        readCalls: 1,
+        indices,
+        palette,
+      } as const;
+      const filter = pass % 2 ? ["oak_log"] : undefined;
+      const out = exportSchematic(grid, filter);
+      const groups = new Map<number, Position[]>();
+      for (let i = 0; i < n; i++) {
+        const slot = indices[i]!;
+        if (
+          !slot ||
+          (filter && palette[slot - 1]!.block !== "minecraft:oak_log")
+        )
+          continue;
+        if (!groups.has(slot)) groups.set(slot, []);
+        groups.get(slot)!.push({
+          x: i % width,
+          y: Math.floor(i / (width * depth)),
+          z: Math.floor(i / width) % depth,
+        });
+      }
+      expect(out.regions).toEqual(
+        [...groups].flatMap(([slot, points]) =>
+          optimizeBlocks(points).rectangles.map(({ from, to }) => ({
+            ...from,
+            x2: to.x,
+            y2: to.y,
+            z2: to.z,
+            ...palette[slot - 1]!,
+          }))
+        )
+      );
+      expect(exportSchematic(grid, filter, "rle").voxels).toEqual(out.voxels);
+    }
+  }
 });

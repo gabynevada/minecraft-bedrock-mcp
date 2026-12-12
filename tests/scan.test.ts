@@ -1,3 +1,4 @@
+import { FakeWorld } from "./helpers/fake-world.js";
 import { describe, expect, test } from "bun:test";
 import { ScanTool } from "../src/tools/core/scan.js";
 import { ScanSnapshots } from "../src/scan/snapshots.js";
@@ -364,4 +365,26 @@ test("snapshot cache expires and bounds entry count and aggregate cells", () => 
   const c = cache.put("owner", observation);
   now = 30;
   expect(() => cache.get("owner", c.id)).toThrow();
+});
+
+test("scan bounds exclude nearby entities before the 64-entry query cap", async () => {
+  const f = fixture();
+  const fake = new FakeWorld();
+  fake.entities = Array.from({ length: 67 }, (_, i) => ({
+    id: String(i),
+    nameTag: String(i),
+    typeId: "minecraft:cow",
+    tags: [],
+    location: { x: i === 66 ? 9.5 : 10, y: 66, z: 9 },
+  }));
+  f.world.entityOp = async (args) =>
+    fake.executeTask({ type: "entityOp", id: "scene", ...args });
+  const r = await f.tool.execute({
+    action: "inspect",
+    bounds,
+    render: { format: "text" },
+  });
+  expect(r.success).toBe(true);
+  expect(data(r).entities).toMatchObject([{ name: "66", x: 9.5 }]);
+  expect(r.message).not.toContain("(truncated)");
 });

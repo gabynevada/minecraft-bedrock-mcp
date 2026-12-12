@@ -6,6 +6,13 @@ control the same world through the behavior pack's HTTP polling interface. See
 [MCP transport architecture](mcp-modern-architecture.md) for request metadata,
 controller leases and protocol migration.
 
+After registration the pack sends its event token in `X-MCP-Poll`. The bridge
+can hold one idle poll for up to 400 ms. When work arrives, it waits up to
+4 ms for related tasks before dispatching under the usual budgets. Closing
+the request, replacing the poll or registering a new session cancels the
+wait. An obsolete token receives a disconnected response. Older packs that
+omit the header still receive immediate responses.
+
 ## Source boundaries
 
 `src/transport/pack-bridge.ts` handles pack transport; `pack-adapters.ts` implements

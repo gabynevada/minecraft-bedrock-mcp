@@ -1,6 +1,6 @@
-import { optimizeBlocks, type Position } from "../utils/block-optimizer.js";
+import type { Position } from "../utils/block-optimizer.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
-import { volumePosition } from "./reader.js";
+import { volumeIndex, volumePosition } from "./grid.js";
 import type { BlockSample, VolumeObservation, PackedVolume } from "./types.js";
 
 type States = BlockSample["states"];
@@ -99,7 +99,7 @@ export function exportSchematic(
       p.z > max.z
     )
       return -1;
-    return p.x - min.x + size[0] * (p.z - min.z + size[2] * (p.y - min.y));
+    return volumeIndex(observation.bounds, p.x, p.y, p.z);
   };
   const packed = "indices" in observation ? observation : undefined;
   let points: Array<BlockSample | undefined> =
@@ -133,7 +133,7 @@ export function exportSchematic(
     return index;
   };
   const voxels: Array<[number, number]> = [];
-  const byPermutation = new Map<number, Position[]>();
+  const grid = format === "full" ? new Uint32Array(volume) : undefined;
   let runIndex = -1;
   let runCount = 0;
   // Assign output slots on first occurrence in grid order, independent of
@@ -160,12 +160,7 @@ export function exportSchematic(
       runIndex = index;
       runCount = 1;
     }
-    if (format === "full" && index !== 0) {
-      const point = packed ? volumePosition(observation.bounds, i) : points[i]!;
-      const group = byPermutation.get(index);
-      if (group) group.push(point);
-      else byPermutation.set(index, [point]);
-    }
+    if (grid) grid[i] = index;
   }
   if (runCount > 0) voxels.push([runCount, runIndex]);
   const result = {
@@ -179,48 +174,93 @@ export function exportSchematic(
   };
   // Truncation flags also prevent deferred consumers treating omitted
   // advisory geometry as a complete alternative to the authoritative runs.
-  if (format === "rle")
-    return { ...result, regionsTruncated: true, cellsTruncated: true };
-  const regions: NonNullable<SchematicExport["regions"]> = [];
-  let regionsTruncated = false;
-  for (const [index, positions] of byPermutation) {
-    for (const { from, to } of optimizeBlocks(positions).rectangles) {
-      if (regions.length >= SCAN_LIMITS.MAX_ECHOED_REGIONS) {
-        regionsTruncated = true;
-        break;
-      }
-      regions.push({
-        x: from.x - min.x,
-        y: from.y - min.y,
-        z: from.z - min.z,
-        x2: to.x - min.x,
-        y2: to.y - min.y,
-        z2: to.z - min.z,
-        block: palette[index]!,
-        states: paletteStates[index]!,
-      });
-    }
-    if (regionsTruncated) break;
-  }
+  if (!grid) return { ...result, regionsTruncated: true, cellsTruncated: true };
   const cellsTruncated = stats.matched > SCAN_LIMITS.MAX_ECHOED_CELLS;
   const cells: NonNullable<SchematicExport["cells"]> = [];
   if (!cellsTruncated) {
-    for (const [index, positions] of byPermutation) {
-      const block = palette[index]!;
-      if (AIR_IDS.has(block)) continue;
-      const states = paletteStates[index]!;
-      cells.push({
-        block,
-        positions: positions.map(({ x, y, z }) => [x, y, z]),
-        ...(Object.keys(states).length ? { states } : {}),
-      });
+    const groups = new Map<
+      number,
+      NonNullable<SchematicExport["cells"]>[number]
+    >();
+    for (let i = 0; i < volume; i++) {
+      const index = grid[i]!;
+      if (!index || AIR_IDS.has(palette[index]!)) continue;
+      let group = groups.get(index);
+      if (!group) {
+        const states = paletteStates[index]!;
+        group = {
+          block: palette[index]!,
+          positions: [],
+          ...(Object.keys(states).length ? { states } : {}),
+        };
+        groups.set(index, group);
+        cells.push(group);
+      }
+      const { x, y, z } = volumePosition(observation.bounds, i);
+      group.positions.push([x, y, z]);
     }
   }
+  const regions = gridRegions(grid, size, palette, paletteStates);
   return {
     ...result,
-    ...(regionsTruncated ? {} : { regions }),
-    regionsTruncated,
+    ...(regions ? { regions } : {}),
+    regionsTruncated: !regions,
     ...(cellsTruncated ? {} : { cells }),
     cellsTruncated,
   };
+}
+
+/** Consume a private copy of the output slots. Visit starts and grow faces in
+ * the same X/Y/Z order as optimizeBlocks, then emit groups in palette order.
+ * Once the advisory region limit is exceeded no remaining work is useful. */
+function gridRegions(
+  grid: Uint32Array,
+  [width, height, depth]: SchematicExport["size"],
+  palette: string[],
+  states: States[]
+): SchematicExport["regions"] {
+  const plane = width * depth;
+  const groups: NonNullable<SchematicExport["regions"]>[] = [];
+  let count = 0;
+  for (let x = 0; x < width; x++)
+    for (let y = 0; y < height; y++)
+      for (let z = 0; z < depth; z++) {
+        const start = x + y * plane + z * width;
+        const slot = grid[start]!;
+        if (!slot) continue;
+        if (++count > SCAN_LIMITS.MAX_ECHOED_REGIONS) return undefined;
+        let x2 = x,
+          y2 = y,
+          z2 = z;
+        while (x2 + 1 < width && grid[start + x2 + 1 - x] === slot) x2++;
+        rows: while (y2 + 1 < height) {
+          const row = (y2 + 1) * plane + z * width;
+          for (let i = x; i <= x2; i++) if (grid[row + i] !== slot) break rows;
+          y2++;
+        }
+        layers: while (z2 + 1 < depth) {
+          for (let j = y; j <= y2; j++) {
+            const row = j * plane + (z2 + 1) * width;
+            for (let i = x; i <= x2; i++)
+              if (grid[row + i] !== slot) break layers;
+          }
+          z2++;
+        }
+        (groups[slot] ??= []).push({
+          x,
+          y,
+          z,
+          x2,
+          y2,
+          z2,
+          block: palette[slot]!,
+          states: states[slot]!,
+        });
+        for (let j = y; j <= y2; j++)
+          for (let k = z; k <= z2; k++) {
+            const row = j * plane + k * width;
+            grid.fill(0, row + x, row + x2 + 1);
+          }
+      }
+  return groups.flat();
 }

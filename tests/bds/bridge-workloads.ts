@@ -2,7 +2,7 @@
  * independent. No world or network connection is needed. */
 import assert from "node:assert/strict";
 import { agentContext } from "../../src/agent/context.js";
-import { analyzeSurvey } from "../../src/scan/analysis.js";
+import { analyzeSurvey, validateSite } from "../../src/scan/analysis.js";
 import { heapStats } from "bun:jsc";
 import { OperationReceipts } from "../../src/transport/operation-receipts.js";
 import {
@@ -111,6 +111,59 @@ if (mode === "plan" || mode === "layers") {
   release();
   await Promise.all(reads);
   assert.equal(requests, 64 * 16);
+} else if (
+  mode === "full" ||
+  mode === "fragmented" ||
+  mode === "validate" ||
+  mode === "validate-points"
+) {
+  const bounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 31, y: 31, z: 31 } };
+  const site = { bounds: { min: { x: 0, y: 1, z: 0 }, max: bounds.max } };
+  const world = {
+    supportsRegionReads: true,
+    async blockQueryOp({ offset, count }: BlockQueryOpArgs) {
+      const indices = Array.from({ length: count! }, (_, j) => {
+        const i = offset! + j;
+        if (mode === "full") return 0;
+        if (mode === "fragmented") return (i + (i >> 5) + (i >> 10)) % 2;
+        return Number(i >= 1024);
+      });
+      return {
+        statusCode: 0,
+        statusMessage: "",
+        data: {
+          offset,
+          count,
+          indices,
+          palette: [
+            { block: "minecraft:stone", states: {} },
+            {
+              block: mode === "fragmented" ? "minecraft:dirt" : "minecraft:air",
+              states: {},
+            },
+          ],
+        },
+      };
+    },
+  } as World;
+  const grid =
+    mode === "validate-points"
+      ? await readVolume(world, bounds)
+      : await readPackedVolume(world, bounds);
+  const times = [];
+  for (let i = 0; i < 13; i++) {
+    const started = performance.now();
+    const result:
+      | ReturnType<typeof validateSite>
+      | ReturnType<typeof exportSchematic> = mode.startsWith("validate")
+      ? validateSite(grid, site)
+      : exportSchematic(grid);
+    if (i >= 4) times.push(performance.now() - started);
+    if ("status" in result) assert.equal(result.status, "clear");
+    else if (mode === "full") assert.equal(result.regions?.length, 1);
+    else assert.equal(result.regionsTruncated, true);
+  }
+  console.log({ mode, medianMs: median(times), times });
 } else if (mode === "packed" || mode === "points") {
   const bounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 31, y: 31, z: 31 } };
   const states = { weirdo_direction: 2, upside_down_bit: true };
@@ -213,6 +266,6 @@ if (mode === "plan" || mode === "layers") {
   console.log({ medianMs: median(times), times });
 } else {
   throw new Error(
-    "Run bun tests/bds/bridge-workloads.ts plan|layers|queue|survey|packed|points|cube|cube-points|receipts"
+    "Run bun tests/bds/bridge-workloads.ts plan|layers|queue|survey|packed|points|cube|cube-points|receipts|full|fragmented|validate|validate-points"
   );
 }

@@ -66,6 +66,26 @@ async function waitForChunks(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** A failed, malformed or unsupported probe cannot establish readiness. */
+export async function isRegionReady(
+  world: World,
+  from: { x: number; y: number; z: number },
+  to: { x: number; y: number; z: number }
+): Promise<boolean> {
+  const signal = agentContext.getStore()?.signal;
+  signal?.throwIfAborted();
+  try {
+    const probe = await world.blockQueryOp({ op: "loaded", from, to });
+    return (
+      probe.statusCode >= 0 &&
+      (probe.data as { loaded?: unknown } | undefined)?.loaded === true
+    );
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
+}
+
 /** A confirmed native probe can avoid settling; all unknown results retain it. */
 export async function waitForRegionReady(
   world: World,
@@ -77,17 +97,7 @@ export async function waitForRegionReady(
   signal?.throwIfAborted();
   if (settleMs <= 0) return;
   const settleUntil = Date.now() + settleMs;
-  let ready = false;
-  if (typeof world.blockQueryOp === "function") {
-    try {
-      const probe = await world.blockQueryOp({ op: "loaded", from, to });
-      const data = probe.data as { loaded?: unknown } | undefined;
-      ready = probe.statusCode >= 0 && data?.loaded === true;
-    } catch {
-      // Old packs and unavailable regions retain the bounded fallback delay.
-      signal?.throwIfAborted();
-    }
-  }
+  const ready = await isRegionReady(world, from, to);
   signal?.throwIfAborted();
   if (!ready) await waitForChunks(settleUntil - Date.now(), signal);
 }

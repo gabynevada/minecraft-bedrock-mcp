@@ -6,13 +6,66 @@ changes described below on the same machine, Bedrock version and scene.
 
 ## Bridge and pack optimizations (2026-12-12)
 
+### Concurrent exports, loaded cameras and packed grids
+
+With region reads available, concurrent `block_query.read` and
+`schematic.capture` calls can share one queued scan if the world, authenticated
+role, principal and normalized bounds match. Callers choose their own output
+format and filter. Dispatch, a queued write or command, or a world change ends
+the opportunity to join. There is no result cache. Cancelling the last caller
+stops the scan and drains cleanup. Inspection, site checks and checkpoint
+verification always acquire fresh observations.
+
+For fixed cameras, a successful readiness probe can avoid a temporary ticking
+area. A failed or unsupported probe keeps the lease path. The pack computes
+projection terms once per row and column and still casts every ray. Scene
+queries check exact entity positions against the scan box before applying the
+64-entity limit.
+
+The following client medians compare `2efaf74` with this change on disposable
+Bedrock 1.26.70.3 flat worlds. Each case used one warmup and three timed runs,
+except single-block reads, which used 15 timed runs. The concurrent measurement
+ends when all eight calls finish. Timings include game ticks and transport.
+
+| Workload                                   | Baseline |  Updated |
+| ------------------------------------------ | -------: | -------: |
+| Eight simultaneous identical 16³ RLE reads | 2,896 ms |   348 ms |
+| Preloaded fixed camera, low quality        | 1,216 ms |   794 ms |
+| Preloaded fixed camera, high quality       | 2,515 ms | 2,138 ms |
+| Back-to-back single-block reads            |   200 ms |   198 ms |
+
+The single-block difference is within ordinary tick variation. In a separate
+one-sample [concurrency run](../tests/bds/concurrent-performance.ts), pack
+telemetry showed 16 region tasks for eight identical reads on the baseline and
+two with sharing. The amount shared depends on when calls arrive.
+
+Volume snapshots and checkpoints retain a palette and a 16-bit index per cell.
+Site validation addresses this grid directly. Full exports build geometry
+from private output slots and stop computing optional regions when the output
+limit is exceeded. The RLE stream remains complete.
+
+Local medians below cover processing after acquisition on Bun 1.4.5. Run the
+same [benchmark](../tests/bds/bridge-workloads.ts) on each revision in separate
+processes, with four warmups and nine timed samples. Use `validate-points` for
+the baseline and `validate` for packed validation.
+
+```sh
+for mode in full fragmented validate-points validate; do
+  bun tests/bds/bridge-workloads.ts "$mode"
+done
+```
+
+| Local workload, 32³ cells | Baseline | Updated |
+| ------------------------- | -------: | ------: |
+| Solid full export         | 15.75 ms | 0.46 ms |
+| Checkerboard full export  | 19.89 ms | 0.61 ms |
+| Exact site validation     |  7.30 ms | 1.83 ms |
+
 ### Cold reads, guarded writes and command batches
 
 The bridge keeps complete block permutations in a shared palette and uses
 one 16-bit index per cell. Index zero represents an unknown cell. Exact
-reads and captures can produce run-length encoding (RLE) directly. Full
-exports materialize positions for geometry. Snapshots and checkpoints still
-use independent block samples.
+reads and captures can produce run-length encoding (RLE) directly.
 
 Recovery keeps compact offsets for wholly unknown and untouched slices,
 including slices skipped after a failed request. When the first slice of a

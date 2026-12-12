@@ -556,3 +556,43 @@ describe("exact site validation", () => {
     }
   );
 });
+
+test("packed validation matches coordinate validation for clearance, support, unknowns and exclusions", () => {
+  const requirements = { bounds: envelope, clearance: 1, exclude: [envelope] };
+  const observation = volume(requirements, ({ x, y, z }) =>
+    x === 1 && z === 0 && y === envelope.min.y
+      ? { loaded: false, block: null }
+      : x === 1 && z === 1
+        ? { block: "minecraft:stone" }
+        : {}
+  );
+  const { points, ...meta } = observation;
+  const packed = {
+    ...meta,
+    indices: Uint16Array.from(points, (p) =>
+      !p.loaded ? 0 : p.block === "minecraft:air" ? 1 : 2
+    ),
+    palette: [
+      { block: "minecraft:air", states: {} },
+      { block: "minecraft:stone", states: {} },
+    ],
+  };
+  expect(validateSite(packed, requirements)).toEqual(
+    validateSite(observation, requirements)
+  );
+  // A location just past the end of a row cannot alias the next row.
+  const smaller = volume();
+  const { points: other, ...info } = smaller;
+  expect(
+    validateSite(
+      {
+        ...info,
+        indices: Uint16Array.from(other, (p) =>
+          p.block === "minecraft:air" ? 1 : 2
+        ),
+        palette: packed.palette,
+      },
+      requirements
+    )
+  ).toEqual(validateSite(smaller, requirements));
+});
