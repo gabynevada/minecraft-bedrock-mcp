@@ -3,7 +3,7 @@
 [Project overview](../README.md) · [Documentation index](README.md)
 
 Use `MinecraftClient.jobs` when a script generates thousands of operations. The
-`jobs` tool exposes `capabilities`, `create`, `append`, `seal`, `status`, `results`,
+`jobs` tool exposes `capabilities`, `blueprint`, `create`, `append`, `seal`, `status`, `results`,
 and `cancel`. Jobs live in the behavior pack independently of MCP requests and
 controller connections. Acceptance is distinct from completion.
 
@@ -35,6 +35,51 @@ try {
   await client.close();
 }
 ```
+
+## Let a player build a layout
+
+Use `blueprint` when the AI knows which blocks should end up where. The named
+player needs the materials and a walkable route. The pack handles movement,
+hotbar selection, placement, bounded retries and readback. The AI can still use
+individual `agent` actions for custom interactions when the job releases the player.
+
+```ts
+const job = await client.jobs.blueprint(
+  { agent: "Pip", wait_ms: 15000 },
+  {
+    origin: { x: 17, y: -60, z: 17 },
+    palette: { A: "cyan_carpet", B: "white_carpet" },
+    rows: ["ABAB", "BABA", "ABAB"],
+  }
+);
+console.log(job.key, job.summary);
+```
+
+For direct MCP calls, use `jobs` with `action:"capabilities"` to obtain
+`generation` and `server_time`. Supply those as `generation` and a fresh
+`job_id` of the form `<server_time>_<uuid>` to `action:"blueprint"`, alongside
+`agent` or `agent_id`, the layout in `blocks`, and an optional `wait_ms`
+(0–15000). If the state is still open or running, use `status` with the same
+key. Retrying an identical submission with that key returns the existing job.
+
+- Patterns run in alternating row directions from the northwest corner. Columns
+  increase X and rows increase Z. Use one letter or digit per color and `.` to
+  skip a cell. The grid is limited to 64 rows and 64 columns.
+- For 3D builds, `blocks` can be an ordered array of
+  `{position:{x,y,z},block,face?}` cells. Specify the destination and the
+  support face (default `Up`). List the supports first. Use simple blocks
+  whose inventory and placed IDs match. Verification compares IDs only, so use
+  manual controls for orientation, linked parts, or items with a different ID.
+- A blueprint accepts 1–512 cells within the upload byte limit. For larger
+  builds, append `{type:"build",position,block,face?}` to an agent job.
+- Read `summary.build` for placed and matching cells, native placement attempts,
+  retries, moves, walking distance in blocks, hotbar swaps and ticks. Default
+  behavior stops on a failed cell. Use `on_error:"continue"` for independent
+  targets. Failure receipts identify the index, position and material.
+- For `MISSING_MATERIAL`, restock the player. For `TARGET_OCCUPIED`, inspect
+  the conflict. For `PLACEMENT_UNCONFIRMED`, check the world before resuming.
+  After correcting a known failure, resubmit the layout with a fresh key.
+  Visible matching blocks are skipped. No materials are granted automatically.
 
 Administrative jobs use `kind:"commands"`. Operations can be
 `{type:"command",command:"..."}`, `{type:"set",position:{x,y,z},block:"stone"}`,
@@ -88,7 +133,7 @@ that key. It never submits a replacement batch. Commands may already have run.
 
 For up to 25 commands the bridge reads completion and receipts together.
 Larger uploads and older packs retain the create, append and seal sequence.
-The public `jobs` actions are unchanged.
+The single-page command submission is internal.
 
 `results` returns a rolling 128-operation window with an `after` cursor and
 `truncated` flag. Summaries retain exact tallies and the first 50 failures. Append

@@ -647,3 +647,32 @@ test("aborting an event wait cancels only the pending status request without ret
   );
   expect(calls).toBe(2);
 });
+
+test("a sealed blueprint is scoped and idempotent, including after completion", () => {
+  const f = fixture();
+  const cell: JobOperation = {
+    type: "build",
+    position: { x: 0, y: 64, z: 0 },
+    block: "stone",
+  };
+  const a: JobInput = {
+    action: "blueprint",
+    kind: "agent",
+    agent: "Pip",
+    operations: [cell],
+  };
+  expect(f.call({ ...a, operations: [command("no")] }).message).toBe(
+    "INVALID_BLUEPRINT"
+  );
+  expect(summary(f.call(a))).toMatchObject({ sealed: true, accepted: 1 });
+  expect(f.call(a, "agent:a").message).toBe("JOB_NOT_FOUND");
+  expect(f.call({ ...a, operations: [cell, cell] }).message).toBe(
+    "JOB_ID_CONFLICT"
+  );
+  f.engine.tick();
+  expect(summary(f.call(a))).toMatchObject({
+    completed: 1,
+    state: "completed",
+  });
+  expect(f.ran).toEqual(["agent"]);
+});

@@ -6,6 +6,7 @@ import {
   UPLOAD_PAGE_BYTES,
 } from "./job-protocol.js";
 import type {
+  BuildMetrics,
   JobOperation,
   JobReceipt,
   JobSummary,
@@ -29,6 +30,7 @@ export interface JobRuntime {
   release(context: unknown): void;
 }
 interface Job {
+  build?: BuildMetrics;
   id: string;
   scope: string;
   kind: "commands" | "agent";
@@ -82,6 +84,14 @@ export class JobEngine {
   private summary(j: Job): JobSummary {
     return {
       job_id: j.id,
+      ...(j.build
+        ? {
+            build: {
+              ...j.build,
+              distance: Math.round(j.build.distance * 100) / 100,
+            },
+          }
+        : {}),
       generation: this.generation,
       kind: j.kind,
       state: j.state,
@@ -121,6 +131,12 @@ export class JobEngine {
   private record(j: Job, result: OperationResult): void {
     const entry = j.queue.shift()!;
     j.bytes -= entry.bytes;
+    if (result.build) {
+      if (!j.build) j.build = { ...result.build };
+      else
+        for (const key of Object.keys(result.build) as (keyof BuildMetrics)[])
+          j.build[key] += result.build[key];
+    }
     j.results.push({ ...result, index: j.completed++ });
     if (j.results.length > L.results) j.results.shift();
     if (result.success) j.succeeded++;
@@ -148,6 +164,7 @@ export class JobEngine {
         server_time: this.now(),
         limits: L,
         submit_commands: true,
+        blueprint: { max_blocks: SUBMIT_LIMIT, resume: "verify_and_skip" },
       };
     if (a.generation !== this.generation)
       throw new Error(
@@ -158,7 +175,17 @@ export class JobEngine {
     this.prune(now);
     let j = this.active.get(a.job_id) ?? this.history.get(a.job_id);
     if (j && j.scope !== task.scope) throw new Error("JOB_NOT_FOUND");
-    if (a.action === "create" || a.action === "submit") {
+    const blueprint = a.action === "blueprint";
+    if (a.action === "create" || a.action === "submit" || blueprint) {
+      if (
+        blueprint &&
+        (a.kind !== "agent" ||
+          !task.hash ||
+          !a.operations?.length ||
+          a.operations.length > SUBMIT_LIMIT ||
+          a.operations.some((op) => op.type !== "build"))
+      )
+        throw new Error("INVALID_BLUEPRINT");
       const submit = a.action === "submit";
       if (
         submit &&
@@ -180,7 +207,7 @@ export class JobEngine {
         a.agent,
         a.agent_id,
         a.on_error ?? "stop",
-        submit ? task.hash : null,
+        submit || blueprint ? task.hash : null,
       ]);
       if (j) {
         if (j.signature !== signature) throw new Error("JOB_ID_CONFLICT");
@@ -204,9 +231,10 @@ export class JobEngine {
       )
         throw new Error("JOB_PRINCIPAL_CAPACITY");
       // Validate the complete page before acquiring a slot or executing any prefix.
-      const queue = submit
-        ? a.operations.map((op) => ({ op, bytes: operationBytes(op) }))
-        : [];
+      const queue =
+        submit || blueprint
+          ? a.operations!.map((op) => ({ op, bytes: operationBytes(op) }))
+          : [];
       const bytes = queue.reduce((total, entry) => total + entry.bytes, 0);
       if (bytes > UPLOAD_PAGE_BYTES) throw new Error("APPEND_BYTES_LIMIT");
       const context = this.runtime.acquire(task);
@@ -216,16 +244,16 @@ export class JobEngine {
         kind: a.kind!,
         signature,
         state: "open",
-        sealed: submit,
+        sealed: submit || blueprint,
         stop: a.on_error !== "continue",
         accepted: queue.length,
         completed: 0,
         succeeded: 0,
         failed: 0,
-        sequence: submit ? 1 : 0,
+        sequence: submit || blueprint ? 1 : 0,
         bytes,
         queue,
-        receipts: submit ? new Map([[0, task.hash!]]) : new Map(),
+        receipts: submit || blueprint ? new Map([[0, task.hash!]]) : new Map(),
         results: [],
         failures: [],
         context,
@@ -259,7 +287,13 @@ export class JobEngine {
       if (!ops.length || ops.length > L.append) throw new Error("APPEND_LIMIT");
       if (j.accepted + ops.length > L.operations)
         throw new Error("JOB_OPERATION_LIMIT");
-      if (ops.some((op) => (op.type === "agent") !== (j!.kind === "agent")))
+      if (
+        ops.some(
+          (op) =>
+            (op.type === "agent" || op.type === "build") !==
+            (j!.kind === "agent")
+        )
+      )
         throw new Error("OPERATION_FORBIDDEN");
       const entries = ops.map((op) => ({
         op,

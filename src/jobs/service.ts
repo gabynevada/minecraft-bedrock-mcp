@@ -15,7 +15,7 @@ import {
   type JobOperation,
   type JobSummary,
 } from "./protocol.js";
-import { jobSchema } from "./schema.js";
+import { expandPattern, jobSchema } from "./schema.js";
 export class JobService {
   constructor(
     private bridge: Pick<
@@ -28,7 +28,48 @@ export class JobService {
     const parsed = jobSchema.safeParse(raw);
     if (!parsed.success)
       return { success: false, message: parsed.error.message };
-    return this.dispatch(parsed.data as JobInput);
+    const input = parsed.data as JobInput;
+    if (input.action === "blueprint" && input.blocks) {
+      const { blocks, wait_ms, ...key } = input;
+      let cells;
+      try {
+        cells = Array.isArray(blocks) ? blocks : expandPattern(blocks);
+      } catch (error) {
+        return { success: false, message: String(error) };
+      }
+      // Expanded rows must pass the same coordinate and count checks as explicit cells.
+      if (
+        !Array.isArray(blocks) &&
+        !jobSchema.safeParse({ ...key, blocks: cells }).success
+      )
+        return {
+          success: false,
+          message:
+            "INVALID_PATTERN: check world bounds and use 1-512 non-empty cells",
+        };
+      const accepted = await this.dispatch({
+        ...key,
+        kind: "agent",
+        operations: cells.map((cell) => ({ ...cell, type: "build" as const })),
+      });
+      const state = accepted.data as JobSummary | undefined;
+      if (
+        !accepted.success ||
+        !state?.completion_events ||
+        !wait_ms ||
+        !["open", "running"].includes(state.state)
+      )
+        return accepted;
+      return this.dispatch(
+        {
+          action: "status",
+          job_id: state.job_id,
+          generation: state.generation,
+        },
+        wait_ms
+      );
+    }
+    return this.dispatch(input);
   }
   private async dispatch(
     input: PackJobInput,
@@ -40,11 +81,12 @@ export class JobService {
     if (
       context.access.role === "agent" &&
       (input.kind === "commands" ||
-        input.operations?.some((o) => o.type !== "agent"))
+        input.operations?.some((o) => o.type !== "agent" && o.type !== "build"))
     )
       return { success: false, message: "OPERATION_FORBIDDEN" };
     const actor =
-      input.action === "create" && input.kind === "agent"
+      (input.action === "create" || input.action === "blueprint") &&
+      input.kind === "agent"
         ? this.agents.jobActor(input)
         : undefined;
     const transferred = actor && this.agents.captureTransfer(actor);

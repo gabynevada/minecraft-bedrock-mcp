@@ -1,8 +1,10 @@
+import { buildCell } from "./agent-build.js";
 import { gameplayPolicyError } from "./agent-protocol.js";
 import { resolveBlockPermutation } from "./block-permutation.js";
-import { world, system, BlockVolume } from "@minecraft/server";
+import { world, system, BlockVolume, BlockTypes } from "@minecraft/server";
 import {
   acquireAgentJob,
+  jobPlayer,
   handleAgent,
   agentGeneration,
 } from "./agent-controller.js";
@@ -121,6 +123,45 @@ const runtime: JobRuntime = {
   },
   start(op, index, context): RunningOperation {
     const c = context as Context;
+    if (op.type === "build") {
+      const actor = c.actor;
+      if (!actor) throw new Error("AGENT_CONTEXT_REQUIRED");
+      if (
+        !BlockTypes.get(
+          op.block.includes(":") ? op.block : "minecraft:" + op.block
+        )
+      )
+        return {
+          poll: () => ({ success: false, message: "INVALID_BLOCK" }),
+          cancel() {},
+        };
+      let step = 0;
+      return buildCell(op, {
+        player: () => jobPlayer(actor),
+        tick: () => system.currentTick,
+        run(input) {
+          const r = handleAgent(
+            {
+              ...actor,
+              op: "command",
+              expires: Date.now() + 9000,
+              input: {
+                ...input,
+                agent_id: actor.identity,
+                request_id: actor.owner + ":" + index + ":" + step++,
+              },
+            },
+            true
+          );
+          const a = (r.data as AgentSnapshot | undefined)?.action;
+          if (!a) throw new Error(r.statusMessage);
+          return a;
+        },
+        cancel(action_id) {
+          actorCall(c, "cancel", { ...actor.input, action_id });
+        },
+      });
+    }
     let action: AgentAction | undefined;
     let done: OperationResult | undefined;
     let loadingAt: number | undefined;

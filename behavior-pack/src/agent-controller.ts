@@ -1733,3 +1733,11 @@ export function acquireAgentJob(task: AgentTask, owner: string): AgentTask {
     input: { action: "status", agent_id: m.identity },
   };
 }
+
+/** Native build planning shares the same exclusive lease as the physical actions. */
+export function jobPlayer(task: AgentTask): SimulatedPlayer {
+  const m = agents.get(task.identity);
+  if (!m || m.owner !== task.owner || task.generation !== agentGeneration)
+    return error("CONTROL_IN_USE");
+  return player(m);
+}

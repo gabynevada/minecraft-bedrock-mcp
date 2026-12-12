@@ -45,7 +45,13 @@ export class AgentEvents {
     timeoutMs: number,
     signal?: AbortSignal
   ) {
-    return this.waitForKey(JSON.stringify([id, scope]), 0, timeoutMs, signal);
+    return this.waitForKey(
+      JSON.stringify([id, scope]),
+      0,
+      timeoutMs,
+      signal,
+      15000
+    );
   }
   private publishKey(key: string, combat: boolean) {
     this.versions.delete(key);
@@ -84,7 +90,8 @@ export class AgentEvents {
     key: string,
     after: number,
     timeoutMs: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    maxWait = 1000
   ) {
     const changed = () =>
       signal?.aborted || (this.versions.get(key) ?? 0) !== after;
@@ -100,7 +107,7 @@ export class AgentEvents {
         if (group?.size === 0) this.waiters.delete(key);
         resolve();
       };
-      const timer = setTimeout(done, Math.max(0, Math.min(1000, timeoutMs)));
+      const timer = setTimeout(done, Math.max(0, Math.min(maxWait, timeoutMs)));
       if (subscribe) {
         const group = this.waiters.get(key) ?? new Set<() => void>();
         group.add(done);
