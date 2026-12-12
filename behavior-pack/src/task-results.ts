@@ -46,7 +46,8 @@ export async function runTaskBatch<T, R>(
   post: (results: R[], final: boolean) => Promise<unknown>,
   now: () => number,
   expensive: (task: T) => boolean,
-  retain?: (result: R) => void
+  retain?: (result: R, remaining: number) => void,
+  delivery?: { underPressure: () => boolean; skipped: (task: T) => R }
 ): Promise<void> {
   let buffered: R[] = [];
   let inFlight: Promise<void> | undefined;
@@ -54,6 +55,7 @@ export async function runTaskBatch<T, R>(
   let failed = false;
   let lastFlush = now();
   let complete = false;
+  let started = 0;
   const flush = (): void => {
     if (inFlight || buffered.length === 0 || failed) return;
     const results = buffered;
@@ -74,11 +76,16 @@ export async function runTaskBatch<T, R>(
     for (let i = 0; i < tasks.length; i++) {
       if (failed) throw error;
       const next = tasks[i + 1];
+      started = i + 1;
       const result = await execute(tasks[i]!);
-      retain?.(result);
+      retain?.(result, tasks.length - started);
       buffered.push(result);
       complete = i === tasks.length - 1;
-      if (
+      if (delivery?.underPressure()) {
+        await inFlight;
+        flush();
+        await inFlight;
+      } else if (
         buffered.length >= 20 ||
         now() - lastFlush >= 100 ||
         (next !== undefined && expensive(next))
@@ -86,6 +93,14 @@ export async function runTaskBatch<T, R>(
         flush();
     }
   } finally {
+    // Only untouched tasks have proof of non-execution. A started handler
+    // that threw or lost its response stays uncertain until reconciled.
+    if (delivery && retain)
+      for (let i = started; i < tasks.length; i++) {
+        const skipped = delivery.skipped(tasks[i]!);
+        retain(skipped, tasks.length - i - 1);
+        buffered.push(skipped);
+      }
     await inFlight;
     // A later handler exception must not discard already completed work.
     flush();

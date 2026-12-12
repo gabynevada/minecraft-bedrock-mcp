@@ -64,8 +64,14 @@ export class DispatchBudget {
         [activeJobs, bufferedOperations, bufferedBytes, yields].every(
           (n) => Number.isSafeInteger(n) && n >= 0
         )
-      )
+      ) {
         this.pack = { activeJobs, bufferedOperations, bufferedBytes, yields };
+        for (const key of ["compactedReceipts", "expiredReceipts"] as const) {
+          const n = work[key];
+          if (n !== undefined && Number.isSafeInteger(n) && n >= 0)
+            this.pack[key] = n;
+        }
+      }
     }
   }
   current(now: number) {

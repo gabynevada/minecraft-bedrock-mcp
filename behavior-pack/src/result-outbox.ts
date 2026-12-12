@@ -25,10 +25,21 @@ export class ResultOutbox<R extends { id: string }> {
 
   private prune(): void {
     for (const [id, entry] of this.entries)
-      if (entry.expiresAt <= this.now()) this.remove(id);
+      if (entry.expiresAt <= this.now()) {
+        this.remove(id);
+        this.expired++;
+      }
   }
 
-  retain(result: R): void {
+  /** Pause the producer until the outstanding POST drains large payloads. */
+  get underPressure(): boolean {
+    return this.bytes >= this.limits.bytes / 2;
+  }
+
+  compacted = 0;
+  expired = 0;
+
+  retain(result: R, remaining = 0): void {
     this.prune();
     // Three bytes per UTF-16 code unit is a conservative UTF-8 bound and
     // does not require Node or TextEncoder in the Bedrock scripting runtime.
@@ -36,21 +47,25 @@ export class ResultOutbox<R extends { id: string }> {
     // re-serialize large ray arrays or observe later changes to task data.
     let json = JSON.stringify(result);
     let bytes = json.length * 3;
-    if (bytes > this.limits.bytes && this.compact) {
-      result = this.compact(result);
-      json = JSON.stringify(result);
+    // IDs are native task UUIDs. Reserve room even for a compact 1024-unit
+    // message fully escaped by JSON, plus the envelope, for every later task.
+    const previous = this.entries.get(result.id);
+    const available =
+      this.limits.bytes -
+      this.bytes +
+      (previous?.bytes ?? 0) -
+      remaining * 24 * 1024;
+    if (bytes > available && this.compact) {
+      json = JSON.stringify(this.compact(result));
       bytes = json.length * 3;
+      this.compacted++;
     }
-    if (bytes > this.limits.bytes) throw new Error("RESULT_OUTBOX_BYTES_LIMIT");
+    if (
+      bytes > available ||
+      (!previous && this.entries.size + remaining >= this.limits.entries)
+    )
+      throw new Error("RESULT_OUTBOX_CAPACITY");
     this.remove(result.id);
-    while (
-      this.entries.size >= this.limits.entries ||
-      this.bytes + bytes > this.limits.bytes
-    ) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest === undefined) break;
-      this.remove(oldest);
-    }
     this.entries.set(result.id, {
       json,
       bytes,

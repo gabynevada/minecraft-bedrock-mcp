@@ -690,6 +690,7 @@ const resultOutbox = new ResultOutbox<TaskResult>(
     statusCode: result.statusCode,
     statusMessage: result.statusMessage.slice(0, 1024),
     detailUnavailable: true,
+    ...(result.notStarted ? { notStarted: true } : {}),
   })
 );
 const deliverResults = () =>
@@ -731,7 +732,7 @@ async function tick(): Promise<void> {
     let tasks = res.tasks;
     for (let batch = 1; tasks.length && batch <= 8; batch++) {
       let next: Task[] = [];
-      await runTaskBatch(
+      await runTaskBatch<Task, TaskResult>(
         tasks,
         async (task) => {
           const started = Date.now();
@@ -750,7 +751,16 @@ async function tick(): Promise<void> {
         },
         () => Date.now(),
         flushBeforeTask,
-        (result) => resultOutbox.retain(result)
+        (result, remaining) => resultOutbox.retain(result, remaining),
+        {
+          underPressure: () => resultOutbox.underPressure,
+          skipped: (task) => ({
+            id: task.id,
+            statusCode: -1,
+            statusMessage: "Batch interrupted before execution",
+            notStarted: true,
+          }),
+        }
       );
       tasks = next;
     }
@@ -874,7 +884,12 @@ system.runInterval(() => {
     metricsPosting = true;
     void post("/api/metrics", {
       tickIntervalsMs: sample,
-      work: { ...jobEngine.workload(), yields: workBudget.yields },
+      work: {
+        ...jobEngine.workload(),
+        yields: workBudget.yields,
+        compactedReceipts: resultOutbox.compacted,
+        expiredReceipts: resultOutbox.expired,
+      },
     } satisfies PackMetrics)
       .catch(() => {
         /* diagnostics are best-effort; polling owns reconnect */

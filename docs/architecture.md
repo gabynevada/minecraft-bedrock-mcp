@@ -20,6 +20,14 @@ at the front of the queue qualify, within 256 KiB and the usual scheduling
 limits. Each poll cycle executes at most eight batches. Commands and writes
 always arrive through the ordinary poll.
 
+For packs advertising `initialReadDispatch`, a normal poll containing only
+block queries also qualifies for recovery within the same byte limit.
+Mixed batches stay on the ordinary delivery path. The pack reserves space
+for compact outcomes of remaining tasks and drains the outbox at half its
+8 MiB limit. If delivery fails between handlers, the untouched suffix gets
+explicit `not_started` receipts. Started work without evidence remains unknown.
+The pack reports cumulative compacted and expired receipt counters.
+
 The bridge keeps one outstanding offer identified by generation and dispatch
 ID. A repeated parent acknowledgement or the next authenticated poll can
 recover the offer, excluding cancelled or expired tasks. The pack accepts a

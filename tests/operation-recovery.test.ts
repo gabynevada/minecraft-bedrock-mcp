@@ -123,13 +123,16 @@ test("outbox bounds retained receipts and expires old results", async () => {
     bytes: 1024,
     ttlMs: 100,
   });
-  for (const id of ["one", "two", "three"]) outbox.retain({ id });
+  for (const id of ["one", "two"]) outbox.retain({ id });
+  expect(() => outbox.retain({ id: "three" })).toThrow(
+    "RESULT_OUTBOX_CAPACITY"
+  );
   const delivered: string[] = [];
   await outbox.flush("world-1", async (body) => {
     const { results: rows } = JSON.parse(body) as { results: { id: string }[] };
     delivered.push(...rows.map((r) => r.id));
   });
-  expect(delivered).toEqual(["two", "three"]);
+  expect(delivered).toEqual(["one", "two"]);
   outbox.retain({ id: "expired" });
   now = 101;
   await outbox.flush("world-1", async () => {
@@ -407,4 +410,88 @@ test("byte pressure, late reads and all-unknown eviction remain bounded", () => 
   expect(cache.read("e", owner)?.outcome).toBe("pending");
   expect(cache.read("a", owner)).toBeUndefined();
   expect(cache.read("d", owner)?.outcome).toBe("unknown");
+});
+
+test("large read traffic drains before it can displace a completed mutation", async () => {
+  const box = new ResultOutbox<TaskResult>(Date.now, undefined, (r) => ({
+    id: r.id,
+    statusCode: r.statusCode,
+    statusMessage: "compact",
+    detailUnavailable: true,
+  }));
+  const ids = Array.from({ length: 20 }, (_, i) =>
+    i ? String(i) : "mutation"
+  );
+  const delivered: string[] = [];
+  let posts = 0;
+  await runTaskBatch<string, TaskResult>(
+    ids,
+    async (id) => ({
+      id,
+      statusCode: 0,
+      statusMessage: "ok",
+      data: id === "mutation" ? {} : "x".repeat(180000),
+    }),
+    () =>
+      box.flush("g", async (body) => {
+        posts++;
+        await Bun.sleep(1);
+        delivered.push(
+          ...JSON.parse(body).results.map((r: TaskResult) => r.id)
+        );
+      }),
+    () => 0,
+    () => false,
+    (r, n) => box.retain(r, n),
+    {
+      underPressure: () => box.underPressure,
+      skipped: () => {
+        throw new Error("unexpected skip");
+      },
+    }
+  );
+  expect(posts).toBeGreaterThan(1);
+  expect(delivered).toEqual(ids);
+  expect(box.compacted).toBe(0);
+});
+
+test("a lost prefix POST retains known outcomes and proves only untouched suffixes never started", async () => {
+  const box = new ResultOutbox<TaskResult>();
+  const started: string[] = [];
+  await expect(
+    runTaskBatch<string, TaskResult>(
+      ["read", "write1", "write2"],
+      async (id) => {
+        started.push(id);
+        if (id === "write1") await Bun.sleep(5);
+        return { id, statusCode: 0, statusMessage: "ok" };
+      },
+      () =>
+        box.flush("g", async () => {
+          throw new Error("lost reply");
+        }),
+      Date.now,
+      () => true,
+      (r, n) => box.retain(r, n),
+      {
+        underPressure: () => box.underPressure,
+        skipped: (id) => ({
+          id,
+          statusCode: -1,
+          statusMessage: "not executed",
+          notStarted: true,
+        }),
+      }
+    )
+  ).rejects.toThrow("lost reply");
+  expect(started).toEqual(["read", "write1"]);
+  const rows: TaskResult[] = [];
+  await box.flush("g", async (body) => {
+    rows.push(...JSON.parse(body).results);
+  });
+  expect(rows.map((r) => [r.id, !!r.notStarted])).toEqual([
+    ["read", false],
+    ["write1", false],
+    ["write2", true],
+  ]);
 });

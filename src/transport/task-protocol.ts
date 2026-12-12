@@ -238,6 +238,8 @@ export interface TaskResult {
   /** Extra structured data for rich operations (playerOp, dimQuery). */
   data?: unknown;
   detailUnavailable?: boolean;
+  /** The pack stopped this batch before invoking this specific task. */
+  notStarted?: boolean;
   /** Handler wall time, including cooperative yields; not exclusive CPU. */
   executionMs?: number;
 }
@@ -291,6 +293,7 @@ export const PACK_CAPABILITIES = {
   jobEvents: true,
   resultReceipts: true,
   readDispatch: true,
+  initialReadDispatch: true,
 } satisfies Record<string, boolean>;
 export type PackCapabilities = Record<keyof typeof PACK_CAPABILITIES, boolean>;
 
@@ -312,6 +315,7 @@ export function negotiateCapabilities(
   c.guardedViews &&= c.compactReads && c.regionReadiness;
   c.jobEvents &&= c.agentEvents;
   c.readDispatch &&= c.simulatedPlayer && c.resultReceipts;
+  c.initialReadDispatch &&= c.readDispatch;
   return c;
 }
 
@@ -337,6 +341,8 @@ export interface PackMetrics {
     bufferedOperations: number;
     bufferedBytes: number;
     yields: number;
+    compactedReceipts?: number;
+    expiredReceipts?: number;
   };
 }
 export interface ReadDispatch {
