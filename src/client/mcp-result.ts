@@ -1,4 +1,4 @@
-import { toolResultSchema, RESULT_LIMITS } from "../resources/tool-results.js";
+import { toolResultSchema, RESULT_LIMITS } from "../contracts/tool-result.js";
 
 /** Retrieve the original envelope without replaying the tool (possibly a mutation). */
 export async function readToolEnvelope(

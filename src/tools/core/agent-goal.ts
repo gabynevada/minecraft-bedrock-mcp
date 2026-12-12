@@ -7,7 +7,7 @@ export class AgentGoalTool extends BaseTool {
     "Run bounded physical goals for your character: follow, farm, retreat, protect or hunt. Start requires request_id, one character selector and goal. Acceptance returns goal_id, not completion; use wait/status. One goal owns each character: direct actions/jobs fail CONTROL_IN_USE until pause/cancel. Farm requires behavior.allow_block_breaking:true. Protect/hunt require Jev credentials and decision:jev (default); no rules fallback. Other goals default to auto; rules never calls a model. Default limits: 60s, 100 actions, 300 model calls; ordinary maximum 5min/1000 actions, persistent protect up to 24h/100000. Paused time counts. Goals survive disconnects, but only persistent protect recovers after bridge restart. Update behavior while paused; resume revalidates. Follow completes at distance. Agent credentials may hunt only owned characters. See minecraft://help/agent-goal for combat, perception, navigation and recovery rules.";
   readonly inputSchema: InputSchema = { type: "object", properties: {} };
   override readonly nativeInputSchema = goalToolSchema;
-  constructor(private readonly goals: GoalService) {
+  constructor(private readonly goals: Pick<GoalService, "execute">) {
     super();
   }
   execute(args: unknown) {

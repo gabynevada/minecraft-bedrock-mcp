@@ -98,6 +98,9 @@ export abstract class BaseTool implements Tool {
   }
   private commandExecutor?: (command: string) => Promise<ToolCallResult>;
 
+  /** Optional cleanup hook for resources owned by a shared tool instance. */
+  dispose?(): void;
+
   constructor() {}
 
   /**

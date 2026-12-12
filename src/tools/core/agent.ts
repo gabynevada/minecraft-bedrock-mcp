@@ -11,7 +11,7 @@ export class AgentTool extends BaseTool {
   readonly inputSchema: InputSchema = { type: "object", properties: {} };
   override readonly nativeInputSchema;
   constructor(
-    private readonly service: AgentService,
+    private readonly service: Pick<AgentService, "execute">,
     restricted = false
   ) {
     super();

@@ -132,7 +132,7 @@ export class ScanTool extends BaseTool {
     required: ["action"],
   };
   private readonly renderer = new VoxelPool();
-  dispose() {
+  override dispose() {
     this.renderer.dispose();
   }
   private snapshots = new ScanSnapshots();
