@@ -913,6 +913,33 @@ export class FakeWorld {
             task.count
           );
           const selected = regionSelection(layout.count, task.ranges);
+          if (task.probeUniform && !selected && !layout.offset) {
+            const count =
+              layout.width * layout.depth * (layout.to.y - layout.from.y + 1);
+            const first = this.getBlockDirect(
+              layout.from.x,
+              layout.from.y,
+              layout.from.z
+            );
+            let same = true;
+            for (let i = 1; i < count; i++) {
+              const p = regionLocation(layout, i);
+              const current = this.getBlockDirect(p.x, p.y, p.z);
+              if (
+                current.block !== first.block ||
+                JSON.stringify(current.states) !== JSON.stringify(first.states)
+              ) {
+                same = false;
+                break;
+              }
+            }
+            if (same)
+              return ok(task.id, {
+                offset: 0,
+                count,
+                uniform: { block: first.block, states: first.states },
+              });
+          }
           const result = new RegionPalette();
           for (let i = 0; i < (selected?.length ?? layout.count); i++) {
             const p = regionLocation(layout, selected?.[i] ?? i);
@@ -1122,6 +1149,7 @@ export class FakeWorld {
     }
     return ok(task.id, {
       palette,
+      ...(task.guard ? { guarded: true } : {}),
       rays: output.flush(),
       stride: 6,
       rowStart,

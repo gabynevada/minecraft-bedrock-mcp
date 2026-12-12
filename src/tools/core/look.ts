@@ -313,7 +313,8 @@ export class LookTool extends BaseTool {
       const paletteIndex = new Map<string, number>();
       const rays = new Int32Array(width * height * VIEW_STRIDE);
       let attempted = false;
-      const cast = async () => {
+      const cast = async (guard?: { from: Vec3; to: Vec3 }) => {
+        let ready = true;
         // A retry can turn a previously populated row into an empty sky run.
         if (attempted) {
           rays.fill(0);
@@ -333,6 +334,7 @@ export class LookTool extends BaseTool {
             const compact = this.world!.supportsCompactReads === true;
             const res = await this.world!.blockQueryOp({
               op: "view",
+              ...(guard ? { guard } : {}),
               ...(compact ? { compact: true } : {}),
               eye,
               ...basis,
@@ -348,12 +350,18 @@ export class LookTool extends BaseTool {
               throw new Error(res.statusMessage || "view raycast failed");
             }
             const data = (res.data ?? {}) as {
+              guarded?: boolean;
+              notReady?: boolean;
               palette?: string[];
               rays?: number[];
               stride?: number;
               rowStart?: number;
               rowEnd?: number;
             };
+            if (guard && (data.notReady || data.guarded !== true)) {
+              ready = false;
+              return false;
+            }
             if (
               compact &&
               (data.stride !== VIEW_STRIDE ||
@@ -411,6 +419,7 @@ export class LookTool extends BaseTool {
               readPermits("rays", width * Math.min(rows, height - rowStart)),
           }
         );
+        return ready;
       };
       if (fromPlayer) {
         // A player keeps the chunks around them loaded already.
@@ -427,8 +436,16 @@ export class LookTool extends BaseTool {
           y: Math.min(319, Math.floor(eye.y + 32)),
           z: Math.floor(eye.z + r),
         };
-        if (await isRegionReady(this.world, min, max)) await cast();
-        else
+        // Fuse only short, two-batch views. Larger frusta and longer frames
+        // spend more time repeating readiness checks than the saved poll.
+        const fuse =
+          this.world.supportsGuardedViews &&
+          quality === "low" &&
+          maxDistance <= 16;
+        const ready = fuse
+          ? await cast({ from: min, to: max })
+          : (await isRegionReady(this.world, min, max)) && (await cast());
+        if (!ready)
           await withLoadedRegion(
             this.world,
             {
@@ -439,7 +456,7 @@ export class LookTool extends BaseTool {
               maxY: max.y,
               maxZ: max.z,
             },
-            cast
+            () => cast()
           );
       }
 

@@ -168,6 +168,8 @@ export class PackBridge {
   supportsRegionReads = false;
   supportsRegionRanges = false;
   supportsMaterialDefaults = false;
+  supportsUniformRegions = false;
+  supportsGuardedViews = false;
   supportsCompactReads = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
@@ -366,7 +368,8 @@ export class PackBridge {
   private finishPending(
     id: string,
     outcome: "completed" | "failed" | "cancelled" | "timedOut",
-    executionMs?: number
+    executionMs?: number,
+    data?: unknown
   ): void {
     const p = this.pending.get(id);
     if (!p) return;
@@ -374,6 +377,7 @@ export class PackBridge {
     this.performance.record(p.task, {
       outcome,
       bytes: p.bytes,
+      data,
       queueMs: (p.dispatchedAt ?? now) - p.enqueuedAt,
       roundTripMs: now - p.enqueuedAt,
       ...(executionMs !== undefined ? { executionMs } : {}),
@@ -419,6 +423,15 @@ export class PackBridge {
         id: "",
         statusCode: -1,
         statusMessage: "Connected behavior pack does not support region reads",
+      });
+    if (
+      (args.probeUniform && !this.supportsUniformRegions) ||
+      (args.guard && !this.supportsGuardedViews)
+    )
+      return Promise.resolve({
+        id: "",
+        statusCode: -1,
+        statusMessage: "Unsupported block query optimization",
       });
     if (args.op === "defaults" && !this.supportsMaterialDefaults)
       return Promise.resolve({
@@ -532,6 +545,8 @@ export class PackBridge {
         this.supportsRegionReads = features.regionReads;
         this.supportsRegionRanges = features.regionRanges;
         this.supportsMaterialDefaults = features.materialDefaults;
+        this.supportsUniformRegions = features.uniformRegions;
+        this.supportsGuardedViews = features.guardedViews;
         this.supportsCompactReads = features.compactReads;
         this.supportsAgentEvents = features.agentEvents;
         this.supportsJobEvents = features.jobEvents;
@@ -639,7 +654,8 @@ export class PackBridge {
             this.finishPending(
               r.id,
               failed ? "failed" : "completed",
-              r.executionMs
+              r.executionMs,
+              r.data
             );
             if (r.detailUnavailable)
               p.reject(

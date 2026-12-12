@@ -143,6 +143,8 @@ export class FakePack {
           regionReads: true,
           regionRanges: true,
           compactReads: true,
+          guardedViews: true,
+          uniformRegions: true,
         },
         worldName: this.world.worldName,
         localPlayer: local ? packPlayer(local, true) : null,

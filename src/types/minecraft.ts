@@ -340,6 +340,8 @@ export interface World {
   readonly supportsRegionReads?: boolean;
   readonly supportsRegionRanges?: boolean;
   readonly supportsMaterialDefaults?: boolean;
+  readonly supportsUniformRegions?: boolean;
+  readonly supportsGuardedViews?: boolean;
   readonly supportsCompactReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;
   soundOp(args: SoundOpArgs): Promise<PackOpResult>;

@@ -180,7 +180,7 @@ async function drain<T>(pending: Promise<T>[]): Promise<T[]> {
 }
 const command = (command: string, label: string) =>
   call(16, "execute_command", { command }, label);
-function exact(data: Data, cells: number): void {
+function exact(data: Data, cells: number, corner = false): void {
   assert.deepEqual(data["coverage"], {
     requested: cells,
     observed: cells,
@@ -188,6 +188,18 @@ function exact(data: Data, cells: number): void {
     complete: true,
   });
   const result = object(data["result"]);
+  if (corner) {
+    assert.deepEqual(result["palette"], [
+      "",
+      "minecraft:stone",
+      "minecraft:gold_block",
+    ]);
+    assert.deepEqual(result["voxels"], [
+      [cells - 1, 1],
+      [1, 2],
+    ]);
+    return;
+  }
   assert.deepEqual(result["palette"], ["", "minecraft:stone"]);
   assert.deepEqual(result["voxels"], [[cells, 1]]);
 }
@@ -204,6 +216,8 @@ try {
   );
   saved = true;
   await command("fill 80 -60 80 111 -29 111 stone", "seed");
+  // Keep multi-poll work for the fairness assertion, outside the small box.
+  await command("setblock 111 -29 111 gold_block", "mixed-corner");
   for (const concurrency of levels) {
     // Warm every participating controller, including schema/auth/client state.
     await drain(
@@ -274,7 +288,7 @@ try {
             { op: "read", bounds },
             `mixed-c${concurrency}-s${sample}-${controller}`
           ).then((result) => {
-            exact(result.data, 32768);
+            exact(result.data, 32768, true);
             return result;
           })
         ),

@@ -343,14 +343,14 @@ async function scanVolume(
   const compactMissing = new Set<number>();
   let readCalls = 0;
   const sweep = async (initial = false) => {
-    const { slices, locations } = planVolumeReads(
+    const { slices, locations, probeUniform } = planVolumeReads(
       world,
       bounds,
       indices,
       initial ? undefined : compactMissing
     );
     compactMissing.clear();
-    if (slices.length) await compactSweep(slices, initial);
+    if (slices.length) await compactSweep(slices, initial, probeUniform);
     await readBatches(
       locations,
       SCAN_LIMITS.VOLUME_BATCH,
@@ -380,88 +380,127 @@ async function scanVolume(
       { scope: world }
     );
   };
-  const compactSweep = async (slices: RegionSlice[], initial: boolean) => {
+  const compactSweep = async (
+    slices: RegionSlice[],
+    initial: boolean,
+    probeUniform: boolean
+  ) => {
     // A stopped window leaves its undispatched slices eligible for recovery.
     if (initial) for (const slice of slices) compactMissing.add(slice.offset);
-    await readBatches(
-      slices,
-      1,
-      async ([slice]) => {
+    const readSlice = async ([slice]: RegionSlice[]) => {
+      const probe = probeUniform && slice!.offset === 0;
+      checkCancellation();
+      const { offset: start, count, selection, ranges } = slice!;
+      const expected = selection?.length ?? count;
+      readCalls++;
+      try {
+        const response = await world.blockQueryOp({
+          op: "scan_region",
+          ...(probe ? { probeUniform: true } : {}),
+          ...(ranges ? { ranges } : {}),
+          from: bounds.min,
+          to: bounds.max,
+          offset: start,
+          count,
+        });
         checkCancellation();
-        const { offset: start, count, selection, ranges } = slice!;
-        const expected = selection?.length ?? count;
-        readCalls++;
-        try {
-          const response = await world.blockQueryOp({
-            op: "scan_region",
-            ...(ranges ? { ranges } : {}),
-            from: bounds.min,
-            to: bounds.max,
-            offset: start,
-            count,
-          });
-          checkCancellation();
-          if (response.statusCode < 0) return false;
-          compactMissing.delete(start);
-          const data = object(response.data);
-          // Never shift positions when a slice is truncated or its envelope is
-          // inconsistent. Invalid individual entries remain unknown for recovery.
+        if (response.statusCode < 0) return false;
+        const data = object(response.data);
+        if (data && "uniform" in data) {
+          const entry = object(data.uniform);
+          const stateMap = states(entry?.states);
           if (
-            data?.offset !== start ||
-            data.count !== count ||
-            !Array.isArray(data.palette) ||
-            data.palette.length > expected ||
-            !Array.isArray(data.indices) ||
-            data.indices.length !== expected ||
-            (selection
-              ? JSON.stringify(data.ranges) !== JSON.stringify(ranges)
-              : data.ranges !== undefined)
+            !probe ||
+            data.offset !== 0 ||
+            data.count !== indices.length ||
+            Object.keys(data).length !== 3 ||
+            !entry ||
+            Object.keys(entry).length !== 2 ||
+            !blockId(entry.block) ||
+            !stateMap
           )
             return false;
-          // A partial retry must never promote known cells to pending.
-          if (
-            data.indices.every((v: unknown) => v === -1) &&
-            !data.palette.length
-          ) {
-            if (!selection) compactMissing.add(start);
-            // On a large cold read, drain the in-flight window and acquire
-            // the lease before sending the rest of the same unloaded area.
-            return !(initial && start === 0 && slices.length > 4);
-          }
-          const remap = new Uint16Array(data.palette.length);
-          const local = data.palette.map((entry: unknown) => {
-            const sample = object(entry);
-            const stateMap = states(sample?.states);
-            return sample && blockId(sample.block) && stateMap
-              ? { block: sample.block, states: stateMap }
-              : null;
-          });
-          for (let i = 0; i < expected; i++) {
-            const index: unknown = data.indices[i];
-            if (
-              typeof index !== "number" ||
-              !Number.isSafeInteger(index) ||
-              index < 0
-            )
-              continue;
-            const sample = local[index];
-            if (sample) {
-              if (!remap[index])
-                remap[index] = intern(sample.block, sample.states);
-              indices[start + (selection?.[i] ?? i)] = remap[index]!;
-            }
-          }
-          return true;
-        } catch {
-          checkCancellation();
+          indices.fill(intern(entry.block, stateMap));
+          compactMissing.clear();
           return false;
         }
-      },
-      {
-        scope: world,
-        rolling: true,
-        cost: ([slice]) => readPermits("cells", slice!.count),
+        compactMissing.delete(start);
+        // Never shift positions when a slice is truncated or its envelope is
+        // inconsistent. Invalid individual entries remain unknown for recovery.
+        if (
+          data?.offset !== start ||
+          data.count !== count ||
+          !Array.isArray(data.palette) ||
+          data.palette.length > expected ||
+          !Array.isArray(data.indices) ||
+          data.indices.length !== expected ||
+          (selection
+            ? JSON.stringify(data.ranges) !== JSON.stringify(ranges)
+            : data.ranges !== undefined)
+        )
+          return false;
+        // A partial retry must never promote known cells to pending.
+        if (
+          data.indices.every((v: unknown) => v === -1) &&
+          !data.palette.length
+        ) {
+          if (!selection) compactMissing.add(start);
+          // On a large cold read, drain the in-flight window and acquire
+          // the lease before sending the rest of the same unloaded area.
+          return !(initial && start === 0 && slices.length > 4);
+        }
+        const remap = new Uint16Array(data.palette.length);
+        const local = data.palette.map((entry: unknown) => {
+          const sample = object(entry);
+          const stateMap = states(sample?.states);
+          return sample && blockId(sample.block) && stateMap
+            ? { block: sample.block, states: stateMap }
+            : null;
+        });
+        for (let i = 0; i < expected; i++) {
+          const index: unknown = data.indices[i];
+          if (
+            typeof index !== "number" ||
+            !Number.isSafeInteger(index) ||
+            index < 0
+          )
+            continue;
+          const sample = local[index];
+          if (sample) {
+            if (!remap[index])
+              remap[index] = intern(sample.block, sample.states);
+            indices[start + (selection?.[i] ?? i)] = remap[index]!;
+          }
+        }
+        return true;
+      } catch {
+        checkCancellation();
+        return false;
       }
+    };
+    const options = {
+      scope: world,
+      rolling: true,
+      cost: ([slice]: RegionSlice[]) => readPermits("cells", slice!.count),
+    };
+    if (probeUniform) {
+      let more = false;
+      await readBatches(
+        [slices[0]!],
+        1,
+        async (batch) => {
+          more = await readSlice(batch);
+          return more;
+        },
+        options
+      );
+      if (!more) return;
+    }
+    await readBatches(
+      probeUniform ? slices.slice(1) : slices,
+      1,
+      readSlice,
+      options
     );
   };
   await sweep(true);

@@ -7,7 +7,7 @@ import {
   RegionPalette,
   readRegionSlice,
 } from "../behavior-pack/src/region-scan.js";
-import { readVolume } from "../src/scan/reader.js";
+import { readVolume, readPackedVolume } from "../src/scan/reader.js";
 import type { Bounds3 } from "../src/scan/types.js";
 import type { BlockQueryOpArgs, World } from "../src/types/minecraft.js";
 import { FakeWorld } from "./helpers/fake-world.js";
@@ -422,3 +422,91 @@ for (const malformed of [false, true])
         expect(result.points[index]?.loaded).toBe(!malformed);
     }
   );
+
+test("one negotiated proof covers a full volume, including state", async () => {
+  const f = fixture(() => ({
+    offset: 0,
+    count: 32768,
+    uniform: { block: "minecraft:oak_log", states: { pillar_axis: "x" } },
+  }));
+  Object.assign(f.world, { supportsUniformRegions: true });
+  const result = await readPackedVolume(f.world, bounds);
+  expect(result.coverage.complete).toBe(true);
+  expect(result.indices.every((i) => i === 1)).toBe(true);
+  expect(result.palette).toEqual([
+    { block: "minecraft:oak_log", states: { pillar_axis: "x" } },
+  ]);
+  expect(f.calls).toHaveLength(1);
+  expect(f.calls[0]).toMatchObject({
+    op: "scan_region",
+    probeUniform: true,
+    count: 2048,
+    offset: 0,
+  });
+});
+
+test("mixed regions reuse the first slice and skip the probe on all following slices", async () => {
+  const f = fixture((a) => ({
+    offset: a.offset,
+    count: a.count,
+    palette: [
+      { block: a.offset ? "minecraft:dirt" : "minecraft:stone", states: {} },
+    ],
+    indices: Array<number>(a.count!).fill(0),
+  }));
+  Object.assign(f.world, { supportsUniformRegions: true });
+  const result = await readPackedVolume(f.world, bounds);
+  expect(result.coverage.observed).toBe(32768);
+  expect(f.calls).toHaveLength(16);
+  expect(f.calls.filter((a) => a.probeUniform)).toHaveLength(1);
+  expect(result.indices[0]).not.toBe(result.indices[32767]);
+});
+
+test("malformed, contradictory or unsolicited uniform results never invent coverage", async () => {
+  for (const invalid of [
+    { count: 1 },
+    { offset: 1 },
+    { indices: [0] },
+    { uniform: { block: "air", states: {} } },
+    { uniform: { block: "minecraft:stone", states: { bad: NaN } } },
+    {},
+  ]) {
+    const f = fixture(() => ({
+      offset: 0,
+      count: 32768,
+      uniform: { block: "minecraft:air", states: {} },
+      ...invalid,
+    }));
+    Object.assign(f.world, {
+      supportsUniformRegions: Object.keys(invalid).length > 0,
+    });
+    const result = await readPackedVolume(f.world, bounds);
+    expect(result.coverage.observed).toBe(0);
+    expect(result.palette).toHaveLength(0);
+  }
+});
+
+test("partial coverage never gets replaced by a later uniform proof", async () => {
+  const f = fixture((args) => {
+    const n = args.count!;
+    return {
+      offset: args.offset,
+      count: n,
+      palette:
+        args.offset === 0 ? [{ block: "minecraft:stone", states: {} }] : [],
+      indices: Array.from({ length: n }, (_, i) =>
+        !args.offset && !i ? 0 : -1
+      ),
+      ...(args.ranges ? { ranges: args.ranges } : {}),
+    };
+  });
+  Object.assign(f.world, {
+    supportsUniformRegions: true,
+    supportsRegionRanges: true,
+  });
+  const result = await readPackedVolume(f.world, bounds);
+  expect(result.coverage.observed).toBe(1);
+  expect(result.indices[0]).toBe(1);
+  expect(f.calls.filter((a) => a.probeUniform)).toHaveLength(1);
+  expect(f.calls.find((a) => a.ranges)?.ranges).toEqual([[1, 2047]]);
+});

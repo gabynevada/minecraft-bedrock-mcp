@@ -9,6 +9,8 @@ export const PACK_CAPABILITIES = {
     regionReadiness: true,
     regionReads: true,
     regionRanges: true,
+    uniformRegions: true,
+    guardedViews: true,
     materialDefaults: true,
     compactReads: true,
     agentEvents: true,
@@ -24,6 +26,8 @@ export function negotiateCapabilities(raw = {}) {
     c.smallWriteBatches && (c.smallWriteBatches = c.bulkBlockWrites);
     c.guardedWrites && (c.guardedWrites = c.bulkBlockWrites);
     c.regionRanges && (c.regionRanges = c.regionReads);
+    c.uniformRegions && (c.uniformRegions = c.regionReads);
+    c.guardedViews && (c.guardedViews = c.compactReads && c.regionReadiness);
     c.jobEvents && (c.jobEvents = c.agentEvents);
     return c;
 }

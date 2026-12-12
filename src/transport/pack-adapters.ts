@@ -357,6 +357,12 @@ export class PackWorldAdapter implements World {
   get supportsMaterialDefaults(): boolean {
     return this.bridge.supportsMaterialDefaults;
   }
+  get supportsUniformRegions(): boolean {
+    return this.bridge.supportsUniformRegions;
+  }
+  get supportsGuardedViews(): boolean {
+    return this.bridge.supportsGuardedViews;
+  }
   get supportsCompactReads(): boolean {
     return this.bridge.supportsCompactReads;
   }

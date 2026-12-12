@@ -119,15 +119,38 @@ interface TaskStats {
   executionMs: Samples;
 }
 
-export function taskWorkUnits(task: Task): number {
+export function taskWorkUnits(task: Task, data?: unknown): number {
   if (task.type === "blockWriteBatchOp") return task.operations.length;
   if (task.type !== "blockQueryOp") return 1;
-  if (task.op === "scan_region")
+  if (
+    task.op === "view" &&
+    task.guard &&
+    (data as { notReady?: boolean } | undefined)?.notReady === true
+  )
+    return 0;
+  if (task.op === "scan_region") {
+    const proof = data as
+      | { uniform?: unknown; count?: number; offset?: number }
+      | undefined;
+    if (
+      task.probeUniform &&
+      task.from &&
+      task.to &&
+      proof?.uniform &&
+      proof.offset === 0
+    ) {
+      const count =
+        (task.to.x - task.from.x + 1) *
+        (task.to.y - task.from.y + 1) *
+        (task.to.z - task.from.z + 1);
+      if (proof.count === count) return count;
+    }
     return (
       task.ranges?.reduce((sum, [, length]) => sum + length, 0) ??
       task.count ??
       0
     );
+  }
   if (task.op === "defaults") return task.blockTypes?.length ?? 0;
   if (task.locations) return task.locations.length;
   if (task.columns) return task.columns.length;
@@ -157,6 +180,7 @@ export class TaskPerformance {
       queueMs: number;
       roundTripMs: number;
       executionMs?: number;
+      data?: unknown;
     }
   ): void {
     const key = task.type + ("op" in task ? `.${task.op}` : "");
@@ -178,7 +202,7 @@ export class TaskPerformance {
     }
     stats[sample.outcome]++;
     stats.inputBytes += sample.bytes;
-    stats.workUnits += taskWorkUnits(task);
+    stats.workUnits += taskWorkUnits(task, sample.data);
     stats.queueMs.add(sample.queueMs);
     stats.roundTripMs.add(sample.roundTripMs);
     if (sample.executionMs !== undefined)

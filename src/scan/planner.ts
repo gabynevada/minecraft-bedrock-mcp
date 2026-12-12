@@ -1,5 +1,8 @@
 import type { World } from "../types/minecraft.js";
-import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
+import {
+  SCAN_LIMITS,
+  canProbeUniform,
+} from "../utils/constants/scan-limits.js";
 import { volumePosition } from "./grid.js";
 import type { Bounds3 } from "./types.js";
 
@@ -14,7 +17,10 @@ export interface RegionSlice {
  * Only untouched or entirely unloaded slices qualify for a full retry.
  * Pool small gaps across slices to avoid sending one request per gap. */
 export function planVolumeReads(
-  capabilities: Pick<World, "supportsRegionReads" | "supportsRegionRanges">,
+  capabilities: Pick<
+    World,
+    "supportsRegionReads" | "supportsRegionRanges" | "supportsUniformRegions"
+  >,
   bounds: Bounds3,
   indices: Uint16Array,
   retry?: ReadonlySet<number>
@@ -51,5 +57,13 @@ export function planVolumeReads(
         locations.push(volumePosition(bounds, offset + i));
     }
   }
-  return { slices, locations };
+  // A fully cold scan can try again after loading. Partial recovery must
+  // preserve all previously observed positions, even if the world changed.
+  const probeUniform =
+    capabilities.supportsUniformRegions === true &&
+    locations.length === 0 &&
+    slices[0]?.offset === 0 &&
+    canProbeUniform(bounds.min, bounds.max, indices.length) &&
+    (!retry || (retry.size === slices.length && indices.every((i) => i === 0)));
+  return { slices, locations, probeUniform };
 }

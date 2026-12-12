@@ -6,6 +6,40 @@ changes described below on the same machine, Bedrock version and scene.
 
 ## Bridge and pack optimizations (2026-12-12)
 
+### Shared queries, packed rendering and guarded views
+
+The read benchmarks compare `464290c` with the six-phase update on the
+disposable Bedrock 1.26.70.3 flat scene. Each row uses one warmup and three
+timed samples from `tests/bds/tool-performance.ts`. Small differences include
+server tick and host variation.
+
+| Workload                       | Baseline median | Updated median |
+| ------------------------------ | --------------: | -------------: |
+| Loaded 32³ air, RLE            |        2,306 ms |         196 ms |
+| Loaded 32³ mixed scene         |        2,538 ms |       2,749 ms |
+| Default distance, low quality  |        1,393 ms |       1,313 ms |
+| Default distance, high quality |        2,661 ms |       2,640 ms |
+
+A uniform volume took one request. The mixed volume still needed 16 slices
+and waited for the first reply before starting the remaining window. The
+native regression fixture checks a single different corner and two axes of
+the same log type. A fully unloaded air volume took two region requests
+with loading in between. Partial recovery retained the 512 known cells and
+retried the other 7,680.
+
+A separate preloaded fixed camera at (16, -57, 16), distance 8, low quality,
+yaw 0 and pitch 45 took a median 745 ms before guarded views and 568 ms after
+(four timed calls per version, following the scheduling update). Wider and
+higher quality frames keep the original readiness probe because repeating
+the guard on those workloads increased elapsed time in the prototype.
+
+A synthetic 32³ stone snapshot on Bun 1.4.5 took a median 3.3 ms for text,
+12.8 ms for top-down, 32.1 ms for one isometric image and 105.8 ms for four
+isometric views. Corresponding pre-refactor medians were 8.3, 22.9, 49.9
+and 166.5 ms. Each used five timed historical renders after a warmup.
+These timings exclude world acquisition. No snapshot rendering issued
+additional world reads.
+
 ### Irregular scans and fragmented builds
 
 These medians compare `00626e8` with the updated bridge and pack. Planning
