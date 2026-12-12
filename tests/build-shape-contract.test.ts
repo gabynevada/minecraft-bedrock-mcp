@@ -50,7 +50,33 @@ describe("build_shape canonical contract", () => {
         [shape.name, shape],
       ])
     );
-    for (const arguments_ of invalid) {
+    for (const arguments_ of [
+      ...invalid,
+      {
+        shape: "cube",
+        params: { x1: 32, x2: 0, y1: 0, y2: 31, z1: 0, z2: 31 },
+      },
+      {
+        shape: "cube",
+        params: { x1: 1, x2: 0, y1: 0, y2: 31, z1: 0, z2: 2000 },
+      },
+      {
+        shape: "cube",
+        params: { x1: 1, x2: 0, y1: 320, y2: 319, z1: 0, z2: 2 },
+      },
+      {
+        shape: "cube",
+        params: {
+          x1: 0,
+          x2: 10,
+          y1: 318,
+          y2: 318,
+          z1: 0,
+          z2: 0,
+          direction: "+x",
+        },
+      },
+    ]) {
       for (const step of [
         { tool: "build_shape", arguments: arguments_ },
         { tool: "build_shape", type: "execute", ...arguments_ },

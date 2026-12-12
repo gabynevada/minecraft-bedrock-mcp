@@ -3,31 +3,9 @@ import { toolInputMetadata } from "../../schema-helpers.js";
 import { BuildingTool } from "./building-tool.js";
 import { ToolCallResult, InputSchema } from "../../../types.js";
 
-import { calculateCubePositions } from "../../../utils/geometry/index.js";
-import { DirectionalParams } from "../../../utils/integration/rotation-transformer.js";
-import { BUILD_LIMITS } from "../../../utils/constants/build-limits.js";
-
-type Direction = NonNullable<DirectionalParams["direction"]>;
-
-const VALID_DIRECTIONS: readonly Direction[] = [
-  "+x",
-  "+y",
-  "+z",
-  "-x",
-  "-y",
-  "-z",
-  "custom",
-];
-
-/**
- * Narrows an arbitrary direction string to the DirectionalParams union,
- * falling back to "+y" when the value is not a recognized direction.
- */
-function normalizeDirection(direction: string): Direction {
-  return (VALID_DIRECTIONS as readonly string[]).includes(direction)
-    ? (direction as Direction)
-    : "+y";
-}
+import { planCube } from "../../../utils/geometry/cube-calculator.js";
+import { executePlannedBuild } from "../../../utils/integration/build-executor.js";
+import { applyDirectionalTransform } from "../../../utils/integration/rotation-transformer.js";
 
 const inputFields = {
   action: z.enum(["build"]).describe("Build action to perform").optional(),
@@ -36,6 +14,8 @@ const inputFields = {
     .describe("Starting X coordinate (east-west, can be negative like -50)"),
   y1: z
     .number()
+    .min(-64)
+    .lt(320)
     .describe(
       "Starting Y coordinate (height, usually 64-100 for ground level)"
     ),
@@ -45,6 +25,8 @@ const inputFields = {
   x2: z.number().describe("Ending X coordinate (east-west, can be negative)"),
   y2: z
     .number()
+    .min(-64)
+    .lt(320)
     .describe(
       "Ending Y coordinate (height, can be higher than y1 for tall structures)"
     ),
@@ -61,6 +43,42 @@ const inputFields = {
     )
     .optional(),
 };
+
+const cubeInput = z.object(inputFields).strict();
+type CubeInput = z.infer<typeof cubeInput>;
+function corners(p: CubeInput) {
+  return [
+    { x: Math.floor(p.x1), y: Math.floor(p.y1), z: Math.floor(p.z1) },
+    { x: Math.floor(p.x2), y: Math.floor(p.y2), z: Math.floor(p.z2) },
+  ] as const;
+}
+function validCube(p: CubeInput) {
+  const [a, b] = corners(p);
+  if (
+    ![a.x, a.y, a.z, b.x, b.y, b.z].every(Number.isSafeInteger) ||
+    (Math.abs(b.x - a.x) + 1) *
+      (Math.abs(b.y - a.y) + 1) *
+      (Math.abs(b.z - a.z) + 1) >
+      32768
+  )
+    return false;
+  const rotated = applyDirectionalTransform([a, b], {
+    direction: p.direction ?? "+y",
+  });
+  return rotated.positions.every(
+    (point) =>
+      point.y >= -64 &&
+      point.y <= 319 &&
+      Number.isSafeInteger(point.x) &&
+      Number.isSafeInteger(point.z)
+  );
+}
+const cubeError =
+  "Cube must use safe coordinates, Y -64..319 and at most 32768 cells";
+export const cubeParameters = cubeInput
+  .omit({ action: true })
+  .refine(validCube, cubeError);
+const validatedCube = cubeInput.refine(validCube, cubeError);
 
 /**
  * Tool for building cube structures
@@ -100,7 +118,7 @@ export class BuildCubeTool extends BuildingTool {
   readonly name = "build_cube";
   readonly description =
     "Build CUBE/RECTANGLE: box, rectangle, wall, platform, room, house frame. Define with 2 corners (x1,y1,z1) to (x2,y2,z2). Coordinates can be positive or negative (e.g. x:-50, z:-100). Supports sequences for automation.";
-  override readonly nativeInputSchema = z.object(inputFields).strict();
+  override readonly nativeInputSchema = validatedCube;
   readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
 
   /**
@@ -148,98 +166,42 @@ export class BuildCubeTool extends BuildingTool {
     direction?: string;
   }): Promise<ToolCallResult> {
     try {
+      const parsed = validatedCube.safeParse(args);
+      if (!parsed.success)
+        return this.createErrorResponse(parsed.error.message);
       const {
-        action = "build",
-        x1,
-        y1,
-        z1,
-        x2,
-        y2,
-        z2,
         material = "minecraft:stone",
         hollow = false,
         direction = "+y",
-      } = args;
-
-      // Support the action parameter (currently only 'build')
-      if (action !== "build") {
+      } = parsed.data;
+      if (!this.world)
         return this.createErrorResponse(
-          `Unknown action: ${action}. Only 'build' is supported.`
+          "World not available. Ensure Minecraft is connected."
         );
-      }
-
-      // Convert coordinates to integers
-      const coords = {
-        x1: Math.floor(x1),
-        y1: Math.floor(y1),
-        z1: Math.floor(z1),
-        x2: Math.floor(x2),
-        y2: Math.floor(y2),
-        z2: Math.floor(z2),
+      const [from, to] = corners(parsed.data);
+      const blockId = material.includes(":")
+        ? material
+        : `minecraft:${material}`;
+      const metadata = {
+        type: "cube",
+        from,
+        to,
+        material: blockId,
+        hollow,
+        direction,
+        apiUsed: "Socket-BE",
       };
-
-      // Validate Y coordinates
-      if (
-        coords.y1 < -64 ||
-        coords.y1 > 320 ||
-        coords.y2 < -64 ||
-        coords.y2 > 320
-      ) {
-        return {
-          success: false,
-          message: "Y coordinates must be between -64 and 320",
-        };
-      }
-
-      // Validate the range
-      const volume =
-        Math.abs(coords.x2 - coords.x1 + 1) *
-        Math.abs(coords.y2 - coords.y1 + 1) *
-        Math.abs(coords.z2 - coords.z1 + 1);
-      if (volume > 32768) {
-        return {
-          success: false,
-          message: "Volume too large (maximum 32768 blocks)",
-        };
-      }
-
-      // Verify Socket-BE API connection
-      const worldError = this.requireWorld();
-      if (worldError) {
-        return worldError;
-      }
-
-      // Normalize the block ID
-      let blockId = material;
-      if (!blockId.includes(":")) {
-        blockId = `minecraft:${blockId}`;
-      }
-
-      // Calculate the cube coordinates
-      const corner1 = { x: coords.x1, y: coords.y1, z: coords.z1 };
-      const corner2 = { x: coords.x2, y: coords.y2, z: coords.z2 };
-      const positions = calculateCubePositions(corner1, corner2, hollow);
-
-      // Direction specification parameters
-      const directionalParams: DirectionalParams = {
-        direction: normalizeDirection(direction),
-      };
-
-      // Execute optimized build (limit check + rotation supported)
-      return await this.runOptimizedBuild(
-        positions,
+      const params = { direction };
+      // The transformer rounds the centroid to a block before applying
+      // axis-aligned quarter turns. Opposite corners therefore describe
+      // the same integer bounds as rotating every block, even for shells.
+      const rotated = applyDirectionalTransform([from, to], params);
+      return await executePlannedBuild(
+        this.world,
+        planCube(rotated.positions[0]!, rotated.positions[1]!, hollow),
         blockId,
-        BUILD_LIMITS.CUBE,
-        {
-          type: "cube",
-          from: corner1,
-          to: corner2,
-          material: blockId,
-          hollow: hollow,
-          direction: direction,
-          apiUsed: "Socket-BE",
-        },
-        directionalParams
+        metadata,
+        rotated.transformInfo
       );
     } catch (error) {
       return {

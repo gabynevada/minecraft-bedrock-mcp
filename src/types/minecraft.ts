@@ -422,6 +422,7 @@ export interface World {
   // ── Rich scripting-API operations (pack mode only) ────────────────────────
   effectOp(args: EffectOpArgs): Promise<PackOpResult>;
   entityOp(args: EntityOpArgs): Promise<PackOpResult>;
+  readonly supportsGuardedWrites?: boolean;
   readonly supportsRegionReads?: boolean;
   readonly supportsCompactReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;

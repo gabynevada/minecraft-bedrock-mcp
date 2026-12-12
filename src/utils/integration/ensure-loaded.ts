@@ -33,14 +33,19 @@ export interface LoadedRegionContext {
 
 let areaSeq = 0;
 
-/**
- * Names of ticking areas this process has added and not yet removed.
- *
- * `withLoadedRegion` normally removes its area in a `finally`, but a process
- * kill (SIGINT/SIGTERM) mid-build skips that, leaving areas in the user's
- * world. The shutdown handler drains this set as a best-effort cleanup.
- */
-export const activeTickingAreas = new Set<string>();
+// Key leases by adapter so shutdown cannot remove areas in another world.
+const ownedAreas = new WeakMap<World, Set<string>>();
+export function isAreaTracked(world: World, name: string): boolean {
+  return ownedAreas.get(world)?.has(name) ?? false;
+}
+export function trackArea(world: World, name: string): void {
+  let names = ownedAreas.get(world);
+  if (!names) ownedAreas.set(world, (names = new Set()));
+  names.add(name);
+}
+export function forgetArea(world: World, name: string): void {
+  ownedAreas.get(world)?.delete(name);
+}
 
 /** Cancellation must stop retry waits without preventing lease cleanup. */
 async function waitForChunks(ms: number, signal?: AbortSignal): Promise<void> {
@@ -93,15 +98,14 @@ export async function waitForRegionReady(
  */
 export async function removeTrackedTickingAreas(world: World): Promise<void> {
   await Promise.all(
-    [...activeTickingAreas].map(async (name) => {
+    [...(ownedAreas.get(world) ?? [])].map(async (name) => {
       try {
-        await world.runCommand(`tickingarea remove ${name}`, {
+        const result = await world.runCommand(`tickingarea remove ${name}`, {
           timeout: 2000,
         });
+        if (result.statusCode >= 0) forgetArea(world, name);
       } catch {
-        // Best-effort: a leftover area is preferable to blocking shutdown.
-      } finally {
-        activeTickingAreas.delete(name);
+        // Keep failed removals tracked for a later cleanup attempt.
       }
     })
   );
@@ -154,7 +158,7 @@ export async function withLoadedRegion<T>(
           `tickingarea add ${minX} ${minY} ${minZ} ${maxX} ${maxY} ${maxZ} ${name}`
         );
       addUncertain = true;
-      activeTickingAreas.add(name);
+      trackArea(world, name);
       const res = context
         ? await agentContext.run({ ...context, signal: undefined }, add)
         : await add();
@@ -162,7 +166,7 @@ export async function withLoadedRegion<T>(
       const statusCode: number = res.statusCode;
       added = statusCode >= 0;
       addUncertain = false;
-      if (!added) activeTickingAreas.delete(name);
+      if (!added) forgetArea(world, name);
     } catch {
       added = false; // best-effort; proceed without the guarantee
     }
@@ -230,13 +234,12 @@ export async function withLoadedRegion<T>(
         // A timed-out add may still have executed. The unique owned name is
         // safe to remove even when the bridge never acknowledged its creation.
         const remove = () => world.runCommand(`tickingarea remove ${name}`);
-        if (context)
-          await agentContext.run({ ...context, signal: undefined }, remove);
-        else await remove();
+        const result = context
+          ? await agentContext.run({ ...context, signal: undefined }, remove)
+          : await remove();
+        if (result.statusCode >= 0) forgetArea(world, name);
       } catch {
-        // Leave it; ticking areas survive restarts but this is best-effort.
-      } finally {
-        activeTickingAreas.delete(name);
+        // Retain ownership so graceful shutdown can retry.
       }
     }
   }

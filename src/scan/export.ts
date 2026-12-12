@@ -1,6 +1,7 @@
 import { optimizeBlocks, type Position } from "../utils/block-optimizer.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
-import type { BlockSample, VolumeObservation } from "./types.js";
+import { volumePosition } from "./reader.js";
+import type { BlockSample, VolumeObservation, PackedVolume } from "./types.js";
 
 type States = BlockSample["states"];
 const AIR_IDS = new Set([
@@ -63,7 +64,7 @@ export function validatePalette(palette?: string[]): Set<string> | null {
 
 /** State-preserving RLE export. Unknown and filtered cells are always skip. */
 export function exportSchematic(
-  observation: VolumeObservation,
+  observation: VolumeObservation | PackedVolume,
   filterPalette?: string[],
   format: "full" | "rle" = "full"
 ): SchematicExport {
@@ -100,10 +101,13 @@ export function exportSchematic(
       return -1;
     return p.x - min.x + size[0] * (p.z - min.z + size[2] * (p.y - min.y));
   };
-  let points: Array<BlockSample | undefined> = observation.points;
+  const packed = "indices" in observation ? observation : undefined;
+  let points: Array<BlockSample | undefined> =
+    "points" in observation ? observation.points : [];
   if (
-    points.length !== volume ||
-    observation.points.some((p, i) => offset(p) !== i)
+    "points" in observation &&
+    (points.length !== volume ||
+      observation.points.some((p, i) => offset(p) !== i))
   ) {
     points = Array.from({ length: volume });
     for (const p of observation.points) {
@@ -111,18 +115,11 @@ export function exportSchematic(
       if (i >= 0) points[i] = p;
     }
   }
-  for (const point of points) {
-    if (!point?.loaded || !point.block) stats.unknown++;
-    else if (AIR_IDS.has(point.block)) stats.air++;
-    else if (filter && !filter.has(point.block)) stats.filtered++;
-    else stats.matched++;
-  }
   const palette = [""];
   const paletteStates: States[] = [{}];
   const paletteIndex = new Map<string, number>();
-  const indexOf = (point: BlockSample | undefined): number => {
-    if (!point?.loaded || !point.block || (filter && !filter.has(point.block)))
-      return 0;
+  const indexOf = (point: Pick<BlockSample, "block" | "states">): number => {
+    if (!point.block || (filter && !filter.has(point.block))) return 0;
     const key = JSON.stringify([
       point.block,
       Object.entries(point.states).sort(([a], [b]) => a.localeCompare(b)),
@@ -139,15 +136,32 @@ export function exportSchematic(
   const byPermutation = new Map<number, Position[]>();
   let runIndex = -1;
   let runCount = 0;
-  for (const point of points) {
-    const index = indexOf(point);
+  // Assign output slots on first occurrence in grid order, independent of
+  // the order that concurrent slices and retries returned.
+  const remap: number[] = [];
+  for (let i = 0; i < volume; i++) {
+    const slot = packed?.indices[i] ?? 0;
+    const sample = packed
+      ? packed.palette[slot - 1]
+      : points[i]?.loaded
+        ? points[i]
+        : undefined;
+    let index = 0;
+    if (!sample?.block) stats.unknown++;
+    else {
+      if (AIR_IDS.has(sample.block)) stats.air++;
+      else if (filter && !filter.has(sample.block)) stats.filtered++;
+      else stats.matched++;
+      index = packed ? (remap[slot] ??= indexOf(sample)) : indexOf(sample);
+    }
     if (index === runIndex) runCount++;
     else {
       if (runCount > 0) voxels.push([runCount, runIndex]);
       runIndex = index;
       runCount = 1;
     }
-    if (format === "full" && point && index !== 0) {
+    if (format === "full" && index !== 0) {
+      const point = packed ? volumePosition(observation.bounds, i) : points[i]!;
       const group = byPermutation.get(index);
       if (group) group.push(point);
       else byPermutation.set(index, [point]);

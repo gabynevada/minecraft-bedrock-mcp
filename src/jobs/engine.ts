@@ -1,4 +1,9 @@
-import { JOB_LIMITS as L, operationBytes } from "./protocol.js";
+import {
+  JOB_LIMITS as L,
+  operationBytes,
+  SUBMIT_LIMIT,
+  UPLOAD_PAGE_BYTES,
+} from "./protocol.js";
 import type {
   JobOperation,
   JobReceipt,
@@ -140,6 +145,7 @@ export class JobEngine {
         generation: this.generation,
         server_time: this.now(),
         limits: L,
+        submit_commands: true,
       };
     if (a.generation !== this.generation)
       throw new Error(
@@ -150,12 +156,29 @@ export class JobEngine {
     this.prune(now);
     let j = this.active.get(a.job_id) ?? this.history.get(a.job_id);
     if (j && j.scope !== task.scope) throw new Error("JOB_NOT_FOUND");
-    if (a.action === "create") {
+    if (a.action === "create" || a.action === "submit") {
+      const submit = a.action === "submit";
+      if (
+        submit &&
+        (!task.hash ||
+          a.kind !== "commands" ||
+          !task.scope.startsWith("admin:") ||
+          !a.operations?.length ||
+          a.operations.length > SUBMIT_LIMIT ||
+          a.operations.some(
+            (op) =>
+              op.type !== "command" ||
+              typeof op.command !== "string" ||
+              op.command.length > 8192
+          ))
+      )
+        throw new Error("INVALID_SUBMISSION");
       const signature = JSON.stringify([
         a.kind,
         a.agent,
         a.agent_id,
         a.on_error ?? "stop",
+        submit ? task.hash : null,
       ]);
       if (j) {
         if (j.signature !== signature) throw new Error("JOB_ID_CONFLICT");
@@ -172,6 +195,12 @@ export class JobEngine {
         throw new Error("JOB_ID_EXPIRED");
       if (this.active.size >= L.active || this.recentIds.size >= L.recentIds)
         throw new Error("JOB_CAPACITY");
+      // Validate the complete page before acquiring a slot or executing any prefix.
+      const queue = submit
+        ? a.operations.map((op) => ({ op, bytes: operationBytes(op) }))
+        : [];
+      const bytes = queue.reduce((total, entry) => total + entry.bytes, 0);
+      if (bytes > UPLOAD_PAGE_BYTES) throw new Error("APPEND_BYTES_LIMIT");
       const context = this.runtime.acquire(task);
       j = {
         id: a.job_id,
@@ -179,16 +208,16 @@ export class JobEngine {
         kind: a.kind!,
         signature,
         state: "open",
-        sealed: false,
+        sealed: submit,
         stop: a.on_error !== "continue",
-        accepted: 0,
+        accepted: queue.length,
         completed: 0,
         succeeded: 0,
         failed: 0,
-        sequence: 0,
-        bytes: 0,
-        queue: [],
-        receipts: new Map(),
+        sequence: submit ? 1 : 0,
+        bytes,
+        queue,
+        receipts: submit ? new Map([[0, task.hash!]]) : new Map(),
         results: [],
         failures: [],
         context,

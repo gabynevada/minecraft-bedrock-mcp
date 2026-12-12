@@ -6,6 +6,73 @@ changes described below on the same machine, Bedrock version and scene.
 
 ## Bridge and pack optimizations (2026-12-12)
 
+### Cold reads, guarded writes and command batches
+
+The bridge keeps complete block permutations in a shared palette and uses
+one 16-bit index per cell. Index zero represents an unknown cell. Exact
+reads and captures can produce run-length encoding (RLE) directly. Full
+exports materialize positions for geometry. Snapshots and checkpoints still
+use independent block samples.
+
+Recovery keeps compact offsets for wholly unknown and untouched slices,
+including slices skipped after a failed request. When the first slice of a
+volume larger than four slices is entirely unloaded, the bridge drains
+in-flight reads and requests a temporary ticking area before continuing.
+Mixed and malformed slices retry missing coordinates individually. Known
+air and previously observed states survive recovery. Failed lease removal
+remains tracked by world for a final attempt at graceful shutdown.
+
+Packs advertising `guardedWrites` check all intersecting chunks and vertical
+sections before starting a single batch of at most 64 operations and 32,768
+blocks. Only an explicit `REGION_NOT_LOADED` response with no receipts permits
+fallback to a temporary ticking area. A partial result or lost acknowledgement
+cannot trigger this fallback. Longer builds and older packs keep the lease
+path. Solid cubes use one fill, and hollow cubes use up to six disjoint fills.
+Sequence preflight checks the inclusive volume and rotated height bounds.
+
+These measurements compare revision `a52154c` and this change on disposable
+Bedrock 1.26.70.3 flat worlds. The first four rows are client medians over
+three runs. The final row is one elapsed time for 65 consecutive calls to
+[the batch fixture](../tests/bds/batch-performance.ts).
+
+| Workload                             | Baseline |  Updated |
+| ------------------------------------ | -------: | -------: |
+| Initially unloaded 32³ air read, RLE | 7,029 ms | 3,654 ms |
+| Preloaded 32³ air read, RLE          | 2,844 ms | 2,919 ms |
+| Initially unloaded 64×64 text survey | 2,497 ms | 2,105 ms |
+| Preloaded 16-block diagonal line     |   785 ms |   182 ms |
+| 65 single-command batches            |  74.26 s |  33.12 s |
+
+Cold reads used 18 compact queries, down from 16 compact and 64 sparse
+queries. The survey used 12 heightmap queries, down from 20. Each warm line
+needed one pack task, down from four. A 100-command time query batch used
+three job tasks, down from five. Timing varied across runs and showed no
+consistent improvement for that batch or for preloaded reads. See
+[command submission](jobs.md) for limits and recovery behavior.
+
+Run each local workload in a separate Bun process. The measurements below
+use nine samples after two warmups on Bun 1.4.5, with no network or game
+ticks. The baseline used the corresponding point reader, cube optimizer
+and receipt store at `a52154c`.
+
+```sh
+for mode in packed points cube cube-points receipts; do
+  bun tests/bds/bridge-workloads.ts "$mode"
+done
+```
+
+| Local workload                                                | Baseline median | Updated median |
+| ------------------------------------------------------------- | --------------: | -------------: |
+| Read and export 32³ identical stairs as RLE                   |        11.56 ms |        0.98 ms |
+| Plan a solid 32³ cube                                         |        15.34 ms |       <0.01 ms |
+| Start and complete 1,000 small operation receipts at capacity |        63.94 ms |        0.69 ms |
+
+Four retained stair scans increased the reported JavaScript heap by about
+9.0 MB on the baseline and 0.25 MB with packed indices after garbage
+collection. This estimate depends on palette diversity and garbage
+collection. It excludes other process memory. Receipt eviction now keeps a
+running byte total and examines the oldest entries first.
+
 ### Scan admission and terrain analysis
 
 The bridge reserves space for a scan **before** allocating its observation
@@ -26,9 +93,9 @@ All admitted scans and views still share eight weighted dispatch permits.
 Region reads, surveys and camera views refill slots as batches complete,
 up to four outstanding batches per invocation. A transport failure stops
 refills and skips pending slices that have yet to start. Running reads drain
-before sparse recovery. Packs advertising `compactReads` accept 512-column
+before recovery. Packs advertising `compactReads` accept 512-column
 heightmap slices with a palette and x-fastest offsets. Each costs two
-permits. Unknown columns retry with explicit coordinates. Compact views
+permits. Mixed slices retry only missing columns by coordinate. Compact views
 encode runs of empty sky while preserving glass flags and hit details.
 Older packs retain explicit heightmap coordinates and full ray records.
 The bridge retains the original ordering barriers between reads and writes.
@@ -164,8 +231,8 @@ and validation reviews refined the original proposal before implementation:
   bounds, linear offset and count; responses carry a palette of complete block
   states and indices in x/z/y order. Index -1 means unknown, while air has an
   ordinary palette entry. Slices contain at most 2,048 cells and regions at most
-  32,768 cells. Recovery reads only missing coordinates using the existing
-  sparse protocol. Older packs retain the old path. Fresh reads span multiple
+  32,768 cells. Recovery uses compact slices for wholly missing regions
+  and sparse requests for gaps among known cells. Older packs retain the old path. Fresh reads span multiple
   ticks and do not promise an atomic world snapshot.
 - Share the native readiness check between write loading and scan recovery.
   Explicit readiness skips the 800 ms fallback; unknown, unsupported, failed,

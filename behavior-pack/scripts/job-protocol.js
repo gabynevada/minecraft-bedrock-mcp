@@ -20,3 +20,4 @@ export function operationBytes(op) {
     return JSON.stringify(op).length * 3;
 }
 export const UPLOAD_PAGE_BYTES = 200000;
+export const SUBMIT_LIMIT = 512;

@@ -276,6 +276,18 @@ try {
     );
     assert.equal(result.data["blocksPlaced"], 32768);
     assert.equal(result.data["fullyPlaced"], true);
+    const after = await status("dense-fill");
+    function completed(snapshot: Data, task: string): number {
+      const tasks = object(object(snapshot["performance"])["tasks"]);
+      return Number(object(tasks[task] ?? {})["completed"] ?? 0);
+    }
+    for (const task of ["cmd", "blockQueryOp.loaded", "blockWriteBatchOp"]) {
+      assert.equal(
+        completed(after, task) - completed(before, task),
+        task === "blockWriteBatchOp" ? 1 : 0,
+        `Warm fill task count: ${task}`
+      );
+    }
     const warmup = await call(
       "block_query",
       { op: "read", bounds: small },

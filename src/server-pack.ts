@@ -1,3 +1,4 @@
+import { removeTrackedTickingAreas } from "./utils/integration/ensure-loaded.js";
 import { GoalService } from "./controller/goals.js";
 import { AgentGoalTool } from "./tools/core/agent-goal.js";
 import { JobService } from "./jobs/service.js";
@@ -573,6 +574,7 @@ export class MinecraftPackMCPServer {
     this.resultArtifacts.clear();
     await this.goals.stop();
     await this.agents.stop();
+    await removeTrackedTickingAreas(this.bridge.world);
     this.bridge.stop();
   }
 }

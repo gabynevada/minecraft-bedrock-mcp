@@ -627,6 +627,7 @@ async function sendHello() {
             simulatedPlayer: true,
             biomes: true,
             bulkBlockWrites: true,
+            guardedWrites: true,
             ownedEntityGroups: true,
             blockWriteModes: true,
             regionReadiness: true,

@@ -598,6 +598,28 @@ export async function handleBlockWriteBatch(
     task.operations.length > 64
   )
     return fail(task.id, "Block write batch capped at 64 operations");
+  if (task.requireLoaded) {
+    // Probe the actual batch bounds, including vertical sections, before
+    // issuing any mutation. Only this explicit refusal permits a lease retry.
+    const dim = getOverworld();
+    const points = task.operations.flatMap((op) => [op.from, op.to]);
+    const axis = (key: keyof Vec3) => points.map((p) => p[key]);
+    const ready = await probeLoadedRegion(
+      {
+        x: Math.min(...axis("x")),
+        y: Math.min(...axis("y")),
+        z: Math.min(...axis("z")),
+      },
+      {
+        x: Math.max(...axis("x")),
+        y: Math.max(...axis("y")),
+        z: Math.max(...axis("z")),
+      },
+      (location) => dim.getBlock(location)?.isValid === true,
+      () => workBudget.checkpoint()
+    );
+    if (!ready.loaded) return ok(task.id, { notStarted: "REGION_NOT_LOADED" });
+  }
   const receipts: Array<{ success: boolean; placed?: number; error?: string }> =
     [];
   for (const operation of task.operations) {

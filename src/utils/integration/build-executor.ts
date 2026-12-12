@@ -6,6 +6,7 @@
 import type { World } from "../../types/minecraft.js";
 import {
   optimizeBlocks,
+  type OptimizationResult,
   getOptimizationStats,
   Position,
 } from "../block-optimizer.js";
@@ -13,9 +14,16 @@ import {
   applyDirectionalTransform,
   DirectionalParams,
 } from "./rotation-transformer.js";
-import { withLoadedRegion, boundsOfRectangles } from "./ensure-loaded.js";
-import { writeBlockBatches, writeVolume } from "./bulk-writes.js";
-import { UncertainBlockWriteError } from "./write-errors.js";
+import { boundsOfRectangles } from "./ensure-loaded.js";
+import {
+  withWriteRegion,
+  writeBlockBatches,
+  writeVolume,
+} from "./bulk-writes.js";
+import {
+  RegionNotLoadedError,
+  UncertainBlockWriteError,
+} from "./write-errors.js";
 
 export interface OptimizedBuildResult {
   success: boolean;
@@ -74,9 +82,30 @@ export async function executeBuildWithOptimization(
       transformInfo = result.transformInfo;
     }
 
-    // Optimize block placement
-    const optimization = optimizeBlocks(finalPositions);
+    return await executePlannedBuild(
+      world,
+      optimizeBlocks(finalPositions),
+      blockId,
+      additionalData,
+      transformInfo
+    );
+  } catch (error) {
+    return {
+      success: false,
+      message: `Building error: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
 
+/** Shared placement and receipt handling for generated and preplanned shapes. */
+export async function executePlannedBuild(
+  world: World,
+  optimization: OptimizationResult,
+  blockId: string,
+  additionalData: Record<string, unknown>,
+  transformInfo = ""
+): Promise<OptimizedBuildResult> {
+  try {
     // Execute fillBlocks with the optimized cuboids.
     // Track the SERVER-CONFIRMED placed count, not the intended count.
     // world.fillBlocks() returns the real placed count from the pack (only
@@ -95,45 +124,47 @@ export async function executeBuildWithOptimization(
       placementUncertain: boolean;
     };
 
-    // Perform the writes while a temporary ticking area keeps the target
-    // region loaded — otherwise builds away from any player silently fail
-    // (confirmed by the Track 2 experiment). Best-effort: if the ticking
-    // area can't be added, the writes still run.
-    //
-    // Counters are local to each invocation: withLoadedRegion may call this
-    // more than once (backoff retry while sky chunks are still generating),
-    // and fillBlocks is idempotent, so each attempt is a clean re-measure
-    // rather than an accumulation that would double-count on retry.
+    // A single guarded batch probes readiness before placement. The leased
+    // path can retry short writes while newly generated chunks settle.
+    // Count each attempt independently to avoid double-counting retries.
     const operations = optimization.rectangles.map((rect) => ({
       ...rect,
       blockId,
     }));
-    const writeAll = async (): Promise<WriteOutcome> => {
+    const writeAll = async (requireLoaded = false): Promise<WriteOutcome> => {
       let placed = 0;
       let rectanglesDone = 0;
       let countEstimated = false;
       let placementUncertain = false;
       let failure: WriteFailure | null = null;
       try {
-        await writeBlockBatches(world, operations, (receipt, index) => {
-          const operation = operations[index]!;
-          if (!receipt.success) {
-            failure = {
-              rect: operation,
-              errorMsg: receipt.error ?? "Block placement failed",
-            };
-            return;
-          }
-          if (typeof receipt.placed === "number") {
-            placed += receipt.placed;
-          } else {
-            // Legacy adapters may omit counts; report the estimate explicitly.
-            placed += writeVolume(operation);
-            countEstimated = true;
-          }
-          rectanglesDone++;
-        });
+        await writeBlockBatches(
+          world,
+          operations,
+          (receipt, index) => {
+            const operation = operations[index]!;
+            if (!receipt.success) {
+              failure = {
+                rect: operation,
+                errorMsg: receipt.error ?? "Block placement failed",
+              };
+              return;
+            }
+            if (typeof receipt.placed === "number") {
+              placed += receipt.placed;
+            } else {
+              // Legacy adapters may omit counts; report the estimate explicitly.
+              placed += writeVolume(operation);
+              countEstimated = true;
+            }
+            rectanglesDone++;
+          },
+          true,
+          undefined,
+          requireLoaded
+        );
       } catch (error) {
+        if (error instanceof RegionNotLoadedError) throw error;
         // Counts from previously acknowledged batches stay valid. The first
         // unacknowledged rectangle marks where placement became uncertain.
         failure = {
@@ -163,9 +194,13 @@ export async function executeBuildWithOptimization(
       (o.failure === null && o.placed >= requestedTotal);
 
     const bounds = boundsOfRectangles(optimization.rectangles);
-    const outcome: WriteOutcome = bounds
-      ? await withLoadedRegion(world, bounds, writeAll, 800, isComplete)
-      : await writeAll();
+    const outcome = await withWriteRegion(
+      world,
+      bounds,
+      operations,
+      writeAll,
+      isComplete
+    );
 
     const failure = outcome.failure;
     const actualBlocksPlaced = outcome.placed;

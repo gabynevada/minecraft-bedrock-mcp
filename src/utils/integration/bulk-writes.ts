@@ -5,8 +5,15 @@ import {
   type BlockWriteOperation,
   type BlockWriteReceipt,
 } from "../../types/block-writes.js";
-import { isBenignZeroFill } from "./ensure-loaded.js";
-import { UncertainBlockWriteError } from "./write-errors.js";
+import {
+  isBenignZeroFill,
+  withLoadedRegion,
+  type RegionBounds,
+} from "./ensure-loaded.js";
+import {
+  RegionNotLoadedError,
+  UncertainBlockWriteError,
+} from "./write-errors.js";
 import { PackTaskError } from "../../transport/pack-errors.js";
 
 // Bound ordinary batches by work as well as operation count. A single larger
@@ -19,6 +26,32 @@ export function writeVolume(operation: BlockWriteOperation): number {
     (Math.abs(operation.to.y - operation.from.y) + 1) *
     (Math.abs(operation.to.z - operation.from.z) + 1)
   );
+}
+
+/** A single bounded batch can check readiness in the same pack task.
+ * After any write we must return its receipts, even for partial placement. */
+export async function withWriteRegion<T>(
+  world: World,
+  bounds: RegionBounds | null,
+  operations: readonly BlockWriteOperation[],
+  run: (requireLoaded?: boolean) => Promise<T>,
+  isComplete?: (value: T) => boolean
+): Promise<T> {
+  if (!bounds) return run();
+  if (
+    world.supportsGuardedWrites &&
+    world.writeBlocks &&
+    operations.length <= BLOCK_WRITE_BATCH_LIMIT &&
+    operations.reduce((sum, op) => sum + writeVolume(op), 0) <=
+      BATCH_VOLUME_LIMIT
+  ) {
+    try {
+      return await run(true);
+    } catch (error) {
+      if (!(error instanceof RegionNotLoadedError)) throw error;
+    }
+  }
+  return withLoadedRegion(world, bounds, () => run(), 800, isComplete);
 }
 
 async function writeIndividually(
@@ -83,7 +116,8 @@ export async function writeBlockBatches(
   operations: readonly BlockWriteOperation[],
   onReceipt: (receipt: BlockWriteReceipt, index: number) => void,
   stopOnError = true,
-  assertActive?: () => void
+  assertActive?: () => void,
+  requireLoaded = false
 ): Promise<void> {
   const context = agentContext.getStore();
   const check = () => {
@@ -103,7 +137,10 @@ export async function writeBlockBatches(
     const batch = operations.slice(start, end);
     const send = () =>
       world.writeBlocks
-        ? world.writeBlocks(batch, { stopOnError })
+        ? world.writeBlocks(batch, {
+            stopOnError,
+            ...(requireLoaded ? { requireLoaded: true } : {}),
+          })
         : writeIndividually(world, batch, stopOnError, assertActive);
     let receipts: BlockWriteReceipt[];
     try {
@@ -111,6 +148,8 @@ export async function writeBlockBatches(
         ? await agentContext.run({ ...context, signal: undefined }, send)
         : await send();
     } catch (error) {
+      if (requireLoaded && start === 0 && error instanceof RegionNotLoadedError)
+        throw error;
       if (error instanceof UncertainBlockWriteError) {
         const prefix = error.acknowledgedReceipts;
         if (

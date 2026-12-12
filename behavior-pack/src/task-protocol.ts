@@ -156,6 +156,7 @@ export interface TaskBlockWriteOp {
 }
 
 export interface TaskBlockWriteBatchOp {
+  requireLoaded?: boolean;
   type: "blockWriteBatchOp";
   id: string;
   operations: Array<{

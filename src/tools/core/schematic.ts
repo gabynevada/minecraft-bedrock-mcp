@@ -16,7 +16,7 @@ import {
   type SchematicTransform,
 } from "./schematic-transform.js";
 import { readBatches } from "../../utils/bounded-reads.js";
-import { readVolume } from "../../scan/reader.js";
+import { readVolume, readPackedVolume } from "../../scan/reader.js";
 import { exportSchematic, validatePalette } from "../../scan/export.js";
 import {
   calculateVolume,
@@ -24,11 +24,9 @@ import {
   Position,
   Rectangle,
 } from "../../utils/block-optimizer.js";
+import { boundsOfRectangles } from "../../utils/integration/ensure-loaded.js";
 import {
-  withLoadedRegion,
-  boundsOfRectangles,
-} from "../../utils/integration/ensure-loaded.js";
-import {
+  withWriteRegion,
   writeBlockBatches,
   writeVolume,
 } from "../../utils/integration/bulk-writes.js";
@@ -359,7 +357,7 @@ export class SchematicTool extends BaseTool {
         if (!args.bounds)
           return this.createErrorResponse("Capture bounds required");
         validatePalette(args.palette);
-        const observation = await readVolume(world, args.bounds);
+        const observation = await readPackedVolume(world, args.bounds);
         if (this.worldEpoch !== epoch)
           throw new Error("World changed during schematic capture");
         return {
@@ -698,7 +696,7 @@ export class SchematicTool extends BaseTool {
       states: spec.states,
     }));
 
-    const placeAll = async () => {
+    const placeAll = async (requireLoaded = false) => {
       // Re-measure any retry rather than accumulating prior partial counts.
       placed.clear();
       failures.length = 0;
@@ -730,7 +728,8 @@ export class SchematicTool extends BaseTool {
               throw new UncertainBlockWriteError(
                 "World changed during schematic placement; subsequent writes stopped"
               );
-          }
+          },
+          requireLoaded
         );
       } catch (error) {
         if (!(error instanceof UncertainBlockWriteError)) throw error;
@@ -754,8 +753,7 @@ export class SchematicTool extends BaseTool {
       };
     if (checkpoint) checkpoint.uncertain = true;
     try {
-      if (bounds) await withLoadedRegion(world, bounds, placeAll);
-      else await placeAll();
+      await withWriteRegion(world, bounds, operations, placeAll);
     } catch (error) {
       cancelled = !!agentContext.getStore()?.signal?.aborted;
       if (!cancelled) placementUncertain = true;
