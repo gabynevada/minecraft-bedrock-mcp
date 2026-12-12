@@ -7,7 +7,7 @@ import { EntityGroups } from "./entity-groups.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 import { takeAgentChanges, takeJobCompletions } from "./agent-events.js";
 import { handleBiomeOp } from "./biome-ops.js";
-import { runTaskBatch, flushBeforeTask } from "./task-results.js";
+import { ReadInbox, runTaskBatch, flushBeforeTask } from "./task-results.js";
 import { ResultOutbox } from "./result-outbox.js";
 /**
  * Minecraft MCP Bridge — Behavior Pack Entry Point
@@ -40,14 +40,21 @@ const PACK_VERSION = "1.0.0";
 const POLL_INTERVAL_TICKS = 1; // ~50 ms
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 let agentEventToken = "";
+const readInbox = new ReadInbox(agentGeneration);
 async function post(path, body) {
     return postJson(path, JSON.stringify(body));
 }
-async function postJson(path, body) {
+async function postJson(path, body, next = false) {
     const req = new HttpRequest(`${BRIDGE_URL}${path}`);
     req.method = HttpRequestMethod.Post;
     req.body = body;
     req.headers = [new HttpHeader("Content-Type", "application/json")];
+    if (path === "/api/results" && agentEventToken) {
+        if (next)
+            req.headers.push(new HttpHeader("X-MCP-Next", agentEventToken));
+        if (readInbox.accepted)
+            req.headers.push(new HttpHeader("X-MCP-Dispatch", readInbox.accepted));
+    }
     if (path === "/api/agent-events" || path === "/api/metrics")
         req.headers.push(new HttpHeader("Authorization", `Bearer ${agentEventToken}`));
     const response = await http.request(req);
@@ -65,13 +72,21 @@ async function poll() {
         const req = new HttpRequest(`${BRIDGE_URL}/api/poll`);
         req.method = HttpRequestMethod.Get;
         // Older bridges ignore this opt-in header and reply immediately.
-        if (agentEventToken)
+        if (agentEventToken) {
             req.headers = [new HttpHeader("X-MCP-Poll", agentEventToken)];
+            if (readInbox.accepted)
+                req.headers.push(new HttpHeader("X-MCP-Dispatch", readInbox.accepted));
+        }
         const res = await http.request(req);
         if (res.status !== 200)
             return null;
         const body = JSON.parse(res.body);
-        return { tasks: body.tasks ?? [], connected: body.connected !== false };
+        return {
+            tasks: body.dispatch
+                ? readInbox.accept(body.dispatch)
+                : (body.tasks ?? []),
+            connected: body.connected !== false,
+        };
     }
     catch {
         return null;
@@ -622,13 +637,26 @@ async function tick() {
             registered = false;
             return;
         }
-        if (res.tasks.length === 0)
-            return;
-        await runTaskBatch(res.tasks, async (task) => {
-            const started = Date.now();
-            const result = await executeTask(task);
-            return { ...result, executionMs: Date.now() - started };
-        }, deliverResults, () => Date.now(), flushBeforeTask, (result) => resultOutbox.retain(result));
+        let tasks = res.tasks;
+        for (let batch = 1; tasks.length && batch <= 8; batch++) {
+            let next = [];
+            await runTaskBatch(tasks, async (task) => {
+                const started = Date.now();
+                const result = await executeTask(task);
+                return { ...result, executionMs: Date.now() - started };
+            }, async (_, final) => {
+                if (!final || batch === 8)
+                    return deliverResults();
+                await resultOutbox.flush(agentGeneration, async (body) => {
+                    const response = JSON.parse(await postJson("/api/results", body, true));
+                    if (!response.ok)
+                        throw new Error("Missing result acknowledgement");
+                    if (response.dispatch)
+                        next = readInbox.accept(response.dispatch);
+                });
+            }, () => Date.now(), flushBeforeTask, (result) => resultOutbox.retain(result));
+            tasks = next;
+        }
     }
     catch {
         // Any unexpected failure: force re-registration on the next tick.

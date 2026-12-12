@@ -20,6 +20,7 @@ test("capabilities require explicit true and their underlying protocol", () => {
     sparseRegions: true,
     guardedViews: true,
     jobEvents: true,
+    readDispatch: true,
     compactReads: "true" as unknown as boolean,
     biomes: true,
   });

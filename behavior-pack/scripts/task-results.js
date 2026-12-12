@@ -1,3 +1,26 @@
+/** The pack has a single serial poll loop. Only the current unacknowledged
+ * dispatch can be offered again, even after re-registering with the bridge. */
+export class ReadInbox {
+    constructor(generation) {
+        this.generation = generation;
+        this.accepted = "";
+    }
+    accept(dispatch) {
+        if (dispatch.generation !== this.generation ||
+            typeof dispatch.dispatchId !== "string" ||
+            !dispatch.dispatchId ||
+            !Array.isArray(dispatch.tasks) ||
+            !dispatch.tasks.length ||
+            dispatch.tasks.length > 20 ||
+            dispatch.tasks.some((t) => t.type !== "blockQueryOp" || !t.id) ||
+            new Set(dispatch.tasks.map((t) => t.id)).size !== dispatch.tasks.length)
+            throw new Error("Invalid read dispatch");
+        if (dispatch.dispatchId === this.accepted)
+            return [];
+        this.accepted = dispatch.dispatchId;
+        return dispatch.tasks;
+    }
+}
 /** Flush cheap results before a handler likely to span multiple ticks. Small
  * region slices stay grouped just like the existing sparse scan batches. */
 export function flushBeforeTask(task) {
@@ -18,13 +41,14 @@ export async function runTaskBatch(tasks, execute, post, now, expensive, retain)
     let error;
     let failed = false;
     let lastFlush = now();
+    let complete = false;
     const flush = () => {
         if (inFlight || buffered.length === 0 || failed)
             return;
         const results = buffered;
         buffered = [];
         lastFlush = now();
-        inFlight = post(results).then(() => {
+        inFlight = post(results, complete).then(() => {
             inFlight = undefined;
         }, (reason) => {
             failed = true;
@@ -40,6 +64,7 @@ export async function runTaskBatch(tasks, execute, post, now, expensive, retain)
             const result = await execute(tasks[i]);
             retain?.(result);
             buffered.push(result);
+            complete = i === tasks.length - 1;
             if (buffered.length >= 20 ||
                 now() - lastFlush >= 100 ||
                 (next !== undefined && expensive(next)))

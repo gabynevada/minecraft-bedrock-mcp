@@ -17,6 +17,7 @@ export const PACK_CAPABILITIES = {
     agentEvents: true,
     jobEvents: true,
     resultReceipts: true,
+    readDispatch: true,
 };
 /** Missing flags, malformed values and incomplete feature combinations
  * select legacy behavior on every registration. */
@@ -31,5 +32,6 @@ export function negotiateCapabilities(raw = {}) {
     c.sparseRegions && (c.sparseRegions = c.uniformRegions);
     c.guardedViews && (c.guardedViews = c.compactReads && c.regionReadiness);
     c.jobEvents && (c.jobEvents = c.agentEvents);
+    c.readDispatch && (c.readDispatch = c.simulatedPlayer && c.resultReceipts);
     return c;
 }
