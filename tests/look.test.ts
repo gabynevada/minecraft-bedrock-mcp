@@ -1,3 +1,4 @@
+import { PackTaskError } from "../src/transport/pack-errors.js";
 import { agentContext } from "../src/agent/context.js";
 import { expect, test, describe } from "bun:test";
 import {
@@ -372,4 +373,43 @@ test("cancelled or unauthorized views never start a guarded fallback lease", asy
   );
   expect(result.success).toBe(false);
   expect(calls).toEqual(["view"]);
+});
+
+test("look splits only the timed-out strip and does not retry a world change", async () => {
+  for (const code of ["PACK_TASK_TIMEOUT", "WORLD_CHANGED"]) {
+    const tool = new LookTool();
+    const batches: string[] = [];
+    const world = {
+      supportsCompactReads: true,
+      blockQueryOp: async (args) => {
+        if (args.op === "loaded")
+          return { statusCode: 0, statusMessage: "", data: { loaded: true } };
+        const { rowStart, rowEnd, width } = args;
+        batches.push(rowStart + "-" + rowEnd);
+        if (rowStart === 0 && rowEnd === 42)
+          throw new PackTaskError("test", "unknown", code);
+        return {
+          statusCode: 0,
+          statusMessage: "",
+          data: {
+            rowStart,
+            rowEnd,
+            stride: VIEW_STRIDE,
+            palette: [],
+            rays: [-width! * (rowEnd! - rowStart!)],
+          },
+        };
+      },
+    } satisfies Partial<World>;
+    tool.setWorld(world as World);
+    const result = await tool.execute({ x: 0, y: 65, z: 0, quality: "low" });
+    if (code === "PACK_TASK_TIMEOUT") {
+      expect(result.success).toBe(true);
+      expect(batches.sort()).toEqual(["0-21", "0-42", "21-42", "42-54"]);
+      expect(result.data).toMatchObject({ camera: { splitBatches: 1 } });
+    } else {
+      expect(result.success).toBe(false);
+      expect(batches).not.toContain("0-21");
+    }
+  }
 });

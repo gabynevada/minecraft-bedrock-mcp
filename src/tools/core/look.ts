@@ -13,6 +13,7 @@ import {
   withLoadedRegion,
   isRegionReady,
 } from "../../utils/integration/ensure-loaded.js";
+import { PackTaskError } from "../../transport/pack-errors.js";
 import { readPermits } from "../../transport/work-policy.js";
 import { SCAN_LIMITS } from "../../utils/constants/scan-limits.js";
 import { readBatches } from "../../utils/bounded-reads.js";
@@ -243,7 +244,10 @@ export class LookTool extends BaseTool {
             `${label} requires all three coordinates.`
           );
       }
-      const player = await this.resolvePlayer(args.player_name);
+      const player =
+        args.x !== undefined && !args.player_name
+          ? null
+          : await this.resolvePlayer(args.player_name);
       if (args.player_name && !player) {
         return this.createErrorResponse(`Player ${args.player_name} not found`);
       }
@@ -313,6 +317,7 @@ export class LookTool extends BaseTool {
       const paletteIndex = new Map<string, number>();
       const rays = new Int32Array(width * height * VIEW_STRIDE);
       let attempted = false;
+      let splitBatches = 0;
       const cast = async (guard?: { from: Vec3; to: Vec3 }) => {
         let ready = true;
         // A retry can turn a previously populated row into an empty sky run.
@@ -326,13 +331,15 @@ export class LookTool extends BaseTool {
           { length: Math.ceil(height / rows) },
           (_, i) => i * rows
         );
-        await readBatches(
-          starts,
-          1,
-          async ([rowStart = 0]) => {
-            const rowEnd = Math.min(height, rowStart + rows);
-            const compact = this.world!.supportsCompactReads === true;
-            const res = await this.world!.blockQueryOp({
+        const readRows = async (
+          rowStart: number,
+          rowEnd: number,
+          split = true
+        ): Promise<boolean> => {
+          const compact = this.world!.supportsCompactReads === true;
+          let res;
+          try {
+            res = await this.world!.blockQueryOp({
               op: "view",
               ...(guard ? { guard } : {}),
               ...(compact ? { compact: true } : {}),
@@ -346,72 +353,93 @@ export class LookTool extends BaseTool {
               rowEnd,
               maxDistance,
             });
-            if (res.statusCode < 0) {
-              throw new Error(res.statusMessage || "view raycast failed");
+          } catch (error) {
+            // Recover only the timed-out read, within the original permit.
+            // Never retry a world change, cancellation or a mutation.
+            if (
+              !split ||
+              rowEnd - rowStart < 2 ||
+              !(error instanceof PackTaskError) ||
+              error.code !== "PACK_TASK_TIMEOUT"
+            )
+              throw error;
+            splitBatches++;
+            const middle = Math.floor((rowStart + rowEnd) / 2);
+            return (
+              (await readRows(rowStart, middle, false)) &&
+              (await readRows(middle, rowEnd, false))
+            );
+          }
+          if (res.statusCode < 0) {
+            throw new Error(res.statusMessage || "view raycast failed");
+          }
+          const data = (res.data ?? {}) as {
+            guarded?: boolean;
+            notReady?: boolean;
+            palette?: string[];
+            rays?: number[];
+            stride?: number;
+            rowStart?: number;
+            rowEnd?: number;
+          };
+          if (guard && (data.notReady || data.guarded !== true)) {
+            ready = false;
+            return false;
+          }
+          if (
+            compact &&
+            (data.stride !== VIEW_STRIDE ||
+              data.rowStart !== rowStart ||
+              data.rowEnd !== rowEnd ||
+              !Array.isArray(data.rays) ||
+              !Array.isArray(data.palette))
+          )
+            throw new Error("Invalid view row batch");
+          // Remap this batch's palette into the frame's.
+          const remap = (data.palette ?? []).map((id) => {
+            let pi = paletteIndex.get(id);
+            if (pi === undefined) {
+              pi = palette.length;
+              palette.push(id);
+              paletteIndex.set(id, pi);
             }
-            const data = (res.data ?? {}) as {
-              guarded?: boolean;
-              notReady?: boolean;
-              palette?: string[];
-              rays?: number[];
-              stride?: number;
-              rowStart?: number;
-              rowEnd?: number;
-            };
-            if (guard && (data.notReady || data.guarded !== true)) {
-              ready = false;
-              return false;
+            return pi + 1;
+          });
+          const src = data.rays ?? [];
+          let at = rowStart * width * VIEW_STRIDE;
+          const end = rowEnd * width * VIEW_STRIDE;
+          for (let k = 0; k < src.length;) {
+            const index = src[k++]!;
+            // The frame starts zeroed. Skip empty pixels without expanding
+            // them into another array or touching adjacent row batches.
+            if (compact && index < 0) {
+              if (
+                !Number.isSafeInteger(index) ||
+                -index > (end - at) / VIEW_STRIDE
+              )
+                throw new Error("Invalid view sky run");
+              at -= index * VIEW_STRIDE;
+              continue;
             }
             if (
               compact &&
-              (data.stride !== VIEW_STRIDE ||
-                data.rowStart !== rowStart ||
-                data.rowEnd !== rowEnd ||
-                !Array.isArray(data.rays) ||
-                !Array.isArray(data.palette))
+              (!Number.isSafeInteger(index) || index > remap.length)
             )
-              throw new Error("Invalid view row batch");
-            // Remap this batch's palette into the frame's.
-            const remap = (data.palette ?? []).map((id) => {
-              let pi = paletteIndex.get(id);
-              if (pi === undefined) {
-                pi = palette.length;
-                palette.push(id);
-                paletteIndex.set(id, pi);
-              }
-              return pi + 1;
-            });
-            const src = data.rays ?? [];
-            let at = rowStart * width * VIEW_STRIDE;
-            const end = rowEnd * width * VIEW_STRIDE;
-            for (let k = 0; k < src.length;) {
-              const index = src[k++]!;
-              // The frame starts zeroed. Skip empty pixels without expanding
-              // them into another array or touching adjacent row batches.
-              if (compact && index < 0) {
-                if (
-                  !Number.isSafeInteger(index) ||
-                  -index > (end - at) / VIEW_STRIDE
-                )
-                  throw new Error("Invalid view sky run");
-                at -= index * VIEW_STRIDE;
-                continue;
-              }
-              if (
-                compact &&
-                (!Number.isSafeInteger(index) || index > remap.length)
-              )
-                throw new Error("Invalid view palette index");
-              if (at >= end || k + VIEW_STRIDE - 1 > src.length)
-                throw new Error("Invalid view ray count");
-              rays[at++] = index > 0 ? (remap[index - 1] ?? 0) : 0;
-              for (let field = 1; field < VIEW_STRIDE; field++)
-                rays[at++] = src[k++]!;
-            }
-            if (compact && at !== end)
-              throw new Error("Incomplete view ray batch");
-            return true;
-          },
+              throw new Error("Invalid view palette index");
+            if (at >= end || k + VIEW_STRIDE - 1 > src.length)
+              throw new Error("Invalid view ray count");
+            rays[at++] = index > 0 ? (remap[index - 1] ?? 0) : 0;
+            for (let field = 1; field < VIEW_STRIDE; field++)
+              rays[at++] = src[k++]!;
+          }
+          if (compact && at !== end)
+            throw new Error("Incomplete view ray batch");
+          return true;
+        };
+        await readBatches(
+          starts,
+          1,
+          ([start = 0]) => readRows(start, Math.min(start + rows, height)),
           {
             scope: this.world!,
             rolling: true,
@@ -521,6 +549,7 @@ export class LookTool extends BaseTool {
             pitch: r1(pitch),
             fov,
             maxDistance,
+            splitBatches,
           },
           ...(c
             ? {

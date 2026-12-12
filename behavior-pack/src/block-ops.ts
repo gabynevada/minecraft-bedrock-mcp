@@ -220,6 +220,9 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
       dz /= len;
       const dir = { x: dx, y: dy, z: dz };
 
+      // Bedrock counts voxel crossings on oblique rays. Give the native
+      // traversal enough steps, then enforce the actual spherical range below.
+      const crossings = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
       let origin = eye;
       let travelled = 0;
       let throughGlass = 0;
@@ -230,7 +233,7 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
           hit = dim.getBlockFromRay(origin, dir, {
             includeLiquidBlocks: true,
             includePassableBlocks: true,
-            maxDistance: maxDistance - travelled,
+            maxDistance: Math.ceil((maxDistance - travelled) * crossings) + 2,
           });
         } catch {
           hit = undefined; // unloaded chunk
@@ -247,6 +250,7 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
           hp.y - origin.y,
           hp.z - origin.z
         );
+        if (travelled + seg > maxDistance) break;
         const typeId = hit.block.typeId;
         if (
           pass < VIEW_SEE_THROUGH &&

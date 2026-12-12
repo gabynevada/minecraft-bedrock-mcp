@@ -18,7 +18,29 @@ export const JOB_LIMITS = {
   perTick: 64,
   tickBudgetMs: 3,
 } as const;
+export interface BuildCell {
+  position: Point;
+  block: string;
+  /** Face of the support, not the target. Defaults to Up. */
+  face?: AgentInput["face"];
+}
+export interface BuildPattern {
+  origin: Point;
+  palette: Record<string, string>;
+  rows: string[];
+}
+export interface BuildMetrics {
+  placed: number;
+  matched: number;
+  attempts: number;
+  retries: number;
+  moves: number;
+  distance: number;
+  swaps: number;
+  ticks: number;
+}
 export type JobOperation =
+  | ({ type: "build" } & BuildCell)
   | { type: "command"; command: string }
   | {
       type: "set";
@@ -44,6 +66,7 @@ export const UPLOAD_PAGE_BYTES = 200_000;
 export interface JobInput {
   action:
     | "capabilities"
+    | "blueprint"
     | "create"
     | "append"
     | "seal"
@@ -58,6 +81,7 @@ export interface JobInput {
   on_error?: "stop" | "continue";
   sequence?: number;
   operations?: JobOperation[];
+  blocks?: BuildCell[] | BuildPattern;
   after?: number;
   wait_ms?: number;
 }
@@ -79,6 +103,7 @@ export interface JobTask {
   actor?: AgentTask;
 }
 export interface OperationResult {
+  build?: BuildMetrics;
   success: boolean;
   message?: string;
   data?: unknown;
@@ -86,6 +111,7 @@ export interface OperationResult {
 /** Only the first successful create can confirm an ownership transfer. */
 export type JobCreation = JobSummary & { transferred_agent_id?: string };
 export interface JobSummary {
+  build?: BuildMetrics;
   completion_events?: boolean;
   job_id: string;
   generation: string;

@@ -4,12 +4,19 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Client } from "@modelcontextprotocol/client";
 import { operationBytes, UPLOAD_PAGE_BYTES } from "../jobs/protocol.js";
 import type {
+  BuildCell,
+  BuildPattern,
   JobInput,
   JobOperation,
   JobReceipt,
   JobSummary,
 } from "../jobs/protocol.js";
-export type { JobOperation, JobSummary } from "../jobs/protocol.js";
+export type {
+  BuildCell,
+  BuildMetrics,
+  JobOperation,
+  JobSummary,
+} from "../jobs/protocol.js";
 export class JobError extends Error {}
 export class JobsClient {
   constructor(
@@ -94,6 +101,17 @@ export class JobsClient {
   async create(
     options: Pick<JobInput, "kind" | "agent" | "agent_id" | "on_error">
   ): Promise<MinecraftJob> {
+    return this.start({ action: "create", ...options });
+  }
+  /** Submit an ordered physical build. Save the returned key before waiting. */
+  async blueprint(
+    selector: ({ agent: string } | { agent_id: string }) &
+      Pick<JobInput, "on_error" | "wait_ms">,
+    blocks: BuildCell[] | BuildPattern
+  ): Promise<MinecraftJob> {
+    return this.start({ action: "blueprint", ...selector, blocks });
+  }
+  private async start(input: JobInput): Promise<MinecraftJob> {
     const cap = await this.call<{ generation: string; server_time: number }>({
       action: "capabilities",
     });
@@ -102,8 +120,7 @@ export class JobsClient {
       generation: cap.generation,
     };
     const state = await this.call<JobSummary>({
-      action: "create",
-      ...options,
+      ...input,
       ...key,
     });
     return new MinecraftJob(this, state);

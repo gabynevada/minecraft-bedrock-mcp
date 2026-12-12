@@ -31,6 +31,14 @@ export class JobEngine {
     summary(j) {
         return {
             job_id: j.id,
+            ...(j.build
+                ? {
+                    build: {
+                        ...j.build,
+                        distance: Math.round(j.build.distance * 100) / 100,
+                    },
+                }
+                : {}),
             generation: this.generation,
             kind: j.kind,
             state: j.state,
@@ -73,6 +81,13 @@ export class JobEngine {
     record(j, result) {
         const entry = j.queue.shift();
         j.bytes -= entry.bytes;
+        if (result.build) {
+            if (!j.build)
+                j.build = { ...result.build };
+            else
+                for (const key of Object.keys(result.build))
+                    j.build[key] += result.build[key];
+        }
         j.results.push({ ...result, index: j.completed++ });
         if (j.results.length > L.results)
             j.results.shift();
@@ -103,6 +118,7 @@ export class JobEngine {
                 server_time: this.now(),
                 limits: L,
                 submit_commands: true,
+                blueprint: { max_blocks: SUBMIT_LIMIT, resume: "verify_and_skip" },
             };
         if (a.generation !== this.generation)
             throw new Error("WORLD_RESTARTED: outcome unknown; do not replay mutations");
@@ -113,7 +129,15 @@ export class JobEngine {
         let j = this.active.get(a.job_id) ?? this.history.get(a.job_id);
         if (j && j.scope !== task.scope)
             throw new Error("JOB_NOT_FOUND");
-        if (a.action === "create" || a.action === "submit") {
+        const blueprint = a.action === "blueprint";
+        if (a.action === "create" || a.action === "submit" || blueprint) {
+            if (blueprint &&
+                (a.kind !== "agent" ||
+                    !task.hash ||
+                    !a.operations?.length ||
+                    a.operations.length > SUBMIT_LIMIT ||
+                    a.operations.some((op) => op.type !== "build")))
+                throw new Error("INVALID_BLUEPRINT");
             const submit = a.action === "submit";
             if (submit &&
                 (!task.hash ||
@@ -130,7 +154,7 @@ export class JobEngine {
                 a.agent,
                 a.agent_id,
                 a.on_error ?? "stop",
-                submit ? task.hash : null,
+                submit || blueprint ? task.hash : null,
             ]);
             if (j) {
                 if (j.signature !== signature)
@@ -151,7 +175,7 @@ export class JobEngine {
                     .length >= L.perAgentPrincipal)
                 throw new Error("JOB_PRINCIPAL_CAPACITY");
             // Validate the complete page before acquiring a slot or executing any prefix.
-            const queue = submit
+            const queue = submit || blueprint
                 ? a.operations.map((op) => ({ op, bytes: operationBytes(op) }))
                 : [];
             const bytes = queue.reduce((total, entry) => total + entry.bytes, 0);
@@ -164,16 +188,16 @@ export class JobEngine {
                 kind: a.kind,
                 signature,
                 state: "open",
-                sealed: submit,
+                sealed: submit || blueprint,
                 stop: a.on_error !== "continue",
                 accepted: queue.length,
                 completed: 0,
                 succeeded: 0,
                 failed: 0,
-                sequence: submit ? 1 : 0,
+                sequence: submit || blueprint ? 1 : 0,
                 bytes,
                 queue,
-                receipts: submit ? new Map([[0, task.hash]]) : new Map(),
+                receipts: submit || blueprint ? new Map([[0, task.hash]]) : new Map(),
                 results: [],
                 failures: [],
                 context,
@@ -209,7 +233,8 @@ export class JobEngine {
                 throw new Error("APPEND_LIMIT");
             if (j.accepted + ops.length > L.operations)
                 throw new Error("JOB_OPERATION_LIMIT");
-            if (ops.some((op) => (op.type === "agent") !== (j.kind === "agent")))
+            if (ops.some((op) => (op.type === "agent" || op.type === "build") !==
+                (j.kind === "agent")))
                 throw new Error("OPERATION_FORBIDDEN");
             const entries = ops.map((op) => ({
                 op,

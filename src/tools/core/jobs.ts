@@ -18,6 +18,8 @@ export class JobsTool extends BaseTool {
       this.description =
         "Stream up to 100,000 ordered physical gameplay operations for your character. capabilities returns world generation and buffer limits. create requires kind:agent, agent or agent_id, generation and a timestamp_uuid job_id. append uses sequence numbers from 0 with operations. Retry identical uploads safely; wait on BACKPRESSURE. seal completes input; status optionally waits up to 1000 ms for completion (wait_ms). results returns receipts; cancel stops remaining work. Characters remain subject to native movement, reach, inventory and mining rules. Jobs survive bridge reconnects, not world restarts. Use the TypeScript client jobs helper for large streams.";
     }
+    this.description +=
+      " For physical construction, call capabilities then blueprint with job_id, generation, agent or agent_id and 1-512 ordered blocks [{position:{x,y,z},block,face?}]. Or blocks:{origin,palette:{A:'white_carpet'},rows:['AA','.A']} from NW (+X,+Z; dot skips). Optional wait_ms up to 15000 on blueprint. Position is the destination. Support face defaults to Up. Uses actual inventory, walks, retries and verifies. Poll status for build metrics and failures. Matching block IDs are skipped. After fixing a blocker, resubmit under a new ID. For larger layouts append type:build operations to an agent job.";
   }
   async execute(args: unknown) {
     const parsed = this.nativeInputSchema.safeParse(args);
