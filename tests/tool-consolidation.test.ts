@@ -266,7 +266,7 @@ test("wait runs exactly once, zero is honored, retries preserve their result", a
     ],
     async () =>
       ++attempts === 1
-        ? { success: false }
+        ? { success: false, retryable: true }
         : { success: true, data: { actual: 42 } },
     async (seconds) => {
       delays.push(seconds);

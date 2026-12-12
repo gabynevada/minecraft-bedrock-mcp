@@ -229,10 +229,10 @@ export class BuildSphereTool extends BuildingTool {
         directionalParams
       );
     } catch (error) {
-      return {
-        success: false,
-        message: `Error building sphere: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Error building sphere: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

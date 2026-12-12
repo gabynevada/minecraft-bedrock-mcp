@@ -230,12 +230,12 @@ export async function withLoadedRegion<T>(
           return result;
         }
       } catch (err) {
-        signal?.throwIfAborted();
         if (
           err instanceof UncertainBlockWriteError ||
           (err instanceof PackTaskError && err.outcome === "unknown")
         )
           throw err;
+        signal?.throwIfAborted();
         lastErr = err;
       }
     }

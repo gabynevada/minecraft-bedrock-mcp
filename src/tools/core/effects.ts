@@ -164,10 +164,10 @@ export class EffectsTool extends BaseTool {
         data: { op, player: args.player, ...data, timestamp: Date.now() },
       };
     } catch (error) {
-      return {
-        success: false,
-        message: `Effects error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Effects error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

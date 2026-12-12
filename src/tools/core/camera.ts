@@ -320,6 +320,10 @@ export class CameraTool extends BaseTool {
             result = {
               ...result,
               success: false,
+              ...(cleanup.some((c) => c.outcome === "unknown")
+                ? { outcome: "unknown" as const }
+                : {}),
+              retryable: false,
               message: "Camera sequence cleanup failed",
               data: { ...(result.data as Record<string, unknown>), cleanup },
             };
@@ -330,7 +334,7 @@ export class CameraTool extends BaseTool {
           owner
         );
       }
-      throwIfAborted(signal);
+      if (result.outcome !== "unknown") throwIfAborted(signal);
       if (
         result.success &&
         (args.action === "smooth_move" || args.action === "track_entity") &&
@@ -347,6 +351,7 @@ export class CameraTool extends BaseTool {
       } else this.release(owner);
       return {
         ...result,
+        ...(!result.success ? { retryable: false } : {}),
         data: {
           ...(result.data as Record<string, unknown> | undefined),
           targets,
@@ -366,7 +371,8 @@ export class CameraTool extends BaseTool {
             data: { targets: owner?.targets ?? [], cleanup },
           }
         : this.createErrorResponse(
-            `Camera error: ${error instanceof Error ? error.message : String(error)}`
+            `Camera error: ${error instanceof Error ? error.message : String(error)}`,
+            error
           );
     }
   }

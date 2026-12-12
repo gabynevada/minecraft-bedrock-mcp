@@ -391,7 +391,10 @@ completed results. Nested cross-tool and tool-local sequences are rejected;
 
 **Never replay an unknown mutation outcome.** `outcome:"unknown"` or
 `retryable:false` prevents sequence retries even when `on_error:"retry"` is set.
-Inspect status or read the world to reconcile what happened. Cancellation cannot
+Automatic retries require explicit `retryable:true` or a confirmed
+`outcome:"not_started"` with no veto. Partial results, unclassified failures and
+thrown exceptions without that guarantee stop retries. Inspect status or read
+the world to reconcile what happened. Cancellation cannot
 undo an already executed mutation. An absent retry flag does not establish that
 repeating a mutation is safe; preserve documented agent/job retry identifiers.
 

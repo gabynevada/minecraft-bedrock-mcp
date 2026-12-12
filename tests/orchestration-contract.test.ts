@@ -1,3 +1,6 @@
+import { PackTaskError } from "../src/transport/pack-errors.js";
+import { PersistentDataTool } from "../src/tools/core/persistent-data.js";
+import { SoundsTool } from "../src/tools/core/sounds.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { z } from "zod";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
@@ -79,7 +82,7 @@ describe("sequence contracts", () => {
       }
       protected override async executeParsed({ value }: { value: number }) {
         values.push(value);
-        return { success: values.length > 1 };
+        return { success: values.length > 1, retryable: true };
       }
     }
     const sequence = new SequenceTool();
@@ -232,7 +235,7 @@ describe("sequence contracts", () => {
       [{ type: "first", on_error: "retry" }],
       async () => {
         calls++;
-        return { success: false };
+        return { success: false, retryable: true };
       },
       (seconds) => abortableDelay(seconds, controller.signal),
       controller.signal
@@ -498,4 +501,97 @@ test("a sequence interrupted between calls cannot follow the adapter across reco
     data: { skipped: 1 },
   });
   expect(child.calls).toEqual([{ value: 1 }]);
+});
+
+test.each([
+  {
+    child: new PersistentDataTool(),
+    args: { op: "set", scope: "world", key: "example", value: "sample" },
+  },
+  {
+    child: new SoundsTool(),
+    args: { op: "play_world", sound: "random.click", x: 0, y: 1, z: 0 },
+  },
+])(
+  "lost native receipt never replays a mutation (case %#)",
+  async ({ child, args }) => {
+    let calls = 0;
+    const lost = async () => {
+      calls++;
+      throw new PackTaskError(
+        "lost receipt",
+        "unknown",
+        "PACK_TASK_TIMEOUT",
+        "original"
+      );
+    };
+    child.setWorld({ soundOp: lost, persistOp: lost } as unknown as World);
+    const sequence = new SequenceTool();
+    sequence.setToolRegistry(new Map([[child.name, child]]));
+    const result = await sequence.execute({
+      steps: [
+        {
+          tool: child.name,
+          arguments: args,
+          on_error: "retry",
+          retry_count: 1,
+        },
+      ],
+    });
+    expect(calls).toBe(1);
+    expect(result).toMatchObject({
+      success: false,
+      outcome: "unknown",
+      retryable: false,
+      data: { results: [{ code: "PACK_TASK_TIMEOUT", attempts: 1 }] },
+    });
+    expect(result.message).toContain("minecraft://operations/original");
+  }
+);
+
+test("retry requires proof of safety and uncertainty survives cancellation", async () => {
+  for (const failure of [
+    { success: false },
+    { success: false, outcome: "partial" as const, retryable: true },
+    { success: false, data: { outcome: "unknown" }, retryable: true },
+    new Error("ambiguous"),
+  ]) {
+    let calls = 0;
+    await runSequence(
+      [{ type: "write", on_error: "retry" }],
+      async () => {
+        calls++;
+        if (failure instanceof Error) throw failure;
+        return failure;
+      },
+      async () => {}
+    );
+    expect(calls).toBe(1);
+  }
+  const abort = new AbortController();
+  const result = await runSequence(
+    [{ type: "write", on_error: "retry" }],
+    async () => {
+      abort.abort();
+      throw new PackTaskError("lost", "unknown", "PACK_DISCONNECTED", "id");
+    },
+    async () => {},
+    abort.signal
+  );
+  expect(result).toMatchObject({
+    outcome: "unknown",
+    retryable: false,
+    data: { cancelled: true, results: [{ code: "PACK_DISCONNECTED" }] },
+  });
+  let calls = 0;
+  const recovered = await runSequence(
+    [{ type: "write", on_error: "retry" }],
+    async () => {
+      if (++calls === 1) throw new PackTaskError("busy", "not_started", "BUSY");
+      return { success: true };
+    },
+    async () => {}
+  );
+  expect(recovered.success).toBe(true);
+  expect(calls).toBe(2);
 });

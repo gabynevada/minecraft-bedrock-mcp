@@ -1,4 +1,4 @@
-import { PackTaskError } from "../../transport/pack-errors.js";
+import { failureDetails } from "../../transport/pack-errors.js";
 import { abortableDelay, runSequence } from "../../utils/sequence-runner.js";
 import { agentContext } from "../../agent/context.js";
 import {
@@ -422,13 +422,7 @@ export abstract class BaseTool implements Tool {
     return {
       success: false,
       message,
-      ...(error instanceof PackTaskError
-        ? {
-            outcome: error.outcome,
-            retryable: error.retryable,
-            code: error.code,
-          }
-        : {}),
+      ...failureDetails(error),
     };
   }
 

@@ -248,10 +248,10 @@ export class BlockQueryTool extends BaseTool {
         data: { op, ...data, timestamp: Date.now() },
       };
     } catch (error) {
-      return {
-        success: false,
-        message: `Block query error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Block query error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }

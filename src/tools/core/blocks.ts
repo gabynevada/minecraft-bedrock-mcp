@@ -2,7 +2,6 @@ import { z } from "zod";
 import { BaseTool, type SequenceStep } from "../base/tool.js";
 import type { ToolCallResult, InputSchema } from "../../types.js";
 import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
-import { PackTaskError } from "../../transport/pack-bridge.js";
 
 const coordinate = z.number().int();
 const blockY = coordinate.min(-64).max(319);
@@ -212,17 +211,10 @@ export class BlocksTool extends BaseTool {
         },
       };
     } catch (error) {
-      return {
-        success: false,
-        message: `Block operation error: ${error instanceof Error ? error.message : String(error)}`,
-        ...(error instanceof PackTaskError
-          ? {
-              outcome: error.outcome,
-              retryable: error.retryable,
-              code: error.code,
-            }
-          : {}),
-      };
+      return this.createErrorResponse(
+        `Block operation error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 

@@ -1,3 +1,4 @@
+import { failureDetails } from "./transport/pack-errors.js";
 import { removeTrackedTickingAreas } from "./utils/integration/ensure-loaded.js";
 import { GoalService } from "./controller/goals.js";
 import { AgentGoalTool } from "./tools/core/agent-goal.js";
@@ -478,13 +479,7 @@ export class MinecraftPackMCPServer {
               success: false,
               message: `Tool execution exception: ${msg}`,
               code: "TOOL_EXCEPTION",
-              ...(error instanceof PackTaskError
-                ? {
-                    outcome: error.outcome,
-                    retryable: error.retryable,
-                    code: error.code,
-                  }
-                : {}),
+              ...failureDetails(error),
             };
           }
           const response: CallToolResult = this.resultArtifacts.format(

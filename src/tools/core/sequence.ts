@@ -52,7 +52,7 @@ export interface GlobalSequenceStep extends SequenceStep {
 export class SequenceTool extends BaseTool {
   readonly name = "sequence";
   readonly description =
-    'Run 1-100 ordered calls as {tool,arguments,...controls}, retaining every result/image. All inputs are validated before execution. Example: [{tool:"world",arguments:{action:"set_time",time:6000}}]. Wait with {type:"wait",wait_time:2}; wait_time on calls delays afterward. Controls: on_error stop (default), continue (overall result still fails), or retry; retry_count is additional attempts. Cancellation stops all policies. Unknown outcomes/non-retryable failures are never retried. Legacy {tool,type,...parameters} is supported. No nested sequences; agent.batch remains available.';
+    'Run 1-100 ordered calls as {tool,arguments,...controls}, retaining every result/image. All inputs are validated before execution. Example: [{tool:"world",arguments:{action:"set_time",time:6000}}]. Wait with {type:"wait",wait_time:2}; wait_time on calls delays afterward. Controls: on_error stop (default), continue (overall result still fails), or retry; retry_count is additional attempts. Cancellation stops all policies. Retry requires explicit replay safety or a failure before dispatch. Unknown or partial outcomes are never retried. Legacy {tool,type,...parameters} is supported. No nested sequences; agent.batch remains available.';
   override readonly nativeInputSchema = sequenceSchema;
   private binding = new AbortController();
   override setWorld(world: Parameters<BaseTool["setWorld"]>[0]): void {

@@ -262,10 +262,10 @@ export class BuildHyperboloidTool extends BuildingTool {
         }
       );
     } catch (error) {
-      return {
-        success: false,
-        message: `Error building hyperboloid: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return this.createErrorResponse(
+        `Error building hyperboloid: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
     }
   }
 }
