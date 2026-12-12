@@ -33,7 +33,6 @@ jobs:
       MCP_BRIDGE_TOKEN: e2e-token
       BDS_VERSION: ${{ github.event.inputs.bds_version || 'LATEST' }}
       BDS_TEST_PROFILES: ${{ matrix.profile }}
-      BDS_ARTIFACT_DIR: ${{ runner.temp }}/bds-${{ matrix.profile }}
       MCP_AGENT_MODE: manual
       MCP_AGENT_CREDENTIALS: '{"team":{"token":"access-team-token","max_agents":2},"other":{"token":"access-other-token","max_agents":1}}'
     steps:
@@ -58,6 +57,8 @@ jobs:
           fi
 
       - name: Run real-BDS e2e stack
+        env:
+          BDS_ARTIFACT_DIR: ${{ runner.temp }}/bds-${{ matrix.profile }}
         run: bash scripts/run-bds-e2e.sh
 
       - name: Upload native test evidence
@@ -65,5 +66,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: bds-e2e-${{ matrix.profile }}
-          path: ${{ env.BDS_ARTIFACT_DIR }}
+          path: ${{ runner.temp }}/bds-${{ matrix.profile }}
           if-no-files-found: warn
