@@ -9,6 +9,10 @@ export class WorkBudget {
   private tick = -1;
   private started = 0;
   private steps = 0;
+  private pauses = 0;
+  get yields() {
+    return this.pauses;
+  }
 
   constructor(
     private readonly currentTick: () => number,
@@ -33,6 +37,7 @@ export class WorkBudget {
       this.steps >= this.limits.stepsPerTick ||
       (this.steps > 0 && now - this.started >= this.limits.tickBudgetMs)
     ) {
+      this.pauses++;
       return this.nextTick().then(() => {
         this.tick = this.currentTick();
         this.started = this.now();

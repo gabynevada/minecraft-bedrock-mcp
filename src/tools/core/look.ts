@@ -13,6 +13,8 @@ import {
   withLoadedRegion,
   isRegionReady,
 } from "../../utils/integration/ensure-loaded.js";
+import { readPermits } from "../../transport/work-policy.js";
+import { SCAN_LIMITS } from "../../utils/constants/scan-limits.js";
 import { readBatches } from "../../utils/bounded-reads.js";
 import {
   cameraBasis,
@@ -30,7 +32,7 @@ import {
 /** Player eye height above the feet (standing). */
 const EYE_HEIGHT = 1.62;
 /** Most rays the pack casts per task — rows are batched under this. */
-const MAX_RAYS_PER_CALL = 4096;
+const MAX_RAYS_PER_CALL = SCAN_LIMITS.MAX_VIEW_RAYS;
 /** Ticking-area half-width used when the camera isn't at a player. */
 const LOAD_RADIUS = 48;
 
@@ -406,7 +408,7 @@ export class LookTool extends BaseTool {
             scope: this.world!,
             rolling: true,
             cost: ([rowStart = 0]) =>
-              Math.ceil((width * Math.min(rows, height - rowStart)) / 2048),
+              readPermits("rays", width * Math.min(rows, height - rowStart)),
           }
         );
       };

@@ -16,6 +16,7 @@ import {
   negotiateCapabilities,
   type EventBody,
   type HelloBody,
+  type PackMetrics,
   type PackPlayer,
   type Task,
   type TaskResult,
@@ -30,6 +31,8 @@ import {
 } from "./task-protocol.js";
 export type * from "./task-protocol.js";
 import { readAdmissionSnapshot } from "../utils/bounded-reads.js";
+import { DispatchBudget, WORK_POLICY } from "./work-policy.js";
+import { JOB_LIMITS } from "../jobs/protocol.js";
 import { readCost, takeTasks, TaskPerformance } from "./task-performance.js";
 import { OperationReceipts, receiptOwner } from "./operation-receipts.js";
 /**
@@ -145,6 +148,7 @@ export class PackBridge {
   }
   private pending = new Map<string, Pending>();
   private pendingBytes = 0;
+  private readonly budget = new DispatchBudget();
   private readonly performance = new TaskPerformance();
 
   // State cache — updated by hello + events
@@ -275,8 +279,12 @@ export class PackBridge {
       return Promise.reject(new Error("DUPLICATE_TASK_ID"));
 
     const bytes = Buffer.byteLength(JSON.stringify(task));
-    if (bytes > 2_097_152) return Promise.reject(new Error("TASK_BYTES_LIMIT"));
-    if (this.pending.size >= 512 || this.pendingBytes + bytes > 8_388_608)
+    if (bytes > WORK_POLICY.maxTaskBytes)
+      return Promise.reject(new Error("TASK_BYTES_LIMIT"));
+    if (
+      this.pending.size >= WORK_POLICY.maxPending ||
+      this.pendingBytes + bytes > WORK_POLICY.maxPendingBytes
+    )
       return Promise.reject(new Error("BRIDGE_BACKPRESSURE"));
     const signal = agentContext.getStore()?.signal;
     if (signal?.aborted)
@@ -563,8 +571,9 @@ export class PackBridge {
           this.taskQueue,
           (id) => this.pending.get(id)?.enqueuedAt ?? Date.now(),
           Date.now(),
-          20,
+          WORK_POLICY.maxTasksPerPoll,
           {
+            budget: this.budget.current(Date.now()),
             ownerOf: (id) => this.pending.get(id)?.controllerKey ?? "",
             state: this.dispatchState,
           }
@@ -649,7 +658,14 @@ export class PackBridge {
       }
 
       if (method === "POST" && url === "/api/metrics") {
-        const body = await readJson<{ tickIntervalsMs?: number[] }>(req);
+        const body = await readJson<PackMetrics>(req);
+        // Keep legacy samples for diagnostics, but only the current registered
+        // pack can adjust the dispatch budget.
+        if (
+          this._connected &&
+          req.headers["authorization"] === `Bearer ${this.eventToken}`
+        )
+          this.budget.observe(body, Date.now());
         if (Array.isArray(body.tickIntervalsMs))
           this.performance.ticks(body.tickIntervalsMs);
         this._lastPollAt = Date.now();
@@ -738,6 +754,15 @@ export class PackBridge {
           pendingBytes: this.pendingBytes,
           performance: {
             ...this.performance.snapshot(),
+            dispatch: {
+              ...this.budget.snapshot(Date.now()),
+              limits: WORK_POLICY,
+              jobLimits: {
+                active: JOB_LIMITS.active,
+                perTick: JOB_LIMITS.perTick,
+                tickBudgetMs: JOB_LIMITS.tickBudgetMs,
+              },
+            },
             readAdmission: readAdmissionSnapshot(this.world),
           },
         });
@@ -798,6 +823,8 @@ export class PackBridge {
     this.readEpoch++;
     this.eventToken = randomUUID();
     this.agentEvents.reset();
+    this.budget.reset();
+    delete this.dispatchState.lastOwner;
     if (!this._connected) return;
     if (process.stdin.isTTY !== false) {
       console.error(`Pack disconnected: ${reason}`);

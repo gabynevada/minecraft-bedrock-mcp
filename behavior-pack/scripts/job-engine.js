@@ -239,6 +239,15 @@ export class JobEngine {
             throw new Error("INVALID_ACTION");
         return this.summary(j);
     }
+    /** Aggregate scheduler pressure only. Never publish job or controller identifiers. */
+    workload() {
+        let bufferedOperations = 0, bufferedBytes = 0;
+        for (const job of this.active.values()) {
+            bufferedOperations += job.queue.length;
+            bufferedBytes += job.bytes;
+        }
+        return { activeJobs: this.active.size, bufferedOperations, bufferedBytes };
+    }
     tick() {
         const start = this.now();
         this.prune(start);

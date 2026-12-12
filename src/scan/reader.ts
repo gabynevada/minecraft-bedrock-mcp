@@ -1,3 +1,4 @@
+import { readPermits } from "../transport/work-policy.js";
 import { planVolumeReads, type RegionSlice } from "./planner.js";
 import { object, blockId, states } from "./block-data.js";
 import { volumePosition, volumeIndex } from "./grid.js";
@@ -459,7 +460,7 @@ async function scanVolume(
       {
         scope: world,
         rolling: true,
-        cost: ([slice]) => Math.ceil(slice!.count / SCAN_LIMITS.VOLUME_BATCH),
+        cost: ([slice]) => readPermits("cells", slice!.count),
       }
     );
   };
@@ -618,7 +619,7 @@ async function scanSurface(
       {
         scope: world,
         rolling: true,
-        cost: (batch) => Math.ceil(batch.length / SCAN_LIMITS.SURFACE_BATCH),
+        cost: (batch) => readPermits("columns", batch.length),
       }
     );
   };

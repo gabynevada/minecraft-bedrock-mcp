@@ -1,5 +1,6 @@
 import { agentContext } from "../agent/context.js";
 import { SCAN_LIMITS } from "./constants/scan-limits.js";
+import { WORK_POLICY } from "../transport/work-policy.js";
 import { Samples } from "./samples.js";
 
 interface WaitingRead {
@@ -96,11 +97,13 @@ class ReadPool {
 // volumes cannot monopolize all available cell storage. Dispatch permits
 // remain shared: one permit per 512 cells, 256 columns, or 2048 rays.
 const SMALL_SCAN = SCAN_LIMITS.MAX_HEIGHTMAP_COLUMNS;
-const PERMITS = 8;
+const PERMITS = WORK_POLICY.permits;
 
 class ReadAdmission {
-  readonly smallScans = new ReadPool(4 * SMALL_SCAN);
-  readonly largeScans = new ReadPool(4 * SCAN_LIMITS.MAX_VOLUME_CELLS);
+  readonly smallScans = new ReadPool(WORK_POLICY.scansPerPool * SMALL_SCAN);
+  readonly largeScans = new ReadPool(
+    WORK_POLICY.scansPerPool * SCAN_LIMITS.MAX_VOLUME_CELLS
+  );
   readonly permits = new ReadPool(PERMITS);
 }
 
@@ -159,7 +162,7 @@ export async function readBatches<T>(
 ): Promise<void> {
   if (!Number.isSafeInteger(batchSize) || batchSize <= 0)
     throw new Error("Read batch size must be a positive integer");
-  const concurrency = 4;
+  const concurrency = WORK_POLICY.concurrentBatches;
   const context = agentContext.getStore();
   const owner = context?.controllerKey ?? Symbol("read invocation");
   const pool = options && admission(options.scope).permits;
