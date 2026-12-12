@@ -22,6 +22,12 @@ Two workers serve up to eight queued requests and expire after 30 seconds
 idle. Cancellation removes waiting jobs and discards late replies. A running
 frame finishes before the worker accepts another job.
 
+Concurrent inspections of the same authorized snapshot, ordered views and
+cut height share one in-flight frame. Subscribers cancel independently.
+Completed images are not cached. On the same synthetic 32³ stone input,
+eight simultaneous four-view renders took a median 428.7 ms independently
+and 108.0 ms with sharing. The benchmark checks byte equality on every call.
+
 ### Adaptive volume scheduling
 
 On the same disposable flat scene, one warmup and five timed calls per

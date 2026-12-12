@@ -52,6 +52,23 @@ try {
         timerMedianMs: median(timer),
       });
     }
+    if (views.length === 4) {
+      const snapshot = {};
+      for (const shared of [false, true]) {
+        const elapsed: number[] = [];
+        for (let i = -1; i < 5; i++) {
+          const start = performance.now();
+          const images: ReturnType<typeof direct>[] = await Promise.all(
+            Array.from({ length: 8 }, () =>
+              shared ? pool.renderSnapshot(snapshot, input) : pool.render(input)
+            )
+          );
+          if (i >= 0) elapsed.push(performance.now() - start);
+          for (const result of images) assert.deepEqual(result, expected);
+        }
+        console.log({ shared, subscribers: 8, medianMs: median(elapsed) });
+      }
+    }
   }
 } finally {
   pool.dispose();
