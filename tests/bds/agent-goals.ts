@@ -239,13 +239,31 @@ try {
     async () => {
       await reset();
       const crop = { type: "farm", position: { x: 26, y: -60, z: 20 } };
-      const denied = await raw(reconnect, "agent_goal", {
-        action: "start",
-        agent: name,
-        request_id: crypto.randomUUID(),
-        goal: crop,
-      });
-      assert.equal(denied.message, "FARM_REQUIRES_BLOCK_BREAKING");
+      // The advertised farm schema requires explicit permission. The SDK
+      // rejects invalid input before the tool can return structuredContent.
+      for (const permission of [
+        {},
+        { behavior: { allow_block_breaking: false } },
+      ]) {
+        const denied = await reconnect.sdk.callTool({
+          name: "agent_goal",
+          arguments: {
+            action: "start",
+            agent: name,
+            request_id: crypto.randomUUID(),
+            goal: crop,
+            ...permission,
+          },
+        });
+        assert.equal(denied.isError, true, JSON.stringify(denied));
+        assert.match(
+          denied.content
+            .filter((part) => part.type === "text")
+            .map((part) => part.text)
+            .join("\n"),
+          /Input validation error: Invalid arguments for tool agent_goal/i
+        );
+      }
       await cmd('setblock 26 -61 20 farmland ["moisturized_amount"=7]');
       await cmd('setblock 26 -60 20 wheat ["growth"=0]');
       await step({ action: "turn", position: { x: 26.5, y: -59.85, z: 20.5 } });
