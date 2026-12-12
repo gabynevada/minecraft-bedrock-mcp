@@ -178,6 +178,14 @@ export function lowerShield(p: SimulatedPlayer) {
     /* An invalid player has no shield to lower. */
   }
 }
+export function playerHasShield(p: SimulatedPlayer) {
+  return (
+    holdsShield(p) ||
+    p
+      .getComponent("minecraft:inventory")
+      ?.container?.getItem(p.selectedSlotIndex)?.typeId === "minecraft:shield"
+  );
+}
 export function holdsShield(p: SimulatedPlayer): boolean {
   try {
     return (

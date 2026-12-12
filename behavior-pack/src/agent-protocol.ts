@@ -43,6 +43,11 @@ export interface AgentInput {
   guard?: ActionGuard;
   item_use?: "consume" | "bow";
   action:
+    | "block"
+    | "shoot"
+    | "chat"
+    | "craft"
+    | "wait"
     | "behavior"
     | "create"
     | "release"
@@ -67,6 +72,12 @@ export interface AgentInput {
     | "attack"
     | "stop"
     | "respawn";
+  /** Set by the pack after validating the entire player request. */
+  firstPerson?: true;
+  gait?: "walk" | "sprint" | "sneak";
+  message?: string;
+  recipe?: string;
+  after?: number;
   agent?: string;
   agent_id?: string;
   spawn?: Point;
@@ -98,7 +109,12 @@ export interface AgentTask {
   expires: number;
   owner: string;
   /** Trusted bridge policy, separate from ephemeral controller lease. */
-  access?: { role: "admin" | "agent"; principal: string; maxAgents?: number };
+  access?: {
+    role: "admin" | "agent";
+    principal: string;
+    playerId?: string;
+    maxAgents?: number;
+  };
   op:
     | "command"
     | "lease"
@@ -276,12 +292,13 @@ export interface ObservedItem {
   capability?: "melee" | "bow" | "healing" | "regeneration" | "food";
 }
 /** Bounded, sampled first-person perception. Missing blocks/entities are unknown. */
-export type ObservationProfile = "full" | "combat" | "escort";
+export type ObservationProfile = "full" | "combat" | "escort" | "personal";
 export interface AgentObservation {
   generation: string;
   tick: number;
   captured_at: number;
   self: AgentSnapshot;
+  senses?: PlayerEvent[];
   camera: {
     eye: Point;
     yaw: number;
@@ -290,6 +307,7 @@ export interface AgentObservation {
     maxDistance: number;
   };
   crosshair?: ObservedBlock & Point;
+  crosshair_entity?: { type: string; distance: number; in_reach: boolean };
   blocks: ObservedBlock[];
   visible: {
     entity_id: string;
@@ -447,4 +465,122 @@ export function gameplayPolicyError(input: AgentInput): string | undefined {
     }
   }
   return undefined;
+}
+
+export type PlayerEvent =
+  | { id: number; kind: "damage"; amount: number; cause: string }
+  | { id: number; kind: "chat"; from: string; message: string }
+  | {
+      id: number;
+      kind: "block_break" | "block_place";
+      direction: "front" | "back" | "left" | "right";
+    };
+
+export const playerRecipes = [
+  "oak_planks",
+  "stick",
+  "crafting_table",
+  "torch",
+] as const;
+
+/** Same allowlist at both trust boundaries. No caller-supplied world targets,
+ * guards, arbitrary sub-actions or privileged fields, even in a queued step. */
+export function playerPolicyError(
+  input: AgentInput,
+  id: string,
+  op: AgentTask["op"] = "command"
+): string | undefined {
+  const denied = "PLAYER_ACTION_FORBIDDEN";
+  if (
+    !id ||
+    input.agent_id !== id ||
+    (op !== "command" &&
+      (!["lease", "cancel", "release", "perception", "observe"].includes(op) ||
+        input.action !== "status"))
+  )
+    return denied;
+  function valid(a: AgentInput, step: boolean): boolean {
+    const keys = (extra: string[] = []) =>
+      Object.keys(a).every(
+        (k) =>
+          k === "action" ||
+          extra.includes(k) ||
+          (!step && ["request_id", "wait_ms", "agent_id"].includes(k))
+      );
+    const between = (v: number | undefined, lo: number, hi: number) =>
+      typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi;
+    const duration = (max: number) =>
+      Number.isInteger(a.duration_ms) && between(a.duration_ms, 50, max);
+    switch (a.action) {
+      case "status":
+        return !step && keys(["action_id"]);
+      case "stop":
+      case "respawn":
+        return !step && keys();
+      case "jump":
+      case "mine":
+      case "place":
+      case "interact":
+      case "attack":
+      case "shoot":
+        return keys();
+      case "block":
+        return keys(["duration_ms"]) && duration(5000);
+      case "turn":
+        return (
+          keys(["yaw", "pitch"]) &&
+          between(a.yaw, -180, 180) &&
+          between(a.pitch, -180, 180)
+        );
+      case "move":
+        return (
+          keys(["forward", "strafe", "duration_ms", "gait"]) &&
+          duration(3000) &&
+          between(a.forward, -1, 1) &&
+          between(a.strafe, -1, 1) &&
+          ["walk", "sprint", "sneak"].includes(a.gait ?? "")
+        );
+      case "equip":
+        return (
+          keys(["slot", "hotbar_slot"]) &&
+          Number.isInteger(a.slot) &&
+          between(a.slot, 0, 35) &&
+          Number.isInteger(a.hotbar_slot) &&
+          between(a.hotbar_slot, 0, 8)
+        );
+      case "use":
+        return keys(["duration_ms"]) && duration(5000);
+      case "wait":
+        return (
+          !step &&
+          keys(["duration_ms", "after"]) &&
+          duration(10000) &&
+          (a.after === undefined ||
+            (Number.isSafeInteger(a.after) && a.after >= 0))
+        );
+      case "craft":
+        return keys(["recipe"]) && playerRecipes.some((r) => r === a.recipe);
+      case "chat":
+        return (
+          !step &&
+          keys(["message"]) &&
+          typeof a.message === "string" &&
+          !!a.message.trim() &&
+          a.message.length <= 160 &&
+          !/^\s*\//.test(a.message) &&
+          !/[§\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(a.message)
+        );
+      case "batch":
+        return (
+          !step &&
+          keys(["steps"]) &&
+          !!a.steps?.length &&
+          a.steps.length <= 6 &&
+          a.steps.every((s) => valid(s, true))
+        );
+      default:
+        return false;
+    }
+  }
+  return valid(input, false) ? undefined : denied;
 }

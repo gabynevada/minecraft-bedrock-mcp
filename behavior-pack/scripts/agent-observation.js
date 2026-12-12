@@ -1,7 +1,7 @@
 import { observeItem } from "./agent-items.js";
-import { holdsShield } from "./agent-perception.js";
+import { holdsShield, playerHasShield } from "./agent-perception.js";
 import { system } from "@minecraft/server";
-import { pointInSight } from "./entity-visual.js";
+import { pointInSight, playerVisible, playerCrosshair, playerReach, } from "./entity-visual.js";
 const radians = Math.PI / 180;
 export function direction(yaw, pitch = 0) {
     return {
@@ -102,7 +102,7 @@ export function checkGuard(p, self, guard) {
             throw new Error("PRECONDITION_CHANGED");
     }
 }
-export function observeAgent(p, self, profile = "full") {
+export function observeAgent(p, self, profile = "full", firstPerson = false) {
     if (p.dimension.id !== "minecraft:overworld")
         throw new Error("OBSERVE_DIMENSION_UNSUPPORTED");
     const eye = p.getHeadLocation(), rotation = p.getRotation();
@@ -151,13 +151,15 @@ export function observeAgent(p, self, profile = "full") {
                 }, row === 0 && col === 0);
             }
     const visible = [];
-    if (profile !== "escort")
+    const scanEntities = profile !== "escort" && profile !== "personal";
+    const scanMovement = scanEntities && !firstPerson;
+    if (scanEntities)
         for (const e of p.dimension.getEntities({
             location: eye,
             maxDistance: 32,
             closest: 64,
         })) {
-            if (e.id === p.id || !inView(e))
+            if (e.id === p.id || (firstPerson && !playerVisible(e)) || !inView(e))
                 continue;
             const delta = {
                 x: e.location.x - eye.x,
@@ -238,6 +240,7 @@ export function observeAgent(p, self, profile = "full") {
         if (item)
             slots.push(observeItem(item, slot));
     }
+    const aimed = firstPerson && scanEntities ? playerCrosshair(p, 32) : undefined;
     const hunger = p.getComponent("minecraft:player.hunger")?.currentValue;
     return {
         generation: self.generation,
@@ -252,12 +255,23 @@ export function observeAgent(p, self, profile = "full") {
             maxDistance: 16,
         },
         ...(crosshair ? { crosshair } : {}),
+        ...(aimed && visible.some((e) => e.entity_id === aimed.entity.id)
+            ? {
+                crosshair_entity: {
+                    type: aimed.entity.typeId.replace(/^minecraft:/, ""),
+                    distance: aimed.distance,
+                    in_reach: aimed.distance <= playerReach,
+                },
+            }
+            : {}),
         blocks: [...blocks.values()],
         visible,
         inventory: {
             selected_slot: p.selectedSlotIndex,
             slots,
-            ...(profile !== "escort" ? { shield_equipped: holdsShield(p) } : {}),
+            ...(profile !== "escort"
+                ? { shield_equipped: firstPerson ? playerHasShield(p) : holdsShield(p) }
+                : {}),
         },
         ...(hunger !== undefined ? { hunger } : {}),
         on_ground: p.isOnGround,
@@ -269,21 +283,22 @@ export function observeAgent(p, self, profile = "full") {
         movement: {
             // Unsampled affordances fail closed; sampling.omitted distinguishes
             // unknown from an observed obstruction.
-            forward: profile !== "escort" && safeMove(p, 1, 0),
-            backward: profile !== "escort" && safeMove(p, -1, 0),
-            left: profile !== "escort" && safeMove(p, 0, -1),
-            right: profile !== "escort" && safeMove(p, 0, 1),
+            forward: scanMovement && safeMove(p, 1, 0),
+            backward: scanMovement && safeMove(p, -1, 0),
+            left: scanMovement && safeMove(p, 0, -1),
+            right: scanMovement && safeMove(p, 0, 1),
         },
         sampling: {
             rays: profile === "full" ? 45 : 0,
-            entity_limit: profile === "escort" ? 0 : 32,
+            entity_limit: scanEntities ? 32 : 0,
             complete: false,
             profile,
-            omitted: profile === "full"
-                ? []
-                : profile === "combat"
-                    ? ["blocks"]
-                    : ["blocks", "visible", "inventory", "movement"],
+            omitted: [
+                ...(profile !== "full" ? ["blocks"] : []),
+                ...(!scanEntities ? ["visible"] : []),
+                ...(profile === "escort" ? ["inventory"] : []),
+                ...(!scanMovement ? ["movement"] : []),
+            ],
         },
     };
 }

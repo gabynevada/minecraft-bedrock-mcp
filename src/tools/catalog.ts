@@ -7,6 +7,7 @@ import type { BaseTool } from "./base/tool.js";
 import { AgentGoalTool } from "./core/agent-goal.js";
 import { JobsTool } from "./core/jobs.js";
 import { ObserveTool } from "./core/observe.js";
+import { playerTools } from "./core/player-mode.js";
 import { AgentTool } from "./core/agent.js";
 import { BuildShapeTool } from "./advanced/building/build-shape.js";
 import { ExecuteCommandTool } from "./core/execute-command.js";
@@ -42,7 +43,7 @@ interface ToolDependencies extends GameplayDependencies {
   command: (command: string) => Promise<ToolCallResult>;
 }
 export interface ToolCatalog {
-  forRole(role: "admin" | "agent"): readonly BaseTool[];
+  forRole(role: "admin" | "agent" | "player"): readonly BaseTool[];
   setWorld(world: World | null): void;
   dispose(): void;
 }
@@ -110,6 +111,7 @@ export function createToolCatalog(dependencies: ToolDependencies): ToolCatalog {
   const { agents, goals, jobs } = dependencies;
   const catalogs = {
     admin: adminTools(dependencies),
+    player: playerTools(agents),
     agent: gameplayTools({
       agents: {
         execute: agents.execute.bind(agents),
@@ -126,7 +128,7 @@ export function createToolCatalog(dependencies: ToolDependencies): ToolCatalog {
       throw new Error("Duplicate tool registration");
     Object.freeze(tools);
   }
-  const all = [...catalogs.admin, ...catalogs.agent];
+  const all = Object.values(catalogs).flat();
   let disposed = false;
   return {
     forRole: (role) => catalogs[role],

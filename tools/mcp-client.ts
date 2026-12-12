@@ -1,10 +1,15 @@
 /** bun tools/mcp-client.ts [tool '{"argument":"value"}'] */
 import { MinecraftClient } from "../src/client/minecraft-client.js";
-const token = process.env["MCP_BRIDGE_TOKEN"];
-if (!token) throw new Error("Set MCP_BRIDGE_TOKEN in the client environment");
+const url = process.env["MCP_URL"] ?? "http://localhost:8060/mcp";
+const variable =
+  new URL(url).pathname === "/mcp/player"
+    ? "MCP_PLAYER_TOKEN"
+    : "MCP_BRIDGE_TOKEN";
+const token = process.env[variable];
+if (!token) throw new Error(`Set ${variable} in the client environment`);
 const controllerId = process.env["MCP_CONTROLLER_ID"];
 const client = new MinecraftClient({
-  url: process.env["MCP_URL"] ?? "http://localhost:8060/mcp",
+  url,
   token,
   ...(controllerId ? { controllerId } : {}),
 });

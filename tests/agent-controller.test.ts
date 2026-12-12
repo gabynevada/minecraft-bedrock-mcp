@@ -33,6 +33,10 @@ class FakePlayer {
   selectedSlotIndex = 0;
   typeId = "minecraft:player";
   health = 20;
+  gameMode = "survival";
+  getGameMode() {
+    return this.gameMode;
+  }
   skinWritable = true;
   location = { x: 24, y: -60, z: 20 };
   skin = { armSize: "Wide", skinColor: { red: 0, green: 0, blue: 0 } };
@@ -4228,4 +4232,269 @@ test("melee follow-up never attributes a gap without an equipped raised shield",
   advance(1);
   expect(f.status().action?.state).toBe("running");
   expect(f.status().action?.evidence["shield_gap"]).toBeUndefined();
+});
+
+test("player binding survives a rename and rejects retargeting, automation and non-survival control inside the pack", () => {
+  const id = data(
+    call({ action: "create", name: "Pip", request_id: "a" })
+  ).agent_id!;
+  const other = data(
+    call({ action: "create", name: "Other", request_id: "b" })
+  ).agent_id!;
+  call({ action: "rename", agent_id: id, name: "NewName", request_id: "c" });
+  call({ action: "status", agent_id: id }, "owner", "release");
+  const access = {
+    role: "agent" as const,
+    playerId: id,
+    principal: "player:" + id,
+  };
+  const send = (input: AgentInput, op: AgentTask["op"] = "command") =>
+    call({ agent_id: id, ...input }, "client", op, access);
+  expect(data(send({ action: "status" })).name).toBe("NewName");
+  for (const input of [
+    { action: "status", agent_id: other },
+    { action: "list" },
+    { action: "create", name: "Extra" },
+    { action: "remove" },
+    { action: "join" },
+    { action: "rename", name: "Another" },
+    { action: "navigate", position: { x: 12, y: 40, z: 22 } },
+    { action: "mine", position: { x: 1, y: 0, z: 0 } },
+    { action: "turn", entity_id: "1" },
+    { action: "attack", entity_id: "1" },
+    { action: "attack", position: { x: 1, y: 0, z: 1 } },
+    { action: "shoot", entity_id: "1" },
+    { action: "block", duration_ms: 100000 },
+    {
+      action: "batch",
+      steps: [{ action: "jump" }, { action: "shoot", agent_id: other }],
+    },
+    {
+      action: "batch",
+      steps: [{ action: "jump" }, { action: "place", agent_id: other }],
+    },
+    {
+      action: "batch",
+      steps: [{ action: "batch", steps: [{ action: "mine" }] }],
+    },
+    { action: "craft", recipe: "diamond" },
+    { action: "chat", message: "/command" },
+  ] as AgentInput[]) {
+    expect(send(input).statusMessage).toBe("PLAYER_ACTION_FORBIDDEN");
+  }
+  for (const op of ["hunt", "protect", "delegate"] as const)
+    expect(send({ action: "status" }, op).statusCode).toBe(-1);
+  expect(
+    call({ action: "status", agent_id: id }, "client", "command", access, true)
+      .statusCode
+  ).toBe(-1);
+  expect(
+    send({ action: "turn", yaw: 20, pitch: 15, request_id: "look" }).statusCode
+  ).toBe(0);
+  advance(4);
+  expect(
+    send({
+      action: "batch",
+      request_id: "again",
+      steps: [
+        { action: "turn", yaw: 10, pitch: 5 },
+        { action: "turn", yaw: 5, pitch: 10 },
+      ],
+    }).statusCode
+  ).toBe(0);
+  advance(12);
+  expect(players[0]!.rotation.y).toBeCloseTo(35);
+  expect(players[0]!.rotation.x).toBeCloseTo(30);
+  players[0]!.gameMode = "creative";
+  expect(send({ action: "status" }, "observe").statusMessage).toBe(
+    "PLAYER_MODE_UNAVAILABLE"
+  );
+  expect(send({ action: "jump", request_id: "jump" }).statusMessage).toBe(
+    "PLAYER_MODE_UNAVAILABLE"
+  );
+});
+
+test("sight rays budget oblique crossings and ignore a surface beyond the target", async () => {
+  const { pointInSight } =
+    await import("../behavior-pack/src/entity-visual.js");
+  let range = 0;
+  let x = 2;
+  const dim = {
+    getBlockFromRay(
+      _p: unknown,
+      _d: unknown,
+      options: { maxDistance: number }
+    ) {
+      range = options.maxDistance;
+      return {
+        block: { location: { x, y: 0, z: x } },
+        faceLocation: { x: 0, y: 0.5, z: 0 },
+      };
+    },
+  } as unknown as Parameters<typeof pointInSight>[0];
+  const eye = { x: 0, y: 0.5, z: 0 };
+  const target = { x: 3, y: 0.5, z: 3 };
+  expect(pointInSight(dim, eye, target)).toBe(false);
+  expect(range).toBeGreaterThanOrEqual(6);
+  x = 4;
+  expect(pointInSight(dim, eye, target)).toBe(true);
+});
+
+function playerControls(id: string) {
+  call({ action: "status", agent_id: id }, "owner", "release");
+  const access = {
+    role: "agent" as const,
+    playerId: id,
+    principal: "player:" + id,
+  };
+  let n = 0;
+  return (input: AgentInput, op: AgentTask["op"] = "command") =>
+    call(
+      {
+        agent_id: id,
+        ...(input.action === "status" ? {} : { request_id: "manual-" + ++n }),
+        ...input,
+      },
+      "client",
+      op,
+      access
+    );
+}
+
+test("player attack resolves the current visible crosshair and never automatically turns", () => {
+  const id = data(
+    call({ action: "create", name: "Pip", request_id: "create" })
+  ).agent_id!;
+  const send = playerControls(id);
+  const p = players[0]!;
+  const e = new FakePlayer("Other");
+  let hidden = true,
+    range = 2;
+  const hits: string[] = [];
+  Object.assign(e, { getEffect: () => (hidden ? {} : undefined) });
+  Object.assign(p, {
+    getEntitiesFromViewDirection: () => [{ entity: e, distance: range }],
+    attackEntity: (target: FakePlayer) => {
+      hits.push(target.id);
+      return true;
+    },
+  });
+  expect(send({ action: "attack" }).statusMessage).toBe("NO_TARGET");
+  hidden = false;
+  range = 3.1;
+  expect(send({ action: "attack" }).statusMessage).toBe("NO_TARGET");
+  range = 2;
+  const wall = spyOn(dimension, "getBlockFromRay").mockReturnValue({} as never);
+  try {
+    expect(send({ action: "attack" }).statusMessage).toBe("NO_TARGET");
+  } finally {
+    wall.mockRestore();
+  }
+  expect(hits).toEqual([]);
+  expect(send({ action: "attack", request_id: "once" }).statusCode).toBe(0);
+  expect(send({ action: "attack", request_id: "once" }).statusCode).toBe(0);
+  expect(hits).toEqual([e.id]);
+  expect(p.getRotation()).toEqual({ x: 0, y: 0 });
+});
+
+test("player block requires a shield and releases sneak on stop and normal completion", () => {
+  const id = data(
+    call({ action: "create", name: "Pip", request_id: "create" })
+  ).agent_id!;
+  const send = playerControls(id);
+  const p = players[0]!;
+  const hold: AgentInput = { action: "block", duration_ms: 300 };
+  expect(send(hold).statusMessage).toBe("SHIELD_REQUIRED");
+  giveShield(p);
+  expect(send(hold).statusCode).toBe(0);
+  advance(2);
+  expect(p.isSneaking).toBe(true);
+  send({ action: "stop" });
+  expect(p.isSneaking).toBe(false);
+  send(hold);
+  advance(6);
+  expect(p.isSneaking).toBe(false);
+  expect(data(send({ action: "status" })).action?.state).toBe("completed");
+});
+
+test("player damage wakes wait and discloses only personal harm", () => {
+  const id = data(
+    call({ action: "create", name: "Pip", request_id: "create" })
+  ).agent_id!;
+  const send = playerControls(id);
+  const p = players[0]!;
+  const hidden = new FakePlayer("Hidden");
+  send({ action: "wait", duration_ms: 3000 });
+  const hurt = (victim: FakePlayer) =>
+    hurtCallbacks.forEach((fn) =>
+      fn({
+        hurtEntity: victim,
+        damage: 2,
+        damageSource: { damagingEntity: hidden, cause: "entityAttack" },
+      })
+    );
+  hurt(hidden);
+  advance(1);
+  expect(data(send({ action: "status" })).action?.state).toBe("running");
+  hurt(p);
+  advance(1);
+  expect(data(send({ action: "status" })).action?.evidence["wake"]).toBe(
+    "event"
+  );
+  Object.assign(p, { getEntitiesFromViewDirection: () => [] });
+  expect(send({ action: "status" }, "observe").data).toMatchObject({
+    senses: [{ id: 1, kind: "damage", amount: 2, cause: "entityAttack" }],
+  });
+  expect(
+    JSON.stringify(send({ action: "status" }, "observe").data)
+  ).not.toContain(hidden.id);
+});
+
+test("player shots preserve the current view, discard interrupted charges and deduplicate releases", async () => {
+  const { guard, items, input } = await behaviorFixture("bow");
+  const send = playerControls(input.agent_id!);
+  const slot = 2;
+  const bow = items.get(10)!;
+  items.delete(10);
+  items.set(slot, bow);
+  guard.selectedSlotIndex = slot;
+  let using = false,
+    shots = 0;
+  Object.assign(guard, {
+    lookAtEntity: () => {
+      throw new Error("unexpected target");
+    },
+    getEntitiesFromViewDirection: () => {
+      throw new Error("unexpected target");
+    },
+    useItemInSlot: () => {
+      using = true;
+      return true;
+    },
+    stopUsingItem: () => {
+      if (using && guard.selectedSlotIndex === slot) shots++;
+      using = false;
+    },
+  });
+  send({ action: "shoot" });
+  advance(10);
+  expect(using).toBe(true);
+  send({ action: "stop" });
+  expect(using).toBe(false);
+  expect(shots).toBe(0);
+  expect(guard.selectedSlotIndex).toBe(slot);
+  send({ action: "shoot" });
+  advance(8);
+  items.delete(slot);
+  advance(1);
+  expect(data(send({ action: "status" })).action?.reason).toBe(
+    "INVENTORY_CHANGED"
+  );
+  expect(shots).toBe(0);
+  items.set(slot, bow);
+  const shot: AgentInput = { action: "shoot", request_id: "once" };
+  send(shot);
+  advance(25);
+  expect(data(send(shot)).action?.state).toBe("completed");
+  expect(shots).toBe(1);
 });

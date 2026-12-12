@@ -22,9 +22,12 @@ interface Running {
   check: () => boolean;
   lastPosition: Vector3;
   progressTick: number;
+  firstPerson?: boolean;
+  cleanup?: () => void;
   cancelUse?: () => void;
 }
 export interface Managed {
+  playerBound?: boolean;
   escort?: ReturnType<typeof startEscort>;
   lastNavigation?: import("./agent-protocol.js").NavigationView;
   identity: string;

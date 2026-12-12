@@ -1,4 +1,37 @@
-import { EquipmentSlot, } from "@minecraft/server";
+import { EquipmentSlot, GameMode, } from "@minecraft/server";
+/** Apply the same exclusions to the structured view and schematic renderer. */
+export function playerVisible(e) {
+    try {
+        if (e.typeId === "minecraft:player" &&
+            e.getGameMode() === GameMode.Spectator)
+            return false;
+        return !e.getEffect("minecraft:invisibility");
+    }
+    catch {
+        return false;
+    }
+}
+export const playerReach = 3;
+/** Resolve the closest hit against native collision bounds at the current pose. */
+export function playerCrosshair(p, maxDistance) {
+    const hit = p.getEntitiesFromViewDirection({
+        maxDistance,
+        ignoreBlockCollision: false,
+        usePreciseRaycast: true,
+    })[0];
+    if (!hit ||
+        !(hit.distance >= 0 && hit.distance <= maxDistance) ||
+        !playerVisible(hit.entity))
+        return;
+    const eye = p.getHeadLocation(), d = p.getViewDirection();
+    if (!pointInSight(p.dimension, eye, {
+        x: eye.x + d.x * hit.distance,
+        y: eye.y + d.y * hit.distance,
+        z: eye.z + d.z * hit.distance,
+    }))
+        return;
+    return hit;
+}
 export function pointInSight(dimension, eye, target) {
     const delta = {
         x: target.x - eye.x,
@@ -6,12 +39,23 @@ export function pointInSight(dimension, eye, target) {
         z: target.z - eye.z,
     };
     const distance = Math.hypot(delta.x, delta.y, delta.z);
-    return (distance < 0.01 ||
-        !dimension.getBlockFromRay(eye, { x: delta.x / distance, y: delta.y / distance, z: delta.z / distance }, {
-            maxDistance: distance,
-            includeLiquidBlocks: false,
-            includePassableBlocks: true,
-        }));
+    if (distance < 0.01)
+        return true;
+    // Bedrock budgets voxel crossings, including the first partial voxel.
+    // Traverse the entire segment, then ignore hits beyond the sampled point.
+    const ray = dimension.getBlockFromRay(eye, { x: delta.x / distance, y: delta.y / distance, z: delta.z / distance }, {
+        maxDistance: Math.ceil(Math.abs(delta.x) + Math.abs(delta.y) + Math.abs(delta.z)) +
+            2,
+        includeLiquidBlocks: false,
+        includePassableBlocks: true,
+    });
+    if (!ray)
+        return true;
+    const block = ray.block?.location;
+    if (!block || !ray.faceLocation)
+        return false;
+    return (Math.hypot(block.x + ray.faceLocation.x - eye.x, block.y + ray.faceLocation.y - eye.y, block.z + ray.faceLocation.z - eye.z) >
+        distance + 0.001);
 }
 /** Only externally visible state. Never includes inventory, lore or enchantments. */
 export function entityVisual(e) {

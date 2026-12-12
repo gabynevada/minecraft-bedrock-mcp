@@ -249,6 +249,8 @@ export class GoalService {
     const caller = agentContext.getStore();
     if (!caller?.access || !caller.initialized || caller.closed)
       return { success: false, message: "AUTHENTICATION_REQUIRED" };
+    if (caller.access.playerId)
+      return { success: false, message: "OPERATION_FORBIDDEN" };
     if (this.stopping) return { success: false, message: "SERVER_STOPPING" };
     this.prune();
     const a = input.data;
