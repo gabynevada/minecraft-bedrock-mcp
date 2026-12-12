@@ -277,6 +277,10 @@ test("MCP goals complete using rules without model calls and retain idempotent r
     const [a, b] = await Promise.all([h.call(input), h.call(input)]);
     const id = (a.data as GoalStatus).goal_id;
     expect((b.data as GoalStatus).goal_id).toBe(id);
+    // Simulate an old request while its goal is still alive.
+    for (const entry of h.service["starts"].values())
+      entry.settledAt = Date.now() - 600001;
+    expect((await h.call(input)).data).toMatchObject({ goal_id: id });
     expect(h.tasks.filter((t) => t.op === "delegate")).toHaveLength(1);
     expect(
       (await h.call({ ...input, goal: { ...goal, distance: 4 } })).message
@@ -767,6 +771,10 @@ test("wait timeout and request cancellation leave the goal active; goal cancella
           .data as GoalStatus
       ).state
     ).toBe("running");
+    for (let i = 0; i < 100; i++)
+      await h.call({ action: "wait", goal_id: id, wait_ms: 0 });
+    await h.call({ action: "wait", goal_id: id, wait_ms: 1 });
+    expect(h.service.waiterCount).toBe(0);
     const abort = new AbortController();
     const cancelled = h.call(
       { action: "wait", goal_id: id },
@@ -774,10 +782,27 @@ test("wait timeout and request cancellation leave the goal active; goal cancella
     );
     abort.abort();
     expect((await cancelled).message).toBe("REQUEST_CANCELLED");
+    expect(h.service.waiterCount).toBe(0);
+    const paused = Array.from({ length: 64 }, () =>
+      h.call({ action: "wait", goal_id: id })
+    );
+    expect(h.service.waiterCount).toBe(64);
+    expect((await h.call({ action: "wait", goal_id: id })).message).toBe(
+      "GOAL_WAITER_CAPACITY"
+    );
+    await h.call({ action: "pause", goal_id: id });
+    expect(
+      (await Promise.all(paused)).every(
+        (result) => (result.data as GoalStatus).state === "paused"
+      )
+    ).toBe(true);
+    expect(h.service.waiterCount).toBe(0);
+    await h.call({ action: "resume", goal_id: id });
     expect((await h.status(id)).state).toBe("running");
     const pending = h.call({ action: "wait", goal_id: id });
     await h.call({ action: "cancel", goal_id: id });
     expect(((await pending).data as GoalStatus).state).toBe("cancelled");
+    expect(h.service.waiterCount).toBe(0);
   } finally {
     await h.service.stop();
     await h.agents.stop();

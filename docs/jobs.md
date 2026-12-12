@@ -50,7 +50,11 @@ ordered upload stream, and waits for buffer capacity. It retries identical
 uploads after transport failures. Do not invoke multiple writers on one job.
 Independent jobs may progress concurrently; character jobs claim one character
 for their lifetime. Close/disconnect does **not** cancel a job: use `job.cancel()`.
-An unsealed job with no requests for two minutes is cancelled automatically.
+An unsealed job is cancelled with `UPLOAD_IDLE` after two minutes empty,
+starting at creation or when its last buffered operation finishes. Polling
+status, reading results and repeating an accepted page no longer extend this
+deadline. Seal completed uploads promptly. Buffered and executing operations
+are exempt from upload expiry.
 
 When a summary advertises `completion_events: true`, the TypeScript client's
 `job.wait()` uses `status` with `wait_ms: 1000` for sealed, running jobs. A
@@ -64,6 +68,11 @@ The pack accepts 100,000 operations per job and 1,024 per append. Each job
 buffers up to 4,096 operations and 1 MiB of conservatively estimated data.
 The client writer and internal command batches split uploads at 200,000
 estimated bytes. The pack schedules up to eight active jobs globally.
+A restricted principal can occupy up to four of those slots, shared by all
+its controllers. A fifth create returns `JOB_PRINCIPAL_CAPACITY`. Wait for an
+existing job to finish or cancel it before submitting more. Administrators
+retain access to all eight slots. This limits one restricted principal's
+share and does not guarantee reserved capacity for every principal.
 A round-robin scheduler executes at most 64 operations or three milliseconds
 per tick. The bridge also bounds pending transport work to 512 tasks / 8 MiB,
 with a 2 MiB maximum task. One expensive Minecraft command cannot be preempted.

@@ -180,6 +180,7 @@ interface RecordEntry {
   behaviorProgress: BehaviorProgress;
   abort: AbortController;
   done: Promise<void>;
+  waiters: Set<() => void>;
   lock: Promise<void>;
   timer?: ReturnType<typeof setTimeout>;
   finished?: number;
@@ -197,9 +198,19 @@ const scope = (ctx: AgentContext) =>
 /** Shared application service; authenticated principals own goals, not HTTP connections. */
 export class GoalService {
   private records = new Map<string, RecordEntry>();
+  get waiterCount() {
+    let count = 0;
+    for (const r of this.records.values()) count += r.waiters.size;
+    return count;
+  }
   private starts = new Map<
     string,
-    { fingerprint: string; promise: Promise<ToolCallResult>; created: number }
+    {
+      fingerprint: string;
+      promise: Promise<ToolCallResult>;
+      settledAt?: number;
+      goalId?: string;
+    }
   >();
   private stopping = false;
   private provider: DecisionProvider | undefined;
@@ -222,7 +233,12 @@ export class GoalService {
     for (const [id, r] of this.records)
       if (r.finished && r.finished < cutoff) this.records.delete(id);
     for (const [id, r] of this.starts)
-      if (r.created < cutoff) this.starts.delete(id);
+      if (
+        r.settledAt !== undefined &&
+        r.settledAt < cutoff &&
+        (!r.goalId || !this.records.has(r.goalId))
+      )
+        this.starts.delete(id);
   }
   private result(r: RecordEntry): ToolCallResult {
     return { success: true, data: structuredClone(r.status) };
@@ -263,7 +279,14 @@ export class GoalService {
       const promise = agentContext
         .run({ ...caller, signal: undefined }, () => this.start(a, caller))
         .catch(() => ({ success: false, message: "GOAL_START_UNAVAILABLE" }));
-      this.starts.set(key, { fingerprint, promise, created: Date.now() });
+      this.starts.set(key, { fingerprint, promise });
+      void promise.then((result: ToolCallResult) => {
+        const entry = this.starts.get(key);
+        if (!entry || entry.promise !== promise) return;
+        entry.settledAt = Date.now();
+        const id = (result.data as GoalStatus | undefined)?.goal_id;
+        if (id) entry.goalId = id;
+      });
       return promise;
     }
     const r = this.records.get(a.goal_id);
@@ -274,19 +297,23 @@ export class GoalService {
       // Do not take the mutation lock: cancellation/pause must still be able
       // to finish the goal. Cancelling a waiter does not cancel its goal.
       if (
+        a.wait_ms > 0 &&
         !terminal(r.status.state) &&
         r.status.state !== "paused" &&
         !caller.signal?.aborted
       ) {
+        if (r.waiters.size >= 64)
+          return { success: false, message: "GOAL_WAITER_CAPACITY" };
         await new Promise<void>((resolve) => {
           const done = () => {
+            r.waiters.delete(done);
             clearTimeout(timer);
             caller.signal?.removeEventListener("abort", done);
             resolve();
           };
           const timer = setTimeout(done, a.wait_ms);
           caller.signal?.addEventListener("abort", done, { once: true });
-          void r.done.then(done, done);
+          r.waiters.add(done);
           if (caller.signal?.aborted) done();
         });
       }
@@ -428,6 +455,7 @@ export class GoalService {
       behaviorProgress: { retreating: false, retreat: fresh() },
       abort: new AbortController(),
       done: Promise.resolve(),
+      waiters: new Set(),
       lock: Promise.resolve(),
     };
     // Lifecycle commands discovered through list must wait for initial handoff.
@@ -581,6 +609,7 @@ export class GoalService {
                   : "CANCELLED"
               : result.reason;
         if (terminal(r.status.state)) this.finish(r);
+        else this.wake(r);
       })
       .catch(async (e: unknown) => {
         await this.agents.closed(r.ctx);
@@ -590,7 +619,11 @@ export class GoalService {
         this.finish(r);
       });
   }
+  private wake(r: RecordEntry) {
+    for (const done of r.waiters) done();
+  }
   private finish(r: RecordEntry) {
+    this.wake(r);
     if (r.status.state === "needs_plan")
       kindOf(r.status.goal).escalated?.(r.status);
     if (r.timer) clearTimeout(r.timer);

@@ -2,6 +2,7 @@
 import type { AgentInput, AgentTask, Point } from "./agent-protocol.js";
 export const JOB_LIMITS = {
   active: 8,
+  perAgentPrincipal: 4,
   retained: 64,
   recentIds: 4096,
   createWindowMs: 30_000,
@@ -83,6 +84,8 @@ export interface OperationResult {
   message?: string;
   data?: unknown;
 }
+/** Only the first successful create can confirm an ownership transfer. */
+export type JobCreation = JobSummary & { transferred_agent_id?: string };
 export interface JobSummary {
   completion_events?: boolean;
   job_id: string;

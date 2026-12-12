@@ -71,6 +71,7 @@ function loaded(points) {
 let sequence = 0;
 const runtime = {
     completed: notifyJobCompletion,
+    transferredAgent: (context) => context.actor?.input.agent_id,
     acquire(task) {
         const c = {
             area: `mcpjob_${sequence++}`,

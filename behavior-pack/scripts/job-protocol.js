@@ -1,5 +1,6 @@
 export const JOB_LIMITS = {
     active: 8,
+    perAgentPrincipal: 4,
     retained: 64,
     recentIds: 4096,
     createWindowMs: 30000,
