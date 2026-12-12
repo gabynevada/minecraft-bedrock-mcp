@@ -232,6 +232,8 @@ test("player mode has an isolated physical catalog and only scoped result resour
   const definitions = await c.listToolDefinitions();
   expect(definitions.map((t) => t.name).sort()).toEqual([
     "act",
+    "attack",
+    "block",
     "chat",
     "craft",
     "equip",
@@ -245,6 +247,7 @@ test("player mode has an isolated physical catalog and only scoped result resour
     "place",
     "release",
     "respawn",
+    "shoot",
     "status",
     "stop",
     "use",
@@ -289,6 +292,14 @@ test("player mode has an isolated physical catalog and only scoped result resour
     ["mine", { guard: {} }],
     ["place", { face: "Up" }],
     ["interact", { entity_id: "1" }],
+    ["attack", { entity_id: "other" }],
+    ["attack", { player_name: "Other" }],
+    ["shoot", { position: { x: 1, y: 2, z: 3 } }],
+    ["shoot", { yaw: 90 }],
+    ["block", { duration_ms: 5001 }],
+    ["block", { duration_ms: -1 }],
+    ["act", { steps: [{ action: "attack", entity_id: "other" }] }],
+    ["act", { steps: [{ action: "shoot", agent: "other" }] }],
     [
       "act",
       { steps: [{ action: "jump" }, { action: "move", agent: "Other" }] },
@@ -306,6 +317,15 @@ test("player mode has an isolated physical catalog and only scoped result resour
   }
   for (const [name, args] of [
     ["move", { forward: 1 }],
+    ["attack", {}],
+    ["block", {}],
+    ["shoot", {}],
+    [
+      "act",
+      {
+        steps: [{ action: "block" }, { action: "attack" }, { action: "shoot" }],
+      },
+    ],
     ["look", { pitch: 30 }],
     [
       "act",

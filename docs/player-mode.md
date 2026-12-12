@@ -86,6 +86,17 @@ If rendering fails, the snapshot remains usable.
 - `mine`, `place` and `interact` take no target arguments. Aim first.
   Placement uses the held item against the face under the crosshair. Interactions
   use Bedrock's native action and do not expose a remote container interface.
+- `attack {}` attempts one native attack against the visible entity under the
+  crosshair within three blocks. `observe.crosshair_entity` shows the current
+  entity type, distance and `in_reach`, or null. The pack checks again when
+  the action starts. Bedrock's existing world rules govern PvP.
+- `block {"duration_ms":1000}` holds a shield in the main hand or offhand
+  by sneaking for 50–5000 ms. The default is one second. Check
+  `inventory.shield_equipped` first. The hold ends on interruption or shield loss.
+- `shoot {}` performs one native bow action in the character's current direction.
+  It requires the held bow and arrows in inventory. The action takes no target
+  or coordinates. A completed action reports release only. Neither an attack
+  nor a shot guarantees damage. All three controls also work in `act`.
 - `craft {"recipe":"oak_planks"}` consumes one oak log for four planks.
   `stick` uses two oak planks for four sticks, `crafting_table` uses four oak
   planks, and `torch` uses one coal and one stick for four torches. These four
@@ -100,6 +111,8 @@ If rendering fails, the snapshot remains usable.
   Public chat within 24 blocks and directional block sounds from other players
   within eight blocks appear in `observe.events`. The latest 12 events
   are kept in memory. Targeted chat is excluded.
+- Personal damage wakes `wait` and adds a `damage` event to `observe.events`
+  with the amount and Bedrock cause. The event omits the source's identity and location.
 - `wait {"after":8,"duration_ms":5000}` wakes on new events, health changes or
   timeout. Pass the last `cursor` from `observe` or `wait`. Without `after` it
   waits for events from the start of the action. Maximum wait is 10 seconds.
@@ -123,8 +136,8 @@ private HTTP interface inaccessible to players.
 
 For a disposable Docker test, run the following from the project root. The
 fixture creates two characters, temporarily recreates the test bridge with fresh
-credentials, checks visibility through a wall, exercises physical actions and
-reconnects. Run it only on the disposable stack.
+credentials, checks visibility through a wall, exercises physical actions and damage events,
+then reconnects. Run it only on the disposable stack.
 
 ```sh
 MCP_AGENT_MODE=manual .agents/skills/local-test-world/scripts/bds.sh up

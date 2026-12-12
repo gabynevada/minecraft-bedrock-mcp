@@ -11,6 +11,27 @@ export function playerVisible(e) {
         return false;
     }
 }
+export const playerReach = 3;
+/** Resolve the closest hit against native collision bounds at the current pose. */
+export function playerCrosshair(p, maxDistance) {
+    const hit = p.getEntitiesFromViewDirection({
+        maxDistance,
+        ignoreBlockCollision: false,
+        usePreciseRaycast: true,
+    })[0];
+    if (!hit ||
+        !(hit.distance >= 0 && hit.distance <= maxDistance) ||
+        !playerVisible(hit.entity))
+        return;
+    const eye = p.getHeadLocation(), d = p.getViewDirection();
+    if (!pointInSight(p.dimension, eye, {
+        x: eye.x + d.x * hit.distance,
+        y: eye.y + d.y * hit.distance,
+        z: eye.z + d.z * hit.distance,
+    }))
+        return;
+    return hit;
+}
 export function pointInSight(dimension, eye, target) {
     const delta = {
         x: target.x - eye.x,

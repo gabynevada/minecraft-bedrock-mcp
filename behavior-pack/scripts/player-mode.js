@@ -1,4 +1,5 @@
 import { GameMode, ItemStack, system, world, } from "@minecraft/server";
+import { onEntityHurt } from "./agent-perception.js";
 export function requireSurvival(p) {
     if (p.getGameMode() !== GameMode.Survival ||
         p.dimension.id !== "minecraft:overworld")
@@ -77,6 +78,23 @@ export function say(m, p, message, agents) {
     }
 }
 export function listen(agents) {
+    // A player can feel damage without seeing its source. Never forward the
+    // source entity, its location or the native event.
+    onEntityHurt(({ hurtEntity, damage, damageSource }) => {
+        if (hurtEntity.typeId !== "minecraft:player" || !(damage > 0))
+            return;
+        for (const m of agents.values()) {
+            if (!m.playerBound || !m.player?.isValid || m.player.id !== hurtEntity.id)
+                continue;
+            hear(m, {
+                id: lastEvent(m) + 1,
+                kind: "damage",
+                amount: damage,
+                cause: damageSource.cause,
+            });
+            break;
+        }
+    });
     world.afterEvents.chatSend?.subscribe(({ sender, message, targets }) => {
         if (targets !== undefined)
             return;

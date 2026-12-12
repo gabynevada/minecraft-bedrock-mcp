@@ -42,6 +42,8 @@ export interface AgentInput {
   guard?: ActionGuard;
   item_use?: "consume" | "bow";
   action:
+    | "block"
+    | "shoot"
     | "chat"
     | "craft"
     | "wait"
@@ -304,6 +306,7 @@ export interface AgentObservation {
     maxDistance: number;
   };
   crosshair?: ObservedBlock & Point;
+  crosshair_entity?: { type: string; distance: number; in_reach: boolean };
   blocks: ObservedBlock[];
   visible: {
     entity_id: string;
@@ -464,6 +467,7 @@ export function gameplayPolicyError(input: AgentInput): string | undefined {
 }
 
 export type PlayerEvent =
+  | { id: number; kind: "damage"; amount: number; cause: string }
   | { id: number; kind: "chat"; from: string; message: string }
   | {
       id: number;
@@ -516,7 +520,11 @@ export function playerPolicyError(
       case "mine":
       case "place":
       case "interact":
+      case "attack":
+      case "shoot":
         return keys();
+      case "block":
+        return keys(["duration_ms"]) && duration(5000);
       case "turn":
         return (
           keys(["yaw", "pitch"]) &&

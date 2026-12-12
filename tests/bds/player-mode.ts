@@ -120,12 +120,22 @@ try {
   assert.equal(await canSeeFriend(), false);
   await call(pip, "look", { yaw: -90 });
   assert.equal(await canSeeFriend(), true);
+  const aim = async () =>
+    (
+      await call<{
+        crosshair_entity: null | { in_reach: boolean; type: string };
+      }>(pip, "observe", { image: false })
+    ).crosshair_entity;
+  assert.equal((await aim())?.in_reach, false);
+  assert.match((await pip.callTool("attack")).text, /NO_TARGET/);
   await run("effect " + names[1] + " invisibility 30 1 true");
   assert.equal(await canSeeFriend(), false);
+  assert.equal(await aim(), null);
   await run("effect " + names[1] + " clear");
   assert.equal(await canSeeFriend(), true);
   await run("fill 22 -60 18 22 -57 22 stone");
   assert.equal(await canSeeFriend(), false);
+  assert.equal(await aim(), null);
   await call(pip, "observe", { image: true });
   await run("fill 22 -60 18 22 -57 22 air");
   assert.equal(await canSeeFriend(), true);
@@ -184,6 +194,78 @@ try {
   console.log(
     "Crafting, retry, material checks, sequenced aiming, placement and mining passed."
   );
+  // Only the two temporary simulated characters participate in this fixture.
+  await call(pip, "look", { yaw: -90, pitch: -46 });
+  await run("tp " + names[1] + " 22.0 -60 20.0");
+  assert.equal((await aim())?.in_reach, true);
+  const beforeHit = await call<{ cursor: number }>(friend, "observe", {
+    image: false,
+  });
+  const damage = call<{
+    events: { kind: string; amount: number; cause: string }[];
+  }>(friend, "wait", { after: beforeHit.cursor, duration_ms: 4000 });
+  await Bun.sleep(300);
+  await call(pip, "attack");
+  const hurt = (await damage).events.find((e) => e.kind === "damage");
+  assert(hurt && hurt.amount > 0, JSON.stringify(hurt));
+  assert.deepEqual(Object.keys(hurt).sort(), ["amount", "cause", "id", "kind"]);
+  console.log("Crosshair attack and private damage event passed.");
+  assert.match((await pip.callTool("block")).text, /SHIELD_REQUIRED/);
+  await run("give " + names[0] + " shield");
+  const equipItem = async (type: string) => {
+    const item = (await slots()).find((s) => s.type === "minecraft:" + type);
+    assert(item, type);
+    await call(pip, "equip", { slot: item.slot });
+  };
+  await equipItem("shield");
+  assert.equal((await call(pip, "inventory"))["shield_equipped"], true);
+  await run("tp " + names[1] + " 22.0 -60 20.0");
+  await call(friend, "look", { yaw: 90, pitch: 12 });
+  const received = async () =>
+    (
+      await call<{ events: { kind: string }[] }>(pip, "observe", {
+        image: false,
+      })
+    ).events.filter((e) => e.kind === "damage").length;
+  const baseline = await received();
+  const hold = call(pip, "block", { duration_ms: 2200 });
+  await Bun.sleep(750);
+  await call(friend, "attack");
+  await hold;
+  assert.equal(
+    await received(),
+    baseline,
+    "Unexpected damage during a shield hold"
+  );
+  await run("tp " + names[1] + " 22.0 -60 20.0");
+  await call(friend, "attack");
+  await Bun.sleep(250);
+  assert.equal(
+    await received(),
+    baseline + 1,
+    "Expected damage after lowering the shield"
+  );
+  console.log(
+    "Shield prevented damage during the hold and lowered on completion."
+  );
+  assert.match((await pip.callTool("shoot")).text, /BOW_REQUIRED/);
+  await run("give " + names[0] + " bow");
+  await equipItem("bow");
+  assert.match((await pip.callTool("shoot")).text, /NO_AMMUNITION/);
+  await run("give " + names[0] + " arrow 5");
+  const arrows = async () =>
+    (await slots()).find((s) => s.type === "minecraft:arrow")?.count;
+  await call(pip, "look", { yaw: 90, pitch: 10 });
+  const pending = pip.callTool("shoot");
+  await Bun.sleep(450);
+  await call(pip, "stop");
+  assert((await pending).isError);
+  assert.equal(await arrows(), 5);
+  const shot = { request_id: randomUUID() };
+  await call(pip, "shoot", shot);
+  await call(pip, "shoot", shot);
+  assert.equal(await arrows(), 4);
+  console.log("Shield hold, shot cancellation, release and retry passed.");
   await call(pip, "move", { forward: 1, gait: "sneak", duration_ms: 200 });
   await run("gamemode creative " + names[0]);
   assert.match(

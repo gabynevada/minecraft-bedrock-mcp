@@ -31,12 +31,16 @@ const equip = {
   slot: z.number().int().min(0).max(35),
   hotbar_slot: z.number().int().min(0).max(8).default(0),
 };
+const block = { duration_ms: duration(5000, 1000) };
 const use = { duration_ms: duration(5000, 1800) };
 const craft = { recipe: z.enum(playerRecipes) };
 const step = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("move"), ...move }),
   z.strictObject({ action: z.literal("look"), ...look }),
   z.strictObject({ action: z.literal("jump") }),
+  z.strictObject({ action: z.literal("attack") }),
+  z.strictObject({ action: z.literal("block"), ...block }),
+  z.strictObject({ action: z.literal("shoot") }),
   z.strictObject({ action: z.literal("equip"), ...equip }),
   z.strictObject({ action: z.literal("mine") }),
   z.strictObject({ action: z.literal("place") }),
@@ -61,6 +65,9 @@ const schemas = {
   move: z.strictObject({ ...move, ...request }),
   look: z.strictObject({ ...look, ...request }),
   jump: z.strictObject(request),
+  attack: z.strictObject(request),
+  block: z.strictObject({ ...block, ...request }),
+  shoot: z.strictObject(request),
   equip: z.strictObject({ ...equip, ...request }),
   mine: z.strictObject(request),
   place: z.strictObject(request),
@@ -91,6 +98,12 @@ const descriptions: Record<Name, string> = {
   move: "Move relative to your facing for up to 3 seconds. Positive forward walks ahead, positive strafe moves right. Watch for drops.",
   look: "Turn your head by relative degrees. Positive yaw turns right, positive pitch looks down. Observe again to check your aim.",
   jump: "Jump and wait to land.",
+  attack:
+    "Attempt one native attack on the visible entity under your crosshair within three blocks. Check observe.crosshair_entity before acting.",
+  block:
+    "Hold a main-hand or offhand shield by sneaking for 50–5000 ms (default 1000). Stop interrupts the hold.",
+  shoot:
+    "Use the held bow once in your current direction. Requires arrows. No automatic aiming or confirmed hit.",
   equip:
     "Select an item by swapping its inventory slot with the requested hotbar slot, then hold it.",
   mine: "Break the reachable block under the crosshair with your held item.",
@@ -101,7 +114,7 @@ const descriptions: Record<Name, string> = {
   craft:
     "Craft once using your inventory. One oak log makes 4 oak planks, 2 oak planks make 4 sticks, 4 oak planks make a crafting table, 1 coal and 1 stick make 4 torches.",
   chat: "Say plain text to nearby players within 24 blocks. No commands. One message per second.",
-  wait: "Wait for health changes, nearby chat or block sounds. Pass the last observed event ID as after to include events since that observation.",
+  wait: "Wait for damage, health changes, nearby chat or block sounds. Pass the last observed event ID as after to include events since that observation.",
   act: "Perform up to six physical steps in order. Stops on failure. Each step uses your current facing when it begins.",
   stop: "Interrupt your active controls and clear queued steps.",
   release:
@@ -152,6 +165,14 @@ export function playerView(o: AgentObservation) {
     hunger: o.hunger,
     effects: o.effects,
     on_ground: o.on_ground,
+    shield_equipped: o.inventory.shield_equipped,
+    crosshair_entity: o.crosshair_entity
+      ? {
+          type: o.crosshair_entity.type,
+          distance: round(o.crosshair_entity.distance),
+          in_reach: o.crosshair_entity.in_reach,
+        }
+      : null,
     crosshair: o.crosshair
       ? {
           ...seenBlock(o.crosshair, o.camera),
@@ -267,6 +288,7 @@ class PlayerModeTool extends BaseTool {
           success: true,
           data: {
             selected_slot: o.inventory.selected_slot,
+            shield_equipped: o.inventory.shield_equipped,
             slots: o.inventory.slots.map(
               ({ slot, type, count, durability, enchantments }) => ({
                 slot,
@@ -283,6 +305,7 @@ class PlayerModeTool extends BaseTool {
           success: true,
           data: {
             ...state(o.self),
+            shield_equipped: o.inventory.shield_equipped,
             hunger: o.hunger,
             effects: o.effects,
             on_ground: o.on_ground,

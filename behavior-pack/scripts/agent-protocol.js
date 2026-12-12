@@ -85,7 +85,11 @@ export function playerPolicyError(input, id, op = "command") {
             case "mine":
             case "place":
             case "interact":
+            case "attack":
+            case "shoot":
                 return keys();
+            case "block":
+                return keys(["duration_ms"]) && duration(5000);
             case "turn":
                 return (keys(["yaw", "pitch"]) &&
                     between(a.yaw, -180, 180) &&

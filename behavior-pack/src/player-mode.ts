@@ -8,6 +8,7 @@ import {
   type Container,
 } from "@minecraft/server";
 import type { SimulatedPlayer } from "@minecraft/server-gametest";
+import { onEntityHurt } from "./agent-perception.js";
 import type { Managed } from "./agent-registry.js";
 import type {
   AgentInput,
@@ -108,6 +109,22 @@ export function say(
 }
 
 export function listen(agents: Map<string, Managed>) {
+  // A player can feel damage without seeing its source. Never forward the
+  // source entity, its location or the native event.
+  onEntityHurt(({ hurtEntity, damage, damageSource }) => {
+    if (hurtEntity.typeId !== "minecraft:player" || !(damage > 0)) return;
+    for (const m of agents.values()) {
+      if (!m.playerBound || !m.player?.isValid || m.player.id !== hurtEntity.id)
+        continue;
+      hear(m, {
+        id: lastEvent(m) + 1,
+        kind: "damage",
+        amount: damage,
+        cause: damageSource.cause,
+      });
+      break;
+    }
+  });
   world.afterEvents.chatSend?.subscribe(({ sender, message, targets }) => {
     if (targets !== undefined) return;
     for (const m of agents.values()) {

@@ -1,7 +1,7 @@
 import { observeItem } from "./agent-items.js";
-import { holdsShield } from "./agent-perception.js";
+import { holdsShield, playerHasShield } from "./agent-perception.js";
 import { system } from "@minecraft/server";
-import { pointInSight, playerVisible } from "./entity-visual.js";
+import { pointInSight, playerVisible, playerCrosshair, playerReach, } from "./entity-visual.js";
 const radians = Math.PI / 180;
 export function direction(yaw, pitch = 0) {
     return {
@@ -240,6 +240,7 @@ export function observeAgent(p, self, profile = "full", firstPerson = false) {
         if (item)
             slots.push(observeItem(item, slot));
     }
+    const aimed = firstPerson && scanEntities ? playerCrosshair(p, 32) : undefined;
     const hunger = p.getComponent("minecraft:player.hunger")?.currentValue;
     return {
         generation: self.generation,
@@ -254,12 +255,23 @@ export function observeAgent(p, self, profile = "full", firstPerson = false) {
             maxDistance: 16,
         },
         ...(crosshair ? { crosshair } : {}),
+        ...(aimed && visible.some((e) => e.entity_id === aimed.entity.id)
+            ? {
+                crosshair_entity: {
+                    type: aimed.entity.typeId.replace(/^minecraft:/, ""),
+                    distance: aimed.distance,
+                    in_reach: aimed.distance <= playerReach,
+                },
+            }
+            : {}),
         blocks: [...blocks.values()],
         visible,
         inventory: {
             selected_slot: p.selectedSlotIndex,
             slots,
-            ...(profile !== "escort" ? { shield_equipped: holdsShield(p) } : {}),
+            ...(profile !== "escort"
+                ? { shield_equipped: firstPerson ? playerHasShield(p) : holdsShield(p) }
+                : {}),
         },
         ...(hunger !== undefined ? { hunger } : {}),
         on_ground: p.isOnGround,

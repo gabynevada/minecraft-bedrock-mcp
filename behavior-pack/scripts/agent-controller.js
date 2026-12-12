@@ -1,14 +1,14 @@
 import { registryPrefix, serializeAgent, loadAgentRecords, } from "./agent-registry.js";
 import { startEscort } from "./agent-escort.js";
 import { notifyAgentChange } from "./agent-events.js";
-import { withPerceptionFrame } from "./agent-perception.js";
+import { withPerceptionFrame, playerHasShield, lowerShield, } from "./agent-perception.js";
 import { startAssignedBehavior } from "./agent-behavior.js";
 import { startResupply } from "./agent-resupply.js";
 import { registerProtection, clearProtection, protectionView, } from "./agent-protection.js";
 import { registerHunt, clearHunt, huntView } from "./agent-hunt.js";
 import { authorizeStrike, clearAssignment, trackAssignment, } from "./agent-assignment.js";
 import { observeItem } from "./agent-items.js";
-import { entityVisual, entityInSight, playerVisible } from "./entity-visual.js";
+import { entityVisual, entityInSight, playerVisible, playerCrosshair, playerReach, } from "./entity-visual.js";
 import { observeAgent, checkGuard, direction, safeMove, } from "./agent-observation.js";
 import { world, system, GameMode, Direction, EquipmentSlot, } from "@minecraft/server";
 import { spawnSimulatedPlayer, getPlayerSkin, } from "@minecraft/server-gametest";
@@ -841,8 +841,31 @@ function start(m, input, dequeued = false, jobStep = false) {
                 };
                 break;
             }
+            case "block": {
+                if (!playerHasShield(p))
+                    error("SHIELD_REQUIRED");
+                run.cleanup = () => lowerShield(p);
+                p.isSneaking = true;
+                run.check = () => {
+                    if (!playerHasShield(p))
+                        error("SHIELD_REQUIRED");
+                    if (!p.isSneaking)
+                        error("BLOCK_INTERRUPTED");
+                    return system.currentTick - now >= Math.ceil(input.duration_ms / 50);
+                };
+                break;
+            }
             case "interact":
             case "attack": {
+                if (input.firstPerson && input.action === "attack") {
+                    const hit = playerCrosshair(p, playerReach);
+                    if (!hit)
+                        return error("NO_TARGET");
+                    if (!p.attackEntity(hit.entity))
+                        error("ACTION_REJECTED");
+                    finish(m, "completed");
+                    break;
+                }
                 if (input.position)
                     visible(p, center(input.position), input.position);
                 if (input.entity_id)
@@ -922,13 +945,18 @@ function start(m, input, dequeued = false, jobStep = false) {
                 };
                 break;
             }
+            case "shoot":
             case "use": {
                 const slot = p.selectedSlotIndex, item = inventory().getItem(slot);
                 if (!item)
                     error("NO_ITEM");
                 const observed = observeItem(item, slot);
-                if (input.item_use === "bow") {
-                    if (observed.capability !== "bow" || !input.entity_id)
+                const manualShot = input.firstPerson &&
+                    (input.action === "shoot" || observed.capability === "bow");
+                if (manualShot || input.item_use === "bow") {
+                    if (observed.capability !== "bow")
+                        error(manualShot ? "BOW_REQUIRED" : "BOW_TARGET_REQUIRED");
+                    if (!manualShot && !input.entity_id)
                         error("BOW_TARGET_REQUIRED");
                     const ammo = () => {
                         let n = 0;
@@ -949,20 +977,25 @@ function start(m, input, dequeued = false, jobStep = false) {
                             error("NO_AMMUNITION");
                         if (input.guard?.defense || input.guard?.hunt)
                             authorizeStrike(m.identity, m.owner, input.guard, input.entity_id);
-                        const target = targetEntity(p, input.entity_id);
-                        visible(p, target.getHeadLocation(), undefined, 16);
-                        if (p.getEntitiesFromViewDirection({ maxDistance: 16 })[0]?.entity
-                            .id !== target.id)
-                            error("TARGET_NOT_AIMED");
+                        if (!manualShot) {
+                            const target = targetEntity(p, input.entity_id);
+                            visible(p, target.getHeadLocation(), undefined, 16);
+                            if (p.getEntitiesFromViewDirection({ maxDistance: 16 })[0]?.entity
+                                .id !== target.id)
+                                error("TARGET_NOT_AIMED");
+                        }
+                        const held = inventory().getItem(slot);
                         if (p.selectedSlotIndex !== slot ||
-                            observeItem(inventory().getItem(slot), slot).fingerprint !==
-                                observed.fingerprint)
+                            !held ||
+                            observeItem(held, slot).fingerprint !== observed.fingerprint)
                             error("INVENTORY_CHANGED");
                     };
                     run.cancelUse = () => {
                         if (charging && !released) {
                             p.selectedSlotIndex = (slot + 1) % 9;
                             p.stopUsingItem();
+                            if (manualShot)
+                                p.selectedSlotIndex = slot;
                             result.evidence["cancelled_before_release"] = true;
                         }
                     };
@@ -984,7 +1017,10 @@ function start(m, input, dequeued = false, jobStep = false) {
                             chargeTick = system.currentTick;
                             return false;
                         }
-                        if (system.currentTick - chargeTick < 20)
+                        const ticks = manualShot && input.action === "use"
+                            ? Math.ceil(input.duration_ms / 50)
+                            : 20;
+                        if (system.currentTick - chargeTick < ticks)
                             return false;
                         validate();
                         released = true;
