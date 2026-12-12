@@ -1,3 +1,9 @@
+import { agentContext } from "../agent/context.js";
+import {
+  SequenceBudget,
+  RECEIPT_BYTES,
+  type ReserveSequenceBytes,
+} from "../resources/sequence-budget.js";
 import { failureDetails } from "../transport/pack-errors.js";
 import type { SequenceStep } from "../tools/base/tool.js";
 import { SequenceResults } from "../resources/sequence-results.js";
@@ -89,6 +95,8 @@ function canRetry(result: ToolCallResult): boolean {
   );
 }
 
+const directBudget = new SequenceBudget();
+
 /** Shared ordered execution: retain observations and failures, including partial runs. */
 export async function runSequence(
   steps: SequenceStep[],
@@ -104,8 +112,30 @@ export async function runSequence(
       outcome: "not_started",
       retryable: false,
     };
+  const run = (reserve: ReserveSequenceBytes) =>
+    executeSequence(steps, execute, delay, reserve, signal);
+  const reserve = agentContext.getStore()?.reserveSequenceBytes;
+  return reserve ? run(reserve) : directBudget.run("direct", run);
+}
+
+async function executeSequence(
+  steps: SequenceStep[],
+  execute: (step: SequenceStep, index: number) => Promise<ToolCallResult>,
+  delay: (seconds: number) => Promise<void>,
+  reserve: ReserveSequenceBytes,
+  signal?: AbortSignal
+): Promise<ToolCallResult> {
+  if (!signal?.aborted && !reserve(RECEIPT_BYTES))
+    return {
+      success: false,
+      message:
+        "Sequence result capacity is busy. No steps started. Retry later.",
+      code: "SEQUENCE_CAPACITY",
+      outcome: "not_started",
+      retryable: true,
+    };
   const started = Date.now();
-  const results = new SequenceResults();
+  const results = new SequenceResults(reserve);
   let failed = 0;
   let waitError: string | undefined;
   let cancelled = signal?.aborted ?? false;

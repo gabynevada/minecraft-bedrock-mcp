@@ -1,9 +1,11 @@
 import type { ToolCallResult, ToolImage } from "../types.js";
 import type { SequenceStep } from "../tools/base/tool.js";
 
+import { RECEIPT_BYTES, type ReserveSequenceBytes } from "./sequence-budget.js";
+
 export const RETAINED_BYTES = 32 * 1024 * 1024;
 // Reserve space for up to 100 compact receipts, delimiters and envelope fields.
-const DETAIL_BYTES = RETAINED_BYTES - 1024 * 1024;
+const DETAIL_BYTES = RETAINED_BYTES - RECEIPT_BYTES;
 const entries = new WeakMap<
   object,
   { parts: string[]; metadata: Record<string, unknown> }
@@ -13,6 +15,7 @@ const entries = new WeakMap<
  * Direct consumers get ordinary records on demand. The MCP formatter can page
  * the serialized records without parsing and copying the whole sequence. */
 export class SequenceResults {
+  constructor(private readonly reserve: ReserveSequenceBytes) {}
   private readonly parts: string[] = [];
   readonly images: ToolImage[] = [];
   private bytes = 0;
@@ -57,11 +60,11 @@ export class SequenceResults {
     const bytes =
       Buffer.byteLength(record ?? "") +
       images.reduce((sum, img) => sum + Buffer.byteLength(img.data), 0);
-    if (
-      record &&
+    const fits =
+      !!record &&
       this.bytes + bytes <= DETAIL_BYTES &&
-      imageStart + images.length <= 1000
-    ) {
+      imageStart + images.length <= 1000;
+    if (record && fits && this.reserve(bytes)) {
       this.bytes += bytes;
       this.parts.push(record);
       this.images.push(...images);
@@ -83,6 +86,7 @@ export class SequenceResults {
         imageCount: 0,
         omittedImages: images.length,
         detailsOmitted: true,
+        ...(fits ? { omissionReason: "sequence_capacity" } : {}),
       })
     );
   }

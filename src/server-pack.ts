@@ -69,6 +69,7 @@ import {
   initializeLocale,
   SupportedLocale,
 } from "./utils/i18n/locale-manager.js";
+import { SequenceBudget } from "./resources/sequence-budget.js";
 import { ToolResults, toolResultSchema } from "./resources/tool-results.js";
 import { toolAnnotations } from "./tools/metadata.js";
 import { ToolPerformance } from "./transport/tool-performance.js";
@@ -98,6 +99,7 @@ export class MinecraftPackMCPServer {
   private tools: BaseTool[] = [];
   private gameplayTools: BaseTool[] = [];
   private readonly toolSchemas = new ToolSchemaCache();
+  private readonly sequenceBudget = new SequenceBudget();
   private readonly resultArtifacts = new ToolResults();
   private readonly toolPerformance = new ToolPerformance();
   private agents!: AgentService;
@@ -455,45 +457,52 @@ export class MinecraftPackMCPServer {
           annotations: toolAnnotations(tool.name),
         },
         async (args: Record<string, unknown>, requestContext) => {
-          const started = performance.now();
-          let result: ToolCallResult;
-          try {
-            const worldSignal = this.bridge.connectionSignal;
-            const signal = this.bridge.isConnected
-              ? AbortSignal.any([worldSignal, requestContext.mcpReq.signal])
-              : requestContext.mcpReq.signal;
-            result = await agentContext.run(
-              { ...context, signal, worldSignal },
-              () => BaseTool.runValidated(tool, args)
-            );
-            if (!result.success)
-              result = {
-                ...result,
-                message: enrichErrorWithHints(
-                  result.message ?? "Tool execution failed"
-                ),
-              };
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error);
-            result = {
-              success: false,
-              message: `Tool execution exception: ${msg}`,
-              code: "TOOL_EXCEPTION",
-              ...failureDetails(error),
-            };
-          }
-          const response: CallToolResult = this.resultArtifacts.format(
-            this.resultOwner(context),
-            result
+          const owner = this.resultOwner(context);
+          return this.sequenceBudget.run(
+            owner,
+            async (reserveSequenceBytes) => {
+              const started = performance.now();
+              let result: ToolCallResult;
+              try {
+                const worldSignal = this.bridge.connectionSignal;
+                const signal = this.bridge.isConnected
+                  ? AbortSignal.any([worldSignal, requestContext.mcpReq.signal])
+                  : requestContext.mcpReq.signal;
+                result = await agentContext.run(
+                  { ...context, signal, worldSignal, reserveSequenceBytes },
+                  () => BaseTool.runValidated(tool, args)
+                );
+                if (!result.success)
+                  result = {
+                    ...result,
+                    message: enrichErrorWithHints(
+                      result.message ?? "Tool execution failed"
+                    ),
+                  };
+              } catch (error) {
+                const msg =
+                  error instanceof Error ? error.message : String(error);
+                result = {
+                  success: false,
+                  message: `Tool execution exception: ${msg}`,
+                  code: "TOOL_EXCEPTION",
+                  ...failureDetails(error),
+                };
+              }
+              const response: CallToolResult = this.resultArtifacts.format(
+                owner,
+                result
+              );
+              this.toolPerformance.record(
+                tool.name,
+                args["action"] ?? args["op"],
+                performance.now() - started,
+                Buffer.byteLength(JSON.stringify(response)),
+                !result.success
+              );
+              return response;
+            }
           );
-          this.toolPerformance.record(
-            tool.name,
-            args["action"] ?? args["op"],
-            performance.now() - started,
-            Buffer.byteLength(JSON.stringify(response)),
-            !result.success
-          );
-          return response;
         }
       );
     });
