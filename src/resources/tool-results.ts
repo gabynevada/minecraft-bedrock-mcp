@@ -1,3 +1,4 @@
+import { ResultText, RETAINED_BYTES } from "./sequence-results.js";
 import { randomUUID } from "node:crypto";
 import {
   ResourceNotFoundError,
@@ -14,7 +15,7 @@ export const RESULT_LIMITS = {
   inlineImageBytes: 2 * 1024 * 1024,
   pageCharacters: 16384,
   pageBytes: 32768,
-  retainedBytes: 32 * 1024 * 1024,
+  retainedBytes: RETAINED_BYTES,
   entries: 16,
   ttlMs: 5 * 60 * 1000,
 } as const;
@@ -48,7 +49,7 @@ export const toolResultSchema = z
 type Envelope = z.infer<typeof toolResultSchema>;
 interface Entry {
   owner: string;
-  text: string;
+  text: ResultText;
   images: ToolImage[];
   bytes: number;
   expiresAt: number;
@@ -70,13 +71,12 @@ export class ToolResults {
 
   private retain(
     owner: string,
-    text: string,
+    text: ResultText,
     images: ToolImage[]
   ): { uri: string; expiresAt: number } | undefined {
     this.prune();
     const bytes =
-      Buffer.byteLength(text) +
-      images.reduce((n, image) => n + image.data.length, 0);
+      text.bytes + images.reduce((n, image) => n + image.data.length, 0);
     if (bytes > RESULT_LIMITS.retainedBytes) return undefined;
     let retained = [...this.entries.values()].reduce(
       (n, entry) => n + entry.bytes,
@@ -113,7 +113,7 @@ export class ToolResults {
     const { images = [], ...fields } = result;
     const envelope: Envelope = { ...fields };
     if (!envelope.success) envelope.code ??= "TOOL_ERROR";
-    const original = JSON.stringify(envelope);
+    const original = new ResultText(envelope);
     let inlineBytes = 0;
     const inline: ToolImage[] = [];
     for (const image of images) {
@@ -129,7 +129,7 @@ export class ToolResults {
     // Reserve room for delivery metadata. The same bounded JSON envelope is
     // carried in both MCP text and structuredContent for client compatibility.
     const oversized =
-      Buffer.byteLength(original) >
+      original.bytes >
       RESULT_LIMITS.inlineJsonBytes - (hasDeferredImages ? 1024 : 0);
     if (oversized || hasDeferredImages) {
       const retained = this.retain(owner, original, images);
@@ -207,7 +207,7 @@ export class ToolResults {
       // and UTF-8 can expand it beyond the character count. Halving bounds
       // serialization work while usually delivering four times more text.
       for (;;) {
-        const last = entry.text.charCodeAt(end - 1);
+        const last = entry.text.slice(end - 1, end).charCodeAt(0);
         if (end < entry.text.length && last >= 0xd800 && last <= 0xdbff) end--;
         const resource: TextResourceContents = {
           uri,

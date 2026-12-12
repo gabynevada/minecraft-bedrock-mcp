@@ -1,6 +1,7 @@
 import { failureDetails } from "../transport/pack-errors.js";
 import type { SequenceStep } from "../tools/base/tool.js";
-import type { ToolCallResult, ToolImage } from "../types.js";
+import { SequenceResults } from "../resources/sequence-results.js";
+import type { ToolCallResult } from "../types.js";
 
 export function cancelledResult(
   message = "Sequence cancelled"
@@ -104,8 +105,7 @@ export async function runSequence(
       retryable: false,
     };
   const started = Date.now();
-  const results: Array<Record<string, unknown>> = [];
-  const images: ToolImage[] = [];
+  const results = new SequenceResults();
   let failed = 0;
   let waitError: string | undefined;
   let cancelled = signal?.aborted ?? false;
@@ -176,18 +176,7 @@ export async function runSequence(
     const child = result.data as { outcome?: unknown } | undefined;
     if (!result.success && child?.outcome === "unknown")
       result = { ...result, outcome: "unknown", retryable: false };
-    const imageStart = images.length;
-    images.push(...(result.images ?? []));
-    const { images: _images, ...detail } = result;
-    results.push({
-      index,
-      type: step.type,
-      ...(typeof step["tool"] === "string" ? { tool: step["tool"] } : {}),
-      attempts,
-      ...detail,
-      imageStart,
-      imageCount: images.length - imageStart,
-    });
+    results.append(step, attempts, result);
     cancelled = !!signal?.aborted || wasCancelled(result);
     if (!result.success) failed++;
     if (cancelled || (!result.success && step.on_error !== "continue")) break;
@@ -211,7 +200,7 @@ export async function runSequence(
   }
   return {
     success: !cancelled && failed === 0,
-    ...(results.some((result) => result["outcome"] === "unknown")
+    ...(results.unknown
       ? { outcome: "unknown" as const, retryable: false }
       : cancelled
         ? { code: "CANCELLED", outcome: "cancelled" as const, retryable: false }
@@ -219,21 +208,15 @@ export async function runSequence(
           ? { retryable: false }
           : {}),
     message:
-      `Sequence ${cancelled ? "cancelled" : failed ? "failed" : "completed"}: ${results.length}/${steps.length} steps executed, ${failed} failed.\n` +
-      results
-        .map(
-          (r, i) =>
-            `Step ${i + 1}: ${typeof r["message"] === "string" ? r["message"] : "Executed"}`
-        )
-        .join("\n"),
-    data: {
-      results,
+      `Sequence ${cancelled ? "cancelled" : failed ? "failed" : "completed"}: ${results.length}/${steps.length} steps executed, ${failed} failed.` +
+      results.message(),
+    data: results.finish({
       failed,
       skipped: steps.length - results.length,
       cancelled,
-      ...(waitError ? { waitError } : {}),
+      ...(waitError ? { waitError: waitError.slice(0, 1024) } : {}),
       durationMs: Date.now() - started,
-    },
-    ...(images.length ? { images } : {}),
+    }),
+    ...(results.images.length ? { images: results.images } : {}),
   };
 }
