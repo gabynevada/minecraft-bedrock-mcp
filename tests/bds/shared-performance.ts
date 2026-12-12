@@ -188,6 +188,11 @@ function exact(data: Data, cells: number, corner = false): void {
     complete: true,
   });
   const result = object(data["result"]);
+  const calls = Number(object(result["stats"])["scanCalls"]);
+  assert(
+    calls > 0 && calls <= Math.ceil(cells / 2048),
+    "Loaded region exceeded its slice budget"
+  );
   if (corner) {
     assert.deepEqual(result["palette"], [
       "",

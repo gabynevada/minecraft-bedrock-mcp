@@ -18,7 +18,9 @@ const receipts: Array<{
   durationMs?: number;
   requires: string;
 }> = [];
-const artifactDir = process.env["BDS_ARTIFACT_DIR"];
+const artifactDir =
+  process.env["BDS_ARTIFACT_DIR"] ??
+  (selected.includes("performance") ? "/tmp/mcp-bds-performance" : undefined);
 if (artifactDir) await mkdir(artifactDir, { recursive: true });
 const output =
   process.env["BDS_SUITE_REPORT"] ?? "/tmp/mcp-bds-suite-results.json";
@@ -51,22 +53,38 @@ for (const suite of bdsSuites) {
   const suiteOutput = artifactDir ? join(artifactDir, suite.id) : undefined;
   if (suiteOutput) await mkdir(suiteOutput, { recursive: true });
   const started = performance.now();
-  const subprocess = Bun.spawn([process.execPath, suite.path], {
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
-    env: {
-      ...process.env,
-      ...(suiteOutput
-        ? {
-            MC_SHOTS: suiteOutput,
-            MC_CAMERA_OUTPUT: suiteOutput,
-            MCP_TEST_OUTPUT: suiteOutput,
-          }
-        : {}),
-    },
-  });
-  const exitCode = await subprocess.exited;
+  let exitCode: number;
+  try {
+    const evidence =
+      suite.profile === "performance"
+        ? await import("./performance-evidence.js")
+        : undefined;
+    const before = await evidence?.snapshot();
+    const subprocess = Bun.spawn([process.execPath, suite.path], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: {
+        ...process.env,
+        ...(suiteOutput
+          ? {
+              MC_SHOTS: suiteOutput,
+              MC_CAMERA_OUTPUT: suiteOutput,
+              MCP_TEST_OUTPUT: suiteOutput,
+              MC_REGION_OUTPUT: suiteOutput,
+              MC_CONCURRENT_OUTPUT: suiteOutput,
+              MC_SHARED_OUTPUT: suiteOutput,
+            }
+          : {}),
+      },
+    });
+    exitCode = await subprocess.exited;
+    if (evidence && before && suiteOutput && exitCode === 0)
+      await evidence.savePerformance(suiteOutput, before);
+  } catch (error) {
+    console.error(error);
+    exitCode = 1;
+  }
   receipts.push({
     ...suite,
     exitCode,
