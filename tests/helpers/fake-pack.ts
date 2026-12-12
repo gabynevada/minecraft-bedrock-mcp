@@ -139,6 +139,7 @@ export class FakePack {
           guardedWrites: true,
           blockWriteModes: true,
           regionReadiness: true,
+          materialDefaults: true,
           regionReads: true,
           regionRanges: true,
           compactReads: true,

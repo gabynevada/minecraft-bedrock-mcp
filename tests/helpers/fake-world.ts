@@ -1,3 +1,4 @@
+import { SCAN_LIMITS } from "../../src/utils/constants/scan-limits.js";
 import {
   surfaceLocations,
   encodeSurface,
@@ -832,6 +833,18 @@ export class FakeWorld {
     task: Extract<Task, { type: "blockQueryOp" }>
   ): TaskResult {
     switch (task.op) {
+      case "defaults": {
+        const blocks = task.blockTypes;
+        if (
+          !blocks?.length ||
+          blocks.length > SCAN_LIMITS.MATERIAL_BATCH ||
+          blocks.some((id) => id !== "minecraft:stone")
+        )
+          return fail(task.id, "Fake registry only supports stone");
+        return ok(task.id, {
+          defaults: blocks.map((block) => ({ block, states: {} })),
+        });
+      }
       case "describe": {
         const block = task.blockType?.includes(":")
           ? task.blockType

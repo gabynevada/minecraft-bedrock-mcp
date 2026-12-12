@@ -163,6 +163,7 @@ export class PackBridge {
   private supportsRegionReadiness = false;
   supportsRegionReads = false;
   supportsRegionRanges = false;
+  supportsMaterialDefaults = false;
   supportsCompactReads = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
@@ -411,6 +412,13 @@ export class PackBridge {
         statusCode: -1,
         statusMessage: "Connected behavior pack does not support region reads",
       });
+    if (args.op === "defaults" && !this.supportsMaterialDefaults)
+      return Promise.resolve({
+        id: "",
+        statusCode: -1,
+        statusMessage:
+          "Connected behavior pack does not support material defaults",
+      });
     if (args.op === "loaded" && !this.supportsRegionReadiness)
       return Promise.resolve({
         id: "",
@@ -515,6 +523,7 @@ export class PackBridge {
         this.supportsRegionReadiness = features.regionReadiness;
         this.supportsRegionReads = features.regionReads;
         this.supportsRegionRanges = features.regionRanges;
+        this.supportsMaterialDefaults = features.materialDefaults;
         this.supportsCompactReads = features.compactReads;
         this.supportsAgentEvents = features.agentEvents;
         this.supportsJobEvents = features.jobEvents;
