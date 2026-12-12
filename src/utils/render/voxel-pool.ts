@@ -1,3 +1,4 @@
+import { SharedWork } from "../shared-work.js";
 import { Worker } from "node:worker_threads";
 import type { ToolImage } from "../../types.js";
 import {
@@ -25,6 +26,30 @@ export class VoxelPool {
   private readonly queue: Job[] = [];
   private closed = false;
   private unsupported = false;
+
+  private readonly frames = new SharedWork<ToolImage[]>();
+
+  /** Only use after snapshot ownership and expiry checks. The snapshot
+   * fixes the grid and scene. View order and cut height affect the pixels. */
+  async renderSnapshot(
+    snapshot: object,
+    input: VoxelViewInput,
+    signal?: AbortSignal
+  ): Promise<ToolImage[]> {
+    const key = JSON.stringify([
+      input.views,
+      input.cutY,
+      input.scale,
+      input.crop,
+      input.player,
+      input.origin,
+      input.size,
+    ]);
+    const images = await this.frames.join(snapshot, key, signal, (active) =>
+      this.render(input, active)
+    );
+    return images.map((image) => ({ ...image }));
+  }
 
   async render(
     input: VoxelViewInput,

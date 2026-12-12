@@ -69,3 +69,43 @@ test("bounded rendering releases cancelled queue entries and settles all work on
     pool.dispose();
   }
 });
+
+test("identical snapshot subscribers share one frame and retain independent cancellation", async () => {
+  const pool = new VoxelPool();
+  const snapshot = {};
+  const input = fixture();
+  const active: AbortSignal[] = [];
+  pool.render = async (_, signal) => {
+    active.push(signal!);
+    await Bun.sleep(5);
+    return [{ mimeType: "image/png", data: "original" }];
+  };
+  const a = new AbortController();
+  const first = pool.renderSnapshot(snapshot, input, a.signal);
+  const others = Promise.all(
+    Array.from({ length: 12 }, () => pool.renderSnapshot(snapshot, input))
+  );
+  a.abort(new Error("first left"));
+  await expect(first).rejects.toThrow("first left");
+  const images = await others;
+  expect(active).toHaveLength(1);
+  expect(active[0]?.aborted).toBe(false);
+  images[0]![0]!.data = "changed";
+  expect(images[1]![0]!.data).toBe("original");
+  await Promise.all([
+    pool.renderSnapshot(snapshot, input),
+    pool.renderSnapshot({}, input),
+    pool.renderSnapshot(snapshot, { ...input, cutY: 15 }),
+    pool.renderSnapshot(snapshot, {
+      ...input,
+      views: [...input.views].reverse(),
+    }),
+  ]);
+  expect(active).toHaveLength(5);
+  const last = new AbortController();
+  const pending = pool.renderSnapshot(snapshot, input, last.signal);
+  last.abort(new Error("all left"));
+  await expect(pending).rejects.toThrow("all left");
+  expect(active[active.length - 1]?.aborted).toBe(true);
+  pool.dispose();
+});

@@ -478,7 +478,8 @@ export class ScanTool extends BaseTool {
       };
     }
     const views = [...new Set(args.render?.views ?? ["iso" as const])];
-    const images = await this.renderer.render(
+    const images = await this.renderer.renderSnapshot(
+      snapshot,
       {
         origin: min,
         size,
