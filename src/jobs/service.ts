@@ -3,12 +3,21 @@ import { agentContext } from "../agent/context.js";
 import type { AgentService } from "../agent/service.js";
 import type { PackBridge } from "../transport/pack-bridge.js";
 import type { ToolCallResult } from "../types.js";
-import type { JobInput, JobSummary } from "./protocol.js";
+import {
+  operationBytes,
+  UPLOAD_PAGE_BYTES,
+  type JobInput,
+  type JobOperation,
+  type JobSummary,
+} from "./protocol.js";
 import { jobSchema } from "./schema.js";
 export class JobService {
   constructor(
-    private bridge: Pick<PackBridge, "enqueueTask">,
-    private agents: AgentService
+    private bridge: Pick<
+      PackBridge,
+      "enqueueTask" | "supportsJobEvents" | "waitForJob"
+    >,
+    private agents: Pick<AgentService, "jobActor">
   ) {}
   async execute(raw: unknown): Promise<ToolCallResult> {
     const parsed = jobSchema.safeParse(raw);
@@ -28,11 +37,26 @@ export class JobService {
       input.action === "create" && input.kind === "agent"
         ? this.agents.jobActor(input)
         : undefined;
+    const scope = `${context.access.role}:${context.access.principal}`;
     try {
+      // A hint only shortens the wait. Always read authoritative, scoped
+      // state from the pack, including after timeouts and reconnects.
+      if (
+        input.action === "status" &&
+        input.wait_ms &&
+        this.bridge.supportsJobEvents
+      )
+        await this.bridge.waitForJob(
+          input.job_id!,
+          scope,
+          input.generation!,
+          input.wait_ms,
+          context.signal
+        );
       const r = await this.bridge.enqueueTask({
         type: "jobOp",
         id: randomUUID(),
-        scope: `${context.access.role}:${context.access.principal}`,
+        scope,
         input,
         ...(actor ? { actor } : {}),
         ...(input.operations
@@ -46,7 +70,12 @@ export class JobService {
       return {
         success: r.statusCode >= 0,
         message: r.statusMessage,
-        data: r.data,
+        data:
+          this.bridge.supportsJobEvents &&
+          r.statusCode >= 0 &&
+          input.action !== "capabilities"
+            ? { ...(r.data as JobSummary), completion_events: true }
+            : r.data,
       };
     } catch (e) {
       return {
@@ -60,6 +89,9 @@ export class JobService {
   }
   /** Existing batch/build tools use the same native scheduler. */
   async commands(commands: string[], stop: boolean): Promise<ToolCallResult> {
+    // Reject invalid commands before sending any prefix to a running job.
+    if (commands.some((command) => command.length > 8192))
+      return { success: false, message: "Command exceeds 8192 characters" };
     const cap = await this.execute({ action: "capabilities" });
     if (!cap.success) return cap;
     const key = {
@@ -73,18 +105,24 @@ export class JobService {
       on_error: stop ? "stop" : "continue",
     });
     if (!state.success) return state;
+    let terminal = false;
     try {
       let seq = 0;
       for (let i = 0; i < commands.length;) {
-        state = await call("append", {
-          sequence: seq,
-          operations: commands
-            .slice(i, i + 512)
-            .map((command) => ({ type: "command" as const, command })),
-        });
-        if (!state.success && state.message === "BACKPRESSURE") {
+        const operations: JobOperation[] = [];
+        let bytes = 0;
+        while (i < commands.length && operations.length < 512) {
+          const op = { type: "command" as const, command: commands[i]! };
+          const length = operationBytes(op);
+          if (operations.length && bytes + length > UPLOAD_PAGE_BYTES) break;
+          operations.push(op);
+          bytes += length;
+          i++;
+        }
+        for (;;) {
+          state = await call("append", { sequence: seq, operations });
+          if (state.success || state.message !== "BACKPRESSURE") break;
           await new Promise((r) => setTimeout(r, 100));
-          continue;
         }
         if (!state.success) {
           const status = await call("status");
@@ -97,7 +135,6 @@ export class JobService {
           }
           return state;
         }
-        i += 512;
         seq++;
       }
       const current = state.data as JobSummary;
@@ -109,15 +146,20 @@ export class JobService {
           (state.data as JobSummary).state
         )
       ) {
-        await new Promise((r) => setTimeout(r, 100));
-        state = await call("status");
+        if (this.bridge.supportsJobEvents)
+          state = await call("status", { wait_ms: 1000 });
+        else {
+          await new Promise((r) => setTimeout(r, 100));
+          state = await call("status");
+        }
       }
       if (!state.success) return state;
       const s = state.data as JobSummary;
-      const details = await call("results");
+      terminal = true;
+      const details = commands.length <= 25 ? await call("results") : undefined;
       const receipts =
         (
-          details.data as {
+          details?.data as {
             results?: Array<{
               index: number;
               success: boolean;
@@ -155,14 +197,16 @@ export class JobService {
         },
       };
     } finally {
-      const context = agentContext.getStore()!;
-      await agentContext.run({ ...context, signal: undefined }, async () => {
-        try {
-          await call("cancel");
-        } catch {
-          /* outcome remains queryable by job ID */
-        }
-      });
+      if (!terminal) {
+        const context = agentContext.getStore()!;
+        await agentContext.run({ ...context, signal: undefined }, async () => {
+          try {
+            await call("cancel");
+          } catch {
+            /* outcome remains queryable by job ID */
+          }
+        });
+      }
     }
   }
 }

@@ -12,6 +12,7 @@ import type {
   AgentSnapshot,
   Point,
 } from "./agent-protocol.js";
+import { notifyJobCompletion } from "./agent-events.js";
 import { JobEngine } from "./job-engine.js";
 import type { JobRuntime, RunningOperation } from "./job-engine.js";
 import type { JobOperation, JobTask, OperationResult } from "./job-protocol.js";
@@ -96,6 +97,7 @@ function loaded(points: Point[]): boolean {
 }
 let sequence = 0;
 const runtime: JobRuntime = {
+  completed: notifyJobCompletion,
   acquire(task) {
     const c: Context = {
       area: `mcpjob_${sequence++}`,

@@ -11,6 +11,7 @@ export const SCAN_LIMITS = {
   VOLUME_BATCH: 512,
   REGION_BATCH: 2048,
   SURFACE_BATCH: 256,
+  COMPACT_SURFACE_BATCH: 512,
   MAX_ECHOED_CELLS: 4096,
   /** Max cells (volume) for a single `probe`/`column` sweep. */
   MAX_PROBE_CELLS: 8000,

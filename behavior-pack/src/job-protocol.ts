@@ -3,6 +3,9 @@ import type { AgentInput, AgentTask, Point } from "./agent-protocol.js";
 export const JOB_LIMITS = {
   active: 8,
   retained: 64,
+  recentIds: 4096,
+  createWindowMs: 30_000,
+  clockSkewMs: 5000,
   operations: 100_000,
   append: 1024,
   buffered: 4096,
@@ -30,6 +33,13 @@ export type JobOperation =
       states?: Record<string, string | number | boolean>;
     }
   | { type: "agent"; input: AgentInput };
+/** Conservative UTF-8 bound shared by uploaders and the native queue. */
+export function operationBytes(op: JobOperation): number {
+  return JSON.stringify(op).length * 3;
+}
+
+export const UPLOAD_PAGE_BYTES = 200_000;
+
 export interface JobInput {
   action:
     | "capabilities"
@@ -48,6 +58,7 @@ export interface JobInput {
   sequence?: number;
   operations?: JobOperation[];
   after?: number;
+  wait_ms?: number;
 }
 export interface JobTask {
   type: "jobOp";
@@ -63,6 +74,7 @@ export interface OperationResult {
   data?: unknown;
 }
 export interface JobSummary {
+  completion_events?: boolean;
   job_id: string;
   generation: string;
   kind: "commands" | "agent";

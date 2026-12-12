@@ -433,56 +433,100 @@ async function scanSurface(
     for (let x = bounds.min.x; x <= bounds.max.x; x++)
       columns.push({ x, z, y: null, blockName: null });
   let readCalls = 0;
-  const sweep = async () => {
-    const pending = columns.filter((p) => p.y === null);
+  const sweep = async (compact = false) => {
+    // Only the initial sweep is contiguous. Sparse recovery always uses
+    // explicit coordinates so known columns cannot be overwritten.
+    const pending = compact ? columns : columns.filter((p) => p.y === null);
+    const width = bounds.max.x - bounds.min.x + 1;
     await readBatches(
       pending,
-      SCAN_LIMITS.SURFACE_BATCH,
+      compact ? SCAN_LIMITS.COMPACT_SURFACE_BATCH : SCAN_LIMITS.SURFACE_BATCH,
       async (batch) => {
         checkCancellation();
         readCalls++;
         try {
+          const first = batch[0]!;
+          const offset =
+            (first.z - bounds.min.z) * width + first.x - bounds.min.x;
           const response = await world.blockQueryOp({
             op: "heightmap",
-            columns: batch.map(({ x, z }) => ({ x, z })),
             yMax,
+            ...(compact
+              ? {
+                  compact: true,
+                  from: { ...bounds.min, y: yMax },
+                  to: { ...bounds.max, y: yMax },
+                  offset,
+                  count: batch.length,
+                }
+              : { columns: batch.map(({ x, z }) => ({ x, z })) }),
           });
           checkCancellation();
           if (response.statusCode < 0) return false;
+          const data = object(response.data);
+          const normalize = (p: Record<string, unknown>) => {
+            if (
+              (p.loaded !== undefined && p.loaded !== true) ||
+              (p.unloaded !== undefined && p.unloaded !== false) ||
+              !Number.isSafeInteger(p.y) ||
+              (p.y as number) < MIN_Y ||
+              (p.y as number) > yMax ||
+              !blockId(p.blockName)
+            )
+              return null;
+            const column: Omit<HeightmapColumn, "x" | "z"> = {
+              y: p.y as number,
+              blockName: p.blockName,
+            };
+            if (
+              Number.isSafeInteger(p.groundY) &&
+              (p.groundY as number) >= MIN_Y &&
+              (p.groundY as number) <= (p.y as number) &&
+              blockId(p.groundBlock)
+            ) {
+              column.groundY = p.groundY as number;
+              column.groundBlock = p.groundBlock;
+            }
+            return column;
+          };
+          if (compact) {
+            if (
+              data?.offset !== offset ||
+              data.count !== batch.length ||
+              !Array.isArray(data.palette) ||
+              data.palette.length > batch.length ||
+              !Array.isArray(data.indices) ||
+              data.indices.length !== batch.length
+            )
+              return false;
+            const palette = data.palette.map((raw: unknown) => {
+              const p = object(raw);
+              return p && normalize(p);
+            });
+            for (let i = 0; i < batch.length; i++) {
+              const index: unknown = data.indices[i];
+              if (
+                typeof index !== "number" ||
+                !Number.isSafeInteger(index) ||
+                index < 0
+              )
+                continue;
+              const sample = palette[index];
+              if (sample) Object.assign(batch[i]!, sample);
+            }
+            return true;
+          }
           const requested = new Map(batch.map((p) => [`${p.x},${p.z}`, p]));
           const accepted = normalizeBatch(
-            object(response.data)?.columns,
+            data?.columns,
             requested,
             (p) =>
               Number.isSafeInteger(p.x) && Number.isSafeInteger(p.z)
                 ? `${String(p.x)},${String(p.z)}`
                 : null,
             (p) => {
-              if (
-                (p.loaded !== undefined && p.loaded !== true) ||
-                (p.unloaded !== undefined && p.unloaded !== false) ||
-                !Number.isSafeInteger(p.y) ||
-                (p.y as number) < MIN_Y ||
-                (p.y as number) > yMax ||
-                !blockId(p.blockName)
-              )
-                return null;
-              const column: HeightmapColumn = {
-                x: p.x as number,
-                z: p.z as number,
-                y: p.y as number,
-                blockName: p.blockName,
-              };
-              if (
-                Number.isSafeInteger(p.groundY) &&
-                (p.groundY as number) >= MIN_Y &&
-                (p.groundY as number) <= (p.y as number) &&
-                blockId(p.groundBlock)
-              ) {
-                column.groundY = p.groundY as number;
-                column.groundBlock = p.groundBlock;
-              }
-              return column;
+              const value = normalize(p);
+              return value && { x: p.x as number, z: p.z as number, ...value };
             }
           );
           for (const [location, column] of accepted)
@@ -493,10 +537,14 @@ async function scanSurface(
           return false;
         }
       },
-      { scope: world }
+      {
+        scope: world,
+        rolling: true,
+        cost: (batch) => Math.ceil(batch.length / SCAN_LIMITS.SURFACE_BATCH),
+      }
     );
   };
-  await sweep();
+  await sweep(world.supportsCompactReads === true);
   await retryLoaded(
     world,
     { min: { ...bounds.min, y: MIN_Y }, max: { ...bounds.max, y: yMax } },

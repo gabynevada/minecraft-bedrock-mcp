@@ -27,19 +27,38 @@ export class AgentEvents {
     const keys = [this.key(change.agent, change.owner)];
     if (change.kind === "action" && change.actionId)
       keys.push(this.key(change.agent, change.owner, change.actionId));
-    for (const key of keys) {
-      this.versions.delete(key);
-      this.versions.set(key, ++this.sequence);
-      if (change.kind === "damage" || change.kind === "threat") {
-        this.combatVersions.delete(key);
-        this.combatVersions.set(key, this.sequence);
-        while (this.combatVersions.size > 4096)
-          this.combatVersions.delete(this.combatVersions.keys().next().value!);
-      }
-      while (this.versions.size > 4096)
-        this.versions.delete(this.versions.keys().next().value!);
-      for (const done of this.waiters.get(key) ?? []) done();
+    for (const key of keys)
+      this.publishKey(
+        key,
+        change.kind === "damage" || change.kind === "threat"
+      );
+  }
+  // Job keys have two components, distinct from all three-part agent keys.
+  // A terminal ID is never reused within a world generation, so a hint that
+  // raced ahead of the subscription remains useful until reset or eviction.
+  completeJob(id: string, scope: string) {
+    this.publishKey(JSON.stringify([id, scope]), false);
+  }
+  waitForJob(
+    id: string,
+    scope: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ) {
+    return this.waitForKey(JSON.stringify([id, scope]), 0, timeoutMs, signal);
+  }
+  private publishKey(key: string, combat: boolean) {
+    this.versions.delete(key);
+    this.versions.set(key, ++this.sequence);
+    if (combat) {
+      this.combatVersions.delete(key);
+      this.combatVersions.set(key, this.sequence);
+      while (this.combatVersions.size > 4096)
+        this.combatVersions.delete(this.combatVersions.keys().next().value!);
     }
+    while (this.versions.size > 4096)
+      this.versions.delete(this.versions.keys().next().value!);
+    for (const done of this.waiters.get(key) ?? []) done();
   }
   reset(): void {
     this.versions.clear();
@@ -54,9 +73,22 @@ export class AgentEvents {
     signal?: AbortSignal,
     actionId?: string
   ): Promise<void> {
-    if (signal?.aborted || this.version(agent, owner, actionId) !== after)
-      return;
-    const key = this.key(agent, owner, actionId);
+    return this.waitForKey(
+      this.key(agent, owner, actionId),
+      after,
+      timeoutMs,
+      signal
+    );
+  }
+  private async waitForKey(
+    key: string,
+    after: number,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ) {
+    const changed = () =>
+      signal?.aborted || (this.versions.get(key) ?? 0) !== after;
+    if (changed()) return;
     // Excess callers retain reconciliation, without unbounded subscriptions.
     const subscribe = this.count < 1024;
     await new Promise<void>((resolve) => {
@@ -76,8 +108,7 @@ export class AgentEvents {
         this.count++;
       }
       signal?.addEventListener("abort", done, { once: true });
-      if (signal?.aborted || this.version(agent, owner, actionId) !== after)
-        done();
+      if (changed()) done();
     });
   }
 }

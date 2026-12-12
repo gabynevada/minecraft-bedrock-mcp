@@ -12,6 +12,8 @@ import {
 } from "../src/transport/pack-bridge.js";
 import {
   notifyAgentChange,
+  notifyJobCompletion,
+  takeJobCompletions,
   takeAgentChanges,
 } from "../behavior-pack/src/agent-events.js";
 
@@ -72,6 +74,31 @@ test("restart and abort release waiters; cache and native outbox stay bounded", 
   expect(takeAgentChanges()).toHaveLength(0);
 });
 
+test("completion hints are bounded and isolated across job scopes and agent events", async () => {
+  const events = new AgentEvents();
+  let woke = false;
+  const pending = events.waitForJob("id", "admin:a", 1000).then(() => {
+    woke = true;
+  });
+  events.completeJob("id", "admin:b");
+  events.publish({ agent: "id", owner: "admin:a", kind: "action" });
+  await Bun.sleep(1);
+  expect(woke).toBe(false);
+  events.completeJob("id", "admin:a");
+  await pending;
+  await events.waitForJob("id", "admin:a", 1000);
+  expect(woke).toBe(true);
+  events.reset();
+  const signal = new AbortController();
+  const aborted = events.waitForJob("id", "admin:a", 1000, signal.signal);
+  signal.abort();
+  await aborted;
+  await events.waitForJob("lost", "admin:a", 5);
+  for (let i = 0; i < 100; i++) notifyJobCompletion(String(i), "admin:a");
+  expect(takeJobCompletions()).toHaveLength(64);
+  expect(takeJobCompletions()).toHaveLength(0);
+}, 500);
+
 test("native event endpoint requires token, matching generation and bounded valid changes", async () => {
   const bridge = new PackBridge(0, 1000, 30, "127.0.0.1");
   bridge.start();
@@ -87,7 +114,11 @@ test("native event endpoint requires token, matching generation and bounded vali
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         agentGeneration: generation,
-        capabilities: { simulatedPlayer: true, agentEvents: true },
+        capabilities: {
+          simulatedPlayer: true,
+          agentEvents: true,
+          jobEvents: true,
+        },
         players: [],
       }),
     });
@@ -97,7 +128,8 @@ test("native event endpoint requires token, matching generation and bounded vali
   const post = (
     token: string,
     generation = "g",
-    changes: unknown = [{ agent: "a", owner: "owner", kind: "damage" }]
+    changes: unknown = [{ agent: "a", owner: "owner", kind: "damage" }],
+    jobs?: unknown
   ) =>
     fetch(`${base}/api/agent-events`, {
       method: "POST",
@@ -105,10 +137,18 @@ test("native event endpoint requires token, matching generation and bounded vali
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ generation, changes }),
+      body: JSON.stringify({ generation, changes, jobs }),
     });
   try {
     const token = await hello("g");
+    expect((await post(token, "g", [], [{ id: "j", scope: 0 }])).status).toBe(
+      400
+    );
+    const jobs = [{ id: "j", scope: "admin:a" }];
+    expect((await post(token, "old", [], jobs)).status).toBe(409);
+    const job = bridge.waitForJob("j", "admin:a", "g", 1000);
+    expect((await post(token, "g", [], jobs)).status).toBe(200);
+    await job;
     expect((await post("wrong")).status).toBe(401);
     expect((await post(token, "old")).status).toBe(409);
     expect(

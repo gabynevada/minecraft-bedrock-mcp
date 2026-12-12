@@ -137,6 +137,7 @@ export interface TaskBlockQueryOp {
   from?: Vec3;
   to?: Vec3;
   blockType?: string;
+  compact?: boolean;
   columns?: Array<{ x: number; z: number }>;
   yMax?: number;
   /** view: camera eye + orthonormal basis and frustum, one ray per pixel. */
@@ -291,7 +292,9 @@ export interface HelloBody {
     blockWriteModes?: boolean;
     regionReadiness?: boolean;
     regionReads?: boolean;
+    compactReads?: boolean;
     agentEvents?: boolean;
+    jobEvents?: boolean;
     resultReceipts?: boolean;
   };
   packVersion: string;
@@ -331,6 +334,22 @@ export class PackBridge {
   private supportsResultReceipts = false;
   agentGeneration: string | null = null;
   supportsAgentEvents = false;
+  supportsJobEvents = false;
+  async waitForJob(
+    id: string,
+    scope: string,
+    generation: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ) {
+    if (
+      !this.supportsJobEvents ||
+      !this._connected ||
+      generation !== this.agentGeneration
+    )
+      return;
+    await this.agentEvents.waitForJob(id, scope, timeoutMs, signal);
+  }
   private eventToken = randomUUID();
   private readonly agentEvents = new AgentEvents();
   agentEventVersion(agent: string, owner: string, actionId?: string): number {
@@ -375,6 +394,7 @@ export class PackBridge {
   supportsBlockWriteModes = false;
   private supportsRegionReadiness = false;
   supportsRegionReads = false;
+  supportsCompactReads = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
   readonly world: PackWorldAdapter;
@@ -719,7 +739,10 @@ export class PackBridge {
         this.supportsRegionReadiness =
           body.capabilities?.regionReadiness === true;
         this.supportsRegionReads = body.capabilities?.regionReads === true;
+        this.supportsCompactReads = body.capabilities?.compactReads === true;
         this.supportsAgentEvents = body.capabilities?.agentEvents === true;
+        this.supportsJobEvents =
+          this.supportsAgentEvents && body.capabilities?.jobEvents === true;
         this.supportsResultReceipts =
           body.capabilities?.resultReceipts === true;
         this._worldName = body.worldName ?? "Unknown";
@@ -846,12 +869,25 @@ export class PackBridge {
         const body = await readJson<{
           generation: string;
           changes: AgentChange[];
+          jobs?: Array<{ id: string; scope: string }>;
         }>(req, 131072);
         if (body.generation !== this.agentGeneration) {
           json({ error: "stale generation" }, 409);
           return;
         }
         if (
+          (body.jobs !== undefined &&
+            (!this.supportsJobEvents ||
+              !Array.isArray(body.jobs) ||
+              body.jobs.length > 64 ||
+              body.jobs.some(
+                (job) =>
+                  !job ||
+                  typeof job.id !== "string" ||
+                  job.id.length > 96 ||
+                  typeof job.scope !== "string" ||
+                  job.scope.length > 256
+              ))) ||
           !Array.isArray(body.changes) ||
           body.changes.length > 256 ||
           body.changes.some(
@@ -873,6 +909,8 @@ export class PackBridge {
           return;
         }
         for (const change of body.changes) this.agentEvents.publish(change);
+        for (const job of body.jobs ?? [])
+          this.agentEvents.completeJob(job.id, job.scope);
         json({ ok: true });
         return;
       }

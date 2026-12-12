@@ -1,6 +1,9 @@
 export const JOB_LIMITS = {
     active: 8,
     retained: 64,
+    recentIds: 4096,
+    createWindowMs: 30000,
+    clockSkewMs: 5000,
     operations: 100000,
     append: 1024,
     buffered: 4096,
@@ -12,3 +15,8 @@ export const JOB_LIMITS = {
     perTick: 64,
     tickBudgetMs: 3,
 };
+/** Conservative UTF-8 bound shared by uploaders and the native queue. */
+export function operationBytes(op) {
+    return JSON.stringify(op).length * 3;
+}
+export const UPLOAD_PAGE_BYTES = 200000;

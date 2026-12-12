@@ -1,4 +1,9 @@
 import {
+  surfaceLocations,
+  encodeSurface,
+  ViewRays,
+} from "../../behavior-pack/src/compact-reads.js";
+import {
   regionScanLayout,
   regionLocation,
   RegionPalette,
@@ -958,7 +963,7 @@ export class FakeWorld {
       case "view":
         return this.castView(task);
       case "heightmap": {
-        const cols = task.columns ?? [];
+        const cols = surfaceLocations(task);
         if (cols.length === 0)
           return fail(task.id, "heightmap requires columns");
         const yMax = task.yMax ?? 320;
@@ -968,7 +973,14 @@ export class FakeWorld {
         const columns = cols.map(({ x, z }: { x: number; z: number }) => {
           const top = this.topmost(x, z, yMax);
           if (!top) return { x, z, y: null, blockName: null };
-          const col: Record<string, unknown> = {
+          const col: {
+            x: number;
+            z: number;
+            y: number;
+            blockName: string;
+            groundY?: number;
+            groundBlock?: string;
+          } = {
             x,
             z,
             y: top.y,
@@ -985,7 +997,10 @@ export class FakeWorld {
           }
           return col;
         });
-        return ok(task.id, { columns });
+        return ok(
+          task.id,
+          task.compact ? encodeSurface(columns, task.offset!) : { columns }
+        );
       }
       default:
         return fail(task.id, "Unknown blockQueryOp");
@@ -1014,7 +1029,7 @@ export class FakeWorld {
     const maxDistance = task.maxDistance ?? 64;
     const seeThrough = /glass|^minecraft:ice$|iron_bars/;
     const palette: string[] = [];
-    const rays: number[] = [];
+    const output = new ViewRays(task.compact);
     for (let j = rowStart; j < rowEnd; j++) {
       for (let i = 0; i < width; i++) {
         const sx = ((2 * (i + 0.5)) / width - 1) * tanX;
@@ -1046,7 +1061,7 @@ export class FakeWorld {
         let face: number;
         let glass = 0;
         let passes = 0;
-        let result = [0, 0, 0, 0, 0, 0];
+        let hit = false;
         while (t <= maxDistance) {
           if (tx < ty && tx < tz) {
             cx += sxs;
@@ -1074,14 +1089,20 @@ export class FakeWorld {
           }
           let pi = palette.indexOf(b);
           if (pi < 0) pi = palette.push(b) - 1;
-          result = [pi + 1, face + glass, cx, cy, cz, Math.round(t * 10)];
+          hit = true;
+          output.hit(pi + 1, face + glass, cx, cy, cz, Math.round(t * 10));
           break;
         }
-        if (result[0] === 0 && glass) result[1] = glass;
-        rays.push(...result);
+        if (!hit) output.miss(glass);
       }
     }
-    return ok(task.id, { palette, rays, stride: 6, rowStart, rowEnd });
+    return ok(task.id, {
+      palette,
+      rays: output.flush(),
+      stride: 6,
+      rowStart,
+      rowEnd,
+    });
   }
 
   // ── soundOp (mirrors handleSoundOp) ──────────────────────────────────────

@@ -295,3 +295,79 @@ describe("bounded scan reader", () => {
     expect(commands[1]).toStartWith("tickingarea remove ");
   });
 });
+
+test("compact surface slices preserve liquid floors, skip malformed entries and retry only gaps", async () => {
+  const f = fixture((args) => {
+    if (args.compact) {
+      expect(args.columns).toBeUndefined();
+      expect(args.from).toEqual({ x: -8, y: 70, z: -8 });
+      expect(args.to).toEqual({ x: 8, y: 70, z: 24 });
+      const indices = Array<number>(args.count!).fill(0);
+      if (args.offset === 0) indices.splice(0, 4, -1, 1, 2, 999);
+      return {
+        count: args.count,
+        offset: args.offset,
+        palette: [
+          { blockName: "minecraft:stone", y: 50, x: 800, z: 800 },
+          {
+            blockName: "minecraft:water",
+            y: 63,
+            groundY: 55,
+            groundBlock: "minecraft:dirt",
+          },
+          { blockName: "minecraft:grass_block", y: 71 },
+        ],
+        indices,
+      };
+    }
+    return {
+      columns: args.columns!.map((p) => ({
+        ...p,
+        y: 49,
+        blockName: "minecraft:sand",
+      })),
+    };
+  }, true);
+  Object.assign(f.world, { supportsCompactReads: true });
+  const result = await readSurface(
+    f.world,
+    { min: { x: -8, z: -8 }, max: { x: 8, z: 24 } },
+    70
+  );
+  expect(f.calls.map((c) => c.count)).toEqual([512, 49, undefined]);
+  expect(f.calls[2]!.columns).toEqual([
+    { x: -8, z: -8 },
+    { x: -6, z: -8 },
+    { x: -5, z: -8 },
+  ]);
+  expect(result.coverage.complete).toBe(true);
+  expect(result.columns[1]).toEqual({
+    x: -7,
+    z: -8,
+    y: 63,
+    blockName: "minecraft:water",
+    groundY: 55,
+    groundBlock: "minecraft:dirt",
+  });
+  expect(result.columns[560]).toEqual({
+    x: 8,
+    z: 24,
+    y: 50,
+    blockName: "minecraft:stone",
+  });
+});
+
+test("misaligned compact heightmaps never shift columns", async () => {
+  const f = fixture(() => ({
+    offset: 1,
+    count: 2,
+    palette: [{ y: 20, blockName: "minecraft:dirt" }],
+    indices: [0, 0],
+  }));
+  Object.assign(f.world, { supportsCompactReads: true });
+  const result = await readSurface(f.world, {
+    min: { x: 0, z: 0 },
+    max: { x: 1, z: 0 },
+  });
+  expect(result.coverage.unknown).toBe(2);
+});

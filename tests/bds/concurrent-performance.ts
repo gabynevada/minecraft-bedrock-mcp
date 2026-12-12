@@ -368,6 +368,36 @@ try {
     }
   );
 
+  await check("a full survey permits a concurrent cheap read", async () => {
+    const [survey, cheap] = await drain([
+      call(
+        "scan",
+        {
+          action: "survey",
+          bounds: { min: { x: 0, z: 0 }, max: { x: 63, z: 63 } },
+          render: { format: "text" },
+        },
+        "mixed-survey"
+      ),
+      delay(50).then(() =>
+        call("block_query", { op: "get", ...bounds.min }, "mixed-survey-small")
+      ),
+    ]);
+    assert(survey && cheap);
+    assert.equal(object(survey.data["coverage"])["complete"], true);
+    assert.equal(cheap.data["block"], "minecraft:stone");
+    assert(
+      cheap.row.finishedMs < survey.row.finishedMs,
+      "Cheap read waited until after the entire survey"
+    );
+    groups.push({
+      label: "mixed-survey",
+      surveyMs: survey.row.ms,
+      smallMs: cheap.row.ms,
+      smallFinishedFirst: true,
+    });
+  });
+
   await check("high-quality look permits a concurrent cheap read", async () => {
     const results = await drain([
       call(

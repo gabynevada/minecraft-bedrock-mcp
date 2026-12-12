@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Client } from "@modelcontextprotocol/client";
+import { operationBytes, UPLOAD_PAGE_BYTES } from "../jobs/protocol.js";
 import type {
   JobInput,
   JobOperation,
@@ -8,22 +10,25 @@ import type {
 } from "../jobs/protocol.js";
 export type { JobOperation, JobSummary } from "../jobs/protocol.js";
 export class JobError extends Error {}
-const delay = (ms: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, ms));
 export class JobsClient {
   constructor(private sdk: Pick<Client, "callTool">) {}
-  async call<T>(input: JobInput): Promise<T> {
+  async call<T>(input: JobInput, signal?: AbortSignal): Promise<T> {
     let attempts = 0;
     for (;;) {
+      signal?.throwIfAborted();
       let result;
       try {
-        result = await this.sdk.callTool({
-          name: "jobs",
-          arguments: input as unknown as Record<string, unknown>,
-        });
+        result = await this.sdk.callTool(
+          {
+            name: "jobs",
+            arguments: input as unknown as Record<string, unknown>,
+          },
+          signal ? { signal } : undefined
+        );
       } catch (e) {
+        signal?.throwIfAborted();
         if (++attempts >= 5) throw e;
-        await delay(Math.min(2000, 200 * 2 ** attempts));
+        await delay(Math.min(2000, 200 * 2 ** attempts), undefined, { signal });
         continue;
       }
       const body = result.structuredContent as
@@ -34,7 +39,9 @@ export class JobsClient {
           body?.message?.startsWith("JOB_TRANSPORT_UNAVAILABLE") &&
           ++attempts < 5
         ) {
-          await delay(Math.min(2000, 200 * 2 ** attempts));
+          await delay(Math.min(2000, 200 * 2 ** attempts), undefined, {
+            signal,
+          });
           continue;
         }
         const details = Array.isArray(result.content)
@@ -87,13 +94,17 @@ export class MinecraftJob {
   }
   private async call(
     action: JobInput["action"],
-    extra: Partial<JobInput> = {}
+    extra: Partial<JobInput> = {},
+    signal?: AbortSignal
   ) {
-    this.summary = await this.client.call<JobSummary>({
-      action,
-      ...this.key,
-      ...extra,
-    });
+    this.summary = await this.client.call<JobSummary>(
+      {
+        action,
+        ...this.key,
+        ...extra,
+      },
+      signal
+    );
     return this.summary;
   }
   status() {
@@ -158,10 +169,11 @@ export class MinecraftJob {
       bytes = 0;
     };
     for await (const operation of source) {
-      const length = JSON.stringify(operation).length * 3;
-      if (length > 200_000)
+      const length = operationBytes(operation);
+      if (length > UPLOAD_PAGE_BYTES)
         throw new Error("Operation exceeds upload page byte limit");
-      if (page.length >= size || bytes + length > 200_000) await flush();
+      if (page.length >= size || bytes + length > UPLOAD_PAGE_BYTES)
+        await flush();
       page.push(operation);
       bytes += length;
     }
@@ -176,10 +188,23 @@ export class MinecraftJob {
   ): Promise<JobSummary> {
     for (;;) {
       options.signal?.throwIfAborted();
-      const s = await this.status();
+      const events =
+        options.pollMs === undefined &&
+        this.summary.completion_events &&
+        this.summary.sealed &&
+        this.summary.state === "running";
+      const s = await this.call(
+        "status",
+        events ? { wait_ms: 1000 } : {},
+        options.signal
+      );
+      options.signal?.throwIfAborted();
       options.onProgress?.(s);
       if (["completed", "failed", "cancelled"].includes(s.state)) return s;
-      await delay(options.pollMs ?? 250);
+      if (!events)
+        await delay(options.pollMs ?? 250, undefined, {
+          signal: options.signal,
+        });
     }
   }
 }

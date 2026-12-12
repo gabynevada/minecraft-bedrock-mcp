@@ -7,6 +7,7 @@ export function flushBeforeTask(task: Task): boolean {
     (task.type === "blockQueryOp" &&
       (task.op === "view" ||
         task.op === "find" ||
+        (task.op === "heightmap" && (task.count ?? 0) > 256) ||
         (task.op === "scan_region" && (task.count ?? 0) > 512))) ||
     task.type === "blockWriteBatchOp" ||
     task.type === "blockWriteOp" ||

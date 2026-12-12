@@ -27,7 +27,7 @@ import {
 /** Player eye height above the feet (standing). */
 const EYE_HEIGHT = 1.62;
 /** Most rays the pack casts per task — rows are batched under this. */
-const MAX_RAYS_PER_CALL = 4000;
+const MAX_RAYS_PER_CALL = 4096;
 /** Ticking-area half-width used when the camera isn't at a player. */
 const LOAD_RADIUS = 48;
 
@@ -307,7 +307,15 @@ export class LookTool extends BaseTool {
       const palette: string[] = [];
       const paletteIndex = new Map<string, number>();
       const rays = new Int32Array(width * height * VIEW_STRIDE);
+      let attempted = false;
       const cast = async () => {
+        // A retry can turn a previously populated row into an empty sky run.
+        if (attempted) {
+          rays.fill(0);
+          palette.length = 0;
+          paletteIndex.clear();
+        }
+        attempted = true;
         const starts = Array.from(
           { length: Math.ceil(height / rows) },
           (_, i) => i * rows
@@ -317,8 +325,10 @@ export class LookTool extends BaseTool {
           1,
           async ([rowStart = 0]) => {
             const rowEnd = Math.min(height, rowStart + rows);
+            const compact = this.world!.supportsCompactReads === true;
             const res = await this.world!.blockQueryOp({
               op: "view",
+              ...(compact ? { compact: true } : {}),
               eye,
               ...basis,
               tanX,
@@ -335,7 +345,19 @@ export class LookTool extends BaseTool {
             const data = (res.data ?? {}) as {
               palette?: string[];
               rays?: number[];
+              stride?: number;
+              rowStart?: number;
+              rowEnd?: number;
             };
+            if (
+              compact &&
+              (data.stride !== VIEW_STRIDE ||
+                data.rowStart !== rowStart ||
+                data.rowEnd !== rowEnd ||
+                !Array.isArray(data.rays) ||
+                !Array.isArray(data.palette))
+            )
+              throw new Error("Invalid view row batch");
             // Remap this batch's palette into the frame's.
             const remap = (data.palette ?? []).map((id) => {
               let pi = paletteIndex.get(id);
@@ -347,16 +369,39 @@ export class LookTool extends BaseTool {
               return pi + 1;
             });
             const src = data.rays ?? [];
-            const base = rowStart * width * VIEW_STRIDE;
-            for (let k = 0; k < src.length; k++) {
-              const v = src[k] ?? 0;
-              rays[base + k] =
-                k % VIEW_STRIDE === 0 && v > 0 ? (remap[v - 1] ?? 0) : v;
+            let at = rowStart * width * VIEW_STRIDE;
+            const end = rowEnd * width * VIEW_STRIDE;
+            for (let k = 0; k < src.length;) {
+              const index = src[k++]!;
+              // The frame starts zeroed. Skip empty pixels without expanding
+              // them into another array or touching adjacent row batches.
+              if (compact && index < 0) {
+                if (
+                  !Number.isSafeInteger(index) ||
+                  -index > (end - at) / VIEW_STRIDE
+                )
+                  throw new Error("Invalid view sky run");
+                at -= index * VIEW_STRIDE;
+                continue;
+              }
+              if (
+                compact &&
+                (!Number.isSafeInteger(index) || index > remap.length)
+              )
+                throw new Error("Invalid view palette index");
+              if (at >= end || k + VIEW_STRIDE - 1 > src.length)
+                throw new Error("Invalid view ray count");
+              rays[at++] = index > 0 ? (remap[index - 1] ?? 0) : 0;
+              for (let field = 1; field < VIEW_STRIDE; field++)
+                rays[at++] = src[k++]!;
             }
+            if (compact && at !== end)
+              throw new Error("Incomplete view ray batch");
             return true;
           },
           {
             scope: this.world!,
+            rolling: true,
             cost: ([rowStart = 0]) =>
               Math.ceil((width * Math.min(rows, height - rowStart)) / 2048),
           }
