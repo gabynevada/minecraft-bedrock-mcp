@@ -217,3 +217,21 @@ under `performance.dispatch`. Jobs retain their own round-robin scheduler,
 64 operations and 3 ms per tick. Interactive handlers yield cooperatively at
 512 steps or 24 ms. Job completion and cancellation remain independent of
 interactive requests.
+
+### Native read shortcuts
+
+Packs with `uniformRegions` can prove a whole box while handling its first
+slice. The planner considers 8,192–32,768 cells spanning at most 64 horizontal
+chunks. The pack checks chunk and section readiness and asks Bedrock whether
+any cell differs from the first permutation, with unloaded chunks disallowed.
+Air uses a type filter. A positive match, unsupported filter or unavailable
+section falls back to normal slice data. A malformed proof leaves coverage
+unknown. Once any cells have been observed, recovery cannot replace them with
+a whole-box result.
+
+`guardedViews` requires compact reads and native region readiness. For low
+quality fixed cameras up to 16 blocks away, each of the two row batches checks
+readiness before casting. If either declines, the bridge drains both batches,
+clears the frame and palette, and recasts through the existing loading helper.
+Wider or more detailed fixed views keep one separate readiness probe. Player
+and managed-character views retain their pose and visibility checks.

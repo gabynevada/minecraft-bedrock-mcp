@@ -189,7 +189,7 @@ try {
   acquired = true;
   await call("block_query", { op: "read", bounds }, "fixture-ready");
   await command(
-    `structure save ${checkpoint} -194 -60 80 -161 -57 113 false memory`,
+    `structure save ${checkpoint} -194 -60 80 -161 -49 113 false memory`,
     "checkpoint"
   );
   saved = true;
@@ -448,6 +448,59 @@ try {
     "Stateful region/capture preserve all 4624 cells across negative coordinates, chunk boundaries, slice boundaries and exact deferred resources"
   );
 
+  // One differing permutation in the final cell must defeat the full-box proof.
+  const uniform = {
+    min: { x: -194, y: -56, z: 80 },
+    max: { x: -163, y: -49, z: 111 },
+  };
+  const boxRead = async (label: string) =>
+    exact(
+      (
+        await call(
+          "block_query",
+          { op: "read", format: "rle", bounds: uniform },
+          label
+        )
+      ).data,
+      8192
+    );
+  await command(
+    'fill -194 -56 80 -163 -49 111 oak_log ["pillar_axis"="x"]',
+    "seed-oak"
+  );
+  const logs = await boxRead("uniform-logs");
+  assert.deepEqual(logs.voxels, [[8192, 1]]);
+  assert.equal(logs.palette[1], "minecraft:oak_log");
+  assert.equal(logs.paletteStates[1]?.["pillar_axis"], "x");
+  assert.equal(logs.stats.scanCalls, 1);
+  await command(
+    'setblock -163 -49 111 oak_log ["pillar_axis"="z"]',
+    "turn-last-log"
+  );
+  const axes = await boxRead("mixed-axes");
+  assert.deepEqual(axes.voxels, [
+    [8191, 1],
+    [1, 2],
+  ]);
+  assert.equal(axes.paletteStates[1]?.["pillar_axis"], "x");
+  assert.equal(axes.paletteStates[2]?.["pillar_axis"], "z");
+  await command("fill -194 -56 80 -163 -49 111 air", "seed-air");
+  const empty = await boxRead("uniform-air");
+  assert.deepEqual(empty.voxels, [[8192, 1]]);
+  assert.equal(empty.stats.air, 8192);
+  assert.equal(empty.stats.scanCalls, 1);
+  await command("setblock -163 -49 111 stone", "set-last-stone");
+  const edgeStone = await boxRead("air-plus-stone");
+  assert.deepEqual(edgeStone.voxels, [
+    [8191, 1],
+    [1, 2],
+  ]);
+  assert.equal(edgeStone.stats.air, 8191);
+  assert.equal(edgeStone.palette[2], "minecraft:stone");
+  checks.push(
+    "Full-volume filters preserve uniform air, exact states and the single differing corner"
+  );
+
   // Verify unloadedness before recovery; never infer it from distance alone.
   const initial = await call(
     "block_query",
@@ -572,8 +625,8 @@ try {
     counter(coldAfter, "scan_region", "completed") -
     counter(coldBefore, "scan_region", "completed");
   assert(
-    slices > 16 && slices <= 20,
-    `Expected one cold window plus 16 loaded slices, got ${slices}`
+    slices === 2,
+    `Expected a cold slice followed by one loaded proof, got ${slices}`
   );
   assert.equal(
     counter(coldAfter, "scan", "completed"),

@@ -10,6 +10,8 @@ export const SCAN_LIMITS = {
   MAX_VOLUME_CELLS: 32768,
   VOLUME_BATCH: 512,
   MATERIAL_BATCH: 64,
+  MIN_UNIFORM_VOLUME: 8192,
+  MAX_UNIFORM_CHUNKS: 64,
   REGION_BATCH: 2048,
   MAX_VIEW_RAYS: 4096,
   MAX_FIND_VOLUME: 4096,
@@ -25,3 +27,19 @@ export const SCAN_LIMITS = {
   /** Don't echo an optimized `regions` form larger than this many boxes. */
   MAX_ECHOED_REGIONS: 2000,
 } as const;
+
+/** Only normalized, validated boxes qualify for an atomic native filter. */
+export function canProbeUniform(
+  from: { x: number; z: number },
+  to: { x: number; z: number },
+  volume: number
+) {
+  const chunks =
+    (Math.floor(to.x / 16) - Math.floor(from.x / 16) + 1) *
+    (Math.floor(to.z / 16) - Math.floor(from.z / 16) + 1);
+  return (
+    volume >= SCAN_LIMITS.MIN_UNIFORM_VOLUME &&
+    volume <= SCAN_LIMITS.MAX_VOLUME_CELLS &&
+    chunks <= SCAN_LIMITS.MAX_UNIFORM_CHUNKS
+  );
+}

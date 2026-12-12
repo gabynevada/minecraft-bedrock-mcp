@@ -345,6 +345,18 @@ try {
   await check(
     "single-block reads finish while a large read is still running",
     async () => {
+      const solid = await call(
+        "block_query",
+        { op: "read", bounds, format: "rle" },
+        "uniform-stone"
+      );
+      assertRead(solid.data, 32768, "minecraft:stone");
+      assert.equal(
+        object(object(solid.data["result"])["stats"])["scanCalls"],
+        1
+      );
+      // Exercise concurrent dispatch over all sixteen slices.
+      await command("setblock 111 -29 111 gold_block", "mixed-corner");
       for (let sample = 0; sample < samples; sample++) {
         const results = await drain([
           call(
@@ -363,7 +375,17 @@ try {
         ]);
         const [large, cheap] = results;
         assert(large && cheap);
-        assertRead(large.data, 32768, "minecraft:stone");
+        assertRead(large.data, 32768);
+        const result = object(large.data["result"]);
+        assert.deepEqual(result["palette"], [
+          "",
+          "minecraft:stone",
+          "minecraft:gold_block",
+        ]);
+        assert.deepEqual(result["voxels"], [
+          [32767, 1],
+          [1, 2],
+        ]);
         assert.equal(cheap.data["block"], "minecraft:stone");
         assert(
           cheap.row.finishedMs < large.row.finishedMs,
@@ -652,7 +674,7 @@ try {
       assert.equal(
         completed(end, "blockQueryOp.loaded") -
           completed(start, "blockQueryOp.loaded"),
-        1
+        0
       );
       const rays = (s: Data) =>
         Number(

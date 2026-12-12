@@ -2,6 +2,7 @@ import { DispatchBudget } from "../src/transport/work-policy.js";
 import { expect, test } from "bun:test";
 import type { Task } from "../src/transport/pack-bridge.js";
 import {
+  taskWorkUnits,
   takeTasks,
   readCost,
   TaskPerformance,
@@ -326,4 +327,39 @@ test("invalid or short samples cannot throttle dispatch", () => {
     budget.observe({ tickIntervalsMs: Array<number>(300).fill(100) }, i);
   }
   expect(budget.current(5)).toBe(80);
+});
+
+test("metrics count complete uniform proofs, ordinary first slices and refused views separately", () => {
+  const task = {
+    type: "blockQueryOp",
+    op: "scan_region",
+    id: "volume",
+    from: { x: 0, y: 0, z: 0 },
+    to: { x: 31, y: 31, z: 31 },
+    count: 2048,
+    offset: 0,
+    probeUniform: true,
+  } as const;
+  expect(
+    taskWorkUnits(task, {
+      offset: 0,
+      count: 32768,
+      uniform: { block: "minecraft:air", states: {} },
+    })
+  ).toBe(32768);
+  expect(taskWorkUnits(task, { offset: 0, count: 2048 })).toBe(2048);
+  expect(
+    taskWorkUnits(
+      {
+        type: "blockQueryOp",
+        op: "view",
+        id: "camera",
+        guard: { from: task.from, to: task.to },
+        width: 96,
+        rowStart: 0,
+        rowEnd: 42,
+      },
+      { notReady: true }
+    )
+  ).toBe(0);
 });

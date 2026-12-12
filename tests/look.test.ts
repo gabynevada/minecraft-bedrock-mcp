@@ -1,3 +1,4 @@
+import { agentContext } from "../src/agent/context.js";
 import { expect, test, describe } from "bun:test";
 import {
   cameraBasis,
@@ -259,4 +260,116 @@ test("coordinate cameras avoid leases only for confirmed loaded regions", async 
         : ["probe", "add", "probe", "view", "view", "remove"]
     );
   }
+});
+
+test("short guarded cameras discard partial frames and drain reads before a leased retry", async () => {
+  const render = async (mode: "ready" | "refused" | "missing" | "wide") => {
+    const tool = new LookTool();
+    const calls: string[] = [];
+    let active = 0;
+    const world = {
+      supportsCompactReads: true,
+      supportsGuardedViews: true,
+      getPlayers: async () => [],
+      blockQueryOp: async (a) => {
+        if (a.op === "loaded") {
+          calls.push("probe");
+          return { statusCode: 0, statusMessage: "", data: { loaded: true } };
+        }
+        const guarded = !!a.guard;
+        calls.push(guarded ? "guarded" : "view");
+        const n = a.width! * (a.rowEnd! - a.rowStart!);
+        const data = {
+          palette: [] as string[],
+          rays: [-n],
+          stride: VIEW_STRIDE,
+          rowStart: a.rowStart,
+          rowEnd: a.rowEnd,
+          guarded,
+        };
+        if (guarded && mode !== "ready") {
+          if (a.rowStart !== 0)
+            return {
+              statusCode: 0,
+              statusMessage: "",
+              data: mode === "refused" ? { notReady: true } : {},
+            };
+          active++;
+          await Bun.sleep(5);
+          active--;
+          data.palette = ["minecraft:stone"];
+          data.rays = [1, 1, 0, 64, 0, 10, -(n - 1)];
+        }
+        return { statusCode: 0, statusMessage: "", data };
+      },
+      runCommand: async (command) => {
+        calls.push(command.split(" ")[1]! + "-" + active);
+        return { statusCode: 0, statusMessage: "" };
+      },
+    } satisfies Partial<World>;
+    tool.setWorld(world as unknown as World);
+    const result = await tool.execute({
+      x: 0,
+      y: 64,
+      z: 0,
+      distance: mode === "wide" ? 64 : 8,
+      quality: "low",
+    });
+    expect(result.success).toBe(true);
+    return { calls, images: result.images };
+  };
+  const ready = await render("ready");
+  expect(ready.calls).toEqual(["guarded", "guarded"]);
+  for (const mode of ["refused", "missing"] as const) {
+    const retry = await render(mode);
+    expect(retry.calls).toEqual([
+      "guarded",
+      "guarded",
+      "add-0",
+      "probe",
+      "view",
+      "view",
+      "remove-0",
+    ]);
+    expect(retry.images).toEqual(ready.images);
+  }
+  expect((await render("wide")).calls).toEqual(["probe", "view", "view"]);
+});
+
+test("cancelled or unauthorized views never start a guarded fallback lease", async () => {
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const world = {
+    supportsGuardedViews: true,
+    supportsCompactReads: true,
+    getPlayers: async () => [],
+    blockQueryOp: async (args) => {
+      calls.push(args.op);
+      controller.abort();
+      return { statusCode: 0, statusMessage: "", data: { notReady: true } };
+    },
+    runCommand: async (command) => {
+      calls.push(command);
+      return { statusCode: 0, statusMessage: "" };
+    },
+  } satisfies Partial<World>;
+  const args = { x: 0, y: 64, z: 0, distance: 8, quality: "low" } as const;
+  const restricted = new LookTool(true);
+  restricted.setWorld(world as unknown as World);
+  expect((await restricted.execute(args)).success).toBe(false);
+  expect(calls).toEqual([]);
+  const tool = new LookTool();
+  tool.setWorld(world as unknown as World);
+  const result = await agentContext.run(
+    {
+      agentId: "a",
+      controllerKey: "a",
+      initialized: true,
+      closed: false,
+      signal: controller.signal,
+    },
+    () => tool.execute(args)
+  );
+  expect(result.success).toBe(false);
+  expect(calls).toEqual(["view"]);
 });

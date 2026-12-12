@@ -1,4 +1,4 @@
-import { SCAN_LIMITS } from "./scan-limits.js";
+import { SCAN_LIMITS, canProbeUniform } from "./scan-limits.js";
 import { surfaceLocations, encodeSurface, ViewRays } from "./compact-reads.js";
 import { BlockPermutation, BlockVolume, } from "@minecraft/server";
 import { blockDefaults, describeBlock, searchBlocks } from "./block-catalog.js";
@@ -141,6 +141,8 @@ async function castView(task) {
         return fail(task.id, "view requires eye, forward, right, up, width, height");
     if (width * (rowEnd - rowStart) > MAX_VIEW_RAYS)
         return fail(task.id, `view capped at ${MAX_VIEW_RAYS} rays per call`);
+    if (task.guard && !(await readyBox(task.guard.from, task.guard.to)))
+        return ok(task.id, { notReady: true });
     const tanX = task.tanX ?? 1;
     const tanY = task.tanY ?? 0.5625;
     const dim = getOverworld();
@@ -226,6 +228,7 @@ async function castView(task) {
     }
     return ok(task.id, {
         palette,
+        ...(task.guard ? { guarded: true } : {}),
         rays: output.flush(),
         stride: VIEW_STRIDE,
         rowStart,
@@ -238,6 +241,31 @@ async function castView(task) {
 async function readyBox(from, to) {
     const dimension = getOverworld();
     return (await probeLoadedRegion(from, to, (p) => dimension.getBlock(p)?.isValid === true, () => workBudget.checkpoint())).loaded;
+}
+/** Never infer a full volume from samples. Require a loaded box and a
+ * strict native filter excluding exactly the first permutation. */
+async function uniformRegion(from, to, count) {
+    if (!canProbeUniform(from, to, count) || !(await readyBox(from, to)))
+        return;
+    try {
+        const permutation = loadedBlock(from)?.permutation;
+        if (!permutation)
+            return;
+        const block = permutation.type.id;
+        const different = getOverworld().containsBlock(new BlockVolume(from, to), block === "minecraft:air"
+            ? { excludeTypes: [block] }
+            : { excludePermutations: [permutation] }, false);
+        if (different === false)
+            return {
+                offset: 0,
+                count,
+                uniform: { block, states: permutation.getAllStates() },
+            };
+    }
+    catch {
+        // Native filter unsupported or chunk unloaded. Read the requested slice.
+    }
+    return undefined;
 }
 async function onlyAir(from, to) {
     if (!(await readyBox(from, to)))
@@ -319,6 +347,12 @@ export async function handleBlockQueryOp(task) {
             case "scan_region": {
                 const layout = regionScanLayout(task.from, task.to, task.offset, task.count);
                 const selected = regionSelection(layout.count, task.ranges);
+                if (task.probeUniform && layout.offset === 0 && !selected) {
+                    const { from, to, width, depth } = layout;
+                    const proof = await uniformRegion(from, to, width * depth * (to.y - from.y + 1));
+                    if (proof)
+                        return ok(task.id, proof);
+                }
                 const result = await readRegionSlice(layout, selected, onlyAir, readBlock, () => workBudget.checkpoint());
                 return ok(task.id, {
                     offset: layout.offset,
