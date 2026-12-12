@@ -291,6 +291,7 @@ export const PACK_CAPABILITIES = {
   agentEvents: true,
   jobEvents: true,
   resultReceipts: true,
+  readDispatch: true,
 } satisfies Record<string, boolean>;
 export type PackCapabilities = Record<keyof typeof PACK_CAPABILITIES, boolean>;
 
@@ -311,6 +312,7 @@ export function negotiateCapabilities(
   c.sparseRegions &&= c.uniformRegions;
   c.guardedViews &&= c.compactReads && c.regionReadiness;
   c.jobEvents &&= c.agentEvents;
+  c.readDispatch &&= c.simulatedPlayer && c.resultReceipts;
   return c;
 }
 
@@ -338,7 +340,13 @@ export interface PackMetrics {
     yields: number;
   };
 }
+export interface ReadDispatch {
+  generation: string;
+  dispatchId: string;
+  tasks: TaskBlockQueryOp[];
+}
 export interface PollResponse {
+  dispatch?: ReadDispatch;
   tasks: Task[];
   connected: boolean;
 }

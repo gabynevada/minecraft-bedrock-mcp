@@ -13,6 +13,21 @@ the request, replacing the poll or registering a new session cancels the
 wait. An obsolete token receives a disconnected response. Older packs that
 omit the header still receive immediate responses.
 
+Packs with `readDispatch` and generation-scoped result receipts may send
+`X-MCP-Next` with the current token on the final result POST in a batch.
+The bridge waits up to 12 ms for new work. Only consecutive block queries
+at the front of the queue qualify, within 256 KiB and the usual scheduling
+limits. Each poll cycle executes at most eight batches. Commands and writes
+always arrive through the ordinary poll.
+
+The bridge keeps one outstanding offer identified by generation and dispatch
+ID. A repeated parent acknowledgement or the next authenticated poll can
+recover the offer, excluding cancelled or expired tasks. The pack accepts a
+dispatch once and echoes its ID in `X-MCP-Dispatch`. The first matching child
+result or an acknowledged poll releases the offer. A lost reply triggers
+result delivery from the outbox before polling again. A world change or
+bridge disconnect invalidates outstanding work. Recovery is in memory.
+
 ## Source boundaries
 
 `src/transport/pack-bridge.ts` handles pack transport; `pack-adapters.ts` implements
@@ -223,9 +238,11 @@ interactive requests.
 Packs with `uniformRegions` can prove a whole box while handling its first
 slice. The planner considers 8,192–32,768 cells spanning at most 64 horizontal
 chunks. The pack checks chunk and section readiness and asks Bedrock whether
-any cell differs from the first permutation, with unloaded chunks disallowed.
-Air uses a type filter. A positive match, unsupported filter or unavailable
-section falls back to normal slice data. A malformed proof leaves coverage
+any cell differs from a candidate permutation, with unloaded chunks disallowed.
+Air uses a type filter. With `sparseRegions`, the pack can enumerate up to
+64 exceptions and return their exact permutations in linear index order.
+More differences, unsupported filters or unavailable sections fall back to
+normal slice data. A malformed proof leaves coverage
 unknown. Once any cells have been observed, recovery cannot replace them with
 a whole-box result.
 

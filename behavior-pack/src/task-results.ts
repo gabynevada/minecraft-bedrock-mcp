@@ -1,4 +1,27 @@
-import type { Task } from "./task-protocol.js";
+import type { Task, ReadDispatch } from "./task-protocol.js";
+
+/** The pack has a single serial poll loop. Only the current unacknowledged
+ * dispatch can be offered again, even after re-registering with the bridge. */
+export class ReadInbox {
+  accepted = "";
+  constructor(private readonly generation: string) {}
+  accept(dispatch: ReadDispatch): Task[] {
+    if (
+      dispatch.generation !== this.generation ||
+      typeof dispatch.dispatchId !== "string" ||
+      !dispatch.dispatchId ||
+      !Array.isArray(dispatch.tasks) ||
+      !dispatch.tasks.length ||
+      dispatch.tasks.length > 20 ||
+      dispatch.tasks.some((t) => t.type !== "blockQueryOp" || !t.id) ||
+      new Set(dispatch.tasks.map((t) => t.id)).size !== dispatch.tasks.length
+    )
+      throw new Error("Invalid read dispatch");
+    if (dispatch.dispatchId === this.accepted) return [];
+    this.accepted = dispatch.dispatchId;
+    return dispatch.tasks;
+  }
+}
 
 /** Flush cheap results before a handler likely to span multiple ticks. Small
  * region slices stay grouped just like the existing sparse scan batches. */
@@ -20,7 +43,7 @@ export function flushBeforeTask(task: Task): boolean {
 export async function runTaskBatch<T, R>(
   tasks: T[],
   execute: (task: T) => Promise<R>,
-  post: (results: R[]) => Promise<unknown>,
+  post: (results: R[], final: boolean) => Promise<unknown>,
   now: () => number,
   expensive: (task: T) => boolean,
   retain?: (result: R) => void
@@ -30,12 +53,13 @@ export async function runTaskBatch<T, R>(
   let error: unknown;
   let failed = false;
   let lastFlush = now();
+  let complete = false;
   const flush = (): void => {
     if (inFlight || buffered.length === 0 || failed) return;
     const results = buffered;
     buffered = [];
     lastFlush = now();
-    inFlight = post(results).then(
+    inFlight = post(results, complete).then(
       () => {
         inFlight = undefined;
       },
@@ -53,6 +77,7 @@ export async function runTaskBatch<T, R>(
       const result = await execute(tasks[i]!);
       retain?.(result);
       buffered.push(result);
+      complete = i === tasks.length - 1;
       if (
         buffered.length >= 20 ||
         now() - lastFlush >= 100 ||

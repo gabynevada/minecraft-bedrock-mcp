@@ -182,19 +182,27 @@ MC_PERF_FILTER='^(single-block|get-many-12|plan-cached-defaults|read-air-32768)$
 bun tests/bds/region-performance.ts
 ```
 
-### Separate delivery experiment
+### Recovering the next block read
 
-A temporary prototype attached the next batch of block queries to the final
-result acknowledgement, waiting up to 12 ms for new work and chaining at most
-eight batches. Median back-to-back reads took 100 ms across 15 runs, down from
-201 ms with the same five optimizations above. A 32³ air read took 1,652 ms
-across three runs. All 13 mixed-workload checks passed.
+With `readDispatch`, the last result acknowledgement can carry the next
+batch of block queries. An earlier prototype lost the batch if the reply
+was dropped. The bridge now keeps one generation-scoped dispatch available
+for recovery. The lost-reply test discards the HTTP response, re-registers
+the same pack, retries the completed results and checks the next poll for
+the original dispatch ID. Commands remain on the normal poll path.
 
-A simulated lost reply exposed a delivery gap. Once the bridge dispatched
-the follow-up read, retrying the previous results returned a bare acknowledgement.
-The next poll was empty and the read timed out. The prototype is excluded from
-the deployed protocol. Further work needs a way to recover the same dispatch
-after a lost reply without replaying mutations or crossing world generations.
+On the disposable flat scene, one warmup and five timed calls per scenario
+in `tests/bds/tool-performance.ts` measured these end-to-end medians.
+
+| Workload            | Separate poll | With follow-up reads |
+| ------------------- | ------------: | -------------------: |
+| Single block        |        205 ms |               102 ms |
+| Loaded 32³ air, RLE |        201 ms |               103 ms |
+| Loaded 32³ mixed    |      2,470 ms |             2,366 ms |
+
+The shortcut targets back-to-back requests. Isolated reads after an idle
+period still start with a poll. The smaller difference on mixed volumes
+includes host and tick variation.
 
 ### Concurrent exports, loaded cameras and packed grids
 

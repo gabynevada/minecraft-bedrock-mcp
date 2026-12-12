@@ -17,6 +17,7 @@ import {
   type EventBody,
   type HelloBody,
   type PackMetrics,
+  type ReadDispatch,
   type PackPlayer,
   type Task,
   type TaskResult,
@@ -79,7 +80,7 @@ export class PackBridge {
 
   /** At most one held response. Do not take tasks for a closed or superseded
    * poll. Briefly collect siblings so rolling scans can fill one dispatch. */
-  private waitForTasks(res: ServerResponse): Promise<boolean> {
+  private waitForTasks(res: ServerResponse, timeoutMs = 400): Promise<boolean> {
     return new Promise((resolve) => {
       let flush: ReturnType<typeof setTimeout> | undefined;
       const finish = (valid: boolean) => {
@@ -90,7 +91,7 @@ export class PackBridge {
         resolve(valid);
       };
       const invalidate = () => finish(false);
-      const timeout = setTimeout(() => finish(true), 400);
+      const timeout = setTimeout(() => finish(true), timeoutMs);
       this.waitingPoll = {
         invalidate,
         wake: () => {
@@ -526,6 +527,75 @@ export class PackBridge {
     return this.enqueueTask({ type: "biomeOp", id: randomUUID(), ...args });
   }
 
+  private dispatchTasks(queue: Task[]): Task[] {
+    const tasks = takeTasks(
+      queue,
+      (id) => this.pending.get(id)?.enqueuedAt ?? Date.now(),
+      Date.now(),
+      WORK_POLICY.maxTasksPerPoll,
+      {
+        budget: this.budget.current(Date.now()),
+        ownerOf: (id) => this.pending.get(id)?.controllerKey ?? "",
+        state: this.dispatchState,
+      }
+    );
+    if (tasks.length) this.readEpoch++;
+    for (const task of tasks) {
+      const pending = this.pending.get(task.id);
+      if (pending) pending.dispatchedAt = Date.now();
+    }
+    return tasks;
+  }
+
+  private supportsReadDispatch = false;
+  // Only one batch may be in transit. Keep the same Pending task references
+  // so recovery does not charge them twice or resurrect cancelled work.
+  private offered: { parent: string; dispatch: ReadDispatch } | undefined;
+
+  private recoverDispatch() {
+    if (!this.offered) return;
+    const { dispatch } = this.offered;
+    dispatch.tasks = dispatch.tasks.filter(
+      (task) => this.pending.get(task.id)?.task === task
+    );
+    if (dispatch.tasks.length) return dispatch;
+    this.offered = undefined;
+    return;
+  }
+
+  private async offerReads(res: ServerResponse, token: string, parent: string) {
+    if (this.waitingPoll || !this._connected || !this.agentGeneration) return;
+    if (!this.taskQueue.length && !(await this.waitForTasks(res, 12))) return;
+    if (
+      res.destroyed ||
+      !this._connected ||
+      token !== this.eventToken ||
+      this.offered
+    )
+      return;
+    // Preserve the existing fairness and tick budget within a bounded prefix.
+    // Stop at the first other task, including every ordering barrier.
+    const prefix: TaskBlockQueryOp[] = [];
+    let bytes = 0;
+    for (const task of this.taskQueue) {
+      if (task.type !== "blockQueryOp") break;
+      bytes += this.pending.get(task.id)!.bytes;
+      if (bytes > 256 * 1024) break;
+      prefix.push(task);
+    }
+    if (!prefix.length) return;
+    this.taskQueue.splice(0, prefix.length);
+    const tasks = this.dispatchTasks(prefix) as TaskBlockQueryOp[];
+    this.taskQueue.unshift(...prefix);
+    const dispatch = {
+      generation: this.agentGeneration,
+      dispatchId: randomUUID(),
+      tasks,
+    };
+    this.offered = { parent, dispatch };
+    return dispatch;
+  }
+
   // ── HTTP request routing ──────────────────────────────────────────────────
 
   private async handleRequest(
@@ -578,6 +648,7 @@ export class PackBridge {
         this.supportsAgentEvents = features.agentEvents;
         this.supportsJobEvents = features.jobEvents;
         this.supportsResultReceipts = features.resultReceipts;
+        this.supportsReadDispatch = features.readDispatch && !!generation;
         this._worldName = body.worldName ?? "Unknown";
         this._localPlayer = body.localPlayer ?? null;
         this._players = body.players ?? [];
@@ -605,6 +676,18 @@ export class PackBridge {
         }
         this._lastPollAt = Date.now();
         this.waitingPoll?.invalidate();
+        const dispatch = this.recoverDispatch();
+        if (dispatch) {
+          if (!token || !this.supportsReadDispatch) {
+            json({ tasks: [], connected: false });
+            return;
+          }
+          if (req.headers["x-mcp-dispatch"] !== dispatch.dispatchId) {
+            json({ tasks: [], connected: true, dispatch });
+            return;
+          }
+          this.offered = undefined;
+        }
         if (token && this._connected && this.taskQueue.length === 0) {
           const valid = await this.waitForTasks(res);
           if (res.destroyed) return;
@@ -613,22 +696,7 @@ export class PackBridge {
             return;
           }
         }
-        const tasks = takeTasks(
-          this.taskQueue,
-          (id) => this.pending.get(id)?.enqueuedAt ?? Date.now(),
-          Date.now(),
-          WORK_POLICY.maxTasksPerPoll,
-          {
-            budget: this.budget.current(Date.now()),
-            ownerOf: (id) => this.pending.get(id)?.controllerKey ?? "",
-            state: this.dispatchState,
-          }
-        );
-        if (tasks.length) this.readEpoch++;
-        for (const task of tasks) {
-          const pending = this.pending.get(task.id);
-          if (pending) pending.dispatchedAt = Date.now();
-        }
+        const tasks = this.dispatchTasks(this.taskQueue);
         json({ tasks, connected: this._connected });
         return;
       }
@@ -668,10 +736,24 @@ export class PackBridge {
           json({ error: "invalid results" }, 400);
           return;
         }
+        const next = req.headers["x-mcp-next"];
+        if (next !== undefined && next !== this.eventToken) {
+          json({ error: "stale registration" }, 409);
+          return;
+        }
+        const offered = this.offered?.dispatch;
+        if (
+          offered &&
+          req.headers["x-mcp-dispatch"] === offered.dispatchId &&
+          results.some((r) => offered.tasks.some((t) => t.id === r.id))
+        )
+          this.offered = undefined;
+        let parent: string | undefined;
         for (const r of results) {
           this.operationReceipts.complete(r, generation);
           const p = this.pending.get(r.id);
           if (p) {
+            if (p.dispatchedAt !== undefined) parent = r.id;
             clearTimeout(p.timer);
             const receipts =
               p.task.type === "blockWriteBatchOp"
@@ -698,6 +780,18 @@ export class PackBridge {
                 )
               );
             else p.resolve(r);
+          }
+        }
+        if (next && this.supportsReadDispatch && this._connected) {
+          const existing = this.recoverDispatch();
+          if (existing && results.some((r) => r.id === this.offered?.parent)) {
+            json({ ok: true, dispatch: existing });
+            return;
+          }
+          if (!existing && parent) {
+            const dispatch = await this.offerReads(res, next, parent);
+            if (!res.destroyed) json({ ok: true, dispatch });
+            return;
           }
         }
         json({ ok: true });
@@ -866,6 +960,7 @@ export class PackBridge {
   }
 
   private markDisconnected(reason: string): void {
+    this.offered = undefined;
     this.waitingPoll?.invalidate();
     this.readEpoch++;
     this.eventToken = randomUUID();

@@ -49,6 +49,7 @@ test("a completed short task is posted while a later long task is running", asyn
   const long = deferred<string>();
   const started = deferred<void>();
   const posted: string[][] = [];
+  const finals: boolean[] = [];
   const run = runTaskBatch(
     ["short", "long"],
     async (task) => {
@@ -58,7 +59,8 @@ test("a completed short task is posted while a later long task is running", asyn
       }
       return task;
     },
-    async (results) => {
+    async (results, final) => {
+      finals.push(final);
       posted.push(results);
     },
     () => 0,
@@ -69,6 +71,7 @@ test("a completed short task is posted while a later long task is running", asyn
   long.resolve("long");
   await run;
   expect(posted).toEqual([["short"], ["long"]]);
+  expect(finals).toEqual([false, true]);
 });
 
 test("slow result delivery uses one POST at a time and drains all results", async () => {
