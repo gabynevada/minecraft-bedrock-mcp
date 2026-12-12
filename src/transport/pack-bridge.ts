@@ -312,10 +312,12 @@ export class PackBridge {
         )
       );
     return new Promise<TaskResult>((resolve, reject) => {
+      const readOnly = readCost(task) !== undefined;
       this.operationReceipts.start(
         task.id,
         receiptOwner(agentContext.getStore()?.access),
-        this.agentGeneration
+        this.agentGeneration,
+        readOnly
       );
       const cleanup = (): void => signal?.removeEventListener("abort", abort);
       const abort = (): void => {
@@ -373,7 +375,7 @@ export class PackBridge {
         timer,
       });
       this.pendingBytes += bytes;
-      if (readCost(task) === undefined) {
+      if (!readOnly) {
         this.readEpoch++;
         this.mutationEpoch++;
       }

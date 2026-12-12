@@ -342,3 +342,69 @@ test("receipt replacement, duplicate completion and byte eviction keep an accura
   cache.complete(response, "g");
   expect(cache.read("a", owner)).toBeUndefined();
 });
+
+test("read traffic cannot displace an unknown mutation, even with a full cache", () => {
+  let now = 1;
+  const cache = new OperationReceipts(() => now);
+  cache.start("write", owner, "g");
+  cache.settle("write", "unknown");
+  for (let i = 0; i < 1024; i++) {
+    const id = "read" + i;
+    cache.start(id, owner, "g", true);
+    cache.complete(
+      {
+        id,
+        statusCode: 0,
+        statusMessage: "ok",
+        data: {
+          toJSON() {
+            throw Error("duplicated read serialization");
+          },
+        },
+      },
+      "g"
+    );
+  }
+  expect(cache.read("write", owner)?.outcome).toBe("unknown");
+  expect(cache.read("read0", owner)).toBeUndefined();
+  expect(cache.read("read1023", owner)).toMatchObject({
+    outcome: "completed",
+    detailUnavailable: true,
+  });
+  cache.complete({ id: "write", statusCode: 0, statusMessage: "done" }, "g");
+  expect(cache.read("write", owner)?.result?.statusMessage).toBe("done");
+  now += 300000;
+  expect(cache.read("write", owner)).toBeUndefined();
+});
+
+test("byte pressure, late reads and all-unknown eviction remain bounded", () => {
+  const cache = new OperationReceipts(() => 0, {
+    entries: 3,
+    bytes: 1100,
+    ttlMs: 100,
+  });
+  for (const id of ["a", "b"]) {
+    cache.start(id, owner, "g");
+    cache.settle(id, "unknown");
+  }
+  cache.start("late", owner, "g", true);
+  cache.settle("late", "unknown");
+  cache.complete(
+    { id: "late", statusCode: 0, statusMessage: "ok", data: "recovered" },
+    "g"
+  );
+  expect(cache.read("late", owner)?.result?.data).toBe("recovered");
+  cache.start("c", owner, "g");
+  cache.complete(
+    { id: "c", statusCode: 0, statusMessage: "x".repeat(320) },
+    "g"
+  );
+  expect(cache.read("a", owner)?.outcome).toBe("unknown");
+  expect(cache.read("c", owner)).toBeUndefined();
+  cache.start("d", owner, "g");
+  cache.settle("d", "unknown");
+  cache.start("e", owner, "g");
+  expect(cache.read("e", owner)?.outcome).toBe("pending");
+  expect(cache.read("a", owner)).toBeUndefined();
+  expect(cache.read("d", owner)?.outcome).toBe("unknown");
+});
