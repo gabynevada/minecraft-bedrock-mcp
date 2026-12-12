@@ -414,7 +414,10 @@ authenticated principal. A `completed` receipt means a native response arrived;
 inspect `result.statusCode` and its data to determine success. `pending`,
 `unknown`, and unavailable/expired receipts do not prove that a mutation failed.
 Receipts are retained in bridge memory for at most five minutes, bounded to
-512 entries / 16 MiB across callers. Oversized result details can be unavailable,
+512 entries / 16 MiB across callers. Capacity pressure evicts reads first
+and unresolved mutations last. Successful reads delivered on time may have
+only a completed receipt with `detailUnavailable` to avoid retaining the
+observation twice. Oversized result details can be unavailable,
 and bridge restarts clear receipts. The pack keeps a generation-scoped bounded
 outbox and retries result delivery across transient disconnects without
 re-executing the associated operations. This is reconciliation, not durable undo

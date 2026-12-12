@@ -35,6 +35,10 @@ export class OperationReceipts {
     }
   ) {}
 
+  // Reads are expendable under pressure. Keep unresolved mutations until
+  // expiry or until the entire cache consists of unresolved mutations.
+  private readonly reads = new Set<string>();
+  private readonly ordinary = new Set<string>();
   private retainedBytes = 0;
   private lastCreated = -Infinity;
 
@@ -43,27 +47,42 @@ export class OperationReceipts {
     if (entry) {
       this.retainedBytes -= entry.bytes;
       this.entries.delete(id);
+      this.reads.delete(id);
+      this.ordinary.delete(id);
     }
   }
 
-  private prune(now = this.now()): void {
+  private prune(now = this.now(), incomingMutation?: string): void {
     // Equal TTLs make insertion order expiry order. Completion never renews a receipt.
     for (const [id, entry] of this.entries) {
-      if (
-        entry.receipt.expiresAt > now &&
-        this.entries.size <= this.limits.entries &&
-        this.retainedBytes <= this.limits.bytes
-      )
-        break;
+      if (entry.receipt.expiresAt > now) break;
       this.remove(id);
+    }
+    while (
+      this.entries.size > this.limits.entries ||
+      this.retainedBytes > this.limits.bytes
+    ) {
+      const ordinary = this.ordinary.values().next().value;
+      const victim =
+        this.reads.values().next().value ??
+        (ordinary === incomingMutation ? undefined : ordinary) ??
+        this.entries.keys().next().value;
+      if (victim === undefined) break;
+      this.remove(victim);
     }
   }
 
-  start(id: string, owner: string, generation: string | null): void {
+  start(
+    id: string,
+    owner: string,
+    generation: string | null,
+    readOnly = false
+  ): void {
     const now = this.now();
     // A backwards clock jump must not hide an earlier expiry behind a later one.
     this.lastCreated = Math.max(this.lastCreated, now);
     this.remove(id);
+    (readOnly ? this.reads : this.ordinary).add(id);
     this.retainedBytes += 256;
     this.entries.set(id, {
       owner,
@@ -76,13 +95,16 @@ export class OperationReceipts {
         expiresAt: this.lastCreated + this.limits.ttlMs,
       },
     });
-    this.prune(now);
+    this.prune(now, readOnly ? undefined : id);
   }
 
   settle(id: string, outcome: "unknown" | "not_started"): void {
     const entry = this.entries.get(id);
-    if (entry && entry.receipt.outcome !== "completed")
+    if (entry && entry.receipt.outcome !== "completed") {
       entry.receipt.outcome = outcome;
+      if (outcome === "unknown") this.ordinary.delete(id);
+      else if (!this.reads.has(id)) this.ordinary.add(id);
+    }
   }
 
   complete(result: TaskResult, generation: string | null): void {
@@ -94,6 +116,19 @@ export class OperationReceipts {
       entry.receipt.outcome === "completed"
     )
       return;
+    // Successful bulk reads are already delivered to their caller. A lost
+    // acknowledgement still gets full reconciliation when it arrives late.
+    if (
+      this.reads.has(result.id) &&
+      entry.receipt.outcome === "pending" &&
+      result.statusCode >= 0 &&
+      result.data !== undefined
+    ) {
+      entry.receipt.outcome = "completed";
+      entry.receipt.detailUnavailable = true;
+      return;
+    }
+    if (!this.reads.has(result.id)) this.ordinary.add(result.id);
     const bytes = Buffer.byteLength(JSON.stringify(result));
     entry.receipt.outcome = "completed";
     if (result.detailUnavailable) entry.receipt.detailUnavailable = true;
