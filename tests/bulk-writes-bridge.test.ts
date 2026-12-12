@@ -30,7 +30,7 @@ const operations: BlockWriteOperation[] = [
 
 function fixture(bulk: boolean) {
   const bridge = new PackBridge(0);
-  bridge.supportsBulkBlockWrites = bulk;
+  bridge["session"].features.bulkBlockWrites = bulk;
   const world = new FakeWorld();
   const sent: Task[] = [];
   bridge.enqueueTask = async (task) => {
@@ -50,7 +50,7 @@ describe("bulk write adapter protocol", () => {
     const large = { ...small[0]!, to: { x: 0, y: 80, z: 0 } };
     for (const enabled of [false, true]) {
       const { bridge, sent } = fixture(true);
-      bridge.supportsSmallWriteBatches = enabled;
+      bridge["session"].features.smallWriteBatches = enabled;
       const input = [...small, large, ...small.slice(0, 64)];
       const counts: number[] = [];
       await writeBlockBatches(bridge.world, input, (r, i) => {
@@ -72,7 +72,7 @@ describe("bulk write adapter protocol", () => {
 
   test("rejects an oversized or mixed extended group before its first mutation", async () => {
     const { bridge, sent, world } = fixture(true);
-    bridge.supportsSmallWriteBatches = true;
+    bridge["session"].features.smallWriteBatches = true;
     const small = Array.from({ length: 257 }, () => operations[0]!);
     const large = { ...small[0]!, to: { x: 16, y: 64, z: 0 } };
     for (const batch of [small, [...small.slice(0, 64), large]]) {
@@ -96,7 +96,7 @@ describe("bulk write adapter protocol", () => {
   test("a lost or invalid group preserves only earlier receipts and stops without replay", async () => {
     for (const scenario of ["lost", "truncated", "impossible", "missing"]) {
       const { bridge } = fixture(true);
-      bridge.supportsSmallWriteBatches = true;
+      bridge["session"].features.smallWriteBatches = true;
       let calls = 0;
       bridge.enqueueTask = async (task) => {
         calls++;

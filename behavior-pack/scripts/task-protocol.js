@@ -1,3 +1,15 @@
+export const PACK_REVISION = 2;
+export const PACK_LIMITS = {
+    resultBytes: 8 * 1024 * 1024,
+    results: 512,
+    roster: 256,
+    controlBytes: 512 * 1024,
+};
+/** Both endpoints must support the full revision before enabling it. */
+export function supportsRevision(body) {
+    return (body.protocolRevision === PACK_REVISION &&
+        Object.keys(PACK_LIMITS).every((key) => body.limits?.[key] === PACK_LIMITS[key]));
+}
 export const PACK_CAPABILITIES = {
     simulatedPlayer: true,
     biomes: true,
@@ -22,7 +34,7 @@ export const PACK_CAPABILITIES = {
 };
 /** Missing flags, malformed values and incomplete feature combinations
  * select legacy behavior on every registration. */
-export function negotiateCapabilities(raw = {}) {
+export function negotiateCapabilities(raw = {}, worldGeneration = false) {
     const c = {};
     for (const key of Object.keys(PACK_CAPABILITIES))
         c[key] = raw?.[key] === true;
@@ -33,7 +45,7 @@ export function negotiateCapabilities(raw = {}) {
     c.sparseRegions && (c.sparseRegions = c.uniformRegions);
     c.guardedViews && (c.guardedViews = c.compactReads && c.regionReadiness);
     c.jobEvents && (c.jobEvents = c.agentEvents);
-    c.readDispatch && (c.readDispatch = c.simulatedPlayer && c.resultReceipts);
+    c.readDispatch && (c.readDispatch = (worldGeneration || c.simulatedPlayer) && c.resultReceipts);
     c.initialReadDispatch && (c.initialReadDispatch = c.readDispatch);
     return c;
 }

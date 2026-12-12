@@ -260,3 +260,26 @@ readiness before casting. If either declines, the bridge drains both batches,
 clears the frame and palette, and recasts through the existing loading helper.
 Wider or more detailed fixed views keep one separate readiness probe. Player
 and managed-character views retain their pose and visibility checks.
+
+### Pack registration and recovery
+
+One PackSession owns the current world generation, negotiated features,
+connection signal, roster and heartbeat. Revision 2 requires both endpoints
+to agree on the shared message limits. Its hello includes a world generation
+even when simulated players are disabled. The reply confirms the feature
+set, limits and registration token. The pack uses that token on polls and
+authenticates subsequent POSTs with it. A replacement invalidates the token.
+The bridge checks it again after reading each body. These checks prevent
+stale traffic on the internal network and do not replace network isolation.
+
+Roster changes have increasing revisions. About every 100 ticks a snapshot
+of up to 256 players repairs missing events, including gaps at the current
+revision. Older snapshots cannot roll the roster back. Deploy the bridge
+first. Legacy packs can still register without a revision, and a token-only
+reply selects the previous protocol on a new pack. Legacy messages without
+identity cannot provide the same stale-message protection.
+
+During bridge recovery, the SDK gives job status and result queries up to
+12 attempts with capped backoff. Uploads keep their original sequence and
+retry budget. Pack HTTP timeouts bound how long a dead connection can hold
+up registration. Native commands are never rerun to retrieve results.

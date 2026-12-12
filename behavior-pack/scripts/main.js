@@ -1,6 +1,6 @@
 import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 import { handleBlockQueryOp, handleBlockWriteOp, handleBlockWriteBatch, } from "./block-ops.js";
-import { PACK_CAPABILITIES } from "./task-protocol.js";
+import { PACK_CAPABILITIES, PACK_REVISION, PACK_LIMITS, supportsRevision, } from "./task-protocol.js";
 import { handleJob, jobs as jobEngine } from "./job-runtime.js";
 import { entityVisual } from "./entity-visual.js";
 import { EntityGroups } from "./entity-groups.js";
@@ -40,6 +40,22 @@ const PACK_VERSION = "1.0.0";
 const POLL_INTERVAL_TICKS = 1; // ~50 ms
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 let agentEventToken = "";
+let modern = false;
+let rosterRevision = 0;
+let accepted;
+function publishEvent(event) {
+    if (event.type !== "chat")
+        rosterRevision++;
+    if (!registered)
+        return;
+    void post("/api/event", {
+        ...event,
+        generation: agentGeneration,
+        rosterRevision,
+    }).catch(() => {
+        // The next authoritative snapshot repairs dropped roster changes.
+    });
+}
 const readInbox = new ReadInbox(agentGeneration);
 async function post(path, body) {
     return postJson(path, JSON.stringify(body));
@@ -47,16 +63,21 @@ async function post(path, body) {
 async function postJson(path, body, next = false) {
     const req = new HttpRequest(`${BRIDGE_URL}${path}`);
     req.method = HttpRequestMethod.Post;
+    // A dead HTTP connection must not stall re-registration past the heartbeat.
+    req.timeout = 5;
     req.body = body;
-    req.headers = [new HttpHeader("Content-Type", "application/json")];
+    const headers = [new HttpHeader("Content-Type", "application/json")];
     if (path === "/api/results" && agentEventToken) {
-        if (next)
-            req.headers.push(new HttpHeader("X-MCP-Next", agentEventToken));
+        if (next && accepted?.readDispatch !== false)
+            headers.push(new HttpHeader("X-MCP-Next", agentEventToken));
         if (readInbox.accepted)
-            req.headers.push(new HttpHeader("X-MCP-Dispatch", readInbox.accepted));
+            headers.push(new HttpHeader("X-MCP-Dispatch", readInbox.accepted));
     }
-    if (path === "/api/agent-events" || path === "/api/metrics")
-        req.headers.push(new HttpHeader("Authorization", `Bearer ${agentEventToken}`));
+    if ((modern && path !== "/api/hello") ||
+        path === "/api/agent-events" ||
+        path === "/api/metrics")
+        headers.push(new HttpHeader("Authorization", `Bearer ${agentEventToken}`));
+    req.headers = headers;
     const response = await http.request(req);
     if (response.status < 200 || response.status >= 300)
         throw new Error(`Bridge POST ${path} failed: HTTP ${response.status}`);
@@ -71,11 +92,13 @@ async function poll() {
     try {
         const req = new HttpRequest(`${BRIDGE_URL}/api/poll`);
         req.method = HttpRequestMethod.Get;
+        req.timeout = 3;
         // Older bridges ignore this opt-in header and reply immediately.
         if (agentEventToken) {
-            req.headers = [new HttpHeader("X-MCP-Poll", agentEventToken)];
+            const headers = [new HttpHeader("X-MCP-Poll", agentEventToken)];
             if (readInbox.accepted)
-                req.headers.push(new HttpHeader("X-MCP-Dispatch", readInbox.accepted));
+                headers.push(new HttpHeader("X-MCP-Dispatch", readInbox.accepted));
+            req.headers = headers;
         }
         const res = await http.request(req);
         if (res.status !== 200)
@@ -555,12 +578,10 @@ async function executeTask(task) {
                 (task.input.action === "rename" || task.input.action === "join")) {
                 const p = world.getPlayers().find((p) => p.id === state.entity_id);
                 if (p)
-                    void post("/api/event", {
+                    publishEvent({
                         type: "playerUpdate",
                         playerName: p.name,
                         player: buildPackPlayer(p),
-                    }).catch(() => {
-                        /* next hello refreshes metadata */
                     });
             }
             return result;
@@ -694,35 +715,43 @@ async function sendHello() {
     const localPlayer = players[0] ?? null;
     const response = await post("/api/hello", {
         packVersion: PACK_VERSION,
+        protocolRevision: PACK_REVISION,
+        limits: PACK_LIMITS,
+        generation: agentGeneration,
+        rosterRevision,
         agentGeneration,
         capabilities: PACK_CAPABILITIES,
         worldName: "BDS World",
         localPlayer: localPlayer ? buildPackPlayer(localPlayer) : null,
         players: players.map(buildPackPlayer),
     });
-    agentEventToken =
-        JSON.parse(response).agentEventToken ??
-            "";
+    const reply = JSON.parse(response);
+    modern = supportsRevision(reply);
+    if (reply.protocolRevision !== undefined &&
+        (!modern || !reply.agentEventToken || !reply.capabilities?.resultReceipts))
+        throw new Error("Incompatible bridge registration");
+    agentEventToken = reply.agentEventToken ?? "";
+    accepted = reply.capabilities;
 }
 // ─── Event subscriptions ──────────────────────────────────────────────────────
 world.afterEvents.entityDie.subscribe((ev) => {
     entityGroups.confirmedDeath(ev.deadEntity.id);
 });
 world.afterEvents.playerSpawn.subscribe((ev) => {
-    void post("/api/event", {
+    publishEvent({
         type: ev.initialSpawn ? "playerJoin" : "playerUpdate",
         playerName: ev.player.name,
         player: buildPackPlayer(ev.player),
     });
 });
 world.afterEvents.playerLeave.subscribe((ev) => {
-    void post("/api/event", {
+    publishEvent({
         type: "playerLeave",
         playerName: ev.playerName,
     });
 });
 world.beforeEvents.chatSend?.subscribe((ev) => {
-    void post("/api/event", {
+    publishEvent({
         type: "chat",
         sender: ev.sender.name,
         message: ev.message,
@@ -738,9 +767,12 @@ let agentEventsPosting = false;
 system.runInterval(() => {
     // Independent of a long task batch; otherwise its completion could delay
     // the very receipt that wakes the controller. Failures reconcile by polling.
-    if (registered && agentEventToken && !agentEventsPosting) {
+    if (registered &&
+        agentEventToken &&
+        accepted?.agentEvents !== false &&
+        !agentEventsPosting) {
         const changes = takeAgentChanges();
-        const jobs = takeJobCompletions();
+        const jobs = accepted?.jobEvents === false ? [] : takeJobCompletions();
         if (changes.length || jobs.length) {
             agentEventsPosting = true;
             void post("/api/agent-events", {
@@ -766,7 +798,12 @@ system.runInterval(() => {
         const sample = tickIntervals;
         tickIntervals = [];
         metricsPosting = true;
+        const players = modern ? world.getPlayers() : [];
         void post("/api/metrics", {
+            generation: agentGeneration,
+            ...(modern && players.length <= PACK_LIMITS.roster
+                ? { rosterRevision, players: players.map(buildPackPlayer) }
+                : {}),
             tickIntervalsMs: sample,
             work: {
                 ...jobEngine.workload(),

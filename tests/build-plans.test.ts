@@ -84,9 +84,9 @@ test("guarded single-batch writes acquire a lease only after explicit nonexecuti
     "legacy",
   ]) {
     const bridge = new PackBridge(0);
-    bridge.supportsBulkBlockWrites = true;
-    Object.assign(bridge, { supportsRegionReadiness: true });
-    bridge.supportsGuardedWrites = scenario !== "legacy";
+    bridge["session"].features.bulkBlockWrites = true;
+    bridge["session"].features.regionReadiness = true;
+    bridge["session"].features.guardedWrites = scenario !== "legacy";
     const calls: string[] = [];
     bridge.enqueueTask = async (task) => {
       const ok = (data: unknown) => ({

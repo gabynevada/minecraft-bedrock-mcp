@@ -17,6 +17,10 @@ export class JobsClient {
       Partial<Pick<Client, "readResource">>
   ) {}
   async call<T>(input: JobInput, signal?: AbortSignal): Promise<T> {
+    // A restarted bridge can accept MCP before the pack registers again.
+    // Give read-only recovery a full heartbeat without extending mutation retries.
+    const maxAttempts =
+      input.action === "status" || input.action === "results" ? 12 : 5;
     let attempts = 0;
     for (;;) {
       signal?.throwIfAborted();
@@ -31,7 +35,7 @@ export class JobsClient {
         );
       } catch (e) {
         signal?.throwIfAborted();
-        if (++attempts >= 5) throw e;
+        if (++attempts >= maxAttempts) throw e;
         await delay(Math.min(2000, 200 * 2 ** attempts), undefined, { signal });
         continue;
       }
@@ -43,7 +47,7 @@ export class JobsClient {
           body?.message?.startsWith("JOB_TRANSPORT_UNAVAILABLE") &&
           !(result.structuredContent as { delivery?: unknown } | undefined)
             ?.delivery &&
-          ++attempts < 5
+          ++attempts < maxAttempts
         ) {
           await delay(Math.min(2000, 200 * 2 ** attempts), undefined, {
             signal,
