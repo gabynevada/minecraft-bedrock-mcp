@@ -33,6 +33,10 @@ class FakePlayer {
   selectedSlotIndex = 0;
   typeId = "minecraft:player";
   health = 20;
+  gameMode = "survival";
+  getGameMode() {
+    return this.gameMode;
+  }
   skinWritable = true;
   location = { x: 24, y: -60, z: 20 };
   skin = { armSize: "Wide", skinColor: { red: 0, green: 0, blue: 0 } };
@@ -4228,4 +4232,102 @@ test("melee follow-up never attributes a gap without an equipped raised shield",
   advance(1);
   expect(f.status().action?.state).toBe("running");
   expect(f.status().action?.evidence["shield_gap"]).toBeUndefined();
+});
+
+test("player binding survives a rename and rejects retargeting, automation and non-survival control inside the pack", () => {
+  const id = data(
+    call({ action: "create", name: "Pip", request_id: "a" })
+  ).agent_id!;
+  const other = data(
+    call({ action: "create", name: "Other", request_id: "b" })
+  ).agent_id!;
+  call({ action: "rename", agent_id: id, name: "NewName", request_id: "c" });
+  call({ action: "status", agent_id: id }, "owner", "release");
+  const access = {
+    role: "agent" as const,
+    playerId: id,
+    principal: "player:" + id,
+  };
+  const send = (input: AgentInput, op: AgentTask["op"] = "command") =>
+    call({ agent_id: id, ...input }, "client", op, access);
+  expect(data(send({ action: "status" })).name).toBe("NewName");
+  for (const input of [
+    { action: "status", agent_id: other },
+    { action: "list" },
+    { action: "create", name: "Extra" },
+    { action: "remove" },
+    { action: "join" },
+    { action: "rename", name: "Another" },
+    { action: "navigate", position: { x: 12, y: 40, z: 22 } },
+    { action: "mine", position: { x: 1, y: 0, z: 0 } },
+    { action: "turn", entity_id: "1" },
+    {
+      action: "batch",
+      steps: [{ action: "jump" }, { action: "place", agent_id: other }],
+    },
+    {
+      action: "batch",
+      steps: [{ action: "batch", steps: [{ action: "mine" }] }],
+    },
+    { action: "craft", recipe: "diamond" },
+    { action: "chat", message: "/command" },
+  ] as AgentInput[]) {
+    expect(send(input).statusMessage).toBe("PLAYER_ACTION_FORBIDDEN");
+  }
+  for (const op of ["hunt", "protect", "delegate"] as const)
+    expect(send({ action: "status" }, op).statusCode).toBe(-1);
+  expect(
+    call({ action: "status", agent_id: id }, "client", "command", access, true)
+      .statusCode
+  ).toBe(-1);
+  expect(
+    send({ action: "turn", yaw: 20, pitch: 15, request_id: "look" }).statusCode
+  ).toBe(0);
+  advance(4);
+  expect(
+    send({
+      action: "batch",
+      request_id: "again",
+      steps: [
+        { action: "turn", yaw: 10, pitch: 5 },
+        { action: "turn", yaw: 5, pitch: 10 },
+      ],
+    }).statusCode
+  ).toBe(0);
+  advance(12);
+  expect(players[0]!.rotation.y).toBeCloseTo(35);
+  expect(players[0]!.rotation.x).toBeCloseTo(30);
+  players[0]!.gameMode = "creative";
+  expect(send({ action: "status" }, "observe").statusMessage).toBe(
+    "PLAYER_MODE_UNAVAILABLE"
+  );
+  expect(send({ action: "jump", request_id: "jump" }).statusMessage).toBe(
+    "PLAYER_MODE_UNAVAILABLE"
+  );
+});
+
+test("sight rays budget oblique crossings and ignore a surface beyond the target", async () => {
+  const { pointInSight } =
+    await import("../behavior-pack/src/entity-visual.js");
+  let range = 0;
+  let x = 2;
+  const dim = {
+    getBlockFromRay(
+      _p: unknown,
+      _d: unknown,
+      options: { maxDistance: number }
+    ) {
+      range = options.maxDistance;
+      return {
+        block: { location: { x, y: 0, z: x } },
+        faceLocation: { x: 0, y: 0.5, z: 0 },
+      };
+    },
+  } as unknown as Parameters<typeof pointInSight>[0];
+  const eye = { x: 0, y: 0.5, z: 0 };
+  const target = { x: 3, y: 0.5, z: 3 };
+  expect(pointInSight(dim, eye, target)).toBe(false);
+  expect(range).toBeGreaterThanOrEqual(6);
+  x = 4;
+  expect(pointInSight(dim, eye, target)).toBe(true);
 });

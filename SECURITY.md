@@ -22,7 +22,8 @@ This project is experimental. Security fixes target the latest release and
 
 - The administrator `/mcp` endpoint can execute commands and change the world.
   Only give its token to trusted clients. Use separate restricted gameplay
-  credentials when appropriate.
+  credentials when appropriate. For one character, give the AI only a
+  [Player Mode](docs/player-mode.md) credential. Physical actions can still change blocks.
 - Port 8059 is an unauthenticated behavior-pack interface. Keep it on the private
   container network, or loopback for the documented VMware deployment.
 - The quick-start MCP listener is published on loopback. For remote access, use

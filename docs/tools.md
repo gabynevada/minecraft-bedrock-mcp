@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Documentation index](README.md)
 
-The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`. There is no legacy alias mode.
+The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`. [Player Mode](player-mode.md) on `/mcp/player` has 18 first-person tools for one character. There is no legacy alias mode.
 
 ### Core Tools
 

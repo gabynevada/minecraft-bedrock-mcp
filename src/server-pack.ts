@@ -35,7 +35,11 @@ import {
 import type { CallToolResult } from "@modelcontextprotocol/server";
 
 import { PackBridge, PackTaskError } from "./transport/pack-bridge.js";
-import { McpHttpServer, type AgentCredentials } from "./transport/mcp-http.js";
+import {
+  McpHttpServer,
+  type AgentCredentials,
+  type PlayerCredentials,
+} from "./transport/mcp-http.js";
 import type { ToolCallResult } from "./types.js";
 
 import { createToolCatalog, type ToolCatalog } from "./tools/catalog.js";
@@ -93,7 +97,8 @@ export class MinecraftPackMCPServer {
     locale?: SupportedLocale,
     allowedHosts?: string[],
     allowedOrigins?: string[],
-    agentCredentials?: AgentCredentials
+    agentCredentials?: AgentCredentials,
+    playerCredentials?: PlayerCredentials
   ): Promise<void> {
     this.port = port;
     this.bridge = new PackBridge(port);
@@ -122,6 +127,11 @@ export class MinecraftPackMCPServer {
         (JSON.parse(
           process.env["MCP_AGENT_CREDENTIALS"] ?? "{}"
         ) as AgentCredentials),
+      playerCredentials:
+        playerCredentials ??
+        (JSON.parse(
+          process.env["MCP_PLAYER_CREDENTIALS"] ?? "{}"
+        ) as PlayerCredentials),
       registerTools: (mcp, context): void =>
         this.registerAllTools(mcp, context),
       onControllerOpened: (context) => this.agents.opened(context),
@@ -180,49 +190,56 @@ export class MinecraftPackMCPServer {
   }
 
   private registerResources(mcp: McpServer, context: AgentContext): void {
-    mcp.registerResource(
-      "operation-receipt",
-      new ResourceTemplate("minecraft://operations/{id}", { list: undefined }),
-      {
-        title: "Operation reconciliation receipt",
-        mimeType: "application/json",
-        description:
-          "Read the receipt URI in an uncertain-operation error before considering another mutation. Scoped to its authenticated caller, retained up to five minutes in bridge memory; completed means a native response arrived, so inspect result.statusCode. Missing/expired never proves nonexecution.",
-      },
-      (uri, variables) => {
-        const id = variables["id"];
-        const receipt =
-          typeof id === "string"
-            ? this.bridge.operationReceipts.read(id, this.resultOwner(context))
-            : undefined;
-        if (!receipt)
-          throw new ResourceNotFoundError(
-            "Operation receipt unavailable or expired; do not infer nonexecution"
-          );
-        return {
+    if (!context.access?.playerId) {
+      mcp.registerResource(
+        "operation-receipt",
+        new ResourceTemplate("minecraft://operations/{id}", {
+          list: undefined,
+        }),
+        {
+          title: "Operation reconciliation receipt",
+          mimeType: "application/json",
+          description:
+            "Read the receipt URI in an uncertain-operation error before considering another mutation. Scoped to its authenticated caller, retained up to five minutes in bridge memory; completed means a native response arrived, so inspect result.statusCode. Missing/expired never proves nonexecution.",
+        },
+        (uri, variables) => {
+          const id = variables["id"];
+          const receipt =
+            typeof id === "string"
+              ? this.bridge.operationReceipts.read(
+                  id,
+                  this.resultOwner(context)
+                )
+              : undefined;
+          if (!receipt)
+            throw new ResourceNotFoundError(
+              "Operation receipt unavailable or expired; do not infer nonexecution"
+            );
+          return {
+            contents: [
+              {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify(receipt),
+              },
+            ],
+          };
+        }
+      );
+      mcp.registerResource(
+        "agent-goal-help",
+        "minecraft://help/agent-goal",
+        {
+          title: "Physical goal policies and constraints",
+          mimeType: "text/plain",
+        },
+        (uri) => ({
           contents: [
-            {
-              uri: uri.href,
-              mimeType: "application/json",
-              text: JSON.stringify(receipt),
-            },
+            { uri: uri.href, mimeType: "text/plain", text: agentGoalHelp },
           ],
-        };
-      }
-    );
-    mcp.registerResource(
-      "agent-goal-help",
-      "minecraft://help/agent-goal",
-      {
-        title: "Physical goal policies and constraints",
-        mimeType: "text/plain",
-      },
-      (uri) => ({
-        contents: [
-          { uri: uri.href, mimeType: "text/plain", text: agentGoalHelp },
-        ],
-      })
-    );
+        })
+      );
+    }
     mcp.registerResource(
       "tool-result",
       new ResourceTemplate("minecraft://results/{id}/{part}", {
@@ -361,7 +378,9 @@ export class MinecraftPackMCPServer {
   }
 
   private registerModularTools(mcp: McpServer, context: AgentContext): void {
-    const registered = this.catalog.forRole(context.access?.role ?? "admin");
+    const registered = this.catalog.forRole(
+      context.access?.playerId ? "player" : (context.access?.role ?? "admin")
+    );
     registered.forEach((tool) => {
       mcp.registerTool(
         tool.name,
@@ -370,7 +389,7 @@ export class MinecraftPackMCPServer {
           description: tool.description,
           inputSchema: this.toolSchemas.get(tool),
           outputSchema: toolResultSchema,
-          annotations: toolAnnotations(tool.name),
+          annotations: toolAnnotations(tool.name, !!context.access?.playerId),
         },
         async (args: Record<string, unknown>, requestContext) => {
           const owner = this.resultOwner(context);
@@ -388,7 +407,7 @@ export class MinecraftPackMCPServer {
                   { ...context, signal, worldSignal, reserveSequenceBytes },
                   () => BaseTool.runValidated(tool, args)
                 );
-                if (!result.success)
+                if (!result.success && !context.access?.playerId)
                   result = {
                     ...result,
                     message: enrichErrorWithHints(
@@ -398,12 +417,14 @@ export class MinecraftPackMCPServer {
               } catch (error) {
                 const msg =
                   error instanceof Error ? error.message : String(error);
-                result = {
-                  success: false,
-                  message: `Tool execution exception: ${msg}`,
-                  code: "TOOL_EXCEPTION",
-                  ...failureDetails(error),
-                };
+                result = context.access?.playerId
+                  ? { success: false, message: "RESULT_UNKNOWN" }
+                  : {
+                      success: false,
+                      message: `Tool execution exception: ${msg}`,
+                      code: "TOOL_EXCEPTION",
+                      ...failureDetails(error),
+                    };
               }
               const response: CallToolResult = this.resultArtifacts.format(
                 owner,

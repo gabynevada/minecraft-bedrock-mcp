@@ -138,12 +138,13 @@ Stop the bot and remove test agents before no-player regression suites.
 
 ## Restricted agent MCP
 
-One bridge serves two MCP connections to the same world:
+One bridge serves three MCP connections to the same world:
 
-| Endpoint     | Credential                           | Tools                                                      |
-| ------------ | ------------------------------------ | ---------------------------------------------------------- |
-| `/mcp`       | `MCP_BRIDGE_TOKEN`                   | All 22 administrative tools                                |
-| `/mcp/agent` | A token from `MCP_AGENT_CREDENTIALS` | `agent`, `agent_goal`, `observe`, and gameplay-only `jobs` |
+| Endpoint                        | Credential                            | Tools                                                                   |
+| ------------------------------- | ------------------------------------- | ----------------------------------------------------------------------- |
+| `/mcp`                          | `MCP_BRIDGE_TOKEN`                    | All 22 administrative tools                                             |
+| `/mcp/agent`                    | A token from `MCP_AGENT_CREDENTIALS`  | `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`              |
+| [`/mcp/player`](player-mode.md) | A token from `MCP_PLAYER_CREDENTIALS` | First-person observations and controls for one bound survival character |
 
 Enable named players and configure one stable owner identity per team:
 

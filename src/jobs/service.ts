@@ -76,6 +76,8 @@ export class JobService {
     waitMs = input.wait_ms
   ): Promise<ToolCallResult> {
     const context = agentContext.getStore();
+    if (context?.access?.playerId)
+      return { success: false, message: "OPERATION_FORBIDDEN" };
     if (!context?.access)
       return { success: false, message: "AUTHENTICATION_REQUIRED" };
     if (

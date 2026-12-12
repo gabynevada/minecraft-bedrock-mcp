@@ -76,6 +76,8 @@ The administrative `/mcp` endpoint exposes 22 tools for blocks, shapes, schemati
 terrain surveys, rendered views, players, world state, commands, and characters.
 The optional `/mcp/agent` endpoint uses separate owner credentials and exposes
 four tools: `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`.
+[Player Mode](docs/player-mode.md) on `/mcp/player` binds a credential to one
+survival character with first-person observations and physical controls.
 
 - [Tool reference](docs/tools.md): inputs, terrain workflows, command execution,
   migration examples, and bounded results with retrievable resources.

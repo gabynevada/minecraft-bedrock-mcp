@@ -7,6 +7,7 @@ Start with the [project overview and quick start](../README.md).
 - [Deployment](deployment.md): persistent Docker world and VMware Fusion LAN host.
 - [Tool reference](tools.md): catalog, input contracts, terrain inspection, and results.
 - [Named characters](agents.md): lifecycle, ownership, permissions, and gameplay.
+- [Player Mode](player-mode.md) gives an AI one survival character and first-person controls.
 - [Character goals](agent-goals.md): bounded autonomous behavior.
 - [Standalone controller](controller.md): optional Jev controller configuration.
 - [Streaming jobs](jobs.md): ordered workloads and recovery.

@@ -9,7 +9,7 @@ import type {
   ObservedBlock,
   ActionGuard,
 } from "./agent-protocol.js";
-import { pointInSight } from "./entity-visual.js";
+import { pointInSight, playerVisible } from "./entity-visual.js";
 const radians = Math.PI / 180;
 export function direction(yaw: number, pitch = 0): Vector3 {
   return {
@@ -135,7 +135,8 @@ export function checkGuard(
 export function observeAgent(
   p: SimulatedPlayer,
   self: AgentSnapshot,
-  profile: ObservationProfile = "full"
+  profile: ObservationProfile = "full",
+  firstPerson = false
 ): AgentObservation {
   if (p.dimension.id !== "minecraft:overworld")
     throw new Error("OBSERVE_DIMENSION_UNSUPPORTED");
@@ -194,13 +195,16 @@ export function observeAgent(
         );
       }
   const visible: AgentObservation["visible"] = [];
-  if (profile !== "escort")
+  const scanEntities = profile !== "escort" && profile !== "personal";
+  const scanMovement = scanEntities && !firstPerson;
+  if (scanEntities)
     for (const e of p.dimension.getEntities({
       location: eye,
       maxDistance: 32,
       closest: 64,
     })) {
-      if (e.id === p.id || !inView(e)) continue;
+      if (e.id === p.id || (firstPerson && !playerVisible(e)) || !inView(e))
+        continue;
       const delta = {
         x: e.location.x - eye.x,
         y: e.location.y - eye.y,
@@ -311,22 +315,22 @@ export function observeAgent(
     movement: {
       // Unsampled affordances fail closed; sampling.omitted distinguishes
       // unknown from an observed obstruction.
-      forward: profile !== "escort" && safeMove(p, 1, 0),
-      backward: profile !== "escort" && safeMove(p, -1, 0),
-      left: profile !== "escort" && safeMove(p, 0, -1),
-      right: profile !== "escort" && safeMove(p, 0, 1),
+      forward: scanMovement && safeMove(p, 1, 0),
+      backward: scanMovement && safeMove(p, -1, 0),
+      left: scanMovement && safeMove(p, 0, -1),
+      right: scanMovement && safeMove(p, 0, 1),
     },
     sampling: {
       rays: profile === "full" ? 45 : 0,
-      entity_limit: profile === "escort" ? 0 : 32,
+      entity_limit: scanEntities ? 32 : 0,
       complete: false,
       profile,
-      omitted:
-        profile === "full"
-          ? []
-          : profile === "combat"
-            ? ["blocks"]
-            : ["blocks", "visible", "inventory", "movement"],
+      omitted: [
+        ...(profile !== "full" ? ["blocks" as const] : []),
+        ...(!scanEntities ? ["visible" as const] : []),
+        ...(profile === "escort" ? ["inventory" as const] : []),
+        ...(!scanMovement ? ["movement" as const] : []),
+      ],
     },
   };
 }

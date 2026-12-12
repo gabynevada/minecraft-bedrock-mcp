@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { PackBridge } from "../transport/pack-bridge.js";
 import type { ToolCallResult } from "../types.js";
 import { agentContext, type AgentContext } from "./context.js";
-import { gameplayPolicyError } from "./protocol.js";
+import { gameplayPolicyError, playerPolicyError } from "./protocol.js";
 import { profileSchema } from "./schema.js";
 import type {
   AgentInput,
@@ -122,6 +122,10 @@ export class AgentService {
     input: AgentInput,
     profile?: ObservationProfile
   ): Promise<ToolCallResult> {
+    if (ctx.access?.playerId) {
+      const reason = playerPolicyError(input, ctx.access.playerId, op);
+      if (reason) return { success: false, message: reason };
+    }
     const generation = this.bridge.agentGeneration;
     if (!this.bridge.isConnected)
       return { success: false, message: "WORLD_UNAVAILABLE" };
@@ -230,6 +234,7 @@ export class AgentService {
   }
   jobActor(input: { agent?: string; agent_id?: string }): AgentTask {
     const ctx = agentContext.getStore()!;
+    if (ctx.access?.playerId) throw new Error("PLAYER_ACTION_FORBIDDEN");
     return {
       type: "agentOp",
       id: randomUUID(),
@@ -317,7 +322,9 @@ export class AgentService {
     )
       return { success: false, message: "SESSION_NOT_INITIALIZED" };
     if (ctx.access?.role === "agent") {
-      const reason = gameplayPolicyError(input);
+      const reason = ctx.access.playerId
+        ? playerPolicyError(input, ctx.access.playerId)
+        : gameplayPolicyError(input);
       if (reason) return { success: false, message: reason };
     }
     if (input.action === "release") {
@@ -356,7 +363,8 @@ export class AgentService {
       let snapshot = result.data as AgentSnapshot | undefined;
       if (
         snapshot?.agent_id &&
-        result.success &&
+        // A rejected physical action can still have acquired the player lease.
+        (result.success || ctx.access?.playerId === snapshot.agent_id) &&
         !["status", "list", "inventory"].includes(input.action)
       ) {
         if (input.action === "remove")

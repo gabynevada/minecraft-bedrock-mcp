@@ -43,10 +43,12 @@ export class MinecraftClient {
   }
   async close(): Promise<void> {
     try {
-      await this.sdk.callTool({
-        name: "agent",
-        arguments: { action: "release" },
-      });
+      const player = new URL(this.options.url).pathname === "/mcp/player";
+      await this.sdk.callTool(
+        player
+          ? { name: "release", arguments: {} }
+          : { name: "agent", arguments: { action: "release" } }
+      );
     } finally {
       await this.sdk.close();
     }

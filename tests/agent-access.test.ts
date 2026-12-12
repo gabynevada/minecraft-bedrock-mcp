@@ -28,7 +28,8 @@ beforeAll(async () => {
     undefined,
     undefined,
     undefined,
-    credentials
+    credentials,
+    { agent_test_pip: { token: "pip-token" } }
   );
   admin = new McpTestClient(base, "admin-token");
   agent = new McpTestClient(base, "team-token", "admin", "/mcp/agent");
@@ -222,5 +223,134 @@ test("gameplay can read goal help while admin capability resources remain hidden
     "minecraft://diagnostics/tools",
   ]) {
     expect((await agent.readResource(uri)).error).toBeDefined();
+  }
+});
+
+test("player mode has an isolated physical catalog and only scoped result resources", async () => {
+  const c = new McpTestClient(base, "pip-token", "other", "/mcp/player");
+  await c.connect();
+  const definitions = await c.listToolDefinitions();
+  expect(definitions.map((t) => t.name).sort()).toEqual([
+    "act",
+    "chat",
+    "craft",
+    "equip",
+    "interact",
+    "inventory",
+    "jump",
+    "look",
+    "mine",
+    "move",
+    "observe",
+    "place",
+    "release",
+    "respawn",
+    "status",
+    "stop",
+    "use",
+    "wait",
+  ]);
+  expect(JSON.stringify(definitions.map((t) => t.inputSchema))).not.toMatch(
+    /"(agent|agent_id|entity_id|spawn|guard|position|player_name|command|access|navigate)"/
+  );
+  const templates = JSON.stringify(await c.listResourceTemplates());
+  expect(templates).toContain("minecraft://results/");
+  expect(templates).not.toContain("minecraft://operations/");
+  for (const uri of [
+    "minecraft://help/agent-goal",
+    "minecraft://diagnostics/tools",
+    "minecraft://blocks/stone",
+    "minecraft://operations/1",
+  ]) {
+    expect((await c.readResource(uri)).error).toBeDefined();
+  }
+  for (const name of [
+    "agent",
+    "agent_goal",
+    "jobs",
+    "player",
+    "execute_command",
+    "world",
+    "scan",
+    "sequence",
+    "batch",
+    "camera",
+    "blocks",
+    "block_query",
+  ]) {
+    expect((await c.callTool(name)).isError).toBe(true);
+  }
+  for (const [name, args] of [
+    ["observe", { x: 0, y: 0, z: 0 }],
+    ["observe", { agent_id: "agent_other_user" }],
+    ["look", { player_name: "Other" }],
+    ["look", { yaw: 181 }],
+    ["move", { position: { x: 1, y: 2, z: 3 } }],
+    ["mine", { guard: {} }],
+    ["place", { face: "Up" }],
+    ["interact", { entity_id: "1" }],
+    [
+      "act",
+      { steps: [{ action: "jump" }, { action: "move", agent: "Other" }] },
+    ],
+    ["act", { steps: [{ action: "navigate" }] }],
+    ["act", { steps: Array(7).fill({ action: "jump" }) }],
+    ["act", { steps: [{ action: "act", steps: [] }] }],
+    ["craft", { recipe: "diamond_block" }],
+    ["chat", { message: " /say hi" }],
+    ["chat", { message: "hi\nimpersonation" }],
+  ] as const) {
+    const r = await c.callTool(name, args);
+    expect(r.isError).toBe(true);
+    expect(r.text).not.toMatch(/AGENT_DISABLED|WORLD_UNAVAILABLE/);
+  }
+  for (const [name, args] of [
+    ["move", { forward: 1 }],
+    ["look", { pitch: 30 }],
+    [
+      "act",
+      {
+        steps: [
+          { action: "look", yaw: 90 },
+          { action: "move", forward: 1 },
+        ],
+      },
+    ],
+  ] as const)
+    expect((await c.callTool(name, args)).text).toMatch(
+      /AGENT_DISABLED|WORLD_UNAVAILABLE/
+    );
+  await c.callTool("release");
+  await c.close();
+});
+
+test("player credentials cannot cross endpoints, collide or bind by name", async () => {
+  for (const [path, token] of [
+    ["/mcp", "pip-token"],
+    ["/mcp/agent", "pip-token"],
+    ["/mcp/player", "team-token"],
+    ["/mcp/player", "admin-token"],
+  ] as const) {
+    const r = await request(path, token);
+    expect(r.status).toBe(401);
+    await r.text();
+  }
+  for (const playerCredentials of [
+    { Pip: { token: "player" } },
+    { agent_test_pip: { token: "admin-token" } },
+    { agent_test_pip: { token: "team-token" } },
+    { agent_test_pip: { token: "same" }, agent_test_buddy: { token: "same" } },
+    { agent_test_pip: { token: " " } },
+  ]) {
+    expect(
+      () =>
+        new McpHttpServer({
+          port: 9999,
+          token: "admin-token",
+          agentCredentials: credentials,
+          playerCredentials,
+          registerTools: () => {},
+        })
+    ).toThrow();
   }
 });

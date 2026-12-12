@@ -6,6 +6,7 @@ export interface AgentContext {
   access?: {
     role: "admin" | "agent";
     principal: string;
+    playerId?: string;
     maxAgents?: number;
     spawn?: { x: number; y: number; z: number };
   };

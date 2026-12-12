@@ -22,7 +22,7 @@ import {
   trackAssignment,
 } from "./agent-assignment.js";
 import { observeItem } from "./agent-items.js";
-import { entityVisual, entityInSight } from "./entity-visual.js";
+import { entityVisual, entityInSight, playerVisible } from "./entity-visual.js";
 import {
   observeAgent,
   checkGuard,
@@ -59,9 +59,19 @@ import {
   restoreEquipment,
   type SavedEquipment,
 } from "./agent-appearance.js";
-import { gameplayPolicyError } from "./agent-protocol.js";
+import {
+  craft,
+  lastEvent,
+  listen,
+  requireSurvival,
+  resolveControl,
+  say,
+  senses,
+} from "./player-mode.js";
+import { gameplayPolicyError, playerPolicyError } from "./agent-protocol.js";
 export const agentGeneration = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const agents = new Map<string, Managed>();
+let listening = false;
 const removedAgents = new Map<string, RemovedAgent>();
 const checkpointSlots = new WeakMap<Managed, number>();
 function checkpointSlot(m: Managed): number {
@@ -193,6 +203,7 @@ function finish(
   if (m.player?.isValid)
     r.evidence["final_position"] = { ...m.player.location };
   if (state !== "completed") m.current.cancelUse?.();
+  m.current.cleanup?.();
   stopNative(m.player);
   m.last = r;
   m.current = undefined;
@@ -442,6 +453,7 @@ function start(
   const now = system.currentTick;
   m.current = {
     result,
+    firstPerson: input.firstPerson,
     start: now,
     end: now + Math.ceil((input.timeout_ms ?? 10000) / 50),
     check: () => true,
@@ -610,6 +622,7 @@ function start(
       return result;
     }
     const p = player(m, input.action === "respawn");
+    if (input.firstPerson) input = resolveControl(p, input);
     const run = m.current!;
     if (
       input.guard?.item &&
@@ -640,6 +653,7 @@ function start(
       p.getComponent("minecraft:inventory")?.container ??
       error("INVENTORY_UNAVAILABLE");
     const aim = () => {
+      if (input.firstPerson) return;
       if (input.position)
         p.lookAtLocation(
           input.action === "interact"
@@ -724,7 +738,48 @@ function start(
         };
         break;
       }
+      case "chat":
+        say(m, p, input.message!, agents);
+        finish(m, "completed");
+        break;
+      case "craft":
+        craft(inventory(), input.recipe!);
+        finish(m, "completed");
+        break;
+      case "wait": {
+        const health = () => p.getComponent("minecraft:health")?.currentValue;
+        const initial = health();
+        const cursor = input.after ?? lastEvent(m);
+        run.check = () => {
+          const wake =
+            lastEvent(m) > cursor
+              ? "event"
+              : health() !== initial
+                ? "health"
+                : system.currentTick - now >= Math.ceil(input.duration_ms! / 50)
+                  ? "timeout"
+                  : undefined;
+          if (!wake) return false;
+          result.evidence["wake"] = wake;
+          result.evidence["after"] = cursor;
+          return true;
+        };
+        break;
+      }
       case "move":
+        if (input.firstPerson) {
+          run.cleanup = () => {
+            if (!p.isValid) return;
+            try {
+              p.isSprinting = false;
+              p.isSneaking = false;
+            } catch {
+              /* player died */
+            }
+          };
+          p.isSneaking = input.gait === "sneak";
+          p.isSprinting = input.gait === "sprint";
+        }
         if (
           input.guard?.safe_move &&
           !safeMove(p, input.forward!, input.strafe ?? 0)
@@ -1164,10 +1219,33 @@ export function handleAgent(
     const principal = task.access?.principal;
     if (restricted) {
       if (!principal) error("PRINCIPAL_REQUIRED");
-      const reason = gameplayPolicyError(input);
+      const id = task.access?.playerId;
+      if (
+        id &&
+        (principal !== "player:" + id || task.identity !== id || jobStep)
+      )
+        error("PLAYER_ACTION_FORBIDDEN");
+      const reason = id
+        ? playerPolicyError(input, id, task.op)
+        : gameplayPolicyError(input);
       if (reason) error(reason);
     }
     const authorize = (m: Managed) => {
+      if (restricted && task.access?.playerId) {
+        if (
+          m.identity !== task.access.playerId ||
+          m.profile.gamemode !== "survival" ||
+          m.profile.dimension !== "overworld"
+        )
+          error("PLAYER_MODE_UNAVAILABLE");
+        if (m.player?.isValid) requireSurvival(m.player);
+        if (!listening) {
+          listen(agents);
+          listening = true;
+        }
+        m.playerBound = true;
+        return;
+      }
       if (restricted && m.principal !== principal) error("AGENT_ACCESS_DENIED");
     };
     if (input.action === "remove") {
@@ -1368,10 +1446,15 @@ export function handleAgent(
           ...observeAgent(
             player(managed),
             snapshot(managed),
-            task.observation_profile
+            task.observation_profile,
+            !!task.access?.playerId
           ),
-          protection: protectionView(managed.identity, task.owner),
-          hunt: huntView(managed.identity, task.owner),
+          ...(task.access?.playerId
+            ? { senses: senses(managed) }
+            : {
+                protection: protectionView(managed.identity, task.owner),
+                hunt: huntView(managed.identity, task.owner),
+              }),
         },
       }));
     if (task.op === "perception") {
@@ -1379,7 +1462,9 @@ export function handleAgent(
       const eye = p.getHeadLocation();
       const entities = p.dimension
         .getEntities({ location: eye, maxDistance: 64, closest: 128 })
-        .filter((e) => e.id !== p.id)
+        .filter(
+          (e) => e.id !== p.id && (!task.access?.playerId || playerVisible(e))
+        )
         .filter((e) => entityInSight(e, eye))
         .map((e) => ({
           id: e.id,
@@ -1539,7 +1624,21 @@ export function handleAgent(
       managed.owner = task.owner;
       managed.renewed = Date.now();
       managed.released = null;
-      action = start(managed, input, false, jobStep);
+      const command: AgentInput = task.access?.playerId
+        ? {
+            ...input,
+            firstPerson: true,
+            ...(input.steps
+              ? {
+                  steps: input.steps.map((step) => ({
+                    ...step,
+                    firstPerson: true as const,
+                  })),
+                }
+              : {}),
+          }
+        : input;
+      action = start(managed, command, false, jobStep);
       if (input.action === "create" && action.state === "failed") {
         if (managed.player?.isValid) managed.player.disconnect();
         world.setDynamicProperty(registryPrefix + managed.identity, undefined);
@@ -1576,6 +1675,7 @@ system.runInterval(
           cancelQueue(m, "LEASE_EXPIRED");
         }
         if (
+          !m.playerBound &&
           !m.principal &&
           m.released !== null &&
           now - m.released > 60000 &&
@@ -1697,6 +1797,7 @@ system.runInterval(
         if (!m.current) continue;
         try {
           const p = player(m, m.current.result.action === "respawn");
+          if (m.current.firstPerson) requireSurvival(p);
           m.current.result.elapsed_ticks = system.currentTick - m.current.start;
           if (m.current.check()) finish(m, "completed");
           else if (system.currentTick >= m.current.end)
@@ -1713,6 +1814,7 @@ system.runInterval(
 
 /** Transfer an idle owned character to a pack-resident job lease. */
 export function acquireAgentJob(task: AgentTask, owner: string): AgentTask {
+  if (task.access?.playerId) throw new Error("PLAYER_ACTION_FORBIDDEN");
   const result = handleAgent({
     ...task,
     input: { ...task.input, action: "status" },

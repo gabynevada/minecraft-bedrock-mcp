@@ -176,7 +176,9 @@ export class McpTestClient {
   async close(): Promise<void> {
     if (!this.connected) return;
     try {
-      await this.callTool("agent", { action: "release" });
+      if (new URL(this.url).pathname === "/mcp/player")
+        await this.callTool("release");
+      else await this.callTool("agent", { action: "release" });
     } catch {
       // Server already stopped; controller idle timeout/pack watchdog cleans up.
     }

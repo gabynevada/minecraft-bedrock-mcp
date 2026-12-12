@@ -19,7 +19,7 @@ flowchart LR
     B --> W
 ```
 
-- `/mcp` and `/mcp/agent` remain POST endpoints, with separate credentials and
+- `/mcp`, `/mcp/agent` and [`/mcp/player`](player-mode.md) are POST endpoints, with separate credentials and
   tool catalogs. Credentials and authorization are checked on every request.
 - SDK `createMcpHandler` creates a fresh server per request. The SDK owns metadata
   validation, discovery, version errors, JSON/SSE response framing and cancellation.
@@ -51,7 +51,8 @@ An active response prevents idle cleanup. Use `agent {"action":"release"}` to
 stop and release all players controlled by this controller immediately. No player
 record is deleted. Long pauses can release control; reclaim a live character with
 `join`. Restricted characters remain in the world; admin characters retain the
-existing automatic suspension behavior after release.
+existing automatic suspension behavior after release unless bound through Player Mode.
+Player Mode uses its own `release` tool and ignores `X-MCP-Agent-Id`.
 
 Limits are explicit: `MCP_MAX_CONTROLLERS=32`, `MCP_MAX_IN_FLIGHT=128`, bounded
 request bodies (SDK default 4 MiB), and `MCP_SSE_KEEP_ALIVE_MS=15000`. Overload
@@ -76,7 +77,7 @@ expires. No vendor host reconnection behavior is assumed.
 ## Bulk execution
 
 The `jobs` tool streams validated operations into a pack-resident queue. It is
-available on both endpoints; restricted credentials can submit only native
+available on `/mcp` and `/mcp/agent`. Restricted agent credentials can submit only native
 character gameplay. Administrative jobs also support commands and typed block
 writes. Both bridge and pack enforce the execution boundary.
 
@@ -129,7 +130,7 @@ rather than accumulating standalone character action IDs.
 1. Verify discovery, direct tool calls, wire metadata/version rejection and SDK v2.
 2. Verify idle cleanup followed by calls from the same client, concurrent controller
    isolation, capacity admission and release.
-3. Verify Host/Origin/auth checks and both tool catalogs on every request.
+3. Verify Host/Origin/auth checks and all three tool catalogs on every request.
 4. Verify cancellation of undelivered tasks and individual native actions.
 5. Run all checks and real BDS gameplay/access tests, including idle recovery,
    identity/inventory retention, controller handoff and bridge restart.

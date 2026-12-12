@@ -27,6 +27,15 @@ const credentialSchema = z.record(
 );
 export type AgentCredentials = z.input<typeof credentialSchema>;
 
+const playerSchema = z.record(
+  z
+    .string()
+    .regex(/^agent_[a-z0-9]+_[a-z0-9]+$/)
+    .max(80),
+  z.strictObject({ token: z.string().min(1) })
+);
+export type PlayerCredentials = z.input<typeof playerSchema>;
+
 function expandAllowedHost(host: string, port: number): string[] {
   const trimmed = host.trim();
   if (!trimmed) return [];
@@ -52,6 +61,7 @@ export interface McpHttpServerOptions extends HttpLifecycleOptions {
   port: number;
   token: string;
   agentCredentials?: AgentCredentials;
+  playerCredentials?: PlayerCredentials;
   registerTools: (server: McpServer, context: AgentContext) => void;
   onControllerOpened?: (context: AgentContext) => void;
   onControllerClosed?: (context: AgentContext) => Promise<void>;
@@ -66,6 +76,7 @@ interface Controller {
 
 /** Modern MCP is stateless. Only application-level Minecraft controllers expire. */
 export class McpHttpServer {
+  private readonly players: PlayerCredentials;
   private readonly credentials: z.output<typeof credentialSchema>;
   private readonly allowedHosts: string[];
   private readonly allowedOrigins: string[];
@@ -86,7 +97,9 @@ export class McpHttpServer {
 
   constructor(private readonly opts: McpHttpServerOptions) {
     this.credentials = credentialSchema.parse(opts.agentCredentials ?? {});
+    this.players = playerSchema.parse(opts.playerCredentials ?? {});
     const tokens = [
+      ...Object.values(this.players).map((c) => c.token),
       opts.token,
       ...Object.values(this.credentials).map((c) => c.token),
     ];
@@ -163,7 +176,7 @@ export class McpHttpServer {
       },
     });
     console.error(
-      `MCP 2026-07-28 listening on port ${this.opts.port} (POST /mcp, /mcp/agent)`
+      `MCP 2026-07-28 listening on port ${this.opts.port} (POST /mcp, /mcp/agent, /mcp/player)`
     );
     this.sweepTimer = setInterval(
       () => this.reapControllers(),
@@ -208,7 +221,7 @@ export class McpHttpServer {
 
   private async handleRequest(req: Request): Promise<Response> {
     const path = new URL(req.url).pathname;
-    if (path !== "/mcp" && path !== "/mcp/agent") {
+    if (path !== "/mcp" && path !== "/mcp/agent" && path !== "/mcp/player") {
       return Response.json({ error: "Not found" }, { status: 404 });
     }
     const host = req.headers.get("host") ?? "";
@@ -236,6 +249,12 @@ export class McpHttpServer {
             ...(credential.spawn ? { spawn: credential.spawn } : {}),
           };
     }
+    if (path === "/mcp/player") {
+      for (const [playerId, credential] of Object.entries(this.players))
+        if (token === `Bearer ${credential.token}`)
+          // An older pack sees a restricted principal that can never own a record.
+          access = { role: "agent", principal: "player:" + playerId, playerId };
+    }
     if (!access) {
       return Response.json(
         { error: "Unauthorized" },
@@ -257,7 +276,9 @@ export class McpHttpServer {
       );
     }
     const controllerId = req.headers.get("x-mcp-controller-id") ?? "default";
-    const profileId = req.headers.get("x-mcp-agent-id") ?? "default";
+    const profileId = access.playerId
+      ? "default"
+      : (req.headers.get("x-mcp-agent-id") ?? "default");
     if (
       !/^[A-Za-z0-9_-]{1,64}$/.test(controllerId) ||
       !/^[A-Za-z0-9_-]{1,64}$/.test(profileId)

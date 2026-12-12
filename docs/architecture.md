@@ -1,7 +1,7 @@
 # Tool and resource architecture
 
 The bridge exposes 22 administrator tools on `/mcp` and four gameplay tools on
-`/mcp/agent`: `agent`, `agent_goal`, `observe` and restricted `jobs`. Both endpoints
+`/mcp/agent`: `agent`, `agent_goal`, `observe` and restricted `jobs`. The [Player Mode](player-mode.md) catalog on `/mcp/player` is bound to one character. All three endpoints
 control the same world through the behavior pack's HTTP polling interface. See
 [MCP transport architecture](mcp-modern-architecture.md) for request metadata,
 controller leases and protocol migration.
@@ -157,7 +157,7 @@ to recover a missing result.
 
 ## Read-only resources and measurement
 
-Both roles can read `minecraft://help/agent-goal` and their own retained result
+Administrators and agent owners can read `minecraft://help/agent-goal` and their own retained result
 resources. Administrator-only resource templates are:
 
 - `minecraft://blocks/{block}`: installed runtime block defaults, state names and valid values.
