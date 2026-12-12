@@ -1,7 +1,7 @@
-import { volumePosition } from "../../scan/grid.js";
+import { AIR_BLOCKS } from "../../utils/render/voxel-grid.js";
 import { BaseTool } from "../base/tool.js";
 import type { InputSchema, ToolCallResult } from "../../types.js";
-import type { Vector3, World } from "../../types/minecraft.js";
+import type { World } from "../../types/minecraft.js";
 import { agentContext } from "../../agent/context.js";
 import { scanSchema, type ScanArgs } from "../../scan/schema.js";
 import { ScanSnapshots, type ScanSnapshot } from "../../scan/snapshots.js";
@@ -25,10 +25,7 @@ import type {
   PackedVolume,
 } from "../../scan/types.js";
 import { renderHeightmap } from "../../utils/render/heightmap-ascii.js";
-import {
-  renderVolume,
-  type VoxelCell,
-} from "../../utils/render/volume-ascii.js";
+import { renderVolume } from "../../utils/render/volume-ascii.js";
 import {
   renderTerrainViews,
   renderVoxelViews,
@@ -40,11 +37,6 @@ import {
   type SceneEntity,
 } from "../../utils/render/views.js";
 
-const AIR = new Set([
-  "minecraft:air",
-  "minecraft:cave_air",
-  "minecraft:void_air",
-]);
 type InspectArgs = Extract<ScanArgs, { action: "inspect" }>;
 type SurveyArgs = Extract<ScanArgs, { action: "survey" }>;
 
@@ -429,27 +421,29 @@ export class ScanTool extends BaseTool {
       max.y - min.y + 1,
       max.z - min.z + 1,
     ];
-    const cells: VoxelCell[] = [];
-    const unknown: Vector3[] = [];
-    const counts: Record<string, number> = {};
-    for (let i = 0; i < observation.indices.length; i++) {
-      const sample = observation.palette[observation.indices[i]! - 1];
-      if (!sample) unknown.push(volumePosition(observation.bounds, i));
-      else if (!AIR.has(sample.block)) {
-        cells.push({ ...volumePosition(observation.bounds, i), ...sample });
-        counts[sample.block] = (counts[sample.block] ?? 0) + 1;
+    let nonAir = 0;
+    const counts = new Map<string, number>();
+    const names = observation.palette.map(({ block }) =>
+      AIR_BLOCKS.has(block) ? null : block
+    );
+    // Preserve first occurrence as the tie-breaker, regardless of slice arrival order.
+    for (const index of observation.indices) {
+      const block = names[index - 1];
+      if (block) {
+        nonAir++;
+        counts.set(block, (counts.get(block) ?? 0) + 1);
       }
     }
-    const materials = Object.entries(counts)
+    const materials = [...counts]
       .sort((a, b) => b[1] - a[1])
       .slice(0, 12)
       .map(([block, count]) => ({ block, count }));
-    let message = `${evidence(observation, historical)}\nSnapshot: ${snapshot.id}. ${cells.length} non-air blocks. Materials: ${JSON.stringify(materials)}.\nObserved volume only; this is not a building identity or a site clearance check.${warnings.length ? `\nWarnings: ${warnings.join(" ")}` : ""}`;
+    let message = `${evidence(observation, historical)}\nSnapshot: ${snapshot.id}. ${nonAir} non-air blocks. Materials: ${JSON.stringify(materials)}.\nObserved volume only; this is not a building identity or a site clearance check.${warnings.length ? `\nWarnings: ${warnings.join(" ")}` : ""}`;
     message += `\nEntities captured after blocks: ${entitySummary(entities)}${snapshot.scene?.truncated ? " (truncated)" : ""}`;
     const data = {
       action: "inspect",
       ...metadata(snapshot, historical),
-      nonAir: cells.length,
+      nonAir,
       materials,
       warnings,
       entities,
@@ -461,9 +455,7 @@ export class ScanTool extends BaseTool {
       const output = renderVolume({
         origin: min,
         size: [size[0], cut === undefined ? size[1] : cut - min.y + 1, size[2]],
-        cells: cut === undefined ? cells : cells.filter((c) => c.y <= cut),
-        unknown:
-          cut === undefined ? unknown : unknown.filter((c) => c.y <= cut),
+        packed: observation,
         includeAnalysis: false,
         includeSection: true,
         includePlans: args.render.format === "plans",
@@ -478,8 +470,7 @@ export class ScanTool extends BaseTool {
     const images = renderVoxelViews({
       origin: min,
       size,
-      cells,
-      unknown,
+      packed: observation,
       views,
       entities,
       ...(cut !== undefined ? { cutY: cut } : {}),

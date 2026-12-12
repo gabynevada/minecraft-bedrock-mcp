@@ -25,21 +25,13 @@
 
 import { SCAN_LIMITS } from "../constants/scan-limits.js";
 
-export interface VoxelCell {
-  x: number;
-  y: number;
-  z: number;
-  block: string;
-  states?: Record<string, string | number | boolean>;
-}
+import { voxelGrid, type VoxelSource } from "./voxel-grid.js";
+export type { VoxelCell } from "./voxel-grid.js";
 
-export interface VolumeRenderInput {
+export type VolumeRenderInput = VoxelSource & {
   origin: { x: number; y: number; z: number };
   /** [sx, sy, sz] box size in blocks. */
   size: [number, number, number];
-  /** Known non-air cells. Absence means air only outside the unknown mask. */
-  cells: VoxelCell[];
-  unknown?: Array<{ x: number; y: number; z: number }>;
   /** Optional player position, marked `&` and used to pick the section. */
   player?: { x: number; y: number; z: number };
   /** Hard cap on rendered plan edge; larger structures downsample. */
@@ -56,7 +48,7 @@ export interface VolumeRenderInput {
   includeSection?: boolean;
   /** Emit the full per-Y floor plans. When false, plans is "". */
   includePlans?: boolean;
-}
+};
 
 type Class =
   | "unknown"
@@ -172,9 +164,14 @@ export interface VolumeRenderOutput {
 
 export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   const { origin, size } = input;
+  const { grid: cls, hasUnknown } = voxelGrid<Class>(
+    input,
+    ({ block }) => classifyBlock(block),
+    "open",
+    "unknown"
+  );
   // Incomplete observations cannot establish rooms, openings or their absence.
-  const includeAnalysis =
-    input.includeAnalysis !== false && !input.unknown?.length;
+  const includeAnalysis = input.includeAnalysis !== false && !hasUnknown;
   const includeSection = input.includeSection !== false;
   const [sx, sy, sz] = size;
   const idx = (xi: number, yi: number, zi: number) => xi + sx * (zi + sz * yi);
@@ -183,23 +180,6 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   const wx = (i: number) => origin.x + i * SC;
   const wy = (i: number) => origin.y + i * SC;
   const wz = (i: number) => origin.z + i * SC;
-
-  const cls = Array.from({ length: sx * sy * sz }, (): Class => "open");
-  for (const c of input.cells) {
-    const xi = Math.round((c.x - origin.x) / SC);
-    const yi = Math.round((c.y - origin.y) / SC);
-    const zi = Math.round((c.z - origin.z) / SC);
-    if (xi < 0 || yi < 0 || zi < 0 || xi >= sx || yi >= sy || zi >= sz)
-      continue;
-    cls[idx(xi, yi, zi)] = classifyBlock(c.block);
-  }
-  for (const c of input.unknown ?? []) {
-    const xi = Math.round((c.x - origin.x) / SC);
-    const yi = Math.round((c.y - origin.y) / SC);
-    const zi = Math.round((c.z - origin.z) / SC);
-    if (xi >= 0 && yi >= 0 && zi >= 0 && xi < sx && yi < sy && zi < sz)
-      cls[idx(xi, yi, zi)] = "unknown";
-  }
 
   // Track each level independently so an overhanging roof does not move
   // the wall planes at window/door height.
@@ -719,7 +699,7 @@ export function renderVolume(input: VolumeRenderInput): VolumeRenderOutput {
   return {
     plans,
     section,
-    summary: input.unknown?.length
+    summary: hasUnknown
       ? "Architectural analysis unavailable: observation contains unread cells (!)."
       : includeAnalysis
         ? summary

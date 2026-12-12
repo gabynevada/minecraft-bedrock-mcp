@@ -643,3 +643,67 @@ test("terrain models are drawn above negative-Y ground columns", () => {
     countPx(decodePng(img!.png), (c) => c[1] > 150 && c[2] > 150 && c[0] < 100)
   ).toBeGreaterThan(10);
 });
+
+test("packed snapshots preserve cells, cutaways, entities and unknowns for each perspective", () => {
+  const origin = { x: -4, y: 61, z: 20 };
+  const palette = [
+    { block: "minecraft:air", states: {} },
+    { block: "minecraft:oak_slab", states: { top_slot_bit: true } },
+    { block: "minecraft:glass", states: {} },
+    { block: "minecraft:bricks", states: {} },
+  ];
+  const indices = Uint16Array.from([1, 2, 3, 4, 0, 4, 2, 1, 4, 4, 3, 0]);
+  const size: [number, number, number] = [3, 2, 2];
+  const cells: VoxelCell[] = [],
+    unknown = [];
+  for (const [i, index] of indices.entries()) {
+    const point = {
+      x: origin.x + (i % 3),
+      y: origin.y + Math.floor(i / 6),
+      z: origin.z + (Math.floor(i / 3) % 2),
+    };
+    if (!index) unknown.push(point);
+    else if (index !== 1) cells.push({ ...point, ...palette[index - 1]! });
+  }
+  const packed = { indices, palette };
+  const options = {
+    origin,
+    size,
+    entities: [{ ...origin, typeId: "minecraft:pig" }],
+    player: { ...origin, yaw: 20 },
+  };
+  const views = [
+    "top",
+    "iso_se",
+    "iso_sw",
+    "iso_ne",
+    "iso_nw",
+    "north",
+    "south",
+    "east",
+    "west",
+  ] as const;
+  for (const extra of [
+    {},
+    { cutY: 61 },
+    { crop: { x0: -4, x1: -3, y0: 61, y1: 62, z0: 20, z1: 21 } },
+  ]) {
+    const images = renderVoxelViews({ ...options, ...extra, packed, views });
+    for (const [i, view] of views.entries()) {
+      const [expected] = renderVoxelViews({
+        ...options,
+        ...extra,
+        cells,
+        unknown,
+        views: [view],
+      });
+      expect(images[i]!.title).toBe(expected!.title);
+      expect(
+        Buffer.from(images[i]!.png).equals(Buffer.from(expected!.png))
+      ).toBe(true);
+    }
+  }
+  expect(renderVolume({ ...options, packed })).toEqual(
+    renderVolume({ ...options, cells, unknown })
+  );
+});
