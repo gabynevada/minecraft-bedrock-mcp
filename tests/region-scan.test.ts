@@ -446,6 +446,87 @@ test("one negotiated proof covers a full volume, including state", async () => {
   });
 });
 
+test("sparse reads preserve both end cells and fetch fresh state every time", async () => {
+  const base = { block: "minecraft:oak_log", states: { pillar_axis: "y" } };
+  let axis = "x";
+  const f = fixture(() => ({
+    offset: 0,
+    count: 32768,
+    base,
+    exceptions: [
+      [0, { block: "minecraft:air", states: {} }],
+      [32767, { ...base, states: { pillar_axis: axis } }],
+    ],
+  }));
+  Object.assign(f.world, {
+    supportsUniformRegions: true,
+    supportsSparseRegions: true,
+  });
+  for (axis of ["x", "z"]) {
+    const r = await readPackedVolume(f.world, bounds);
+    expect(r.coverage.complete).toBe(true);
+    expect(r.indices[0]).toBe(2);
+    expect(r.indices.subarray(1, -1).every((i) => i === 1)).toBe(true);
+    expect(r.indices[32767]).toBe(3);
+    expect(r.palette).toEqual([
+      base,
+      { block: "minecraft:air", states: {} },
+      { ...base, states: { pillar_axis: axis } },
+    ]);
+  }
+  expect(f.calls).toHaveLength(2);
+  expect(f.calls.every((a) => a.probeSparse)).toBe(true);
+});
+
+test("a rejected sparse proof publishes no palette or coverage", async () => {
+  const base = { block: "minecraft:stone", states: {} };
+  const change = { block: "minecraft:air", states: {} };
+  for (const invalid of [
+    { offset: 1 },
+    { count: 2048 },
+    { uniform: base },
+    { base: { ...base, states: null } },
+    { exceptions: [] },
+    { exceptions: [[-1, change]] },
+    { exceptions: [[32768, change]] },
+    {
+      exceptions: [
+        [0, change],
+        [0, change],
+      ],
+    },
+    {
+      exceptions: [
+        [2, change],
+        [1, change],
+      ],
+    },
+    {
+      exceptions: [
+        [0, change],
+        [1, { ...change, states: { bad: Infinity } }],
+      ],
+    },
+    { exceptions: Array.from({ length: 65 }, (_, i) => [i, change]) },
+    {},
+  ]) {
+    const f = fixture(() => ({
+      offset: 0,
+      count: 32768,
+      base,
+      exceptions: [[0, change]],
+      ...invalid,
+    }));
+    Object.assign(f.world, {
+      supportsUniformRegions: true,
+      supportsSparseRegions: !!Object.keys(invalid).length,
+    });
+    const r = await readPackedVolume(f.world, bounds);
+    expect(r.coverage.observed).toBe(0);
+    expect(r.palette).toHaveLength(0);
+  }
+});
+
 test("mixed regions reuse the first slice and skip the probe on all following slices", async () => {
   const f = fixture((a) => ({
     offset: a.offset,

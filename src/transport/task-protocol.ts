@@ -98,6 +98,7 @@ export interface TaskBlockQueryOp {
     | "catalog";
   /** Optional full-volume proof alongside the first compact slice. */
   probeUniform?: boolean;
+  probeSparse?: boolean;
   /** Readiness requirement for this fixed-camera row batch. */
   guard?: { from: Vec3; to: Vec3 };
   blockTypes?: string[];
@@ -282,6 +283,7 @@ export const PACK_CAPABILITIES = {
   regionReads: true,
   regionRanges: true,
   uniformRegions: true,
+  sparseRegions: true,
   guardedViews: true,
   materialDefaults: true,
   compactReads: true,
@@ -305,6 +307,7 @@ export function negotiateCapabilities(
   c.guardedWrites &&= c.bulkBlockWrites;
   c.regionRanges &&= c.regionReads;
   c.uniformRegions &&= c.regionReads;
+  c.sparseRegions &&= c.uniformRegions;
   c.guardedViews &&= c.compactReads && c.regionReadiness;
   c.jobEvents &&= c.agentEvents;
   return c;
@@ -318,6 +321,12 @@ export interface UniformRegion {
   offset: 0;
   count: number;
   uniform: BlockDefaults;
+}
+export interface SparseRegion {
+  offset: 0;
+  count: number;
+  base: BlockDefaults;
+  exceptions: Array<[number, BlockDefaults]>;
 }
 export interface PackMetrics {
   tickIntervalsMs: number[];

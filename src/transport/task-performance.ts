@@ -130,13 +130,13 @@ export function taskWorkUnits(task: Task, data?: unknown): number {
     return 0;
   if (task.op === "scan_region") {
     const proof = data as
-      | { uniform?: unknown; count?: number; offset?: number }
+      | { uniform?: unknown; base?: unknown; count?: number; offset?: number }
       | undefined;
     if (
       task.probeUniform &&
       task.from &&
       task.to &&
-      proof?.uniform &&
+      (proof?.uniform || (task.probeSparse && proof?.base)) &&
       proof.offset === 0
     ) {
       const count =

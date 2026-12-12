@@ -28,6 +28,19 @@ Completed images are not cached. On the same synthetic 32³ stone input,
 eight simultaneous four-view renders took a median 428.7 ms independently
 and 108.0 ms with sharing. The benchmark checks byte equality on every call.
 
+### Sparse volume reads
+
+For eligible, loaded volumes, the pack can return a base permutation and up
+to 64 indexed exceptions. A strict native filter checks the entire volume.
+The bridge validates the complete response before recording coverage. Dense
+regions and unsupported filters retain the ordinary slice path. Every new
+scan performs a fresh read.
+
+In the disposable Bedrock region fixture, one rotated log in 8,192 cells
+took one request (202 ms) and one stone in air took one (214 ms). The
+previous runs used four requests each (940 and 745 ms respectively).
+These are individual observations subject to tick variation.
+
 ### Adaptive volume scheduling
 
 On the same disposable flat scene, one warmup and five timed calls per

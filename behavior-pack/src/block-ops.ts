@@ -18,6 +18,7 @@ import { probeLoadedRegion } from "./region-readiness.js";
 import { getOverworld, workBudget, ok, fail } from "./task-context.js";
 import type {
   UniformRegion,
+  SparseRegion,
   Vec3,
   TaskResult,
   TaskBlockQueryOp,
@@ -312,31 +313,89 @@ async function readyBox(from: Vec3, to: Vec3) {
   ).loaded;
 }
 
-/** Never infer a full volume from samples. Require a loaded box and a
- * strict native filter excluding exactly the first permutation. */
-async function uniformRegion(
+/** Samples choose a candidate only. A strict native exclusion over
+ * the whole loaded box must account for every differing permutation. */
+async function compactRegion(
   from: Vec3,
   to: Vec3,
-  count: number
-): Promise<UniformRegion | undefined> {
+  count: number,
+  sparse: boolean
+): Promise<UniformRegion | SparseRegion | undefined> {
   if (!canProbeUniform(from, to, count) || !(await readyBox(from, to))) return;
   try {
-    const permutation = loadedBlock(from)?.permutation;
+    const candidate = sparse
+      ? {
+          x: Math.floor((from.x + to.x) / 2),
+          y: Math.floor((from.y + to.y) / 2),
+          z: Math.floor((from.z + to.z) / 2),
+        }
+      : from;
+    let permutation = loadedBlock(candidate)?.permutation;
+    // If the first and middle cells differ, the last one avoids either
+    // single outlier. The filter below still checks the entire volume.
+    if (
+      sparse &&
+      permutation &&
+      !loadedBlock(from)?.permutation.matches(
+        permutation.type.id,
+        permutation.getAllStates()
+      )
+    )
+      permutation = loadedBlock(to)?.permutation;
     if (!permutation) return;
     const block = permutation.type.id;
-    const different = getOverworld().containsBlock(
-      new BlockVolume(from, to),
+    const box = new BlockVolume(from, to);
+    const filter =
       block === "minecraft:air"
         ? { excludeTypes: [block] }
-        : { excludePermutations: [permutation] },
-      false
-    );
+        : { excludePermutations: [permutation] };
+    const different = getOverworld().containsBlock(box, filter, false);
     if (different === false)
       return {
         offset: 0,
         count,
         uniform: { block, states: permutation.getAllStates() },
       };
+    if (!sparse || different !== true) return;
+    const outside = getOverworld().getBlocks(box, filter, false);
+    const positions: Vec3[] = [];
+    for (const { x, y, z } of outside.getBlockLocationIterator()) {
+      if (positions.length >= SCAN_LIMITS.MAX_REGION_EXCEPTIONS) return;
+      if (
+        x < from.x ||
+        x > to.x ||
+        y < from.y ||
+        y > to.y ||
+        z < from.z ||
+        z > to.z
+      )
+        return;
+      positions.push({ x, y, z });
+    }
+    if (!positions.length) return;
+    const width = to.x - from.x + 1,
+      depth = to.z - from.z + 1;
+    const exceptions: SparseRegion["exceptions"] = [];
+    for (const point of positions) {
+      if (exceptions.length % 16 === 0) {
+        const pause = workBudget.checkpoint();
+        if (pause) await pause;
+      }
+      const sample = readBlock(point);
+      if (!sample) return;
+      const index =
+        point.x -
+        from.x +
+        width * (point.z - from.z + depth * (point.y - from.y));
+      exceptions.push([index, sample]);
+    }
+    exceptions.sort(([a], [b]) => a - b);
+    return {
+      offset: 0,
+      count,
+      base: { block, states: permutation.getAllStates() },
+      exceptions,
+    };
   } catch {
     // Native filter unsupported or chunk unloaded. Read the requested slice.
   }
@@ -450,10 +509,11 @@ export async function handleBlockQueryOp(
         const selected = regionSelection(layout.count, task.ranges);
         if (task.probeUniform && layout.offset === 0 && !selected) {
           const { from, to, width, depth } = layout;
-          const proof = await uniformRegion(
+          const proof = await compactRegion(
             from,
             to,
-            width * depth * (to.y - from.y + 1)
+            width * depth * (to.y - from.y + 1),
+            task.probeSparse === true
           );
           if (proof) return ok(task.id, proof);
         }

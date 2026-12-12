@@ -360,6 +360,9 @@ export class PackWorldAdapter implements World {
   get supportsMaterialDefaults(): boolean {
     return this.bridge.supportsMaterialDefaults;
   }
+  get supportsSparseRegions(): boolean {
+    return this.bridge.supportsSparseRegions;
+  }
   get supportsUniformRegions(): boolean {
     return this.bridge.supportsUniformRegions;
   }

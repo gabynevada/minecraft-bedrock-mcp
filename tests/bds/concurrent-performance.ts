@@ -360,8 +360,26 @@ try {
         object(object(solid.data["result"])["stats"])["scanCalls"],
         1
       );
+      await command("setblock 111 -29 111 gold_block", "single-corner");
+      const sparse = await call(
+        "block_query",
+        { op: "read", bounds, format: "rle" },
+        "sparse-stone"
+      );
+      assertRead(sparse.data, 32768);
+      const region = object(sparse.data["result"]);
+      assert.equal(object(region["stats"])["scanCalls"], 1);
+      assert.deepEqual(region["palette"], [
+        "",
+        "minecraft:stone",
+        "minecraft:gold_block",
+      ]);
+      assert.deepEqual(region["voxels"], [
+        [32767, 1],
+        [1, 2],
+      ]);
       // Exercise concurrent dispatch over all sixteen slices.
-      await command("setblock 111 -29 111 gold_block", "mixed-corner");
+      await command("fill 80 -29 109 111 -29 111 gold_block", "mixed-stripe");
       for (let sample = 0; sample < samples; sample++) {
         const results = await drain([
           call(
@@ -388,8 +406,8 @@ try {
           "minecraft:gold_block",
         ]);
         assert.deepEqual(result["voxels"], [
-          [32767, 1],
-          [1, 2],
+          [32768 - 96, 1],
+          [96, 2],
         ]);
         assert.equal(cheap.data["block"], "minecraft:stone");
         assert(
