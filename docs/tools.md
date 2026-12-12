@@ -399,6 +399,16 @@ and reports `omittedImages`. The sequence reports `omittedSteps` and
 `omittedImages` totals. Image offsets refer to retained images. Execution
 continues under the requested error policy, even when output is omitted.
 
+Active sequences share 128 MiB across the bridge and 64 MiB per authenticated
+role and principal, including tool-local sequences. Each reserves 1 MiB for
+receipts before execution. If that reservation fails, `SEQUENCE_CAPACITY`
+reports a retryable `not_started` with no steps dispatched. Details and images
+are charged as steps finish. Under shared pressure, an admitted sequence
+keeps compact receipts with `omissionReason: "sequence_capacity"`. Charges
+are released after response formatting, including on cancellation or error.
+The limits cover retained serialized output. A child can temporarily allocate
+more while running. Completed resources have their own retention limits below.
+
 **Never replay an unknown mutation outcome.** `outcome:"unknown"` or
 `retryable:false` prevents sequence retries even when `on_error:"retry"` is set.
 Automatic retries require explicit `retryable:true` or a confirmed

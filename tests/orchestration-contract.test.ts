@@ -1,3 +1,7 @@
+import {
+  SequenceBudget,
+  RECEIPT_BYTES,
+} from "../src/resources/sequence-budget.js";
 import { PackTaskError } from "../src/transport/pack-errors.js";
 import { PersistentDataTool } from "../src/tools/core/persistent-data.js";
 import { SoundsTool } from "../src/tools/core/sounds.js";
@@ -61,6 +65,105 @@ function cameraFixture() {
 }
 
 describe("sequence contracts", () => {
+  test("active sequences share admission across controllers and release on cancellation", async () => {
+    const budget = new SequenceBudget(2 * RECEIPT_BYTES, RECEIPT_BYTES);
+    let writes = 0;
+    const call = (
+      owner: string,
+      controllerKey: string,
+      hold?: AbortController
+    ) =>
+      budget.run(owner, async (reserveSequenceBytes) => {
+        const signal = hold?.signal ?? new AbortController().signal;
+        return agentContext.run(
+          { ...context(signal), controllerKey, reserveSequenceBytes },
+          () =>
+            runSequence(
+              hold ? [{ type: "wait", wait_time: 60 }] : [{ type: "write" }],
+              async () => {
+                writes++;
+                return { success: true };
+              },
+              (seconds) => abortableDelay(seconds, signal),
+              signal
+            )
+        );
+      });
+    const a = new AbortController(),
+      b = new AbortController();
+    const first = call("alice", "a1", a);
+    const rejected = {
+      code: "SEQUENCE_CAPACITY",
+      outcome: "not_started",
+      retryable: true,
+    };
+    expect(await call("alice", "a2")).toMatchObject(rejected);
+    const second = call("bob", "b1", b);
+    expect(await call("charlie", "c1")).toMatchObject(rejected);
+    expect(writes).toBe(0);
+    a.abort();
+    expect(await first).toMatchObject({ outcome: "cancelled" });
+    expect((await call("charlie", "c1")).success).toBe(true);
+    b.abort();
+    await second;
+    expect(writes).toBe(1);
+  });
+
+  test("pressure preserves mutation receipts and releases bytes after formatting exceptions", async () => {
+    const limit = RECEIPT_BYTES + 1024;
+    const budget = new SequenceBudget(limit, limit);
+    let attempts = 0;
+    await expect(
+      budget.run("alice", async (reserveSequenceBytes) => {
+        const result = await agentContext.run(
+          { ...context(new AbortController().signal), reserveSequenceBytes },
+          () =>
+            runSequence(
+              [{ type: "write" }, { type: "write", on_error: "retry" }],
+              async (_, i) => {
+                attempts++;
+                return i === 0
+                  ? { success: true, data: "x".repeat(512) }
+                  : {
+                      success: false,
+                      outcome: "unknown",
+                      retryable: false,
+                      message: "minecraft://operations/id",
+                      images: [
+                        { data: "a".repeat(640), mimeType: "image/png" },
+                      ],
+                    };
+              },
+              async () => {}
+            )
+        );
+        expect(result).toMatchObject({
+          outcome: "unknown",
+          retryable: false,
+          data: {
+            omittedSteps: 1,
+            omittedImages: 1,
+            results: [
+              { success: true, data: "x".repeat(512) },
+              {
+                outcome: "unknown",
+                message: "minecraft://operations/id",
+                omissionReason: "sequence_capacity",
+                detailsOmitted: true,
+              },
+            ],
+          },
+        });
+        expect(attempts).toBe(2);
+        expect(reserveSequenceBytes(512)).toBe(false);
+        throw new Error("formatter failed");
+      })
+    ).rejects.toThrow("formatter failed");
+    expect(await budget.run("alice", async (reserve) => reserve(limit))).toBe(
+      true
+    );
+  });
+
   test("preflight applies defaults and transformations once and reuses the parsed input on retry", async () => {
     let validations = 0;
     const values: number[] = [];

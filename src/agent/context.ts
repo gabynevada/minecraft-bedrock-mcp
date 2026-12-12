@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ReserveSequenceBytes } from "../resources/sequence-budget.js";
 export interface AgentContext {
+  reserveSequenceBytes?: ReserveSequenceBytes;
   /** Set by authenticated transport, never from tool arguments or client headers. */
   access?: {
     role: "admin" | "agent";
