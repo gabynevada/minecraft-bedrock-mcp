@@ -195,6 +195,50 @@ try {
   saved = true;
   await command("fill -194 -60 80 -161 -57 113 stone", "seed");
   await command("fill -194 -58 80 -161 -57 113 air", "clear-upper-layers");
+  // A mostly empty slice with a single non-air cell at the far corner
+  // must not take the all-air shortcut. Keep this inside the saved fixture.
+  const edgeBox = {
+    min: { x: -194, y: -57, z: 80 },
+    max: { x: -179, y: -57, z: 95 },
+  };
+  await command("setblock -179 -57 95 gold_block", "edge-block");
+  const edge = exact(
+    (
+      await call(
+        "block_query",
+        { op: "read", bounds: edgeBox, format: "rle" },
+        "edge-volume"
+      )
+    ).data,
+    256
+  );
+  assert.equal(edge.stats.air, 255);
+  assert.equal(
+    decode(edge).get(key(edgeBox.max))?.block,
+    "minecraft:gold_block"
+  );
+  const foundAir = await call(
+    "block_query",
+    { op: "find", from: edgeBox.max, to: edgeBox.min, blockType: "air" },
+    "edge-air"
+  );
+  assert.deepEqual(
+    foundAir.data["matches"],
+    Array.from({ length: 255 }, (_, i) => ({
+      x: -194 + (i % 16),
+      y: -57,
+      z: 80 + Math.floor(i / 16),
+    }))
+  );
+  const site = {
+    action: "validate_site",
+    bounds: { min: { ...edgeBox.min, y: -58 }, max: edgeBox.max },
+  };
+  const blocked = await call("scan", site, "site-with-edge-block");
+  assert.equal(blocked.data["status"], "blocked");
+  await command("setblock -179 -57 95 air", "clear-edge-block");
+  const clear = await call("scan", site, "site-without-edge-block");
+  assert.equal(clear.data["status"], "clear");
   const fixtures: Array<{ x: number; y: number; z: number } & Sample> = [
     ...[0, 1, 2, 3].map((direction) => ({
       x: -194 + direction,
@@ -284,6 +328,22 @@ try {
   const stone = (
     await call("block_query", { op: "get", ...bounds.min }, "native-stone")
   ).data;
+  const locations = [...fixtures, fixtures[0]!].map(({ x, y, z }) => ({
+    x,
+    y,
+    z,
+  }));
+  const many = (
+    await call(
+      "block_query",
+      { op: "get_many", locations },
+      "stateful-get-many"
+    )
+  ).data;
+  assert.deepEqual(
+    many["blocks"],
+    locations.map((p) => ({ ...p, ...expected.get(key(p)), loaded: true }))
+  );
   const before = await status("stateful-before");
   const read = await call(
     "block_query",
@@ -421,6 +481,39 @@ try {
     true
   );
   assert.equal(unknown.data["block"], null);
+  const partialFind = (
+    await call(
+      "block_query",
+      {
+        op: "find",
+        from: far.min,
+        to: { ...far.max, y: far.min.y },
+        blockType: "air",
+      },
+      "unloaded-find",
+      true
+    )
+  ).data;
+  assert.equal(partialFind["complete"], false);
+  assert.equal(
+    Number(partialFind["count"]) + Number(partialFind["unknown"]),
+    4096
+  );
+  assert(Number(partialFind["unknown"]) > 0);
+  const partialMany = (
+    await call(
+      "block_query",
+      { op: "get_many", locations: [far.min, far.max] },
+      "unloaded-get-many",
+      true
+    )
+  ).data;
+  assert.deepEqual(partialMany["coverage"], {
+    requested: 2,
+    observed: 1,
+    unknown: 1,
+    complete: false,
+  });
   const recoveryBefore = await status("recovery-before");
   const recovered = await call(
     "block_query",
@@ -432,22 +525,18 @@ try {
   assert.deepEqual(recoveredExport.voxels, [[8192, 1]]);
   assert.equal(recoveredExport.stats.air, 8192);
   const recoveryAfter = await status("recovery-after");
-  assert.equal(
+  const partialSlices =
     counter(recoveryAfter, "scan_region", "completed") -
-      counter(recoveryBefore, "scan_region", "completed"),
-    4
-  );
-  assert.equal(
-    counter(recoveryAfter, "scan_region", "workUnits") -
-      counter(recoveryBefore, "scan_region", "workUnits"),
-    8192
-  );
+    counter(recoveryBefore, "scan_region", "completed");
   const retryCells =
-    counter(recoveryAfter, "scan", "workUnits") -
-    counter(recoveryBefore, "scan", "workUnits");
-  assert(
-    retryCells > 0 && retryCells < 8192,
-    `Sparse recovery must retain known cells; retried ${retryCells}`
+    counter(recoveryAfter, "scan_region", "workUnits") -
+    counter(recoveryBefore, "scan_region", "workUnits") -
+    8192;
+  assert.equal(partialSlices, 8);
+  assert.equal(retryCells, 7680, "Preserve the loaded 16×16×2 chunk");
+  assert.equal(
+    counter(recoveryAfter, "scan", "completed"),
+    counter(recoveryBefore, "scan", "completed")
   );
   assert(
     counter(recoveryAfter, "loaded", "completed") >

@@ -1,5 +1,9 @@
 import { expect, test, describe } from "bun:test";
-import type { World, BlockQueryOpArgs } from "../src/types/minecraft.js";
+import type {
+  World,
+  BlockQueryOpArgs,
+  Vector3,
+} from "../src/types/minecraft.js";
 import { BlockQueryTool } from "../src/tools/core/block-query.js";
 
 function makeTool(
@@ -234,4 +238,83 @@ describe("BlockQueryTool", () => {
       tool.nativeInputSchema.safeParse({ op: "read", bounds }).success
     ).toBe(true);
   });
+});
+
+test("get_many returns input order, repeats, air and explicit unknowns in one scan", async () => {
+  const [a, b, c, d] = [0, 1, 2, 3].map((x) => ({ x, y: 64, z: -1 })) as [
+    Vector3,
+    Vector3,
+    Vector3,
+    Vector3,
+  ];
+  const { tool, calls } = makeTool(() => ({
+    statusCode: 0,
+    statusMessage: "",
+    data: {
+      blocks: [
+        { ...b, block: "minecraft:air", loaded: true },
+        { ...a, block: "minecraft:oak_log", states: { pillar_axis: "x" } },
+        { ...c, block: "minecraft:stone", states: {} },
+        { ...c, block: "minecraft:dirt", states: {} },
+        { ...d, block: "minecraft:air", loaded: false },
+      ],
+    },
+  }));
+  const result = await tool.execute({
+    op: "get_many",
+    locations: [a, b, a, c, d],
+  });
+  expect(calls).toEqual([{ op: "scan", locations: [a, b, c, d] }]);
+  const log = {
+    ...a,
+    loaded: true,
+    block: "minecraft:oak_log",
+    states: { pillar_axis: "x" },
+  };
+  expect(result.success).toBe(false);
+  expect(result.data).toEqual({
+    op: "get_many",
+    blocks: [
+      log,
+      { ...b, loaded: true, block: "minecraft:air", states: {} },
+      log,
+      { ...c, loaded: false, block: null, states: {} },
+      { ...d, loaded: false, block: null, states: {} },
+    ],
+    coverage: { requested: 5, observed: 3, unknown: 2, complete: false },
+  });
+});
+test("get_many validates every position before dispatch and permits 512", async () => {
+  const { tool, calls } = makeTool(({ locations }) => ({
+    statusCode: 0,
+    statusMessage: "",
+    data: {
+      blocks: locations!.map((p) => ({
+        ...p,
+        block: "minecraft:stone",
+        states: {},
+      })),
+    },
+  }));
+  const valid = { x: 0, y: 0, z: 0 };
+  for (const locations of [
+    [],
+    [valid, { ...valid, z: 0.5 }],
+    [{ ...valid, y: 320 }],
+    Array(513).fill(valid),
+  ]) {
+    expect((await tool.execute({ op: "get_many", locations })).success).toBe(
+      false
+    );
+  }
+  expect(calls).toHaveLength(0);
+  expect(
+    (
+      await tool.execute({
+        op: "get_many",
+        locations: Array.from({ length: 512 }, (_, x) => ({ ...valid, x })),
+      })
+    ).success
+  ).toBe(true);
+  expect(calls[0]?.locations).toHaveLength(512);
 });

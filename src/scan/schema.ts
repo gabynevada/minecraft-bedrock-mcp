@@ -4,7 +4,9 @@ import { TERRAIN_VIEWS, VOXEL_VIEWS } from "../utils/render/views.js";
 const horizontal = z.number().int().min(-30000000).max(30000000);
 const height = z.number().int().min(-64).max(319);
 const point2 = z.object({ x: horizontal, z: horizontal }).strict();
-const point3 = z.object({ x: horizontal, y: height, z: horizontal }).strict();
+export const point3 = z
+  .object({ x: horizontal, y: height, z: horizontal })
+  .strict();
 export const bounds2Schema = z.object({ min: point2, max: point2 }).strict();
 export const bounds3Schema = z.object({ min: point3, max: point3 }).strict();
 const dimension = z.literal("minecraft:overworld").optional();

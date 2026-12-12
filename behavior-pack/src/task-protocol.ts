@@ -96,6 +96,8 @@ export interface TaskBlockQueryOp {
   prefix?: string;
   /** scan_region: x-fastest linear slice; catalog: result offset. */
   offset?: number;
+  /** Optional sorted [relative offset, length] runs within this slice. */
+  ranges?: [number, number][];
   /** scan_region: at most 2048 cells in this slice. */
   count?: number;
   x?: number;

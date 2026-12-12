@@ -139,6 +139,7 @@ export class FakePack {
           blockWriteModes: true,
           regionReadiness: true,
           regionReads: true,
+          regionRanges: true,
           compactReads: true,
         },
         worldName: this.world.worldName,

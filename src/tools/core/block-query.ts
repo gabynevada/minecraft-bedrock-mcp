@@ -5,8 +5,11 @@ import type { Vector3 } from "../../types/minecraft.js";
 import type { Bounds3 } from "../../scan/types.js";
 import { readExportVolume } from "../../scan/shared-export.js";
 import { exportSchematic, validatePalette } from "../../scan/export.js";
-import { bounds3Schema } from "../../scan/schema.js";
+import { readLocations } from "../../scan/reader.js";
+import { SCAN_LIMITS } from "../../utils/constants/scan-limits.js";
+import { bounds3Schema, point3 } from "../../scan/schema.js";
 
+const locations = z.array(point3).min(1).max(SCAN_LIMITS.VOLUME_BATCH);
 const MAX_FIND_VOLUME = 4096;
 
 /**
@@ -17,7 +20,7 @@ const MAX_FIND_VOLUME = 4096;
 export class BlockQueryTool extends BaseTool {
   readonly name = "block_query";
   readonly description =
-    "Read exact block types and permutation states. Ops: get(one block at x,y,z), find(search from→to, volume ≤4096, for blockType), read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. Use format:rle to omit advisory cells and regions. For spatial summaries and building-site checks use scan.";
+    "Read exact block types and permutation states. Ops: get(one block at x,y,z), get_many(1–512 locations [{x,y,z}], ordered, no chunk loading), find(search from→to, volume ≤4096, for blockType), read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. Use format:rle to omit advisory cells and regions. For spatial summaries and building-site checks use scan.";
 
   readonly inputSchema: InputSchema = {
     type: "object",
@@ -25,8 +28,12 @@ export class BlockQueryTool extends BaseTool {
       op: {
         type: "string",
         description: "Operation to perform",
-        enum: ["get", "find", "read"],
+        enum: ["get", "get_many", "find", "read"],
       },
+      locations: {
+        ...z.toJSONSchema(locations),
+        description: "Coordinates to read in order (get_many).",
+      } as unknown as Property,
       bounds: {
         ...z.toJSONSchema(bounds3Schema),
         description:
@@ -76,6 +83,7 @@ export class BlockQueryTool extends BaseTool {
   };
 
   override readonly nativeInputSchema = z.union([
+    z.object({ op: z.literal("get_many"), locations }).strict(),
     z
       .object({
         op: z.literal("read"),
@@ -127,6 +135,7 @@ export class BlockQueryTool extends BaseTool {
 
   async execute(args: {
     op: string;
+    locations?: Vector3[];
     x?: number;
     y?: number;
     z?: number;
@@ -145,12 +154,24 @@ export class BlockQueryTool extends BaseTool {
     }
 
     try {
-      if (!["get", "find", "read"].includes(args.op))
+      if (!["get", "get_many", "find", "read"].includes(args.op))
         return this.createErrorResponse(`Unknown op: ${args.op}`);
       const validated = this.nativeInputSchema.safeParse(args);
       if (!validated.success)
         return this.createErrorResponse(validated.error.message);
       const op = args.op;
+
+      if (validated.data.op === "get_many") {
+        const { blocks, coverage } = await readLocations(
+          this.world,
+          validated.data.locations
+        );
+        return {
+          success: coverage.complete,
+          message: `Read ${coverage.observed}/${coverage.requested} locations. ${coverage.unknown} unknown.`,
+          data: { op, blocks, coverage },
+        };
+      }
 
       if (validated.data.op === "read") {
         const { bounds, palette, format } = validated.data;

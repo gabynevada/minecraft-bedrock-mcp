@@ -46,6 +46,34 @@ const scenarios: Scenario[] = [
     args: { op: "get", x: 0, y: -61, z: 0 },
   },
   {
+    label: "get-many-12",
+    tool: "block_query",
+    args: {
+      op: "get_many",
+      locations: Array.from({ length: 12 }, (_, x) => ({ x, y: -61, z: 0 })),
+    },
+  },
+  {
+    label: "plan-cached-defaults",
+    tool: "schematic",
+    args: {
+      action: "plan",
+      transform: { rotation: 90 },
+      regions: ["stone", "oak_log", "dirt", "glass", "sand", "iron_block"].map(
+        (block, x) => ({ x, y: 0, z: 0, block })
+      ),
+    },
+  },
+  {
+    label: "read-air-32768",
+    tool: "block_query",
+    args: {
+      op: "read",
+      format: "rle",
+      bounds: { min: { x: 0, y: 100, z: 0 }, max: { x: 31, y: 131, z: 31 } },
+    },
+  },
+  {
     label: "entity-count",
     tool: "entities",
     args: { op: "count", x: 8, y: -60, z: 8, maxDistance: 32 },

@@ -1,6 +1,6 @@
 import { volumePosition, volumeIndex } from "./grid.js";
 import { agentContext } from "../agent/context.js";
-import type { World } from "../types/minecraft.js";
+import type { World, Vector3 } from "../types/minecraft.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
 import { readBatches, withScanCapacity } from "../utils/bounded-reads.js";
 import {
@@ -237,6 +237,87 @@ function normalizeBatch<T>(
   return accepted;
 }
 
+const locationKey = (p: Vector3) => `${p.x},${p.y},${p.z}`;
+
+function normalizeLocations(batch: Vector3[], data: unknown) {
+  const requested = new Set(batch.map(locationKey));
+  return normalizeBatch(
+    object(data)?.blocks,
+    requested,
+    (p) =>
+      Number.isSafeInteger(p.x) &&
+      Number.isSafeInteger(p.y) &&
+      Number.isSafeInteger(p.z)
+        ? `${String(p.x)},${String(p.y)},${String(p.z)}`
+        : null,
+    (p) => {
+      const stateMap = states(
+        p.states === undefined &&
+          typeof p.block === "string" &&
+          AIR_IDS.has(p.block)
+          ? {}
+          : p.states
+      );
+      if (
+        (p.loaded !== undefined && p.loaded !== true) ||
+        (p.unloaded !== undefined && p.unloaded !== false) ||
+        !blockId(p.block) ||
+        !stateMap
+      )
+        return null;
+      return {
+        x: p.x as number,
+        y: p.y as number,
+        z: p.z as number,
+        block: p.block,
+        states: stateMap,
+        loaded: true,
+      };
+    }
+  );
+}
+
+/** One sparse read without chunk loading. Preserve order and duplicates,
+ * including an explicit unknown for missing or conflicting replies. */
+export async function readLocations(world: World, locations: Vector3[]) {
+  if (!locations.length || locations.length > SCAN_LIMITS.VOLUME_BATCH)
+    throw new Error("Expected 1..512 locations");
+  return withScanCapacity(world, locations.length, async () => {
+    const unique = [
+      ...new Map(locations.map((p) => [locationKey(p), p])).values(),
+    ];
+    let accepted = new Map<string, BlockSample>();
+    await readBatches(
+      unique,
+      SCAN_LIMITS.VOLUME_BATCH,
+      async (batch) => {
+        const response = await world.blockQueryOp({
+          op: "scan",
+          locations: batch,
+        });
+        if (response.statusCode < 0)
+          throw new Error(response.statusMessage || "Block scan failed");
+        accepted = normalizeLocations(batch, response.data);
+        return true;
+      },
+      { scope: world }
+    );
+    const blocks = locations.map(
+      (p) =>
+        accepted.get(locationKey(p)) ?? {
+          ...p,
+          block: null,
+          states: {},
+          loaded: false,
+        }
+    );
+    return {
+      blocks,
+      coverage: coverage(blocks.length, blocks.filter((b) => b.loaded).length),
+    };
+  });
+}
+
 export async function readVolume(
   world: World,
   input: Bounds3
@@ -285,24 +366,34 @@ async function scanVolume(
     }
     return slot;
   };
+  // Keep small gaps pooled across slices in one coordinate batch. A larger
+  // gap can instead use one palette response for up to 2,048 selected cells.
+  const selections = new Map<number, number[]>();
   const compactMissing = new Set<number>();
   const sliceSize = SCAN_LIMITS.REGION_BATCH;
-  const key = (p: { x: number; y: number; z: number }) =>
-    `${p.x},${p.y},${p.z}`;
   let readCalls = 0;
   const sweep = async () => {
     const offsets: number[] = [];
     const pending: Array<ReturnType<typeof volumePosition>> = [];
+    selections.clear();
     for (let start = 0; start < indices.length; start += sliceSize) {
-      if (world.supportsRegionReads && compactMissing.has(start))
+      if (world.supportsRegionReads && compactMissing.has(start)) {
         offsets.push(start);
-      else
-        for (
-          let i = start;
-          i < Math.min(start + sliceSize, indices.length);
-          i++
-        )
-          if (!indices[i]) pending.push(volumePosition(bounds, i));
+        continue;
+      }
+      const missing: number[] = [];
+      const count = Math.min(sliceSize, indices.length - start);
+      for (let i = 0; i < count; i++) if (!indices[start + i]) missing.push(i);
+      if (
+        world.supportsRegionRanges &&
+        missing.length > SCAN_LIMITS.VOLUME_BATCH &&
+        missing.length < count
+      ) {
+        selections.set(start, missing);
+        offsets.push(start);
+      } else
+        for (const i of missing)
+          pending.push(volumePosition(bounds, start + i));
     }
     compactMissing.clear();
     if (offsets.length) await compactSweep(offsets);
@@ -319,41 +410,7 @@ async function scanVolume(
           });
           checkCancellation();
           if (response.statusCode < 0) return false;
-          const requested = new Set(batch.map(key));
-          const accepted = normalizeBatch(
-            object(response.data)?.blocks,
-            requested,
-            (p) =>
-              Number.isSafeInteger(p.x) &&
-              Number.isSafeInteger(p.y) &&
-              Number.isSafeInteger(p.z)
-                ? `${String(p.x)},${String(p.y)},${String(p.z)}`
-                : null,
-            (p) => {
-              const stateMap = states(
-                p.states === undefined &&
-                  typeof p.block === "string" &&
-                  AIR_IDS.has(p.block)
-                  ? {}
-                  : p.states
-              );
-              if (
-                (p.loaded !== undefined && p.loaded !== true) ||
-                (p.unloaded !== undefined && p.unloaded !== false) ||
-                !blockId(p.block) ||
-                !stateMap
-              )
-                return null;
-              return {
-                x: p.x as number,
-                y: p.y as number,
-                z: p.z as number,
-                block: p.block,
-                states: stateMap,
-                loaded: true,
-              };
-            }
-          );
+          const accepted = normalizeLocations(batch, response.data);
           for (const sample of accepted.values()) {
             const i = volumeIndex(bounds, sample.x, sample.y, sample.z);
             indices[i] = intern(sample.block, sample.states);
@@ -383,10 +440,20 @@ async function scanVolume(
           SCAN_LIMITS.REGION_BATCH,
           indices.length - start
         );
+        const selection = selections.get(start);
+        const ranges: [number, number][] = [];
+        if (selection)
+          for (const i of selection) {
+            const last = ranges[ranges.length - 1];
+            if (last && last[0] + last[1] === i) last[1]++;
+            else ranges.push([i, 1]);
+          }
+        const expected = selection?.length ?? count;
         readCalls++;
         try {
           const response = await world.blockQueryOp({
             op: "scan_region",
+            ...(selection ? { ranges } : {}),
             from: bounds.min,
             to: bounds.max,
             offset: start,
@@ -402,17 +469,20 @@ async function scanVolume(
             data?.offset !== start ||
             data.count !== count ||
             !Array.isArray(data.palette) ||
-            data.palette.length > count ||
+            data.palette.length > expected ||
             !Array.isArray(data.indices) ||
-            data.indices.length !== count
+            data.indices.length !== expected ||
+            (selection
+              ? JSON.stringify(data.ranges) !== JSON.stringify(ranges)
+              : data.ranges !== undefined)
           )
             return false;
-          // Mixed or malformed slices keep coordinate-based recovery.
+          // A partial retry must never promote known cells to pending.
           if (
             data.indices.every((v: unknown) => v === -1) &&
             !data.palette.length
           ) {
-            compactMissing.add(start);
+            if (!selection) compactMissing.add(start);
             // On a large cold read, drain the in-flight window and acquire
             // the lease before sending the rest of the same unloaded area.
             return !(initial && start === 0 && offsets.length > 4);
@@ -425,7 +495,7 @@ async function scanVolume(
               ? { block: sample.block, states: stateMap }
               : null;
           });
-          for (let i = 0; i < count; i++) {
+          for (let i = 0; i < expected; i++) {
             const index: unknown = data.indices[i];
             if (
               typeof index !== "number" ||
@@ -437,7 +507,7 @@ async function scanVolume(
             if (sample) {
               if (!remap[index])
                 remap[index] = intern(sample.block, sample.states);
-              indices[start + i] = remap[index]!;
+              indices[start + (selection?.[i] ?? i)] = remap[index]!;
             }
           }
           return true;

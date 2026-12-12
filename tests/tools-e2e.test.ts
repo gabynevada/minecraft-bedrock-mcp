@@ -83,6 +83,31 @@ describe("basic tools", () => {
 });
 
 describe("query tools", () => {
+  test("block_query get_many uses a single sparse task and restores the input order", async () => {
+    const a = { x: 81, y: 72, z: 82 };
+    const b = { x: -4, y: 77, z: 13 };
+    h.world.setBlockDirect(a.x, a.y, a.z, "minecraft:gold_block");
+    h.pack.clearLog();
+    const out = await h.client.callTool("block_query", {
+      op: "get_many",
+      locations: [a, b, a],
+    });
+    expect(out.isError).toBe(false);
+    expect(out.raw.result?.["structuredContent"]).toMatchObject({
+      data: {
+        coverage: { requested: 3, observed: 3, unknown: 0, complete: true },
+        blocks: [
+          { ...a, block: "minecraft:gold_block" },
+          { ...b, block: "minecraft:air" },
+          { ...a, block: "minecraft:gold_block" },
+        ],
+      },
+    });
+    expect(h.pack.tasksOfType("blockQueryOp")).toMatchObject([
+      { op: "scan", locations: [a, b] },
+    ]);
+  });
+
   test("block_query get reads back a filled block", async () => {
     h.pack.clearLog();
     await h.client.callTool("execute_command", {

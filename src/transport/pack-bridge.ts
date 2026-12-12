@@ -130,6 +130,8 @@ export interface TaskBlockQueryOp {
   prefix?: string;
   /** scan_region: x-fastest linear slice; catalog: result offset. */
   offset?: number;
+  /** Optional sorted [relative offset, length] runs within this slice. */
+  ranges?: [number, number][];
   /** scan_region: at most 2048 cells in this slice. */
   count?: number;
   x?: number;
@@ -296,6 +298,7 @@ export interface HelloBody {
     blockWriteModes?: boolean;
     regionReadiness?: boolean;
     regionReads?: boolean;
+    regionRanges?: boolean;
     compactReads?: boolean;
     agentEvents?: boolean;
     jobEvents?: boolean;
@@ -428,6 +431,7 @@ export class PackBridge {
   supportsBlockWriteModes = false;
   private supportsRegionReadiness = false;
   supportsRegionReads = false;
+  supportsRegionRanges = false;
   supportsCompactReads = false;
 
   // Adapters are created once and reused; their behaviour reflects _connected.
@@ -667,7 +671,10 @@ export class PackBridge {
   blockQueryOp(
     args: Omit<TaskBlockQueryOp, "type" | "id">
   ): Promise<TaskResult> {
-    if (args.op === "scan_region" && !this.supportsRegionReads)
+    if (
+      args.op === "scan_region" &&
+      (!this.supportsRegionReads || (args.ranges && !this.supportsRegionRanges))
+    )
       return Promise.resolve({
         id: "",
         statusCode: -1,
@@ -780,6 +787,8 @@ export class PackBridge {
         this.supportsRegionReadiness =
           body.capabilities?.regionReadiness === true;
         this.supportsRegionReads = body.capabilities?.regionReads === true;
+        this.supportsRegionRanges =
+          this.supportsRegionReads && body.capabilities?.regionRanges === true;
         this.supportsCompactReads = body.capabilities?.compactReads === true;
         this.supportsAgentEvents = body.capabilities?.agentEvents === true;
         this.supportsJobEvents =

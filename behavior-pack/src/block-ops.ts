@@ -9,6 +9,8 @@ import { describeBlock, searchBlocks } from "./block-catalog.js";
 import { resolveBlockPermutation } from "./block-permutation.js";
 import {
   regionScanLayout,
+  regionBox,
+  regionSelection,
   regionLocation,
   RegionPalette,
 } from "./region-scan.js";
@@ -291,6 +293,58 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
   });
 }
 
+// Native filters omit unloaded positions when partial results are allowed.
+// Require a loaded box and strict native reads, falling back to per-cell
+// coverage on unsupported filters or a chunk unloading during the query.
+async function readyBox(from: Vec3, to: Vec3) {
+  const dimension = getOverworld();
+  return (
+    await probeLoadedRegion(
+      from,
+      to,
+      (p) => dimension.getBlock(p)?.isValid === true,
+      () => workBudget.checkpoint()
+    )
+  ).loaded;
+}
+
+async function onlyAir(from: Vec3, to: Vec3) {
+  if (!(await readyBox(from, to))) return false;
+  try {
+    return (
+      getOverworld().containsBlock(
+        new BlockVolume(from, to),
+        { excludeTypes: ["minecraft:air"] },
+        false
+      ) === false
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function findLoaded(from: Vec3, to: Vec3, block: string) {
+  if (!(await readyBox(from, to))) return undefined;
+  try {
+    const volume = getOverworld().getBlocks(
+      new BlockVolume(from, to),
+      { includeTypes: [block] },
+      false
+    );
+    const matches: Vec3[] = [];
+    for (const { x, y, z } of volume.getBlockLocationIterator()) {
+      if (matches.length % 256 === 0) {
+        const pause = workBudget.checkpoint();
+        if (pause) await pause;
+      }
+      matches.push({ x, y, z });
+    }
+    return matches.sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function handleBlockQueryOp(
   task: TaskBlockQueryOp
 ): Promise<TaskResult> {
@@ -341,17 +395,28 @@ export async function handleBlockQueryOp(
           task.offset,
           task.count
         );
+        const selected = regionSelection(layout.count, task.ranges);
+        const box =
+          !selected && layout.count >= 128 ? regionBox(layout) : undefined;
+        if (box && (await onlyAir(box.from, box.to)))
+          return ok(task.id, {
+            offset: layout.offset,
+            count: layout.count,
+            palette: [{ block: "minecraft:air", states: {} }],
+            indices: Array<number>(layout.count).fill(0),
+          });
         const result = new RegionPalette();
-        for (let i = 0; i < layout.count; i++) {
+        for (let i = 0; i < (selected?.length ?? layout.count); i++) {
           if (i % 16 === 0) {
             const pause = workBudget.checkpoint();
             if (pause) await pause;
           }
-          result.add(readBlock(regionLocation(layout, i)));
+          result.add(readBlock(regionLocation(layout, selected?.[i] ?? i)));
         }
         return ok(task.id, {
           offset: layout.offset,
           count: layout.count,
+          ...(task.ranges ? { ranges: task.ranges } : {}),
           palette: result.palette,
           indices: result.indices,
         });
@@ -404,6 +469,20 @@ export async function handleBlockQueryOp(
         const want = task.blockType.includes(":")
           ? task.blockType
           : `minecraft:${task.blockType}`;
+        if (volume >= 128) {
+          const found = await findLoaded(
+            { x: minX, y: minY, z: minZ },
+            { x: maxX, y: maxY, z: maxZ },
+            want
+          );
+          if (found)
+            return ok(task.id, {
+              matches: found,
+              count: found.length,
+              unknown: 0,
+              complete: true,
+            });
+        }
         const matches: Array<{ x: number; y: number; z: number }> = [];
         let unknown = 0,
           read = 0;

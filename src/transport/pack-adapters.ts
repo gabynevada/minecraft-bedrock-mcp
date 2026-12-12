@@ -353,6 +353,10 @@ export class PackWorldAdapter implements World {
     return this.bridge.readEpoch;
   }
 
+  get supportsRegionRanges(): boolean {
+    return this.bridge.supportsRegionRanges;
+  }
+
   get supportsRegionReads(): boolean {
     return this.bridge.supportsRegionReads;
   }

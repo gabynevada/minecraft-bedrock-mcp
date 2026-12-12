@@ -763,6 +763,7 @@ async function sendHello(): Promise<void> {
       blockWriteModes: true,
       regionReadiness: true,
       regionReads: true,
+      regionRanges: true,
       compactReads: true,
       agentEvents: true,
       jobEvents: true,
