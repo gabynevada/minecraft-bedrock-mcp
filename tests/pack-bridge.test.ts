@@ -975,3 +975,61 @@ test("a replacement world cannot finish a scan, retry a lease or receive stale c
   ).rejects.toMatchObject({ code: "WORLD_CHANGED", retryable: false });
   expect((await packPoll()).tasks).toEqual([]);
 });
+
+test("same-world reconnect cleans only orphaned names and never interrupts live leases", async () => {
+  const hello = async (generation: string, worldName = "A") => {
+    const r = await fetch(BASE + "/api/hello", {
+      method: "POST",
+      body: JSON.stringify({
+        worldName,
+        agentGeneration: generation,
+        capabilities: PACK_CAPABILITIES,
+      }),
+    });
+    expect(r.ok).toBe(true);
+  };
+  const disconnect = () => fetch(BASE + "/api/disconnect", { method: "POST" });
+  const settle = async (statusCode: number) => {
+    const { tasks } = await packPoll();
+    expect(tasks.map((task) => task["cmd"])).toEqual([
+      "tickingarea remove mcpld_owned",
+      "tickingarea remove mcprd_owned",
+    ]);
+    await fetch(BASE + "/api/results", {
+      method: "POST",
+      body: JSON.stringify({
+        generation: "g",
+        results: tasks.map((t) => ({
+          id: t["id"],
+          statusCode,
+          statusMessage: "ok",
+        })),
+      }),
+    });
+  };
+  await hello("g");
+  const signal = bridge.connectionSignal;
+  for (const name of ["mcpld_owned", "mcprd_owned"])
+    trackArea(bridge.world, name);
+  await hello("g");
+  expect((await packPoll()).tasks).toEqual([]);
+  await disconnect();
+  await hello("g");
+  expect(signal.aborted).toBe(true);
+  await settle(-1);
+  expect(isAreaTracked(bridge.world, "mcprd_owned")).toBe(true);
+  await disconnect();
+  await hello("g");
+  await settle(0);
+  expect(isAreaTracked(bridge.world, "mcprd_owned")).toBe(false);
+  trackArea(bridge.world, "other");
+  await disconnect();
+  await hello("g", "B");
+  expect((await packPoll()).tasks).toEqual([]);
+  expect(isAreaTracked(bridge.world, "other")).toBe(false);
+  await packHello();
+  trackArea(bridge.world, "legacy");
+  await disconnect();
+  await packHello();
+  expect((await packPoll()).tasks).toEqual([]);
+});

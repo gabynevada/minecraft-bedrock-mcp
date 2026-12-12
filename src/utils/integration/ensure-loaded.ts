@@ -48,6 +48,17 @@ export function forgetArea(world: World, name: string): void {
   ownedAreas.get(world.connectionSignal ?? world)?.delete(name);
 }
 
+/** Called synchronously before new work is admitted on a proven reconnect.
+ * Only owned names transfer. The interrupted operations stay cancelled. */
+export function recoverTrackedAreas(world: World, previous: AbortSignal): void {
+  const names = ownedAreas.get(previous);
+  const current = world.connectionSignal;
+  if (!previous.aborted || !current || current.aborted || !names?.size) return;
+  ownedAreas.delete(previous);
+  ownedAreas.set(current, names);
+  void removeTrackedTickingAreas(world);
+}
+
 /** Cancellation must stop retry waits without preventing lease cleanup. */
 async function waitForChunks(ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
