@@ -1,3 +1,4 @@
+import { voxelGrid, type VoxelSource, type VoxelCell } from "./voxel-grid.js";
 import { entityIsoBoxes } from "./entity-model.js";
 /**
  * Image views of scan data, as PNGs the model can look at directly.
@@ -272,6 +273,7 @@ export function renderTerrainViews(input: TerrainViewInput): RenderedImage[] {
   const span = Math.max(1, yMax - yMin);
   const at = (x: number, z: number) => surf.get(`${x},${z}`);
 
+  let scene: ReturnType<typeof terrainScene> | undefined;
   const out: RenderedImage[] = [];
   for (const view of input.views) {
     if (view === "top") {
@@ -333,8 +335,19 @@ export function renderTerrainViews(input: TerrainViewInput): RenderedImage[] {
       continue;
     }
 
-    // Iso terrain diorama: one column box per x/z, down to a common base.
     const cam = isoCamera(view);
+    scene ??= terrainScene();
+    out.push(
+      renderIso({
+        ...scene,
+        camera: cam,
+        title: `TERRAIN ISO FROM ${cam.toUpperCase()}`,
+      })
+    );
+  }
+  return out;
+  function terrainScene() {
+    // Iso terrain diorama: one column box per x/z, down to a common base.
     const base = (floorMin === Infinity ? 0 : floorMin) - 3;
     const boxes: IsoBox[] = [];
     const pins: IsoPin[] = [];
@@ -437,37 +450,19 @@ export function renderTerrainViews(input: TerrainViewInput): RenderedImage[] {
           }).map((part) => ({ ...part, cy: 0.5 + part.cy - input.player!.y }))
         );
     }
-    out.push(
-      renderIso({
-        boxes,
-        pins,
-        camera: cam,
-        title: `TERRAIN ISO FROM ${cam.toUpperCase()}`,
-      })
-    );
+    return { boxes, pins };
   }
-  return out;
 }
 
 // ─── Voxels ──────────────────────────────────────────────────────────────────
 
-export interface VoxelCellInput {
-  x: number;
-  y: number;
-  z: number;
-  block: string;
-  states?: Record<string, string | number | boolean>;
-}
-
-export interface VoxelViewInput {
+export type VoxelCellInput = VoxelCell;
+export type VoxelViewInput = VoxelSource & {
   origin: { x: number; y: number; z: number };
   /** Grid size in samples. */
   size: [number, number, number];
   /** Blocks per sample (coarse probe). */
   scale?: number;
-  cells: VoxelCellInput[];
-  /** Unread cells: opaque magenta markers, never inferred air. */
-  unknown?: Array<{ x: number; y: number; z: number }>;
   views: readonly VoxelView[];
   /** World-coord crop box (inclusive); defaults to the whole grid. */
   crop?: {
@@ -482,14 +477,18 @@ export interface VoxelViewInput {
   cutY?: number;
   player?: ScenePlayer;
   entities?: SceneEntity[];
-}
+};
 
-interface Grid {
-  sx: number;
-  sy: number;
-  sz: number;
-  ids: Array<string | null>;
-  shapes: BlockShape[];
+function voxelStyle({ block, states }: Pick<VoxelCell, "block" | "states">) {
+  const shape = blockShape(block, states);
+  if (shape === "none") return null;
+  return {
+    id: block,
+    shape,
+    translucent: isTranslucent(block),
+    color: blockColor(block),
+    side: blockSideColor(block),
+  };
 }
 
 const SKY: RGB = [152, 190, 232];
@@ -522,35 +521,13 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
   const [sx, sy, sz] = input.size;
   const SC = Math.max(1, Math.round(input.scale ?? 1));
   const { origin } = input;
-  const grid: Grid = {
-    sx,
-    sy,
-    sz,
-    ids: Array.from({ length: sx * sy * sz }, () => null),
-    shapes: Array.from({ length: sx * sy * sz }, (): BlockShape => "none"),
-  };
+  const { grid, hasUnknown } = voxelGrid(
+    input,
+    voxelStyle,
+    null,
+    voxelStyle({ block: "mcp:unknown" })
+  );
   const idx = (xi: number, yi: number, zi: number) => xi + sx * (zi + sz * yi);
-  for (const c of input.cells) {
-    const xi = Math.round((c.x - origin.x) / SC);
-    const yi = Math.round((c.y - origin.y) / SC);
-    const zi = Math.round((c.z - origin.z) / SC);
-    if (xi < 0 || yi < 0 || zi < 0 || xi >= sx || yi >= sy || zi >= sz)
-      continue;
-    const s = blockShape(c.block, c.states);
-    if (s === "none") continue;
-    grid.ids[idx(xi, yi, zi)] = c.block;
-    grid.shapes[idx(xi, yi, zi)] = s;
-  }
-  for (const c of input.unknown ?? []) {
-    const xi = Math.round((c.x - origin.x) / SC);
-    const yi = Math.round((c.y - origin.y) / SC);
-    const zi = Math.round((c.z - origin.z) / SC);
-    if (xi < 0 || yi < 0 || zi < 0 || xi >= sx || yi >= sy || zi >= sz)
-      continue;
-    grid.ids[idx(xi, yi, zi)] = "mcp:unknown";
-    grid.shapes[idx(xi, yi, zi)] = "cube";
-  }
-
   // Crop + cut in sample indices.
   const toI = (w: number, o: number, n: number, round: "floor" | "ceil") =>
     Math.max(0, Math.min(n - 1, Math[round]((w - o) / SC)));
@@ -570,16 +547,10 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
 
   const inside = (xi: number, yi: number, zi: number) =>
     xi >= x0 && xi <= x1 && yi >= y0 && yi <= y1 && zi >= z0 && zi <= z1;
-  const idAt = (xi: number, yi: number, zi: number): string | null =>
-    inside(xi, yi, zi) ? (grid.ids[idx(xi, yi, zi)] ?? null) : null;
-  const shapeAt = (xi: number, yi: number, zi: number): BlockShape =>
-    inside(xi, yi, zi) ? (grid.shapes[idx(xi, yi, zi)] ?? "none") : "none";
-  const opaqueCube = (xi: number, yi: number, zi: number) => {
-    const id = idAt(xi, yi, zi);
-    return !!id && shapeAt(xi, yi, zi) === "cube" && !isTranslucent(id);
-  };
-
-  const unknownNote = input.unknown?.length ? "  UNKNOWN=MAGENTA" : "";
+  const at = (x: number, y: number, z: number) =>
+    inside(x, y, z) ? grid[idx(x, y, z)] : null;
+  const unknownNote = hasUnknown ? "  UNKNOWN=MAGENTA" : "";
+  let scene: ReturnType<typeof isoScene> | undefined;
   const cutNote =
     (input.cutY !== undefined &&
     y1 < (cr ? toI(cr.y1, origin.y, sy, "ceil") : sy - 1)
@@ -599,28 +570,37 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
     ) {
       out.push(elevation(view));
     } else {
-      out.push(isoView(isoCamera(view)));
+      const cam = isoCamera(view);
+      scene ??= isoScene();
+      out.push(
+        renderIso({
+          ...scene,
+          camera: cam,
+          title: `ISO FROM ${cam.toUpperCase()}${cutNote}`,
+        })
+      );
     }
   }
   return out;
 
-  function isoView(cam: IsoCamera): RenderedImage {
+  function isoScene() {
     const boxes: IsoBox[] = [];
     const pins: IsoPin[] = [];
     for (let yi = y0; yi <= y1; yi++)
       for (let zi = z0; zi <= z1; zi++)
         for (let xi = x0; xi <= x1; xi++) {
-          const id = idAt(xi, yi, zi);
-          if (!id) continue;
-          const shape = shapeAt(xi, yi, zi);
-          const translucent = isTranslucent(id);
+          const style = at(xi, yi, zi);
+          if (!style) continue;
+          const { id, shape, translucent } = style;
           let faces: IsoFaces | undefined;
           if (shape === "cube") {
-            const hides = (nx: number, ny: number, nz: number) =>
-              opaqueCube(nx, ny, nz) ||
-              (translucent &&
-                idAt(nx, ny, nz) === id &&
-                shapeAt(nx, ny, nz) === "cube");
+            const hides = (nx: number, ny: number, nz: number) => {
+              const neighbor = at(nx, ny, nz);
+              return (
+                neighbor?.shape === "cube" &&
+                (!neighbor.translucent || (translucent && neighbor.id === id))
+              );
+            };
             faces = {
               up: !hides(xi, yi + 1, zi),
               px: !hides(xi + 1, yi, zi),
@@ -642,8 +622,8 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
             y1: yi + e.y1,
             z0: zi + e.x0,
             z1: zi + e.x1,
-            color: blockSideColor(id),
-            top: blockColor(id),
+            color: style.side,
+            top: style.color,
             ...(translucent ? { alpha: isWater(id) ? 0.65 : 0.45 } : {}),
             ...(faces ? { faces } : {}),
           });
@@ -701,12 +681,7 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
       }
     }
     if (input.player) marker(input.player, "self", 0.8, 1.8);
-    return renderIso({
-      boxes,
-      pins,
-      camera: cam,
-      title: `ISO FROM ${cam.toUpperCase()}${cutNote}`,
-    });
+    return { boxes, pins };
   }
 
   function topView(): RenderedImage {
@@ -719,16 +694,16 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
       for (let xi = x0; xi <= x1; xi++) {
         let glass: RGB | null = null;
         for (let yi = y1; yi >= y0; yi--) {
-          const id = idAt(xi, yi, zi);
-          if (!id) continue;
-          const s = shapeAt(xi, yi, zi);
+          const style = at(xi, yi, zi);
+          if (!style) continue;
+          const s = style.shape;
           if (s === "plant") continue;
-          if (isTranslucent(id) && !glass) {
-            glass = blockColor(id);
+          if (style.translucent && !glass) {
+            glass = style.color;
             continue;
           }
-          if (isTranslucent(id)) continue;
-          const base = blockColor(id);
+          if (style.translucent) continue;
+          const base = style.color;
           tops.set(`${xi},${zi}`, {
             yi,
             color: glass ? mix(base, glass, 0.55) : base,
@@ -815,15 +790,15 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
         let hit: { d: number; color: RGB } | null = null;
         for (let d = 0; d < depthN; d++) {
           const [xi, zi] = cell(u, d);
-          const id = idAt(xi, yi, zi);
-          if (!id) continue;
-          const s = shapeAt(xi, yi, zi);
+          const style = at(xi, yi, zi);
+          if (!style) continue;
+          const s = style.shape;
           if (s === "plant" || s === "flat") continue;
-          if (isTranslucent(id)) {
-            if (!glass) glass = blockColor(id);
+          if (style.translucent) {
+            if (!glass) glass = style.color;
             continue;
           }
-          hit = { d, color: blockSideColor(id) };
+          hit = { d, color: style.side };
           break;
         }
         if (hit) dMin = Math.min(dMin, hit.d);

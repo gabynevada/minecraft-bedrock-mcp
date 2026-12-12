@@ -189,3 +189,11 @@ Transformed and checkpointed schematics resolve up to 64 distinct runtime
 defaults per task. Older packs use individual registry descriptions. The
 512-entry cache belongs to a world connection and publishes a lookup only
 after validating the complete response, including block order and state types.
+
+### Snapshot rendering
+
+Image and text renderers consume the x/z/y palette grid directly. Each palette
+entry maps to a visual style or text class once per request. Unknown cells
+retain a separate marker. Multiple isometric perspectives share visible faces,
+terrain boxes and entity geometry within the call. Each view computes its own
+projection and draw order. No geometry survives the request.
