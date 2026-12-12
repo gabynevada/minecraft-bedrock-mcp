@@ -1,7 +1,7 @@
 import { SCAN_LIMITS } from "./scan-limits.js";
 import { surfaceLocations, encodeSurface, ViewRays } from "./compact-reads.js";
 import { BlockPermutation, BlockVolume, } from "@minecraft/server";
-import { describeBlock, searchBlocks } from "./block-catalog.js";
+import { blockDefaults, describeBlock, searchBlocks } from "./block-catalog.js";
 import { resolveBlockPermutation } from "./block-permutation.js";
 import { validWriteBatch } from "./block-writes.js";
 import { regionScanLayout, regionSelection, readRegionSlice, } from "./region-scan.js";
@@ -272,6 +272,22 @@ async function findLoaded(from, to, block) {
 export async function handleBlockQueryOp(task) {
     try {
         switch (task.op) {
+            case "defaults": {
+                const blocks = task.blockTypes;
+                if (!Array.isArray(blocks) ||
+                    !blocks.length ||
+                    blocks.length > SCAN_LIMITS.MATERIAL_BATCH ||
+                    blocks.some((id) => typeof id !== "string"))
+                    return fail(task.id, "Invalid material batch");
+                const defaults = [];
+                for (const block of blocks) {
+                    const pause = workBudget.checkpoint();
+                    if (pause)
+                        await pause;
+                    defaults.push(blockDefaults(block));
+                }
+                return ok(task.id, { defaults });
+            }
             case "describe":
                 return ok(task.id, describeBlock(task.blockType ?? ""));
             case "catalog":

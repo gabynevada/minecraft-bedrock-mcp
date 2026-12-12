@@ -1617,3 +1617,44 @@ test("failed registry lookups never poison the next plan", async () => {
   expect((await f.schematic.execute(request)).success).toBe(true);
   expect(calls).toBe(2);
 });
+
+test("capable registries batch up to 64 unique materials and cache only complete validated results", async () => {
+  const f = fixture();
+  const batches: string[][] = [];
+  Object.assign(f.world, { supportsMaterialDefaults: true });
+  let fault = "short";
+  f.world.blockQueryOp = async (args) => {
+    expect(args.op).toBe("defaults");
+    const blocks = args.blockTypes!;
+    batches.push(blocks);
+    const defaults = blocks.map((block) => ({ block, states: {} as States }));
+    if (fault === "short") defaults.pop();
+    if (fault === "id") defaults[0]!.block = "minecraft:other";
+    if (fault === "state") defaults[0]!.states = { bad: NaN };
+    return { statusCode: 0, statusMessage: "", data: { defaults } };
+  };
+  const run = () =>
+    f.schematic.execute({
+      action: "plan",
+      transform: { rotation: 90 },
+      regions: Array.from({ length: 66 }, (_, x) => ({
+        x,
+        y: 64,
+        z: 0,
+        block: "minecraft:material_" + (x % 65),
+      })),
+    });
+  for (const kind of ["short", "id", "state", "valid", "valid"]) {
+    fault = kind;
+    const result = await run();
+    expect(result.success).toBe(kind === "valid");
+  }
+  expect(batches.map((batch) => batch.length)).toEqual([
+    64, 1, 64, 1, 64, 1, 64, 1,
+  ]);
+  f.schematic.setWorld(null);
+  f.schematic.setWorld(f.world);
+  expect((await run()).success).toBe(true);
+  expect(batches).toHaveLength(10);
+  expect(f.writes).toHaveLength(0);
+});

@@ -9,6 +9,7 @@ export const PACK_CAPABILITIES = {
     regionReadiness: true,
     regionReads: true,
     regionRanges: true,
+    materialDefaults: true,
     compactReads: true,
     agentEvents: true,
     jobEvents: true,

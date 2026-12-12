@@ -1,12 +1,18 @@
 import { BlockPermutation, BlockStates, BlockTypes } from "@minecraft/server";
 
+import type { BlockDefaults } from "./task-protocol.js";
+
 /** Metadata comes from this running world's registry, never an external wiki. */
-export function describeBlock(block: string) {
+export function blockDefaults(block: string): BlockDefaults {
   if (!/^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/.test(block) || block.length > 128)
     throw new Error("Invalid block ID");
   const id = block.includes(":") ? block : `minecraft:${block}`;
   if (!BlockTypes.get(id)) throw new Error(`Unknown block ID: ${id}`);
-  const defaults = BlockPermutation.resolve(id).getAllStates();
+  return { block: id, states: BlockPermutation.resolve(id).getAllStates() };
+}
+
+export function describeBlock(block: string) {
+  const { block: id, states: defaults } = blockDefaults(block);
   return {
     block: id,
     source: "runtime_registry",

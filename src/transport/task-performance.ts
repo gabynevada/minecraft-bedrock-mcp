@@ -127,6 +127,7 @@ export function taskWorkUnits(task: Task): number {
       task.count ??
       0
     );
+  if (task.op === "defaults") return task.blockTypes?.length ?? 0;
   if (task.locations) return task.locations.length;
   if (task.columns) return task.columns.length;
   if (task.op === "heightmap") return task.count ?? 0;

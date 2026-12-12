@@ -179,3 +179,13 @@ separately from the optional network bot. Suite receipts go to
 environment. Inspect both suite receipts and optional-check skips when reporting
 coverage. Current implementation validation is recorded separately in the
 [implementation plan](tool-contract-implementation.md).
+
+### Volume planning and material defaults
+
+`src/scan/planner.ts` chooses full slices, selected runs or pooled coordinates
+from the negotiated capabilities and the coverage grid. Recovery only reads
+unobserved positions. Lease ownership and cancellation stay in the reader.
+Transformed and checkpointed schematics resolve up to 64 distinct runtime
+defaults per task. Older packs use individual registry descriptions. The
+512-entry cache belongs to a world connection and publishes a lookup only
+after validating the complete response, including block order and state types.

@@ -354,6 +354,9 @@ export class PackWorldAdapter implements World {
     return this.bridge.entityOp(args);
   }
 
+  get supportsMaterialDefaults(): boolean {
+    return this.bridge.supportsMaterialDefaults;
+  }
   get supportsCompactReads(): boolean {
     return this.bridge.supportsCompactReads;
   }

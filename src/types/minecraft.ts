@@ -339,6 +339,7 @@ export interface World {
   readonly readEpoch?: number;
   readonly supportsRegionReads?: boolean;
   readonly supportsRegionRanges?: boolean;
+  readonly supportsMaterialDefaults?: boolean;
   readonly supportsCompactReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;
   soundOp(args: SoundOpArgs): Promise<PackOpResult>;

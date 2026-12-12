@@ -1,3 +1,5 @@
+import { planVolumeReads, type RegionSlice } from "./planner.js";
+import { object, blockId, states } from "./block-data.js";
 import { volumePosition, volumeIndex } from "./grid.js";
 import { agentContext } from "../agent/context.js";
 import type { World, Vector3 } from "../types/minecraft.js";
@@ -165,35 +167,6 @@ async function retryLoaded(
       }
     }
   }
-}
-
-function object(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function blockId(value: unknown): value is string {
-  return (
-    typeof value === "string" && /^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(value)
-  );
-}
-
-function states(value: unknown): BlockSample["states"] | null {
-  const record = object(value);
-  if (!record) return null;
-  if (
-    Object.values(record).some(
-      (v) =>
-        typeof v !== "string" &&
-        typeof v !== "boolean" &&
-        !(typeof v === "number" && Number.isFinite(v))
-    )
-  )
-    return null;
-  return Object.fromEntries(
-    Object.entries(record).sort(([a], [b]) => a.localeCompare(b))
-  ) as BlockSample["states"];
 }
 
 function coverage(requested: number, observed: number): Coverage {
@@ -366,39 +339,19 @@ async function scanVolume(
     }
     return slot;
   };
-  // Keep small gaps pooled across slices in one coordinate batch. A larger
-  // gap can instead use one palette response for up to 2,048 selected cells.
-  const selections = new Map<number, number[]>();
   const compactMissing = new Set<number>();
-  const sliceSize = SCAN_LIMITS.REGION_BATCH;
   let readCalls = 0;
-  const sweep = async () => {
-    const offsets: number[] = [];
-    const pending: Array<ReturnType<typeof volumePosition>> = [];
-    selections.clear();
-    for (let start = 0; start < indices.length; start += sliceSize) {
-      if (world.supportsRegionReads && compactMissing.has(start)) {
-        offsets.push(start);
-        continue;
-      }
-      const missing: number[] = [];
-      const count = Math.min(sliceSize, indices.length - start);
-      for (let i = 0; i < count; i++) if (!indices[start + i]) missing.push(i);
-      if (
-        world.supportsRegionRanges &&
-        missing.length > SCAN_LIMITS.VOLUME_BATCH &&
-        missing.length < count
-      ) {
-        selections.set(start, missing);
-        offsets.push(start);
-      } else
-        for (const i of missing)
-          pending.push(volumePosition(bounds, start + i));
-    }
+  const sweep = async (initial = false) => {
+    const { slices, locations } = planVolumeReads(
+      world,
+      bounds,
+      indices,
+      initial ? undefined : compactMissing
+    );
     compactMissing.clear();
-    if (offsets.length) await compactSweep(offsets);
+    if (slices.length) await compactSweep(slices, initial);
     await readBatches(
-      pending,
+      locations,
       SCAN_LIMITS.VOLUME_BATCH,
       async (batch) => {
         checkCancellation();
@@ -426,34 +379,21 @@ async function scanVolume(
       { scope: world }
     );
   };
-  const compactSweep = async (offsets: number[], initial = false) => {
-    // Pending slices are untouched, including those skipped after a failed
-    // native request. Only retry transport failures in compact form once.
-    if (initial) for (const offset of offsets) compactMissing.add(offset);
+  const compactSweep = async (slices: RegionSlice[], initial: boolean) => {
+    // A stopped window leaves its undispatched slices eligible for recovery.
+    if (initial) for (const slice of slices) compactMissing.add(slice.offset);
     await readBatches(
-      offsets,
+      slices,
       1,
-      async ([offset]) => {
+      async ([slice]) => {
         checkCancellation();
-        const start = offset!;
-        const count = Math.min(
-          SCAN_LIMITS.REGION_BATCH,
-          indices.length - start
-        );
-        const selection = selections.get(start);
-        const ranges: [number, number][] = [];
-        if (selection)
-          for (const i of selection) {
-            const last = ranges[ranges.length - 1];
-            if (last && last[0] + last[1] === i) last[1]++;
-            else ranges.push([i, 1]);
-          }
+        const { offset: start, count, selection, ranges } = slice!;
         const expected = selection?.length ?? count;
         readCalls++;
         try {
           const response = await world.blockQueryOp({
             op: "scan_region",
-            ...(selection ? { ranges } : {}),
+            ...(ranges ? { ranges } : {}),
             from: bounds.min,
             to: bounds.max,
             offset: start,
@@ -485,7 +425,7 @@ async function scanVolume(
             if (!selection) compactMissing.add(start);
             // On a large cold read, drain the in-flight window and acquire
             // the lease before sending the rest of the same unloaded area.
-            return !(initial && start === 0 && offsets.length > 4);
+            return !(initial && start === 0 && slices.length > 4);
           }
           const remap = new Uint16Array(data.palette.length);
           const local = data.palette.map((entry: unknown) => {
@@ -519,23 +459,11 @@ async function scanVolume(
       {
         scope: world,
         rolling: true,
-        cost: ([offset]) =>
-          Math.ceil(
-            Math.min(SCAN_LIMITS.REGION_BATCH, indices.length - offset!) /
-              SCAN_LIMITS.VOLUME_BATCH
-          ),
+        cost: ([slice]) => Math.ceil(slice!.count / SCAN_LIMITS.VOLUME_BATCH),
       }
     );
   };
-  if (world.supportsRegionReads) {
-    await compactSweep(
-      Array.from(
-        { length: Math.ceil(indices.length / sliceSize) },
-        (_, i) => i * sliceSize
-      ),
-      true
-    );
-  } else await sweep();
+  await sweep(true);
   await retryLoaded(world, bounds, sweep, () => !indices.includes(0));
   checkCancellation();
   return {

@@ -19,7 +19,7 @@ import {
   transformStates,
   type SchematicTransform,
 } from "./schematic-transform.js";
-import { readBatches } from "../../utils/bounded-reads.js";
+import { MaterialDefaults } from "../../scan/materials.js";
 import { volumeIndex, volumePosition } from "../../scan/grid.js";
 import { readPackedVolume } from "../../scan/reader.js";
 import { exportSchematic, validatePalette } from "../../scan/export.js";
@@ -263,7 +263,7 @@ export class SchematicTool extends BaseTool {
   private readonly checkpoints = new SchematicCheckpoints();
   // The runtime registry belongs to one connected world. Cache only
   // successful lookups, never a caller's cancellable in-flight request.
-  private readonly registryDefaults = new Map<string, BlockStates>();
+  private readonly registryDefaults = new MaterialDefaults();
   private worldEpoch = 0;
   override setWorld(world: World | null): void {
     if (world !== this.world) {
@@ -533,32 +533,11 @@ export class SchematicTool extends BaseTool {
               },
             }
           : this.boxBounds(byBlock);
-      const defaults = new Map<string, BlockStates>();
       const groups = [...byBlock.values()];
-      const materials = [...new Set(groups.map(({ spec }) => spec.block))];
-      const missing = materials.filter((block) => {
-        const cached = this.registryDefaults.get(block);
-        if (cached) defaults.set(block, cached);
-        return !cached;
-      });
-      await readBatches(
-        missing,
-        1,
-        async ([block]) => {
-          if (this.worldEpoch !== epoch)
-            throw new Error("World changed before schematic lookup");
-          const states = await this.runtimeStates(world, block!);
-          if (this.worldEpoch !== epoch)
-            throw new Error("World changed during schematic lookup");
-          if (this.registryDefaults.size >= 512)
-            this.registryDefaults.delete(
-              this.registryDefaults.keys().next().value!
-            );
-          this.registryDefaults.set(block!, states);
-          defaults.set(block!, states);
-          return true;
-        },
-        { scope: world }
+      const defaults = await this.registryDefaults.resolve(
+        world,
+        groups.map(({ spec }) => spec.block),
+        () => this.worldEpoch === epoch
       );
       if (this.worldEpoch !== epoch)
         throw new Error("World changed during schematic lookup");
@@ -924,31 +903,6 @@ export class SchematicTool extends BaseTool {
       };
     }
     return result;
-  }
-
-  private async runtimeStates(
-    world: World,
-    block: string
-  ): Promise<BlockStates> {
-    const result = await world.blockQueryOp({
-      op: "describe",
-      blockType: block,
-    });
-    const data = result.data as { example?: { states?: unknown } } | undefined;
-    const states = data?.example?.states;
-    if (
-      result.statusCode < 0 ||
-      !states ||
-      typeof states !== "object" ||
-      Array.isArray(states) ||
-      Object.values(states).some(
-        (value) => !["string", "number", "boolean"].includes(typeof value)
-      )
-    )
-      throw new Error(
-        `Runtime defaults unavailable for ${block}; transformation/checkpoint placement refused`
-      );
-    return states as BlockStates;
   }
 
   private boxBounds(groups: Map<string, BlockGroup>): Bounds3 {

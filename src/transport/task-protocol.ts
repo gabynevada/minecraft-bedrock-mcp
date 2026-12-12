@@ -93,8 +93,10 @@ export interface TaskBlockQueryOp {
     | "heightmap"
     | "view"
     | "loaded"
+    | "defaults"
     | "describe"
     | "catalog";
+  blockTypes?: string[];
   prefix?: string;
   /** scan_region: x-fastest linear slice; catalog: result offset. */
   offset?: number;
@@ -275,6 +277,7 @@ export const PACK_CAPABILITIES = {
   regionReadiness: true,
   regionReads: true,
   regionRanges: true,
+  materialDefaults: true,
   compactReads: true,
   agentEvents: true,
   jobEvents: true,
@@ -299,6 +302,10 @@ export function negotiateCapabilities(
   return c;
 }
 
+export interface BlockDefaults {
+  block: string;
+  states: BlockInfo["states"];
+}
 export interface PollResponse {
   tasks: Task[];
   connected: boolean;
