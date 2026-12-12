@@ -14,10 +14,12 @@ import type {
   Vec3,
 } from "./pack-bridge.js";
 import { PackTaskError } from "./pack-errors.js";
-import type {
-  BlockWriteOperation,
-  BlockWriteReceipt,
-  BlockWriteBatchOptions,
+import {
+  BLOCK_WRITE_BATCH_LIMIT,
+  validWriteBatch,
+  type BlockWriteOperation,
+  type BlockWriteReceipt,
+  type BlockWriteBatchOptions,
 } from "../types/block-writes.js";
 import type {
   World,
@@ -262,13 +264,19 @@ export class PackWorldAdapter implements World {
   get supportsGuardedWrites(): boolean {
     return this.bridge.supportsGuardedWrites;
   }
+  get supportsSmallWriteBatches(): boolean {
+    return this.bridge.supportsSmallWriteBatches;
+  }
   async writeBlocks(
     operations: BlockWriteOperation[],
     options: BlockWriteBatchOptions = {}
   ): Promise<BlockWriteReceipt[]> {
-    if (operations.length > 64)
-      throw new Error("Block write batch capped at 64 operations");
     if (operations.length === 0) return [];
+    const smallWrites = operations.length > BLOCK_WRITE_BATCH_LIMIT;
+    if (smallWrites && !this.supportsSmallWriteBatches)
+      throw new Error("Block write batch capped at 64 operations");
+    if (!validWriteBatch(operations, smallWrites))
+      throw new Error("Invalid block write batch size or volume");
     if (options.requireLoaded && !this.supportsGuardedWrites)
       throw new RegionNotLoadedError();
     if (this.bridge.supportsBulkBlockWrites) {
@@ -276,6 +284,7 @@ export class PackWorldAdapter implements World {
         type: "blockWriteBatchOp",
         id: randomUUID(),
         operations,
+        ...(smallWrites ? { smallWrites: true } : {}),
         stopOnError: options.stopOnError !== false,
         ...(options.requireLoaded ? { requireLoaded: true } : {}),
       });

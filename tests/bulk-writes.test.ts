@@ -16,7 +16,9 @@ function operation(index: number, volume = 1): BlockWriteOperation {
   };
 }
 
-function worldWith(writes: Pick<World, "writeBlocks">): World {
+function worldWith(
+  writes: Pick<World, "writeBlocks" | "supportsSmallWriteBatches">
+): World {
   return {
     runCommand: async () => ({ statusCode: -1, statusMessage: "No lease" }),
     ...writes,
@@ -113,7 +115,7 @@ describe("ordered bulk writes", () => {
     ]);
   });
 
-  test("cancellation drains the active batch and prevents the next one", async () => {
+  test.each([64, 256])("cancellation drains %i writes", async (limit) => {
     const abort = new AbortController();
     const gate = Promise.withResolvers<void>();
     const started = Promise.withResolvers<void>();
@@ -121,6 +123,7 @@ describe("ordered bulk writes", () => {
     let settled = false;
     const receipts: BlockWriteReceipt[] = [];
     const world = worldWith({
+      supportsSmallWriteBatches: limit > 64,
       writeBlocks: async (batch) => {
         calls++;
         expect(agentContext.getStore()?.signal).toBeUndefined();
@@ -140,7 +143,7 @@ describe("ordered bulk writes", () => {
       () =>
         writeBlockBatches(
           world,
-          Array.from({ length: 65 }, (_, i) => operation(i)),
+          Array.from({ length: limit + 1 }, (_, i) => operation(i)),
           (receipt) => receipts.push(receipt)
         ).finally(() => {
           settled = true;
@@ -153,7 +156,7 @@ describe("ordered bulk writes", () => {
     gate.resolve();
     await expect(pending).rejects.toThrow("cancelled");
     expect(calls).toBe(1);
-    expect(receipts).toHaveLength(64);
+    expect(receipts).toHaveLength(limit);
   });
 
   test("does not replay an ambiguous transport failure or trust incomplete receipts", async () => {

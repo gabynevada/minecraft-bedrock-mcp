@@ -5,6 +5,7 @@ import {
   regionBox,
   regionLocation,
   RegionPalette,
+  readRegionSlice,
 } from "../behavior-pack/src/region-scan.js";
 import { readVolume } from "../src/scan/reader.js";
 import type { Bounds3 } from "../src/scan/types.js";
@@ -251,6 +252,114 @@ test("native box predicates only apply to complete cuboids", () => {
     to: { x: 23, y: 64, z: -6 },
   });
 });
+
+test("irregular scans stitch confirmed air, mixed states and unloaded cells in order", async () => {
+  const layout = regionScanLayout(
+    bounds.min,
+    { x: 15, y: 87, z: 15 },
+    13,
+    2048
+  );
+  const sample = ({ x, y, z }: Bounds3["min"]) => {
+    if (x === 6 && z === -8 && y !== 67) return null;
+    if ((y === 64 && z > -8) || (y === 67 && z < 5))
+      return { block: "minecraft:air", states: {} };
+    return {
+      block: "minecraft:oak_stairs",
+      states: { weirdo_direction: (x + 8) % 4 },
+    };
+  };
+  const expected = new RegionPalette();
+  for (let i = 0; i < layout.count; i++)
+    expected.add(sample(regionLocation(layout, i)));
+  const probes: Bounds3[] = [];
+  let reads = 0;
+  let pauses = 0;
+  const result = await readRegionSlice(
+    layout,
+    undefined,
+    async (min, max) => {
+      probes.push({ min, max });
+      return min.y !== 65;
+    },
+    (point) => {
+      reads++;
+      return sample(point);
+    },
+    async () => {
+      pauses++;
+    }
+  );
+  expect(probes).toEqual([
+    { min: { x: -8, y: 64, z: -7 }, max: { x: 15, y: 64, z: 15 } },
+    { min: { x: -8, y: 65, z: -8 }, max: { x: 15, y: 66, z: 15 } },
+    { min: { x: -8, y: 67, z: -8 }, max: { x: 15, y: 67, z: 4 } },
+  ]);
+  expect(reads).toBe(11 + 1152 + 21);
+  expect(pauses).toBe(1 + 72 + 2);
+  expect(result.palette).toEqual(expected.palette);
+  expect(result.indices).toEqual(expected.indices);
+});
+
+test("large partial retries skip air predicates and read only requested cells", async () => {
+  const layout = regionScanLayout(bounds.min, bounds.max, 13, 2048);
+  const selected = regionSelection(layout.count, [
+    [7, 256],
+    [1000, 512],
+  ])!;
+  const reads: Bounds3["min"][] = [];
+  const result = await readRegionSlice(
+    layout,
+    selected,
+    async () => {
+      throw new Error("unexpected probe");
+    },
+    (point) => {
+      reads.push(point);
+      return null;
+    },
+    () => undefined
+  );
+  expect(reads).toEqual(selected.map((i) => regionLocation(layout, i)));
+  expect(result.indices).toEqual(Array<number>(selected.length).fill(-1));
+});
+
+test("native air coverage includes irregular slices and keeps aligned slices intact", async () => {
+  for (const [side, fallback] of [
+    [24, 384],
+    [30, 540],
+    [31, 651],
+    [32, 0],
+  ] as const) {
+    const min = { x: 0, y: 0, z: 0 };
+    const max = { x: side - 1, y: side - 1, z: side - 1 };
+    let reads = 0;
+    for (let offset = 0; offset < side ** 3; offset += 2048) {
+      const count = Math.min(2048, side ** 3 - offset);
+      const layout = regionScanLayout(min, max, offset, count);
+      let probes = 0;
+      const result = await readRegionSlice(
+        layout,
+        undefined,
+        async () => {
+          probes++;
+          return true;
+        },
+        () => {
+          reads++;
+          return { block: "minecraft:air", states: {} };
+        },
+        () => undefined
+      );
+      expect(probes).toBeLessThanOrEqual(5);
+      if (side === 32) expect(probes).toBe(1);
+      expect(result.indices).toEqual(Array<number>(count).fill(0));
+      expect(result.palette).toEqual([{ block: "minecraft:air", states: {} }]);
+    }
+    expect(reads).toBe(fallback);
+  }
+});
+
 test("sparse region selections require sorted non-overlapping in-bounds runs", () => {
   expect(
     regionSelection(7, [

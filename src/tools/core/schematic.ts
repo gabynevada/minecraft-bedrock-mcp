@@ -15,6 +15,7 @@ import {
   hasTransform,
   mergeRuntimeStates,
   transformPosition,
+  transformVoxelGrid,
   transformStates,
   type SchematicTransform,
 } from "./schematic-transform.js";
@@ -24,11 +25,11 @@ import { readPackedVolume } from "../../scan/reader.js";
 import { exportSchematic, validatePalette } from "../../scan/export.js";
 import {
   calculateVolume,
+  consumeGrid,
   optimizeBlocks,
   Position,
   Rectangle,
 } from "../../utils/block-optimizer.js";
-import { boundsOfRectangles } from "../../utils/integration/ensure-loaded.js";
 import {
   withWriteRegion,
   writeBlockBatches,
@@ -56,7 +57,7 @@ function permutationKey(spec: BlockSpec): string {
 
 interface BlockGroup {
   spec: BlockSpec;
-  points: Position[];
+  slot: number;
   boxes: Rectangle[];
 }
 
@@ -229,8 +230,8 @@ interface SchematicArgs {
  *      air also preserves by default, but `air_mode: "place"` clears it.
  *
  * All coordinates are world coordinates; an optional `origin` {x,y,z} is
- * added to every coordinate. Independent cuboids stay compact. Irregular
- * inputs use the point optimizer after resolving ordered overlaps. Then
+ * added to every coordinate. Independent cuboids stay compact. Fragmented
+ * RLE uses a palette grid, and ordered overlays use compressed coordinates. Then
  * oversized boxes are split to the 32768-block fill limit, and the entire
  * structure is written inside a single temporary ticking area
  * (`withLoadedRegion`) so it succeeds even with no player nearby.
@@ -398,7 +399,7 @@ export class SchematicTool extends BaseTool {
       const key = permutationKey(spec);
       let group = byBlock.get(key);
       if (!group) {
-        group = { spec, points: [], boxes: [] };
+        group = { spec, slot: byBlock.size + 1, boxes: [] };
         byBlock.set(key, group);
       }
       return group;
@@ -407,6 +408,9 @@ export class SchematicTool extends BaseTool {
       !b || b === "skip" || (args.air_mode !== "place" && AIR_IDS.has(b));
     let expandedCells = 0;
     let resolvedOverlaps = false;
+    let dense:
+      | { grid: Uint32Array; size: [number, number, number] }
+      | undefined;
 
     // ---- Parse input ----
     try {
@@ -450,14 +454,17 @@ export class SchematicTool extends BaseTool {
                     spec,
                   });
           }
-          for (const { point, spec } of finalCells.values())
-            groupFor(spec).points.push(point);
-          for (const group of byBlock.values()) {
-            group.boxes = optimizeBlocks(group.points).rectangles.map(
+          const points = new Map<BlockGroup, Position[]>();
+          for (const { point, spec } of finalCells.values()) {
+            const group = groupFor(spec);
+            const list = points.get(group);
+            if (list) list.push(point);
+            else points.set(group, [point]);
+          }
+          for (const [group, list] of points)
+            group.boxes = optimizeBlocks(list).rectangles.map(
               compressed.expand
             );
-            group.points = [];
-          }
         }
       } else if (
         Array.isArray(args?.palette) &&
@@ -471,6 +478,11 @@ export class SchematicTool extends BaseTool {
           y: oy + Math.floor(i / (sx * sz)),
           z: oz + (Math.floor(i / sx) % sz),
         });
+        // Highly fragmented input already has work proportional to its volume.
+        // Keep one slot per cell instead of a point object and string key.
+        if (args.voxels.length > 1 && args.voxels.length * 4 > expandedCells)
+          dense = { grid: new Uint32Array(expandedCells), size: [sx, sy, sz] };
+        const paletteGroups: BlockGroup[] = [];
         let idx = 0; // x fastest, then z, then y
         for (const pair of args.voxels) {
           const start = idx;
@@ -478,14 +490,11 @@ export class SchematicTool extends BaseTool {
           const pi = pair[1]!;
           const raw = args.palette[pi]!;
           if (isSkip(raw)) continue;
-          const group = groupFor({
+          const group = (paletteGroups[pi] ??= groupFor({
             block: this.normalizeBlockId(raw),
             states: args.paletteStates?.[pi] ?? {},
-          });
-          // For highly fragmented data the point path avoids storing a box
-          // and coordinate cuts for almost every individual voxel.
-          if (args.voxels.length > 1 && args.voxels.length * 4 > expandedCells)
-            for (let i = start; i < idx; i++) group.points.push(point(i));
+          }));
+          if (dense) dense.grid.fill(group.slot, start, idx);
           else addRun(group.boxes, start, idx, sx, sx * sz, point);
         }
       } else {
@@ -518,7 +527,7 @@ export class SchematicTool extends BaseTool {
                 z: oz + args.size[2]! - 1,
               },
             }
-          : this.pointBounds(byBlock);
+          : this.boxBounds(byBlock);
       const defaults = new Map<string, BlockStates>();
       const groups = [...byBlock.values()];
       const materials = [...new Set(groups.map(({ spec }) => spec.block))];
@@ -548,6 +557,7 @@ export class SchematicTool extends BaseTool {
       );
       if (this.worldEpoch !== epoch)
         throw new Error("World changed during schematic lookup");
+      const slots = dense && new Uint32Array(groups.length + 1);
       byBlock.clear();
       for (const group of groups) {
         const base = defaults.get(group.spec.block)!;
@@ -585,15 +595,33 @@ export class SchematicTool extends BaseTool {
             );
           return transformed;
         };
-        for (const point of group.points) target.points.push(convert(point));
+        if (slots) slots[group.slot] = target.slot;
         for (const { from, to } of group.boxes)
           target.boxes.push(orderedBox(convert(from), convert(to)));
       }
+      if (dense && slots)
+        dense = transformVoxelGrid(
+          dense.grid,
+          dense.size,
+          args.transform ?? {},
+          slots
+        );
     }
 
     // Re-optimize in destination axis order when rotation or runtime
     // defaults can change which neighboring boxes coalesce.
-    if (
+    if (dense) {
+      const groups = [...byBlock.values()];
+      consumeGrid(dense.grid, dense.size, (slot, x, y, z, x2, y2, z2) => {
+        const to = { x: ox + x2, y: oy + y2, z: oz + z2 };
+        if (!Number.isSafeInteger(to.x) || !Number.isSafeInteger(to.z))
+          throw new Error("Transformed coordinates exceed safe integer bounds");
+        groups[slot - 1]!.boxes.push({
+          from: { x: ox + x, y: oy + y, z: oz + z },
+          to,
+        });
+      });
+    } else if (
       args.voxels ||
       (resolvedOverlaps && (hasTransform(args.transform) || checkpoint))
     )
@@ -609,20 +637,25 @@ export class SchematicTool extends BaseTool {
       requested: number;
       fillOps: number;
     }> = [];
-    for (const [key, { spec, points, boxes }] of byBlock) {
-      const rectangles = boxes.length
-        ? boxes.sort(
-            (a, b) =>
-              a.from.x - b.from.x || a.from.y - b.from.y || a.from.z - b.from.z
-          )
-        : optimizeBlocks(points).rectangles;
+    for (const [key, { spec, boxes }] of byBlock) {
+      if (!dense && args.action !== "plan")
+        boxes.sort(
+          (a, b) =>
+            a.from.x - b.from.x || a.from.y - b.from.y || a.from.z - b.from.z
+        );
       let requested = 0;
       let ops = 0;
-      for (const rect of rectangles) {
-        requested += calculateVolume(rect);
-        for (const piece of this.splitRect(rect)) {
-          jobs.push({ key, spec, rect: piece });
+      for (const rect of boxes) {
+        const volume = calculateVolume(rect);
+        requested += volume;
+        if (volume <= SchematicTool.MAX_FILL) {
+          if (args.action !== "plan") jobs.push({ key, spec, rect });
           ops++;
+        } else {
+          const pieces = this.splitRect(rect);
+          ops += pieces.length;
+          if (args.action !== "plan")
+            for (const piece of pieces) jobs.push({ key, spec, rect: piece });
         }
       }
       perBlock.push({
@@ -633,23 +666,16 @@ export class SchematicTool extends BaseTool {
       });
     }
 
-    // Clear air, place supports bottom-up, then lower halves and bed feet
-    // before their partners, regardless of the order of palette entries.
-    const phase = ({ block, states }: BlockSpec) => {
-      if (AIR_IDS.has(block)) return 0;
-      const second = states.upper_block_bit ?? states.head_piece_bit;
-      if (second === undefined) return 1;
-      return second ? 3 : 2;
+    const { min, max } = this.boxBounds(byBlock);
+    const bounds = {
+      minX: min.x,
+      minY: min.y,
+      minZ: min.z,
+      maxX: max.x,
+      maxY: max.y,
+      maxZ: max.z,
     };
-    if (args.air_mode === "place" || jobs.some((job) => phase(job.spec) > 1)) {
-      jobs.sort(
-        (a, b) => phase(a.spec) - phase(b.spec) || a.rect.from.y - b.rect.from.y
-      );
-    }
-
-    const allRects = jobs.map((j) => j.rect);
-    const bounds = boundsOfRectangles(allRects);
-    if (checkpoint && bounds) {
+    if (checkpoint) {
       const expected = checkpoint.original.bounds;
       if (
         bounds.minX < expected.min.x ||
@@ -688,14 +714,28 @@ export class SchematicTool extends BaseTool {
           expandedCells,
           overlapCells: args.voxels ? 0 : expandedCells - uniqueCells,
           uniqueCells,
-          fillOps: jobs.length,
+          fillOps: perBlock.reduce((sum, block) => sum + block.fillOps, 0),
           perBlock: perBlock.map(({ key: _key, ...block }) => block),
-          preview: this.preview(byBlock),
+          preview: this.preview(byBlock, { min, max }),
           ...(args.transform ? { transform: args.transform } : {}),
           worldValidated: false,
           atomic: false,
         },
       };
+    }
+
+    // Clear air, place supports bottom-up, then lower halves and bed feet
+    // before their partners, regardless of the order of palette entries.
+    const phase = ({ block, states }: BlockSpec) => {
+      if (AIR_IDS.has(block)) return 0;
+      const second = states.upper_block_bit ?? states.head_piece_bit;
+      if (second === undefined) return 1;
+      return second ? 3 : 2;
+    };
+    if (args.air_mode === "place" || jobs.some((job) => phase(job.spec) > 1)) {
+      jobs.sort(
+        (a, b) => phase(a.spec) - phase(b.spec) || a.rect.from.y - b.rect.from.y
+      );
     }
 
     // ---- Place everything inside ONE ticking area ----
@@ -810,7 +850,7 @@ export class SchematicTool extends BaseTool {
         placedTotal,
         missing,
         fillOps: jobs.length,
-        bounds: bounds ? { ...bounds } : null,
+        bounds,
         perBlock: perBlock.map((b) => ({
           block: b.block,
           states: b.states,
@@ -906,29 +946,22 @@ export class SchematicTool extends BaseTool {
     return states as BlockStates;
   }
 
-  private pointBounds(groups: Map<string, BlockGroup>): Bounds3 {
+  private boxBounds(groups: Map<string, BlockGroup>): Bounds3 {
     const min = { x: Infinity, y: Infinity, z: Infinity };
     const max = { x: -Infinity, y: -Infinity, z: -Infinity };
-    const include = (point: Position) => {
-      min.x = Math.min(min.x, point.x);
-      min.y = Math.min(min.y, point.y);
-      min.z = Math.min(min.z, point.z);
-      max.x = Math.max(max.x, point.x);
-      max.y = Math.max(max.y, point.y);
-      max.z = Math.max(max.z, point.z);
-    };
-    for (const { points, boxes } of groups.values()) {
-      for (const point of points) include(point);
+    for (const { boxes } of groups.values())
       for (const { from, to } of boxes) {
-        include(from);
-        include(to);
+        min.x = Math.min(min.x, from.x);
+        min.y = Math.min(min.y, from.y);
+        min.z = Math.min(min.z, from.z);
+        max.x = Math.max(max.x, to.x);
+        max.y = Math.max(max.y, to.y);
+        max.z = Math.max(max.z, to.z);
       }
-    }
     return { min, max };
   }
 
-  private preview(groups: Map<string, BlockGroup>) {
-    const bounds = this.pointBounds(groups);
+  private preview(groups: Map<string, BlockGroup>, bounds: Bounds3) {
     const width = Math.min(32, bounds.max.x - bounds.min.x + 1);
     const depth = Math.min(32, bounds.max.z - bounds.min.z + 1);
     const top = new Map<string, { y: number; symbol: string }>();
@@ -939,7 +972,7 @@ export class SchematicTool extends BaseTool {
       block: string;
       states: BlockStates;
     }> = [];
-    for (const { spec, points, boxes } of groups.values()) {
+    for (const { spec, boxes } of groups.values()) {
       const symbol = alphabet[legend.length] ?? "?";
       if (legend.length < alphabet.length) legend.push({ symbol, ...spec });
       const mark = (x: number, y: number, z: number) => {
@@ -947,7 +980,6 @@ export class SchematicTool extends BaseTool {
         const key = `${x},${z}`;
         if (!top.has(key) || top.get(key)!.y < y) top.set(key, { y, symbol });
       };
-      for (const point of points) mark(point.x, point.y, point.z);
       // Only top faces intersecting the preview can contribute.
       for (const { from, to } of boxes)
         for (let x = from.x; x <= to.x && x < bounds.min.x + width; x++)

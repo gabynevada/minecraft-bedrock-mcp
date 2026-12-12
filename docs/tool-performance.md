@@ -6,6 +6,58 @@ changes described below on the same machine, Bedrock version and scene.
 
 ## Bridge and pack optimizations (2026-12-12)
 
+### Irregular scans and fragmented builds
+
+These medians compare `00626e8` with the updated bridge and pack. Planning
+uses Bun 1.4.5 with two warmups. Placement and reads use the disposable
+Bedrock 1.26.70.3 flat world with one warmup. Timings include validation.
+
+| Workload                            | Samples | Baseline |  Updated |
+| ----------------------------------- | ------: | -------: | -------: |
+| Plan 32³ stripes, 32 fills          |       9 | 29.39 ms | 12.17 ms |
+| Plan 32³ checkerboard, 32,768 fills |       9 | 41.94 ms | 15.61 ms |
+| Place 16×4×16 checkerboard          |       3 | 3,681 ms | 1,404 ms |
+| Loaded 24³ air read, RLE            |       5 | 1,210 ms | 1,094 ms |
+| Loaded 32³ air read, RLE            |       5 | 2,308 ms | 2,341 ms |
+
+The pack divides a contiguous slice into at most five boxes in traversal
+order. The existing strict air check applies to boxes of at least 128 cells.
+For a fully loaded, empty 24³ cube, 384 cells still require individual reads.
+The 32³ control already had aligned slices. Small timing differences include
+tick variation. Sparse recovery still reads only the requested positions.
+
+Candidate inspection estimates depth from the footprint and its one-column
+margin. In the placement fixture, terrain below a raised platform previously
+pushed the inspection over the 32,768-cell cap. The updated read returned
+all 5,832 cells, including the 1,024 patterned blocks and 324 platform blocks.
+
+Fragmented RLE uses a typed grid of permutation slots. Planning counts fills
+without allocating write jobs. Packs advertising `smallWriteBatches` accept
+up to 256 ordered writes of at most 16 cells each, with per-operation
+receipts and cooperative tick checks. This cuts the 1,024-block fixture from
+16 write requests to four. Larger fills and older packs retain the 64-operation
+limit. Cancellation drains the current group before stopping. A missing
+acknowledgement never authorizes replay.
+
+An isolated experiment polled immediately after each successful result POST
+for up to eight batches. The 24³ and 32³ medians were 1,085 and 2,396 ms.
+Single reads took 184 ms versus 198 ms for the same build with ordinary
+polling. There was no consistent gain, so the interval driver remains in
+place. A regression test loses a write acknowledgement after the bridge
+accepts it and verifies the follow-up read completes after reconnect.
+
+Run the planning modes locally and the last two commands separately on the
+disposable stack with the standard scene. The placement fixture restores its
+saved region. Use the same benchmark sources for both revisions. On the
+baseline, the final inspection fails after the placement timings are printed.
+
+```sh
+bun tests/bds/bridge-workloads.ts stripes
+bun tests/bds/bridge-workloads.ts checker
+bun tests/bds/fragmented-placement.ts
+MC_PERF_FILTER='^(single-block|read-air-13824|read-air-32768)$' MC_PERF_SAMPLES=5 bun tests/bds/tool-performance.ts
+```
+
 ### Transformed overlays, batch reads and region recovery
 
 The rotated planning benchmark covers a 64³ stone box with a 32³ dirt overlay.
@@ -135,8 +187,9 @@ previously observed states survive recovery. Failed lease removal
 remains tracked by world for a final attempt at graceful shutdown.
 
 Packs advertising `guardedWrites` check all intersecting chunks and vertical
-sections before starting a single batch of at most 64 operations and 32,768
-blocks. Only an explicit `REGION_NOT_LOADED` response with no receipts permits
+sections before starting a single batch. Ordinary guarded batches allow 64
+operations and 32,768 blocks. The small-write limits above apply when negotiated.
+Only an explicit `REGION_NOT_LOADED` response with no receipts permits
 fallback to a temporary ticking area. A partial result or lost acknowledgement
 cannot trigger this fallback. Longer builds and older packs keep the lease
 path. Solid cubes use one fill, and hollow cubes use up to six disjoint fills.

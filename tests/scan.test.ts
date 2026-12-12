@@ -11,9 +11,13 @@ import type {
 import type { SurfaceObservation } from "../src/scan/types.js";
 
 const bounds = { min: { x: 8, y: 65, z: 8 }, max: { x: 9, y: 67, z: 9 } };
-function fixture() {
+function fixture(roofSize = 3) {
   const calls: BlockQueryOpArgs[] = [];
   const changes = new Map<string, string | null>();
+  const terrain = new Map<
+    string,
+    { y: number; groundY?: number; groundBlock?: string }
+  >();
   let playerQuery: {
     yRot: number;
     xRot: number;
@@ -39,13 +43,15 @@ function fixture() {
           statusMessage: "",
           data: {
             columns: (a.columns ?? []).map((c) => {
-              const roof = c.x >= 0 && c.x <= 2 && c.z >= 0 && c.z <= 2;
+              const roof =
+                c.x >= 0 && c.x < roofSize && c.z >= 0 && c.z < roofSize;
               return {
                 ...c,
                 y: roof ? 70 : 64,
                 blockName: roof
                   ? "minecraft:oak_planks"
                   : "minecraft:grass_block",
+                ...terrain.get(`${c.x},${c.z}`),
               };
             }),
           },
@@ -74,6 +80,7 @@ function fixture() {
     world,
     calls,
     changes,
+    terrain,
     setPlayer: (q: typeof playerQuery) => {
       playerQuery = q;
     },
@@ -197,6 +204,61 @@ describe("scan task contract", () => {
     expect(data(inspected).historical).toBe(false);
     expect((data(inspected).bounds as typeof bounds).min.y).toBeLessThan(64);
     expect(inspected.message).toContain("inferred");
+  });
+  test("a distant low column cannot push a local inspection over the volume cap", async () => {
+    const f = fixture(16);
+    f.terrain.set("-2,0", { y: -60 });
+    const survey = await f.tool.execute({
+      action: "survey",
+      bounds: { min: { x: -2, z: -2 }, max: { x: 17, z: 17 } },
+      render: { format: "text" },
+    });
+    const candidates = data(survey).candidates as Array<{
+      id: string;
+      kind: string;
+    }>;
+    const inspected = await f.tool.execute({
+      action: "inspect",
+      snapshot_id: data(survey).snapshot_id,
+      candidate_id: candidates.find((c) => c.kind === "construction")!.id,
+      render: { format: "text" },
+    });
+    expect(inspected.success).toBe(true);
+    expect(data(inspected).bounds).toEqual({
+      min: { x: -1, y: 54, z: -1 },
+      max: { x: 16, y: 71, z: 16 },
+    });
+    expect(data(inspected).coverage).toMatchObject({
+      requested: 5832,
+      complete: true,
+    });
+    expect(inspected.message).toContain("explicit bounds");
+  });
+  test("inspection includes ground under the local margin and clamps at world bottom", async () => {
+    const f = fixture();
+    f.terrain.set("3,3", {
+      y: -50,
+      groundY: -64,
+      groundBlock: "minecraft:bedrock",
+    });
+    const survey = await f.tool.execute({
+      action: "survey",
+      target: { x: 1, z: 1 },
+      radius: 4,
+      render: { format: "text" },
+    });
+    const candidates = data(survey).candidates as Array<{
+      id: string;
+      kind: string;
+    }>;
+    const inspected = await f.tool.execute({
+      action: "inspect",
+      snapshot_id: data(survey).snapshot_id,
+      candidate_id: candidates.find((c) => c.kind === "construction")!.id,
+      render: { format: "text" },
+    });
+    expect(inspected.success).toBe(true);
+    expect(data(inspected).bounds).toMatchObject({ min: { y: -64 } });
   });
   test("site validation ignores historical snapshots and observes later obstruction", async () => {
     const f = fixture();

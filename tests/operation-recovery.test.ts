@@ -168,6 +168,63 @@ test("oversized native details retain a compact receipt instead of losing comple
   expect(received[0]?.data).toBeUndefined();
 });
 
+test("losing a result acknowledgement leaves the follow-up read available after reconnect", async () => {
+  bridge = new PackBridge(19938, 2000);
+  bridge.start();
+  const base = "http://127.0.0.1:19938/api";
+  const hello = async () => {
+    const response = await fetch(`${base}/hello`, {
+      method: "POST",
+      body: JSON.stringify({
+        agentGeneration: "world-1",
+        capabilities: { simulatedPlayer: true, resultReceipts: true },
+        players: [],
+      }),
+    });
+    expect(response.ok).toBe(true);
+  };
+  await hello();
+  const outbox = new ResultOutbox<TaskResult>();
+  const executed: string[] = [];
+  let loseReply = true;
+  const deliver = () =>
+    outbox.flush("world-1", async (body) => {
+      const response = await fetch(`${base}/results`, { method: "POST", body });
+      expect(response.ok).toBe(true);
+      if (loseReply) {
+        loseReply = false;
+        throw new Error("lost acknowledgement");
+      }
+    });
+  const cycle = async () => {
+    await deliver();
+    const response = await fetch(`${base}/poll`);
+    const { tasks } = (await response.json()) as {
+      tasks: { id: string; type: string }[];
+    };
+    await runTaskBatch(
+      tasks,
+      async (task) => {
+        executed.push(task.type);
+        return { id: task.id, statusCode: 0, statusMessage: "ok" };
+      },
+      deliver,
+      Date.now,
+      () => false,
+      (result) => outbox.retain(result)
+    );
+  };
+  const followUp = bridge
+    .runCommand("setblock 0 64 0 stone")
+    .then(() => bridge!.blockQueryOp({ op: "get", x: 0, y: 64, z: 0 }));
+  await expect(cycle()).rejects.toThrow("lost acknowledgement");
+  expect(executed).toEqual(["cmd"]);
+  await hello();
+  await cycle();
+  expect((await followUp).statusCode).toBe(0);
+  expect(executed).toEqual(["cmd", "blockQueryOp"]);
+});
+
 test("late native results reconcile unknown operations and duplicate acknowledgements do not replay writes", async () => {
   const port = 19937;
   bridge = new PackBridge(port, 100);

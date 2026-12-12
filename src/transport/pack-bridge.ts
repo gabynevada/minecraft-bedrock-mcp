@@ -12,9 +12,10 @@ import { agentContext } from "../agent/context.js";
 import type { AgentTask } from "../agent/protocol.js";
 import { AgentEvents, type AgentChange } from "../agent/events.js";
 import type {
-  BlockWriteOperation,
+  TaskBlockWriteBatchOp,
   BlockWriteReceipt,
 } from "../types/block-writes.js";
+export type { TaskBlockWriteBatchOp } from "../types/block-writes.js";
 import { readAdmissionSnapshot } from "../utils/bounded-reads.js";
 import { readCost, takeTasks, TaskPerformance } from "./task-performance.js";
 import { OperationReceipts, receiptOwner } from "./operation-receipts.js";
@@ -193,14 +194,6 @@ export interface TaskBlockWriteOp {
   to?: Vec3;
 }
 
-export interface TaskBlockWriteBatchOp {
-  requireLoaded?: boolean;
-  type: "blockWriteBatchOp";
-  id: string;
-  operations: BlockWriteOperation[];
-  stopOnError: boolean;
-}
-
 export interface TaskScoreboardOp {
   type: "scoreboardOp";
   id: string;
@@ -293,6 +286,7 @@ export interface HelloBody {
     simulatedPlayer?: boolean;
     biomes?: boolean;
     bulkBlockWrites?: boolean;
+    smallWriteBatches?: boolean;
     guardedWrites?: boolean;
     ownedEntityGroups?: boolean;
     blockWriteModes?: boolean;
@@ -426,6 +420,7 @@ export class PackBridge {
   private _lastPollAt = 0;
   private _supportsBiomes = false;
   supportsBulkBlockWrites = false;
+  supportsSmallWriteBatches = false;
   supportsGuardedWrites = false;
   supportsOwnedEntityGroups = false;
   supportsBlockWriteModes = false;
@@ -777,6 +772,9 @@ export class PackBridge {
         this._supportsBiomes = body.capabilities?.biomes === true;
         this.supportsBulkBlockWrites =
           body.capabilities?.bulkBlockWrites === true;
+        this.supportsSmallWriteBatches =
+          this.supportsBulkBlockWrites &&
+          body.capabilities?.smallWriteBatches === true;
         this.supportsGuardedWrites =
           this.supportsBulkBlockWrites &&
           body.capabilities?.guardedWrites === true;
@@ -893,7 +891,7 @@ export class PackBridge {
             const failed =
               r.statusCode < 0 ||
               (Array.isArray(receipts) &&
-                receipts.some((receipt) => !receipt.success));
+                receipts.some((receipt) => receipt?.success !== true));
             this.finishPending(
               r.id,
               failed ? "failed" : "completed",

@@ -2,6 +2,9 @@ import { agentContext } from "../../agent/context.js";
 import type { World } from "../../types/minecraft.js";
 import {
   BLOCK_WRITE_BATCH_LIMIT,
+  SMALL_WRITE_BATCH_LIMIT,
+  SMALL_WRITE_VOLUME,
+  writeVolume,
   type BlockWriteOperation,
   type BlockWriteReceipt,
 } from "../../types/block-writes.js";
@@ -20,12 +23,38 @@ import { PackTaskError } from "../../transport/pack-errors.js";
 // fill keeps its existing semantics and travels alone.
 const BATCH_VOLUME_LIMIT = 32768;
 
-export function writeVolume(operation: BlockWriteOperation): number {
-  return (
-    (Math.abs(operation.to.x - operation.from.x) + 1) *
-    (Math.abs(operation.to.y - operation.from.y) + 1) *
-    (Math.abs(operation.to.z - operation.from.z) + 1)
-  );
+export { writeVolume };
+
+/** Only extend a contiguous group of small writes. Large state payloads
+ * retain the original batch size so grouping cannot exceed the task byte cap. */
+function batchEnd(
+  operations: readonly BlockWriteOperation[],
+  start: number,
+  allowSmall: boolean
+): number {
+  let end = start;
+  let volume = 0;
+  let limit =
+    allowSmall && operations.length - start > BLOCK_WRITE_BATCH_LIMIT
+      ? SMALL_WRITE_BATCH_LIMIT
+      : BLOCK_WRITE_BATCH_LIMIT;
+  while (end < operations.length && end - start < limit) {
+    const op = operations[end]!;
+    const nextVolume = writeVolume(op);
+    if (end > start && volume + nextVolume > BATCH_VOLUME_LIMIT) break;
+    if (
+      limit > BLOCK_WRITE_BATCH_LIMIT &&
+      (nextVolume > SMALL_WRITE_VOLUME ||
+        op.blockId.length > 512 ||
+        (op.states && JSON.stringify(op.states).length > 512))
+    ) {
+      limit = BLOCK_WRITE_BATCH_LIMIT;
+      if (end - start >= limit) break;
+    }
+    volume += nextVolume;
+    end++;
+  }
+  return end;
 }
 
 /** A single bounded batch can check readiness in the same pack task.
@@ -41,9 +70,10 @@ export async function withWriteRegion<T>(
   if (
     world.supportsGuardedWrites &&
     world.writeBlocks &&
-    operations.length <= BLOCK_WRITE_BATCH_LIMIT &&
-    operations.reduce((sum, op) => sum + writeVolume(op), 0) <=
-      BATCH_VOLUME_LIMIT
+    operations.length > 0 &&
+    writeVolume(operations[0]!) <= BATCH_VOLUME_LIMIT &&
+    batchEnd(operations, 0, !!world.supportsSmallWriteBatches) ===
+      operations.length
   ) {
     try {
       return await run(true);
@@ -126,14 +156,11 @@ export async function writeBlockBatches(
   };
   for (let start = 0; start < operations.length;) {
     check();
-    let end = start;
-    let volume = 0;
-    while (end < operations.length && end - start < BLOCK_WRITE_BATCH_LIMIT) {
-      const nextVolume = writeVolume(operations[end]!);
-      if (end > start && volume + nextVolume > BATCH_VOLUME_LIMIT) break;
-      volume += nextVolume;
-      end++;
-    }
+    const end = batchEnd(
+      operations,
+      start,
+      !!world.writeBlocks && !!world.supportsSmallWriteBatches
+    );
     const batch = operations.slice(start, end);
     const send = () =>
       world.writeBlocks
@@ -168,6 +195,21 @@ export async function writeBlockBatches(
         `Block write batch was not acknowledged; additional blocks may have been placed. ${error instanceof Error ? error.message : String(error)}`
       );
     }
+    if (
+      receipts.some(
+        (receipt, i) =>
+          typeof receipt?.success !== "boolean" ||
+          (batch.length > BLOCK_WRITE_BATCH_LIMIT &&
+            receipt.success &&
+            receipt.placed === undefined) ||
+          (receipt.placed !== undefined &&
+            (!Number.isSafeInteger(receipt.placed) ||
+              receipt.placed < 0 ||
+              i >= batch.length ||
+              receipt.placed > writeVolume(batch[i]!)))
+      )
+    )
+      throw new UncertainBlockWriteError("Invalid block write receipt");
     const firstFailure = receipts.findIndex((receipt) => !receipt.success);
     if (
       receipts.length === 0 ||

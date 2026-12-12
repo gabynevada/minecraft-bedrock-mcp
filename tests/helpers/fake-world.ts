@@ -11,7 +11,7 @@ import {
 } from "../../behavior-pack/src/region-scan.js";
 import { JobEngine } from "../../src/jobs/engine.js";
 import {
-  BLOCK_WRITE_BATCH_LIMIT,
+  validWriteBatch,
   type BlockWriteReceipt,
 } from "../../src/types/block-writes.js";
 import type { EntityVisual } from "../../src/utils/render/views.js";
@@ -321,10 +321,7 @@ export class FakeWorld {
       case "blockWriteOp":
         return this.handleBlockWriteOp(task);
       case "blockWriteBatchOp": {
-        if (
-          task.operations.length === 0 ||
-          task.operations.length > BLOCK_WRITE_BATCH_LIMIT
-        ) {
+        if (!validWriteBatch(task.operations, task.smallWrites === true)) {
           return fail(task.id, "Invalid block write batch size");
         }
         const receipts: BlockWriteReceipt[] = [];

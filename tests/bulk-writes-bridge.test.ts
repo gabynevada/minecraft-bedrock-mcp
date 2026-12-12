@@ -41,6 +41,99 @@ function fixture(bulk: boolean) {
 }
 
 describe("bulk write adapter protocol", () => {
+  test("negotiation extends only contiguous small writes and preserves receipt order", async () => {
+    const small = Array.from({ length: 330 }, (_, i) => ({
+      ...operations[0]!,
+      from: { x: i, y: 64, z: 0 },
+      to: { x: i, y: 79, z: 0 },
+    }));
+    const large = { ...small[0]!, to: { x: 0, y: 80, z: 0 } };
+    for (const enabled of [false, true]) {
+      const { bridge, sent } = fixture(true);
+      bridge.supportsSmallWriteBatches = enabled;
+      const input = [...small, large, ...small.slice(0, 64)];
+      const counts: number[] = [];
+      await writeBlockBatches(bridge.world, input, (r, i) => {
+        counts[i] = r.placed!;
+      });
+      const tasks = sent.filter((t) => t.type === "blockWriteBatchOp");
+      expect(tasks.map((t) => t.operations.length)).toEqual(
+        enabled ? [256, 74, 64, 1] : [64, 64, 64, 64, 64, 64, 11]
+      );
+      expect(
+        tasks.every(
+          (t) => t.smallWrites === (t.operations.length > 64 ? true : undefined)
+        )
+      ).toBe(true);
+      expect(tasks.flatMap((t) => t.operations)).toEqual(input);
+      expect(counts).toEqual(input.map((op) => (op === large ? 17 : 16)));
+    }
+  });
+
+  test("rejects an oversized or mixed extended group before its first mutation", async () => {
+    const { bridge, sent, world } = fixture(true);
+    bridge.supportsSmallWriteBatches = true;
+    const small = Array.from({ length: 257 }, () => operations[0]!);
+    const large = { ...small[0]!, to: { x: 16, y: 64, z: 0 } };
+    for (const batch of [small, [...small.slice(0, 64), large]]) {
+      await expect(bridge.world.writeBlocks(batch)).rejects.toThrow(
+        "size or volume"
+      );
+      expect(
+        world.executeTask({
+          type: "blockWriteBatchOp",
+          id: "bad",
+          stopOnError: false,
+          smallWrites: true,
+          operations: batch,
+        }).statusCode
+      ).toBeLessThan(0);
+    }
+    expect(sent).toHaveLength(0);
+    expect(world.getBlockDirect(0, 64, 0).block).toBe("minecraft:air");
+  });
+
+  test("a lost or invalid group preserves only earlier receipts and stops without replay", async () => {
+    for (const scenario of ["lost", "truncated", "impossible", "missing"]) {
+      const { bridge } = fixture(true);
+      bridge.supportsSmallWriteBatches = true;
+      let calls = 0;
+      bridge.enqueueTask = async (task) => {
+        calls++;
+        const receipts: BlockWriteReceipt[] = Array.from(
+          { length: 256 },
+          () => ({
+            success: true,
+            placed: 1,
+          })
+        );
+        if (calls === 2) {
+          if (scenario === "lost") throw new Error("Timed out after dispatch");
+          if (scenario === "truncated") receipts.pop();
+          if (scenario === "missing") delete receipts[0]!.placed;
+          if (scenario === "impossible") receipts[0]!.placed = 2;
+        }
+        return {
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "",
+          data: { receipts },
+        };
+      };
+      const acknowledged: number[] = [];
+      await expect(
+        writeBlockBatches(
+          bridge.world,
+          Array.from({ length: 513 }, () => operations[0]!),
+          (_, i) => acknowledged.push(i),
+          false
+        )
+      ).rejects.toBeInstanceOf(UncertainBlockWriteError);
+      expect(calls).toBe(2);
+      expect(acknowledged).toEqual(Array.from({ length: 256 }, (_, i) => i));
+    }
+  });
+
   for (const bulk of [true, false]) {
     test(`${bulk ? "capable" : "legacy"} pack preserves counts and states`, async () => {
       const { bridge, world, sent } = fixture(bulk);

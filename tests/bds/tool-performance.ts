@@ -65,6 +65,15 @@ const scenarios: Scenario[] = [
     },
   },
   {
+    label: "read-air-13824",
+    tool: "block_query",
+    args: {
+      op: "read",
+      format: "rle",
+      bounds: { min: { x: 0, y: 100, z: 0 }, max: { x: 23, y: 123, z: 23 } },
+    },
+  },
+  {
     label: "read-air-32768",
     tool: "block_query",
     args: {

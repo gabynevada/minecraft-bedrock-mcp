@@ -193,6 +193,25 @@ test("large fills and bulk writes retain twenty-task batches without reordering"
   ]);
 });
 
+test("extended write groups consume dispatch budget without crossing barriers", () => {
+  const position = { x: 0, y: 64, z: 0 };
+  const groups = Array.from({ length: 3 }, (_, i): Task => ({
+    type: "blockWriteBatchOp",
+    id: String(i),
+    smallWrites: true,
+    stopOnError: false,
+    operations: Array.from({ length: 256 }, () => ({
+      from: position,
+      to: position,
+      blockId: "minecraft:stone",
+    })),
+  }));
+  const queue = [...groups, read("after")];
+  expect(readCost(queue[0]!)).toBeUndefined();
+  expect(takeTasks(queue, () => 0, 100).map((t) => t.id)).toEqual(["0", "1"]);
+  expect(queue.map((t) => t.id)).toEqual(["2", "after"]);
+});
+
 test("view dispatch uses 2048-ray units and preserves actual ray telemetry", () => {
   const view: Task = {
     type: "blockQueryOp",

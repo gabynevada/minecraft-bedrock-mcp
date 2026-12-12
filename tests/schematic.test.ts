@@ -7,7 +7,11 @@ import { agentContext } from "../src/agent/context.js";
 import { SchematicCheckpoints } from "../src/tools/core/schematic-checkpoints.js";
 import type { PackedVolume } from "../src/scan/types.js";
 import { PackTaskError } from "../src/transport/pack-errors.js";
-import { transformStates } from "../src/tools/core/schematic-transform.js";
+import {
+  transformPosition,
+  transformStates,
+} from "../src/tools/core/schematic-transform.js";
+import { optimizeBlocks } from "../src/utils/block-optimizer.js";
 import type {
   BlockWriteOperation,
   BlockWriteReceipt,
@@ -231,7 +235,7 @@ describe("stateful schematic capture and placement", () => {
     expect(layered.data).toMatchObject({ uniqueCells: 1_000_000, fillOps: 32 });
   });
 
-  test("RLE partial rows and layers match the point optimizer across skips, aliases and rotations", async () => {
+  test("RLE partial rows and layers match the fragmented grid across skips, aliases and rotations", async () => {
     for (const rotation of [0, 90, 180, 270] as const) {
       const compact = fixture(true),
         expanded = fixture(true);
@@ -254,6 +258,19 @@ describe("stateful schematic capture and placement", () => {
       const singles = voxels.flatMap(([n, id]) =>
         Array.from({ length: n! }, () => [1, id!])
       );
+      const plan = await expanded.schematic.execute({
+        ...input,
+        action: "plan",
+        voxels: singles,
+      });
+      const reference = await compact.schematic.execute({
+        ...input,
+        action: "plan",
+        voxels,
+      });
+      expect(plan.success).toBe(true);
+      expect(plan.data).toEqual(reference.data);
+      expect(expanded.batches).toHaveLength(0);
       const first = await compact.schematic.execute({ ...input, voxels });
       const second = await expanded.schematic.execute({
         ...input,
@@ -265,6 +282,88 @@ describe("stateful schematic capture and placement", () => {
       expect(compact.blocks).toEqual(expanded.blocks);
       expect(compact.batches).toEqual(expanded.batches);
     }
+  });
+
+  test("fragmented grids preserve exact greedy writes for rectangular and one-cell-wide transforms", async () => {
+    for (const [sx, sy, sz] of [
+      [1, 2, 11],
+      [9, 3, 1],
+      [8, 3, 5],
+    ] as const) {
+      const origin = { x: -17, y: 61, z: 23 };
+      const bounds = {
+        min: origin,
+        max: {
+          x: origin.x + sx - 1,
+          y: origin.y + sy - 1,
+          z: origin.z + sz - 1,
+        },
+      };
+      const palette = ["skip", "stone", "dirt", "minecraft:stone", "air"];
+      const voxels = Array.from({ length: sx * sy * sz }, (_, i) => [
+        1,
+        (i * 7 + Math.floor(i / 3)) % palette.length,
+      ]);
+      for (const rotation of [0, 90, 180, 270] as const)
+        for (const mirror of [undefined, "x", "z"] as const) {
+          const transform = { rotation, ...(mirror ? { mirror } : {}) };
+          const expected = new Map<string, Pos[]>();
+          for (const [i, pair] of voxels.entries()) {
+            const raw = palette[pair[1]!]!;
+            if (raw === "skip" || raw === "air") continue;
+            const block = raw.startsWith("minecraft:")
+              ? raw
+              : "minecraft:" + raw;
+            if (!expected.has(block)) expected.set(block, []);
+            expected.get(block)!.push(
+              transformPosition(
+                {
+                  x: origin.x + (i % sx),
+                  y: origin.y + Math.floor(i / (sx * sz)),
+                  z: origin.z + (Math.floor(i / sx) % sz),
+                },
+                bounds,
+                transform
+              )
+            );
+          }
+          const f = fixture(true);
+          const result = await f.schematic.execute({
+            size: [sx, sy, sz],
+            palette,
+            origin,
+            transform,
+            voxels,
+          });
+          expect(result.success).toBe(true);
+          expect(f.batches.flat()).toEqual(
+            [...expected].flatMap(([blockId, points]) =>
+              optimizeBlocks(points).rectangles.map((rect) => ({
+                ...rect,
+                blockId,
+                states: {},
+              }))
+            )
+          );
+        }
+    }
+  });
+
+  test("fragmented placement rejects unsafe rotated coordinates before writing", async () => {
+    const f = fixture(true);
+    const result = await f.schematic.execute({
+      size: [1, 1, 2],
+      origin: { x: Number.MAX_SAFE_INTEGER },
+      voxels: [
+        [1, 0],
+        [1, 1],
+      ],
+      palette: ["stone", "dirt"],
+      transform: { rotation: 90 },
+    });
+    expect(result.success).toBe(false);
+    expect(result.message).toContain("safe integer");
+    expect(f.batches).toHaveLength(0);
   });
 
   test("large nested overlays preserve insertion order, gaps and exact split volumes", async () => {

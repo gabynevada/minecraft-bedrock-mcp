@@ -89,18 +89,35 @@ export function regionSelection(
   return selected;
 }
 
-/** Only a slice covering its entire bounding box can use a box predicate. */
-export function regionBox(layout: RegionScanLayout) {
-  const from = regionLocation(layout, 0),
-    to = regionLocation(layout, layout.count - 1);
+/** Only a span covering its entire bounding box can use a box predicate. */
+export function regionBox(
+  layout: RegionScanLayout,
+  start = 0,
+  count = layout.count - start
+) {
+  const from = regionLocation(layout, start),
+    to = regionLocation(layout, start + count - 1);
   if (
     from.x > to.x ||
     from.z > to.z ||
-    (to.x - from.x + 1) * (to.y - from.y + 1) * (to.z - from.z + 1) !==
-      layout.count
+    (to.x - from.x + 1) * (to.y - from.y + 1) * (to.z - from.z + 1) !== count
   )
     return undefined;
   return { from, to };
+}
+
+/** An x/z/y slice has at most two partial rows, two partial layers of
+ * whole rows, and one stack of complete layers, in traversal order. */
+function boxLength(layout: RegionScanLayout, start: number) {
+  const { width, depth } = layout;
+  const layer = width * depth;
+  const offset = layout.offset + start;
+  const remaining = layout.count - start;
+  if (offset % layer === 0 && remaining >= layer)
+    return remaining - (remaining % layer);
+  if (offset % width === 0 && remaining >= width)
+    return Math.min(remaining - (remaining % width), layer - (offset % layer));
+  return Math.min(remaining, width - (offset % width));
 }
 
 interface Sample {
@@ -118,6 +135,13 @@ export class RegionPalette {
   readonly indices: number[] = [];
   private readonly keys = new Map<string, number>();
   private readonly variants = new Map<string, Variant[]>();
+
+  addAir(count: number): void {
+    const start = this.indices.length;
+    this.add({ block: "minecraft:air", states: {} });
+    this.indices.length = start + count;
+    this.indices.fill(this.indices[start]!, start + 1);
+  }
 
   add(sample: Sample | null): void {
     if (!sample) {
@@ -155,4 +179,35 @@ export class RegionPalette {
     }
     this.indices.push(index);
   }
+}
+
+/** The predicate must confirm ordinary air over a fully loaded cuboid.
+ * Sparse retries keep their exact selection and never probe intervening cells. */
+export async function readRegionSlice(
+  layout: RegionScanLayout,
+  selected: number[] | undefined,
+  onlyAir: (from: Point, to: Point) => Promise<boolean>,
+  readBlock: (point: Point) => Sample | null,
+  checkpoint: () => Promise<void> | undefined
+): Promise<RegionPalette> {
+  const result = new RegionPalette();
+  const total = selected?.length ?? layout.count;
+  for (let start = 0; start < total;) {
+    const count = selected ? total : boxLength(layout, start);
+    const box =
+      !selected && count >= 128 ? regionBox(layout, start, count) : undefined;
+    if (box && (await onlyAir(box.from, box.to))) {
+      result.addAir(count);
+    } else {
+      for (let i = start; i < start + count; i++) {
+        if ((i - start) % 16 === 0) {
+          const pause = checkpoint();
+          if (pause) await pause;
+        }
+        result.add(readBlock(regionLocation(layout, selected?.[i] ?? i)));
+      }
+    }
+    start += count;
+  }
+  return result;
 }

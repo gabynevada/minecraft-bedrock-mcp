@@ -372,6 +372,29 @@ describe("rich-op tools", () => {
 });
 
 describe("build tools", () => {
+  test("a fragmented schematic negotiates one guarded group with exact states", async () => {
+    h.pack.clearLog();
+    const out = await h.client.callTool("schematic", {
+      action: "place",
+      origin: { x: 700, y: 100, z: 0 },
+      size: [256, 1, 1],
+      palette: ["oak_log", "oak_log"],
+      paletteStates: [{ pillar_axis: "x" }, { pillar_axis: "z" }],
+      voxels: Array.from({ length: 256 }, (_, i) => [1, i % 2]),
+    });
+    expect(out.isError).toBe(false);
+    const tasks = h.pack.tasksOfType("blockWriteBatchOp");
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ smallWrites: true, requireLoaded: true });
+    expect(tasks[0]?.operations).toHaveLength(256);
+    expect(h.pack.commands).toEqual([]);
+    for (let i = 0; i < 256; i++)
+      expect(h.world.getBlockDirect(700 + i, 100, 0)).toEqual({
+        block: "minecraft:oak_log",
+        states: { pillar_axis: i % 2 ? "z" : "x" },
+      });
+  });
+
   test("build_cube places blocks via an ordered bulk write (round-trip)", async () => {
     h.pack.clearLog();
     const out = await h.client.callTool("build_shape", {

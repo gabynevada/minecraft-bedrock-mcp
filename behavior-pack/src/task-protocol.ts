@@ -2,6 +2,8 @@
 import type { JobTask } from "./job-protocol.js";
 import type { AgentTask } from "./agent-protocol.js";
 import type { BiomeTask } from "./biome-ops.js";
+import type { TaskBlockWriteBatchOp } from "./block-writes.js";
+export type { TaskBlockWriteBatchOp } from "./block-writes.js";
 
 export interface TaskCmd {
   type: "cmd";
@@ -157,19 +159,6 @@ export interface TaskBlockWriteOp {
   location?: Vec3;
   from?: Vec3;
   to?: Vec3;
-}
-
-export interface TaskBlockWriteBatchOp {
-  requireLoaded?: boolean;
-  type: "blockWriteBatchOp";
-  id: string;
-  operations: Array<{
-    from: Vec3;
-    to: Vec3;
-    blockId: string;
-    states?: Record<string, string | number | boolean>;
-  }>;
-  stopOnError: boolean;
 }
 
 export interface TaskScoreboardOp {

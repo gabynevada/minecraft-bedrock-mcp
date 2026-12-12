@@ -56,6 +56,32 @@ if (mode === "rotated") {
     assert.equal(data.fillOps, 11);
   }
   console.log({ lookups, medianMs: median(times), times });
+} else if (mode === "stripes" || mode === "checker") {
+  const tool = new SchematicTool();
+  tool.setWorld({} as World);
+  const voxels: [number, number][] = [];
+  for (let i = 0; i < 32768; i++) {
+    const slot = mode === "stripes" ? i % 2 : (i + (i >> 5) + (i >> 10)) % 2;
+    const last = voxels[voxels.length - 1];
+    if (last && last[1] === slot) last[0]++;
+    else voxels.push([1, slot]);
+  }
+  const times = [];
+  for (let i = 0; i < 11; i++) {
+    const start = performance.now();
+    const result = await tool.execute({
+      action: "plan",
+      size: [32, 32, 32],
+      palette: ["stone", "dirt"],
+      voxels,
+    });
+    if (i >= 2) times.push(performance.now() - start);
+    assert(result.success, result.message ?? "Plan failed");
+    const data = result.data as { uniqueCells: number; fillOps: number };
+    assert.equal(data.uniqueCells, 32768);
+    assert.equal(data.fillOps, mode === "stripes" ? 32 : 32768);
+  }
+  console.log({ mode, medianMs: median(times), times });
 } else if (mode === "plan" || mode === "layers") {
   const tool = new SchematicTool();
   // This plan must be computable without any world operations.
@@ -298,6 +324,6 @@ if (mode === "rotated") {
   console.log({ medianMs: median(times), times });
 } else {
   throw new Error(
-    "Run bun tests/bds/bridge-workloads.ts plan|rotated|layers|queue|survey|packed|points|cube|cube-points|receipts|full|fragmented|validate|validate-points"
+    "Run bun tests/bds/bridge-workloads.ts plan|rotated|layers|stripes|checker|queue|survey|packed|points|cube|cube-points|receipts|full|fragmented|validate|validate-points"
   );
 }
