@@ -3,7 +3,12 @@
  * Pure functions specialized for calculating coordinates of cube structures
  */
 
-import { Position } from "../block-optimizer.js";
+import {
+  calculateVolume,
+  type Position,
+  type Rectangle,
+  type OptimizationResult,
+} from "../block-optimizer.js";
 
 /**
  * Calculate cube coordinates
@@ -55,4 +60,51 @@ export function calculateCubePositions(
   }
 
   return positions;
+}
+
+/** Closed-form decomposition in the same order as the X/Y/Z greedy
+ * optimizer. Each successive face omits edges already placed. */
+export function planCube(
+  a: Position,
+  b: Position,
+  hollow: boolean
+): OptimizationResult {
+  const x = Math.min(a.x, b.x),
+    y = Math.min(a.y, b.y),
+    z = Math.min(a.z, b.z);
+  const X = Math.max(a.x, b.x),
+    Y = Math.max(a.y, b.y),
+    Z = Math.max(a.z, b.z);
+  const box = (
+    x: number,
+    y: number,
+    z: number,
+    x2: number,
+    y2: number,
+    z2: number
+  ): Rectangle => ({
+    from: { x, y, z },
+    to: { x: x2, y: y2, z: z2 },
+  });
+  const rectangles =
+    !hollow || X - x < 2 || Y - y < 2 || Z - z < 2
+      ? [box(x, y, z, X, Y, Z)]
+      : [
+          box(x, y, z, X, Y, z),
+          box(x, y, z + 1, X, y, Z),
+          box(x, y + 1, z + 1, x, Y, Z),
+          box(x + 1, y + 1, Z, X, Y, Z),
+          box(x + 1, Y, z + 1, X, Y, Z - 1),
+          box(X, y + 1, z + 1, X, Y - 1, Z - 1),
+        ];
+  const originalBlockCount = rectangles.reduce(
+    (n, rect) => n + calculateVolume(rect),
+    0
+  );
+  return {
+    rectangles,
+    originalBlockCount,
+    fillOperationCount: rectangles.length,
+    compressionRatio: originalBlockCount / rectangles.length,
+  };
 }

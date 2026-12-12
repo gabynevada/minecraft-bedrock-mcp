@@ -190,6 +190,7 @@ export interface TaskBlockWriteOp {
 }
 
 export interface TaskBlockWriteBatchOp {
+  requireLoaded?: boolean;
   type: "blockWriteBatchOp";
   id: string;
   operations: BlockWriteOperation[];
@@ -288,6 +289,7 @@ export interface HelloBody {
     simulatedPlayer?: boolean;
     biomes?: boolean;
     bulkBlockWrites?: boolean;
+    guardedWrites?: boolean;
     ownedEntityGroups?: boolean;
     blockWriteModes?: boolean;
     regionReadiness?: boolean;
@@ -390,6 +392,7 @@ export class PackBridge {
   private _lastPollAt = 0;
   private _supportsBiomes = false;
   supportsBulkBlockWrites = false;
+  supportsGuardedWrites = false;
   supportsOwnedEntityGroups = false;
   supportsBlockWriteModes = false;
   private supportsRegionReadiness = false;
@@ -732,6 +735,9 @@ export class PackBridge {
         this._supportsBiomes = body.capabilities?.biomes === true;
         this.supportsBulkBlockWrites =
           body.capabilities?.bulkBlockWrites === true;
+        this.supportsGuardedWrites =
+          this.supportsBulkBlockWrites &&
+          body.capabilities?.guardedWrites === true;
         this.supportsOwnedEntityGroups =
           body.capabilities?.ownedEntityGroups === true;
         this.supportsBlockWriteModes =

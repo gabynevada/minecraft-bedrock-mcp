@@ -18,6 +18,7 @@ export interface BlockWriteReceipt {
 }
 
 export interface BlockWriteBatchOptions {
+  requireLoaded?: boolean;
   /** Stop after the first failed operation. Defaults to true. */
   stopOnError?: boolean;
 }

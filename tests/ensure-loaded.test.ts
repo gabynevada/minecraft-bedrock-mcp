@@ -4,7 +4,8 @@ import { PackBridge } from "../src/transport/pack-bridge.js";
 import type { PackOpResult, World } from "../src/types/minecraft.js";
 import { UncertainBlockWriteError } from "../src/utils/integration/write-errors.js";
 import {
-  activeTickingAreas,
+  isAreaTracked,
+  removeTrackedTickingAreas,
   withLoadedRegion,
 } from "../src/utils/integration/ensure-loaded.js";
 
@@ -60,7 +61,7 @@ test("confirmed readiness skips the settle delay and keeps lease until writes fi
       expect(chunkLoaded).toBe(true);
       expect(calls).toHaveLength(2);
       const name = calls[0]!.split(" ").pop()!;
-      expect(activeTickingAreas.has(name)).toBe(true);
+      expect(isAreaTracked(world, name)).toBe(true);
       calls.push("write");
       return "done";
     },
@@ -70,7 +71,7 @@ test("confirmed readiness skips the settle delay and keeps lease until writes fi
   expect(calls[1]).toBe("probe");
   expect(calls[2]).toBe("write");
   expect(calls[3]).toStartWith("tickingarea remove ");
-  expect(activeTickingAreas.has(calls[3]!.split(" ").pop()!)).toBe(false);
+  expect(isAreaTracked(world, calls[3]!.split(" ").pop()!)).toBe(false);
 }, 1000);
 
 test("missing, failed, and unknown readiness retain fallback settling", async () => {
@@ -303,5 +304,24 @@ test("an unacknowledged lease add is cleaned up without claiming loaded chunks",
   expect(calls).toHaveLength(2);
   const name = calls[0]!.split(" ").pop()!;
   expect(calls[1]).toBe(`tickingarea remove ${name}`);
-  expect(activeTickingAreas.has(name)).toBe(false);
+  expect(isAreaTracked(world, name)).toBe(false);
+});
+
+test("failed lease removals stay scoped to their world until cleanup succeeds", async () => {
+  const calls: string[] = [];
+  const world = {
+    runCommand: async (command: string) => {
+      calls.push(command);
+      return { statusCode: calls.length === 2 ? -1 : 0, statusMessage: "" };
+    },
+  } as unknown as World;
+  await withLoadedRegion(world, region, async () => {}, 0);
+  const name = calls[0]!.split(" ").pop()!;
+  expect(isAreaTracked(world, name)).toBe(true);
+  const other = fixture();
+  await removeTrackedTickingAreas(other.world);
+  expect(other.calls).toEqual([]);
+  await removeTrackedTickingAreas(world);
+  expect(calls[2]).toBe(calls[1]!);
+  expect(isAreaTracked(world, name)).toBe(false);
 });

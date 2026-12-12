@@ -3,7 +3,7 @@ import { ToolCallResult, InputSchema, type Property } from "../../types.js";
 import { z } from "zod";
 import type { Vector3 } from "../../types/minecraft.js";
 import type { Bounds3 } from "../../scan/types.js";
-import { readVolume } from "../../scan/reader.js";
+import { readPackedVolume } from "../../scan/reader.js";
 import { exportSchematic, validatePalette } from "../../scan/export.js";
 import { bounds3Schema } from "../../scan/schema.js";
 
@@ -155,7 +155,7 @@ export class BlockQueryTool extends BaseTool {
       if (validated.data.op === "read") {
         const { bounds, palette, format } = validated.data;
         validatePalette(palette);
-        const observation = await readVolume(this.world, bounds);
+        const observation = await readPackedVolume(this.world, bounds);
         return {
           success: observation.coverage.complete,
           message: `Read ${observation.coverage.observed}/${observation.coverage.requested} cells${observation.coverage.complete ? "." : `; ${observation.coverage.unknown} unknown cells remain skip.`}`,

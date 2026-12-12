@@ -5,12 +5,12 @@ import { JobService } from "../src/jobs/service.js";
 import {
   operationBytes,
   UPLOAD_PAGE_BYTES,
-  type JobInput,
+  type PackJobInput,
 } from "../src/jobs/protocol.js";
 import type { Task } from "../src/transport/pack-bridge.js";
 
-function fixture(failSeal = false) {
-  const calls: JobInput[] = [];
+function fixture(failSeal = false, legacy = false, loseSubmit = false) {
+  const calls: PackJobInput[] = [];
   const ran: string[] = [];
   const notifications: string[] = [];
   const waits: string[] = [];
@@ -44,6 +44,10 @@ function fixture(failSeal = false) {
         calls.push(task.input);
         if (failSeal && task.input.action === "seal") throw Error("disconnect");
         const result = engine.handle(task);
+        if (legacy && task.input.action === "capabilities")
+          delete (result.data as { submit_commands?: boolean }).submit_commands;
+        if (loseSubmit && task.input.action === "submit")
+          throw Error("lost acknowledgement");
         engine.tick();
         return {
           id: task.id,
@@ -70,18 +74,16 @@ function fixture(failSeal = false) {
       },
       () => service.commands(commands, true)
     );
-  return { calls, ran, notifications, waits, run };
+  return { calls, ran, notifications, waits, run, engine };
 }
 
-test("100 commands need five pack calls, a scoped completion hint and no trailing results/cancel", async () => {
+test("100 commands need three pack calls, a scoped completion hint and no trailing results/cancel", async () => {
   const f = fixture();
   const response = await f.run(Array<string>(100).fill("time query daytime"));
   expect(response.success).toBe(true);
   expect(f.calls.map((c) => c.action)).toEqual([
     "capabilities",
-    "create",
-    "append",
-    "seal",
+    "submit",
     "status",
   ]);
   expect(f.waits).toHaveLength(1);
@@ -119,7 +121,7 @@ test("small failed batches retain details, uncertain outcomes still cancel and i
     results: [{ success: true }, { success: false }],
   });
   expect(f.calls[f.calls.length - 1]?.action).toBe("results");
-  const disconnected = fixture(true);
+  const disconnected = fixture(true, true);
   expect((await disconnected.run(["ok"])).success).toBe(false);
   expect(disconnected.calls[disconnected.calls.length - 1]?.action).toBe(
     "cancel"
@@ -130,4 +132,97 @@ test("small failed batches retain details, uncertain outcomes still cancel and i
       .success
   ).toBe(false);
   expect(invalid.calls).toHaveLength(0);
+});
+
+test("single-page submissions return small receipts in three tasks and are never replayed on uncertainty", async () => {
+  const f = fixture();
+  const response = await f.run(["ok"]);
+  expect(response.data).toMatchObject({
+    results: [{ success: true, command: "ok" }],
+  });
+  expect(f.calls.map((c) => c.action)).toEqual([
+    "capabilities",
+    "submit",
+    "results",
+  ]);
+  const lost = fixture(false, false, true);
+  expect((await lost.run(["once"])).success).toBe(false);
+  expect(lost.calls.map((c) => c.action)).toEqual([
+    "capabilities",
+    "submit",
+    "cancel",
+  ]);
+  expect(lost.calls[1]?.job_id).toBe(lost.calls[2]?.job_id);
+  const old = fixture(false, true);
+  await old.run(["ok"]);
+  expect(old.calls.map((c) => c.action)).toEqual([
+    "capabilities",
+    "create",
+    "append",
+    "seal",
+    "status",
+    "results",
+  ]);
+});
+
+test("atomic submission validates before admission and binds duplicate delivery to its original page", () => {
+  const f = fixture();
+  const input = {
+    action: "submit" as const,
+    kind: "commands" as const,
+    generation: "world",
+    job_id: "1800000000000_abcdef123456",
+    operations: [{ type: "command" as const, command: "once" }],
+  };
+  const task = {
+    type: "jobOp" as const,
+    id: "req",
+    scope: "admin:owner",
+    input,
+    hash: "page",
+  };
+  expect(f.engine.handle({ ...task, scope: "agent:owner" }).success).toBe(
+    false
+  );
+  expect(
+    f.engine.handle({
+      ...task,
+      input: { ...input, operations: Array(513).fill(input.operations[0]) },
+    }).success
+  ).toBe(false);
+  expect(
+    f.engine.handle({
+      ...task,
+      input: {
+        ...input,
+        operations: Array(10).fill({
+          type: "command",
+          command: "x".repeat(8000),
+        }),
+      },
+    }).message
+  ).toBe("APPEND_BYTES_LIMIT");
+  expect(f.engine.handle(task).data).toMatchObject({
+    accepted: 1,
+    sealed: true,
+    next_sequence: 1,
+  });
+  expect(f.engine.handle(task).success).toBe(true);
+  expect(f.engine.handle({ ...task, hash: "other" }).message).toBe(
+    "JOB_ID_CONFLICT"
+  );
+  expect(
+    f.engine.handle({ ...task, input: { ...input, on_error: "continue" } })
+      .message
+  ).toBe("JOB_ID_CONFLICT");
+  expect(
+    f.engine.handle({ ...task, scope: "admin:someone-else" }).message
+  ).toBe("JOB_NOT_FOUND");
+  f.engine.tick();
+  expect(f.engine.handle(task).data).toMatchObject({
+    state: "completed",
+    completed: 1,
+  });
+  f.engine.tick();
+  expect(f.ran).toEqual(["once"]);
 });

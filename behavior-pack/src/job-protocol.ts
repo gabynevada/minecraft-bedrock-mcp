@@ -60,11 +60,20 @@ export interface JobInput {
   after?: number;
   wait_ms?: number;
 }
+/** Internal single-page submission. Never part of the public jobs schema. */
+export type PackJobInput =
+  | JobInput
+  | (Omit<JobInput, "action"> & {
+      action: "submit";
+      kind: "commands";
+      operations: JobOperation[];
+    });
+export const SUBMIT_LIMIT = 512;
 export interface JobTask {
   type: "jobOp";
   id: string;
   scope: string;
-  input: JobInput;
+  input: PackJobInput;
   hash?: string;
   actor?: AgentTask;
 }

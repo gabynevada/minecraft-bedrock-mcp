@@ -5,6 +5,8 @@ import type { PackBridge } from "../transport/pack-bridge.js";
 import type { ToolCallResult } from "../types.js";
 import {
   operationBytes,
+  SUBMIT_LIMIT,
+  type PackJobInput,
   UPLOAD_PAGE_BYTES,
   type JobInput,
   type JobOperation,
@@ -23,7 +25,12 @@ export class JobService {
     const parsed = jobSchema.safeParse(raw);
     if (!parsed.success)
       return { success: false, message: parsed.error.message };
-    const input = parsed.data as JobInput;
+    return this.dispatch(parsed.data as JobInput);
+  }
+  private async dispatch(
+    input: PackJobInput,
+    waitMs = input.wait_ms
+  ): Promise<ToolCallResult> {
     const context = agentContext.getStore();
     if (!context?.access)
       return { success: false, message: "AUTHENTICATION_REQUIRED" };
@@ -42,15 +49,15 @@ export class JobService {
       // A hint only shortens the wait. Always read authoritative, scoped
       // state from the pack, including after timeouts and reconnects.
       if (
-        input.action === "status" &&
-        input.wait_ms &&
+        (input.action === "status" || input.action === "results") &&
+        waitMs &&
         this.bridge.supportsJobEvents
       )
         await this.bridge.waitForJob(
           input.job_id!,
           scope,
           input.generation!,
-          input.wait_ms,
+          waitMs,
           context.signal
         );
       const r = await this.bridge.enqueueTask({
@@ -100,25 +107,47 @@ export class JobService {
     };
     const call = (action: JobInput["action"], extra: Partial<JobInput> = {}) =>
       this.execute({ action, ...key, ...extra });
-    let state = await call("create", {
-      kind: "commands",
-      on_error: stop ? "stop" : "continue",
-    });
-    if (!state.success) return state;
+    const on_error = stop ? "stop" : "continue";
+    let i = 0;
+    const nextPage = () => {
+      const operations: JobOperation[] = [];
+      let bytes = 0;
+      while (i < commands.length && operations.length < SUBMIT_LIMIT) {
+        const op = { type: "command" as const, command: commands[i]! };
+        const length = operationBytes(op);
+        if (operations.length && bytes + length > UPLOAD_PAGE_BYTES) break;
+        operations.push(op);
+        bytes += length;
+        i++;
+      }
+      return operations;
+    };
+    let operations = nextPage();
+    const submit =
+      (cap.data as { submit_commands?: boolean }).submit_commands === true &&
+      operations.length > 0 &&
+      i === commands.length;
+    let state = submit
+      ? await this.dispatch({
+          action: "submit",
+          ...key,
+          kind: "commands",
+          on_error,
+          operations,
+        })
+      : await call("create", { kind: "commands", on_error });
+    // A lost submit acknowledgement may already have started work. Cancel the
+    // original key on uncertainty, never reissue it under a different ID.
+    if (
+      !state.success &&
+      !(submit && state.message?.startsWith("JOB_TRANSPORT_UNAVAILABLE"))
+    )
+      return state;
     let terminal = false;
     try {
+      if (!state.success) return state;
       let seq = 0;
-      for (let i = 0; i < commands.length;) {
-        const operations: JobOperation[] = [];
-        let bytes = 0;
-        while (i < commands.length && operations.length < 512) {
-          const op = { type: "command" as const, command: commands[i]! };
-          const length = operationBytes(op);
-          if (operations.length && bytes + length > UPLOAD_PAGE_BYTES) break;
-          operations.push(op);
-          bytes += length;
-          i++;
-        }
+      while (!submit && operations.length) {
         for (;;) {
           state = await call("append", { sequence: seq, operations });
           if (state.success || state.message !== "BACKPRESSURE") break;
@@ -136,9 +165,10 @@ export class JobService {
           return state;
         }
         seq++;
+        operations = nextPage();
       }
       const current = state.data as JobSummary;
-      if (!["failed", "cancelled"].includes(current.state))
+      if (!submit && !["failed", "cancelled"].includes(current.state))
         state = await call("seal");
       while (
         state.success &&
@@ -146,7 +176,11 @@ export class JobService {
           (state.data as JobSummary).state
         )
       ) {
-        if (this.bridge.supportsJobEvents)
+        if (submit && commands.length <= 25) {
+          if (!this.bridge.supportsJobEvents)
+            await new Promise((r) => setTimeout(r, 100));
+          state = await this.dispatch({ action: "results", ...key }, 1000);
+        } else if (this.bridge.supportsJobEvents)
           state = await call("status", { wait_ms: 1000 });
         else {
           await new Promise((r) => setTimeout(r, 100));
@@ -156,7 +190,12 @@ export class JobService {
       if (!state.success) return state;
       const s = state.data as JobSummary;
       terminal = true;
-      const details = commands.length <= 25 ? await call("results") : undefined;
+      const details =
+        commands.length > 25
+          ? undefined
+          : "results" in s
+            ? state
+            : await call("results");
       const receipts =
         (
           details?.data as {

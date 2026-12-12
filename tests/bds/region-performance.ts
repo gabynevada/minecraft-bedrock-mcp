@@ -1,7 +1,7 @@
 /** Native region-read regression fixture. Run alone on the disposable flat world.
  * The runner owns Docker/BDS lifecycle; this fixture only reads its status.
  * Checkpointed stateful blocks test compact slices. Distant air tests genuine
- * unloaded cells and sparse recovery, without asserting machine-specific timing.
+ * unloaded cells and compact and sparse recovery, without asserting machine-specific timing.
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -456,6 +456,42 @@ try {
   );
   checks.push(
     `Genuinely partial distant region recovered exact known air; ${retryCells}/8192 cells retried after native readiness probe`
+  );
+
+  const cold = {
+    min: { x: farX + 2048, y: 128, z: farX },
+    max: { x: farX + 2079, y: 159, z: farX + 31 },
+  };
+  const probe = await call(
+    "block_query",
+    { op: "get", ...cold.min },
+    "cold-unloaded",
+    true
+  );
+  assert.equal(probe.data["loaded"], false);
+  const coldBefore = await status("cold-before");
+  const coldRead = await call(
+    "block_query",
+    { op: "read", bounds: cold },
+    "cold-region-recovery"
+  );
+  const air = exact(coldRead.data, 32768);
+  assert.deepEqual(air.palette, ["", "minecraft:air"]);
+  assert.deepEqual(air.voxels, [[32768, 1]]);
+  const coldAfter = await status("cold-after");
+  const slices =
+    counter(coldAfter, "scan_region", "completed") -
+    counter(coldBefore, "scan_region", "completed");
+  assert(
+    slices > 16 && slices <= 20,
+    `Expected one cold window plus 16 loaded slices, got ${slices}`
+  );
+  assert.equal(
+    counter(coldAfter, "scan", "completed"),
+    counter(coldBefore, "scan", "completed")
+  );
+  checks.push(
+    `Fully unloaded region recovered all 32768 cells in ${slices} compact reads without sparse recovery`
   );
 } catch (error) {
   failures.push(String(error));

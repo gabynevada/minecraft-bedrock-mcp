@@ -70,6 +70,17 @@ with a 2 MiB maximum task. One expensive Minecraft command cannot be preempted.
 Use small typed fills for predictable workloads. Polling, character lease heartbeats, and other
 jobs continue between ticks. Native gameplay advances at its normal tick rate.
 
+When the pack advertises `submit_commands`, the bridge can submit an internal
+admin command batch of up to 512 commands and 200,000 estimated bytes in a
+single request. The pack validates the whole page before accepting a sealed
+job. The job key binds the world generation, caller, error policy and command
+hash. If the acknowledgement is lost, the bridge attempts cancellation with
+that key. It never submits a replacement batch. Commands may already have run.
+
+For up to 25 commands the bridge reads completion and receipts together.
+Larger uploads and older packs retain the create, append and seal sequence.
+The public `jobs` actions are unchanged.
+
 `results` returns a rolling 128-operation window with an `after` cursor and
 `truncated` flag. Summaries retain exact tallies and the first 50 failures. Append
 receipts retain 128 sequence/hash pairs; older append numbers are rejected,

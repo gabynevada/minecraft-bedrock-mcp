@@ -3,7 +3,8 @@ import type { World } from "../types/minecraft.js";
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
 import { readBatches, withScanCapacity } from "../utils/bounded-reads.js";
 import {
-  activeTickingAreas,
+  trackArea,
+  forgetArea,
   waitForRegionReady,
 } from "../utils/integration/ensure-loaded.js";
 import type { HeightmapColumn } from "../utils/render/heightmap-ascii.js";
@@ -14,6 +15,7 @@ import type {
   Coverage,
   SurfaceObservation,
   VolumeObservation,
+  PackedVolume,
 } from "./types.js";
 
 const MIN_Y = -64;
@@ -129,13 +131,13 @@ async function retryLoaded(
       // Drain lease acquisition even if the caller cancels, so its cleanup
       // cannot race an in-flight add and leak the ticking area.
       addUncertain = true;
-      activeTickingAreas.add(name);
+      trackArea(world, name);
       const response = context
         ? await agentContext.run({ ...context, signal: undefined }, add)
         : await add();
       added = response.statusCode >= 0;
       addUncertain = false;
-      if (!added) activeTickingAreas.delete(name);
+      if (!added) forgetArea(world, name);
     } catch {
       checkCancellation();
     }
@@ -156,7 +158,7 @@ async function retryLoaded(
         const response = context
           ? await agentContext.run({ ...context, signal: undefined }, remove)
           : await remove();
-        if (response.statusCode >= 0) activeTickingAreas.delete(name);
+        if (response.statusCode >= 0) forgetArea(world, name);
       } catch {
         // Keep the lease tracked so shutdown can retry cleanup.
       }
@@ -205,7 +207,7 @@ function coverage(requested: number, observed: number): Coverage {
 /** Match only requested coordinates; conflicting duplicate responses are unknown. */
 function normalizeBatch<T>(
   raw: unknown,
-  requested: Map<string, T>,
+  requested: ReadonlyMap<string, unknown> | ReadonlySet<string>,
   key: (record: Record<string, unknown>) => string | null,
   normalize: (record: Record<string, unknown>) => T | null
 ): Map<string, T> {
@@ -239,26 +241,80 @@ export async function readVolume(
   input: Bounds3
 ): Promise<VolumeObservation> {
   const bounds = validateBounds3(input);
+  return withScanCapacity(world, volumeSize(bounds), async () => {
+    const { indices, palette, ...metadata } = await scanVolume(world, bounds);
+    const points = Array.from(indices, (index, i) => {
+      const sample = palette[index - 1];
+      return {
+        ...volumePosition(bounds, i),
+        loaded: !!sample,
+        block: sample?.block ?? null,
+        states: { ...sample?.states },
+      };
+    });
+    return { ...metadata, points };
+  });
+}
+
+export async function readPackedVolume(
+  world: World,
+  input: Bounds3
+): Promise<PackedVolume> {
+  const bounds = validateBounds3(input);
   return withScanCapacity(world, volumeSize(bounds), () =>
     scanVolume(world, bounds)
   );
 }
 
+export function volumePosition({ min, max }: Bounds3, i: number) {
+  const width = max.x - min.x + 1,
+    depth = max.z - min.z + 1;
+  return {
+    x: min.x + (i % width),
+    y: min.y + Math.floor(i / (width * depth)),
+    z: min.z + (Math.floor(i / width) % depth),
+  };
+}
+
 async function scanVolume(
   world: World,
   bounds: Bounds3
-): Promise<VolumeObservation> {
+): Promise<PackedVolume> {
   const startedAt = Date.now();
-  const points: BlockSample[] = [];
-  for (let y = bounds.min.y; y <= bounds.max.y; y++)
-    for (let z = bounds.min.z; z <= bounds.max.z; z++)
-      for (let x = bounds.min.x; x <= bounds.max.x; x++)
-        points.push({ x, y, z, block: null, loaded: false, states: {} });
+  const indices = new Uint16Array(volumeSize(bounds));
+  const palette: PackedVolume["palette"] = [];
+  const slots = new Map<string, number>();
+  // State keys have already been normalized. Intern only referenced entries.
+  const intern = (block: string, states: BlockSample["states"]) => {
+    const key = JSON.stringify([block, states]);
+    let slot = slots.get(key);
+    if (slot === undefined) {
+      slot = palette.push({ block, states });
+      slots.set(key, slot);
+    }
+    return slot;
+  };
+  const compactMissing = new Set<number>();
+  const sliceSize = SCAN_LIMITS.REGION_BATCH;
   const key = (p: { x: number; y: number; z: number }) =>
     `${p.x},${p.y},${p.z}`;
   let readCalls = 0;
   const sweep = async () => {
-    const pending = points.filter((p) => !p.loaded);
+    const offsets: number[] = [];
+    const pending: Array<ReturnType<typeof volumePosition>> = [];
+    for (let start = 0; start < indices.length; start += sliceSize) {
+      if (world.supportsRegionReads && compactMissing.has(start))
+        offsets.push(start);
+      else
+        for (
+          let i = start;
+          i < Math.min(start + sliceSize, indices.length);
+          i++
+        )
+          if (!indices[i]) pending.push(volumePosition(bounds, i));
+    }
+    compactMissing.clear();
+    if (offsets.length) await compactSweep(offsets);
     await readBatches(
       pending,
       SCAN_LIMITS.VOLUME_BATCH,
@@ -268,11 +324,11 @@ async function scanVolume(
         try {
           const response = await world.blockQueryOp({
             op: "scan",
-            locations: batch.map(({ x, y, z }) => ({ x, y, z })),
+            locations: batch,
           });
           checkCancellation();
           if (response.statusCode < 0) return false;
-          const requested = new Map(batch.map((p) => [key(p), p]));
+          const requested = new Set(batch.map(key));
           const accepted = normalizeBatch(
             object(response.data)?.blocks,
             requested,
@@ -307,8 +363,15 @@ async function scanVolume(
               };
             }
           );
-          for (const [location, sample] of accepted)
-            Object.assign(requested.get(location)!, sample);
+          for (const sample of accepted.values()) {
+            const { min, max } = bounds;
+            const i =
+              sample.x -
+              min.x +
+              (max.x - min.x + 1) *
+                (sample.z - min.z + (max.z - min.z + 1) * (sample.y - min.y));
+            indices[i] = intern(sample.block, sample.states);
+          }
           return true;
         } catch {
           checkCancellation();
@@ -320,18 +383,20 @@ async function scanVolume(
       { scope: world }
     );
   };
-  if (world.supportsRegionReads === true) {
-    const offsets = Array.from(
-      { length: Math.ceil(points.length / SCAN_LIMITS.REGION_BATCH) },
-      (_, i) => i * SCAN_LIMITS.REGION_BATCH
-    );
+  const compactSweep = async (offsets: number[], initial = false) => {
+    // Pending slices are untouched, including those skipped after a failed
+    // native request. Only retry transport failures in compact form once.
+    if (initial) for (const offset of offsets) compactMissing.add(offset);
     await readBatches(
       offsets,
       1,
       async ([offset]) => {
         checkCancellation();
         const start = offset!;
-        const count = Math.min(SCAN_LIMITS.REGION_BATCH, points.length - start);
+        const count = Math.min(
+          SCAN_LIMITS.REGION_BATCH,
+          indices.length - start
+        );
         readCalls++;
         try {
           const response = await world.blockQueryOp({
@@ -343,6 +408,7 @@ async function scanVolume(
           });
           checkCancellation();
           if (response.statusCode < 0) return false;
+          compactMissing.delete(start);
           const data = object(response.data);
           // Never shift positions when a slice is truncated or its envelope is
           // inconsistent. Invalid individual entries remain unknown for recovery.
@@ -355,7 +421,18 @@ async function scanVolume(
             data.indices.length !== count
           )
             return false;
-          const palette = data.palette.map((entry: unknown) => {
+          // Mixed or malformed slices keep coordinate-based recovery.
+          if (
+            data.indices.every((v: unknown) => v === -1) &&
+            !data.palette.length
+          ) {
+            compactMissing.add(start);
+            // On a large cold read, drain the in-flight window and acquire
+            // the lease before sending the rest of the same unloaded area.
+            return !(initial && start === 0 && offsets.length > 4);
+          }
+          const remap = new Uint16Array(data.palette.length);
+          const local = data.palette.map((entry: unknown) => {
             const sample = object(entry);
             const stateMap = states(sample?.states);
             return sample && blockId(sample.block) && stateMap
@@ -370,12 +447,12 @@ async function scanVolume(
               index < 0
             )
               continue;
-            const sample = palette[index];
-            if (sample)
-              Object.assign(points[start + i]!, sample, {
-                states: { ...sample.states },
-                loaded: true,
-              });
+            const sample = local[index];
+            if (sample) {
+              if (!remap[index])
+                remap[index] = intern(sample.block, sample.states);
+              indices[start + i] = remap[index]!;
+            }
           }
           return true;
         } catch {
@@ -388,15 +465,22 @@ async function scanVolume(
         rolling: true,
         cost: ([offset]) =>
           Math.ceil(
-            Math.min(SCAN_LIMITS.REGION_BATCH, points.length - offset!) /
+            Math.min(SCAN_LIMITS.REGION_BATCH, indices.length - offset!) /
               SCAN_LIMITS.VOLUME_BATCH
           ),
       }
     );
-  } else {
-    await sweep();
-  }
-  await retryLoaded(world, bounds, sweep, () => points.every((p) => p.loaded));
+  };
+  if (world.supportsRegionReads) {
+    await compactSweep(
+      Array.from(
+        { length: Math.ceil(indices.length / sliceSize) },
+        (_, i) => i * sliceSize
+      ),
+      true
+    );
+  } else await sweep();
+  await retryLoaded(world, bounds, sweep, () => !indices.includes(0));
   checkCancellation();
   return {
     kind: "volume",
@@ -405,8 +489,12 @@ async function scanVolume(
     resolution: 1,
     capture: { startedAt, completedAt: Date.now() },
     readCalls,
-    points,
-    coverage: coverage(points.length, points.filter((p) => p.loaded).length),
+    indices,
+    palette,
+    coverage: coverage(
+      indices.length,
+      indices.reduce((n, i) => n + Number(i !== 0), 0)
+    ),
   };
 }
 
@@ -433,10 +521,8 @@ async function scanSurface(
     for (let x = bounds.min.x; x <= bounds.max.x; x++)
       columns.push({ x, z, y: null, blockName: null });
   let readCalls = 0;
-  const sweep = async (compact = false) => {
-    // Only the initial sweep is contiguous. Sparse recovery always uses
-    // explicit coordinates so known columns cannot be overwritten.
-    const pending = compact ? columns : columns.filter((p) => p.y === null);
+  const compactMissing = new Set<number>();
+  const sweep = async (pending: HeightmapColumn[], compact: boolean) => {
     const width = bounds.max.x - bounds.min.x + 1;
     await readBatches(
       pending,
@@ -463,6 +549,7 @@ async function scanSurface(
           });
           checkCancellation();
           if (response.statusCode < 0) return false;
+          if (compact) compactMissing.delete(offset);
           const data = object(response.data);
           const normalize = (p: Record<string, unknown>) => {
             if (
@@ -499,6 +586,13 @@ async function scanSurface(
               data.indices.length !== batch.length
             )
               return false;
+            if (
+              !data.palette.length &&
+              data.indices.every((v: unknown) => v === -1)
+            ) {
+              compactMissing.add(offset);
+              return true;
+            }
             const palette = data.palette.map((raw: unknown) => {
               const p = object(raw);
               return p && normalize(p);
@@ -544,11 +638,31 @@ async function scanSurface(
       }
     );
   };
-  await sweep(world.supportsCompactReads === true);
+  // Unloaded chunks may fail an entire native task. Track untouched slices
+  // too, including later requests skipped when the first window failed.
+  if (world.supportsCompactReads)
+    for (let i = 0; i < columns.length; i += SCAN_LIMITS.COMPACT_SURFACE_BATCH)
+      compactMissing.add(i);
+  await sweep(columns, world.supportsCompactReads === true);
   await retryLoaded(
     world,
     { min: { ...bounds.min, y: MIN_Y }, max: { ...bounds.max, y: yMax } },
-    sweep,
+    async () => {
+      // Walk in grid order, so only the final batch can be short.
+      const compact: HeightmapColumn[] = [],
+        sparse: HeightmapColumn[] = [];
+      const size = SCAN_LIMITS.COMPACT_SURFACE_BATCH;
+      for (let i = 0; i < columns.length; i++) {
+        const column = columns[i]!;
+        if (column.y !== null) continue;
+        if (world.supportsCompactReads && compactMissing.has(i - (i % size)))
+          compact.push(column);
+        else sparse.push(column);
+      }
+      compactMissing.clear();
+      if (compact.length) await sweep(compact, true);
+      if (sparse.length) await sweep(sparse, false);
+    },
     () => columns.every((p) => p.y !== null)
   );
   checkCancellation();

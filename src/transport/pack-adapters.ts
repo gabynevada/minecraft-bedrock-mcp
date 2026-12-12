@@ -30,7 +30,10 @@ import type {
   TitleTimeOptions,
   ScoreboardObjective,
 } from "../types/minecraft.js";
-import { UncertainBlockWriteError } from "../utils/integration/write-errors.js";
+import {
+  RegionNotLoadedError,
+  UncertainBlockWriteError,
+} from "../utils/integration/write-errors.js";
 
 /** A delivered native error must remain an error through typed adapters. */
 function requireSuccess(result: TaskResult): TaskResult {
@@ -256,6 +259,9 @@ export class PackWorldAdapter implements World {
     return requireData<{ placed: number }>(r).placed;
   }
 
+  get supportsGuardedWrites(): boolean {
+    return this.bridge.supportsGuardedWrites;
+  }
   async writeBlocks(
     operations: BlockWriteOperation[],
     options: BlockWriteBatchOptions = {}
@@ -263,18 +269,27 @@ export class PackWorldAdapter implements World {
     if (operations.length > 64)
       throw new Error("Block write batch capped at 64 operations");
     if (operations.length === 0) return [];
+    if (options.requireLoaded && !this.supportsGuardedWrites)
+      throw new RegionNotLoadedError();
     if (this.bridge.supportsBulkBlockWrites) {
       const result = await this.bridge.enqueueTask({
         type: "blockWriteBatchOp",
         id: randomUUID(),
         operations,
         stopOnError: options.stopOnError !== false,
+        ...(options.requireLoaded ? { requireLoaded: true } : {}),
       });
       if (result.statusCode < 0) throw new Error(result.statusMessage);
       const data = result.data as
-        | { receipts?: BlockWriteReceipt[] }
+        | { receipts?: BlockWriteReceipt[]; notStarted?: string }
         | undefined;
-      if (!Array.isArray(data?.receipts))
+      if (
+        options.requireLoaded &&
+        data?.notStarted === "REGION_NOT_LOADED" &&
+        data.receipts === undefined
+      )
+        throw new RegionNotLoadedError();
+      if (data?.notStarted !== undefined || !Array.isArray(data?.receipts))
         throw new Error("Invalid block write batch response");
       return data.receipts;
     }

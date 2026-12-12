@@ -3,13 +3,14 @@ import { agentContext } from "../src/agent/context.js";
 import {
   readSurface,
   readVolume,
+  readPackedVolume,
   validateBounds2,
   validateBounds3,
 } from "../src/scan/reader.js";
 import { exportSchematic } from "../src/scan/export.js";
 import type { Bounds3 } from "../src/scan/types.js";
 import type { BlockQueryOpArgs, World } from "../src/types/minecraft.js";
-import { activeTickingAreas } from "../src/utils/integration/ensure-loaded.js";
+import { isAreaTracked } from "../src/utils/integration/ensure-loaded.js";
 
 const box = (count: number): Bounds3 => ({
   min: { x: 0, y: 64, z: 0 },
@@ -113,7 +114,7 @@ describe("bounded scan reader", () => {
     expect(f.commands[0]).toStartWith("tickingarea add ");
     expect(f.commands[1]).toStartWith("tickingarea remove ");
     const leaseName = f.commands[1]!.split(" ")[2]!;
-    expect(activeTickingAreas.has(leaseName)).toBe(false);
+    expect(isAreaTracked(f.world, leaseName)).toBe(false);
   });
 
   test("malformed, missing and conflicting replies stay unknown and do not contaminate other coordinates", async () => {
@@ -370,4 +371,183 @@ test("misaligned compact heightmaps never shift columns", async () => {
     max: { x: 1, z: 0 },
   });
   expect(result.coverage.unknown).toBe(2);
+});
+
+test("compact volume recovery separates fully missing, partial and short slices without overwriting known blocks", async () => {
+  const f = fixture((a, n) => {
+    if (a.op === "scan")
+      return {
+        blocks: a.locations!.map((p) => ({
+          ...p,
+          block: "minecraft:dirt",
+          states: {},
+        })),
+      };
+    const indices = Array<number>(a.count!).fill(-1);
+    const cold = n <= 3;
+    if (cold && a.offset === 2048) {
+      indices.fill(0);
+      indices[2] = -1;
+      return {
+        offset: a.offset,
+        count: a.count,
+        palette: [{ block: "minecraft:air", states: {} }],
+        indices,
+      };
+    }
+    const palette = cold
+      ? []
+      : [{ block: "minecraft:oak_log", states: { pillar_axis: "x" } }];
+    if (!cold) indices.fill(0);
+    return { offset: a.offset, count: a.count, indices, palette };
+  }, true);
+  Object.assign(f.world, { supportsRegionReads: true });
+  const obs = await readPackedVolume(f.world, box(4100));
+  expect(
+    f.calls
+      .filter((a) => a.op === "scan_region")
+      .map((a) => [a.offset, a.count])
+  ).toEqual([
+    [0, 2048],
+    [2048, 2048],
+    [4096, 4],
+    [0, 2048],
+    [4096, 4],
+  ]);
+  expect(f.calls.find((a) => a.op === "scan")?.locations).toEqual([
+    { x: 2050, y: 64, z: 0 },
+  ]);
+  expect(obs.coverage.complete).toBe(true);
+  expect(obs.indices.byteLength).toBe(8200);
+  expect(obs.palette).toHaveLength(3);
+  const rle = exportSchematic(obs, undefined, "rle");
+  expect(rle.palette).toEqual([
+    "",
+    "minecraft:oak_log",
+    "minecraft:air",
+    "minecraft:dirt",
+  ]);
+  expect(rle.voxels).toEqual([
+    [2048, 1],
+    [2, 2],
+    [1, 3],
+    [2045, 2],
+    [4, 1],
+  ]);
+  expect(rle.paletteStates[1]).toEqual({ pillar_axis: "x" });
+  expect(exportSchematic(obs, ["dirt"], "rle").voxels).toEqual([
+    [2050, 0],
+    [1, 1],
+    [2049, 0],
+  ]);
+});
+
+test("compact survey retries only whole missing slices and keeps a short final slice aligned", async () => {
+  const f = fixture((a, n) => {
+    if (!a.compact)
+      return {
+        columns: a.columns!.map((p) => ({
+          ...p,
+          y: 53,
+          blockName: "minecraft:dirt",
+        })),
+      };
+    const cold = n <= 3 && a.offset !== 512;
+    const indices = Array<number>(a.count!).fill(cold ? -1 : 0);
+    if (a.offset === 512) indices[11] = -1;
+    return {
+      offset: a.offset,
+      count: a.count,
+      indices,
+      palette: cold ? [] : [{ blockName: "minecraft:stone", y: 51 }],
+    };
+  }, true);
+  Object.assign(f.world, { supportsCompactReads: true });
+  const result = await readSurface(f.world, {
+    min: { x: 0, z: 0 },
+    max: { x: 32, z: 31 },
+  });
+  expect(result.coverage.complete).toBe(true);
+  expect(
+    f.calls.filter((a) => a.compact).map((a) => [a.offset, a.count])
+  ).toEqual([
+    [0, 512],
+    [512, 512],
+    [1024, 32],
+    [0, 512],
+    [1024, 32],
+  ]);
+  expect(f.calls.find((a) => a.columns)?.columns).toEqual([{ x: 28, z: 15 }]);
+  expect(result.columns[523]?.y).toBe(53);
+  expect(result.columns[1055]?.y).toBe(51);
+});
+
+test("native surface failures and skipped requests recover in compact batches after loading", async () => {
+  let loaded = false;
+  const counts: number[] = [];
+  const world = {
+    supportsCompactReads: true,
+    runCommand: async (command: string) => {
+      loaded = command.startsWith("tickingarea add");
+      return { statusCode: 0, statusMessage: "" };
+    },
+    blockQueryOp: async (a: BlockQueryOpArgs) => {
+      if (a.op === "loaded")
+        return { statusCode: 0, statusMessage: "", data: { loaded: true } };
+      if (!loaded) return { statusCode: -1, statusMessage: "unloaded" };
+      counts.push(a.count!);
+      return {
+        statusCode: 0,
+        statusMessage: "",
+        data: {
+          offset: a.offset,
+          count: a.count,
+          palette: [{ y: 64, blockName: "minecraft:dirt" }],
+          indices: Array(a.count!).fill(0),
+        },
+      };
+    },
+  } as unknown as World;
+  expect(
+    (await readSurface(world, { min: { x: 0, z: 0 }, max: { x: 63, z: 63 } }))
+      .coverage.complete
+  ).toBe(true);
+  expect(counts).toEqual(Array(8).fill(512));
+  expect(loaded).toBe(false);
+});
+
+test("a cold leading slice stops new dispatch until loading and retries untouched slices only", async () => {
+  let leased = false;
+  const before: number[] = [],
+    after: number[] = [];
+  const world = {
+    supportsRegionReads: true,
+    runCommand: async (cmd: string) => {
+      leased = cmd.startsWith("tickingarea add");
+      return { statusCode: 0, statusMessage: "" };
+    },
+    blockQueryOp: async (a: BlockQueryOpArgs) => {
+      if (a.op === "loaded")
+        return { statusCode: 0, statusMessage: "", data: { loaded: true } };
+      (leased ? after : before).push(a.offset!);
+      const cold = !leased && a.offset === 0;
+      return {
+        statusCode: 0,
+        statusMessage: "",
+        data: {
+          offset: a.offset,
+          count: a.count,
+          palette: cold ? [] : [{ block: "minecraft:stone", states: {} }],
+          indices: Array(a.count!).fill(cold ? -1 : 0),
+        },
+      };
+    },
+  } as unknown as World;
+  const obs = await readPackedVolume(world, box(32768));
+  expect(obs.coverage.complete).toBe(true);
+  expect(before.length).toBeLessThan(16);
+  expect(after).toContain(0);
+  expect(
+    [...before.filter((n) => n !== 0), ...after].sort((a, b) => a - b)
+  ).toEqual(Array.from({ length: 16 }, (_, i) => i * 2048));
 });

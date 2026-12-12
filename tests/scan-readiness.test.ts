@@ -8,7 +8,7 @@ import type {
   World,
 } from "../src/types/minecraft.js";
 import {
-  activeTickingAreas,
+  isAreaTracked,
   waitForRegionReady,
 } from "../src/utils/integration/ensure-loaded.js";
 
@@ -62,7 +62,7 @@ test("scan recovery probes readiness and reads only missing cells without settli
   expect(reads[1]).toEqual({ op: "loaded", from: bounds.min, to: bounds.max });
   expect(reads[2]!.locations).toEqual([bounds.max]);
   expect(commands).toHaveLength(2);
-  expect(activeTickingAreas.has(commands[1]!.split(" ").pop()!)).toBe(false);
+  expect(isAreaTracked(world, commands[1]!.split(" ").pop()!)).toBe(false);
 }, 600);
 
 test("readiness never treats false, malformed, rejected, or failed probes as loaded", async () => {
@@ -122,7 +122,7 @@ test("scan cancellation drains lease acquisition before removing outside the abo
   expect(reads).toBe(1);
   expect(commands).toHaveLength(2);
   expect(commands[1]).toStartWith("tickingarea remove ");
-  expect(activeTickingAreas.has(commands[1]!.split(" ").pop()!)).toBe(false);
+  expect(isAreaTracked(world, commands[1]!.split(" ").pop()!)).toBe(false);
 });
 
 test("an unacknowledged read lease add is cleaned up by its unique owned name", async () => {
@@ -142,7 +142,7 @@ test("an unacknowledged read lease add is cleaned up by its unique owned name", 
   expect(commands[1]).toBe(
     `tickingarea remove ${commands[0]!.split(" ").pop()}`
   );
-  expect(activeTickingAreas.has(commands[1]!.split(" ").pop()!)).toBe(false);
+  expect(isAreaTracked(world, commands[1]!.split(" ").pop()!)).toBe(false);
 });
 
 test("large scans reserve cells before dispatch, isolate small reads and hold capacity through cleanup", async () => {

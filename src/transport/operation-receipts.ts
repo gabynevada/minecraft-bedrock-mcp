@@ -35,25 +35,36 @@ export class OperationReceipts {
     }
   ) {}
 
-  private prune(): void {
-    for (const [id, entry] of this.entries)
-      if (entry.receipt.expiresAt <= this.now()) this.entries.delete(id);
-    let bytes = [...this.entries.values()].reduce(
-      (sum, entry) => sum + entry.bytes,
-      0
-    );
-    while (
-      this.entries.size > this.limits.entries ||
-      bytes > this.limits.bytes
-    ) {
-      const oldest = this.entries.entries().next().value;
-      if (!oldest) break;
-      bytes -= oldest[1].bytes;
-      this.entries.delete(oldest[0]);
+  private retainedBytes = 0;
+  private lastCreated = -Infinity;
+
+  private remove(id: string): void {
+    const entry = this.entries.get(id);
+    if (entry) {
+      this.retainedBytes -= entry.bytes;
+      this.entries.delete(id);
+    }
+  }
+
+  private prune(now = this.now()): void {
+    // Equal TTLs make insertion order expiry order. Completion never renews a receipt.
+    for (const [id, entry] of this.entries) {
+      if (
+        entry.receipt.expiresAt > now &&
+        this.entries.size <= this.limits.entries &&
+        this.retainedBytes <= this.limits.bytes
+      )
+        break;
+      this.remove(id);
     }
   }
 
   start(id: string, owner: string, generation: string | null): void {
+    const now = this.now();
+    // A backwards clock jump must not hide an earlier expiry behind a later one.
+    this.lastCreated = Math.max(this.lastCreated, now);
+    this.remove(id);
+    this.retainedBytes += 256;
     this.entries.set(id, {
       owner,
       bytes: 256,
@@ -61,11 +72,11 @@ export class OperationReceipts {
         id,
         generation,
         outcome: "pending",
-        createdAt: this.now(),
-        expiresAt: this.now() + this.limits.ttlMs,
+        createdAt: now,
+        expiresAt: this.lastCreated + this.limits.ttlMs,
       },
     });
-    this.prune();
+    this.prune(now);
   }
 
   settle(id: string, outcome: "unknown" | "not_started"): void {
@@ -90,6 +101,7 @@ export class OperationReceipts {
     else {
       entry.receipt.result = result;
       entry.bytes += bytes;
+      this.retainedBytes += bytes;
     }
     this.prune();
   }

@@ -35,6 +35,12 @@ export interface VolumeObservation {
   readCalls: number;
   points: BlockSample[];
 }
+/** Internal x/z/y grid. Zero means unknown, other indices are one-based.
+ * At most 32,768 distinct cells can contribute entries. */
+export interface PackedVolume extends Omit<VolumeObservation, "points"> {
+  indices: Uint16Array;
+  palette: Array<{ block: string; states: BlockSample["states"] }>;
+}
 export interface SurfaceObservation {
   kind: "surface";
   dimension: "minecraft:overworld";

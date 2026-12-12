@@ -2,7 +2,7 @@ import { z } from "zod";
 import { BaseTool } from "../../base/tool.js";
 import type { InputSchema, ToolCallResult } from "../../../types.js";
 import type { World } from "../../../types/minecraft.js";
-import { BuildCubeTool } from "./build-cube.js";
+import { BuildCubeTool, cubeParameters } from "./build-cube.js";
 import { BuildLineTool } from "./build-line.js";
 import { BuildSphereTool } from "./build-sphere.js";
 import { BuildCylinderTool } from "./build-cylinder.js";
@@ -38,7 +38,10 @@ export class BuildShapeTool extends BaseTool {
   private readonly parameterSchemas = new Map(
     [...this.shapes].map(([shape, tool]) => {
       const { action: _action, ...fields } = tool.nativeInputSchema.shape;
-      return [shape, z.object(fields).strict()];
+      return [
+        shape,
+        shape === "cube" ? cubeParameters : z.object(fields).strict(),
+      ];
     })
   );
   override readonly nativeInputSchema = z.union(

@@ -260,3 +260,28 @@ test("late native results reconcile unknown operations and duplicate acknowledge
     detailUnavailable: true,
   });
 });
+
+test("receipt replacement, duplicate completion and byte eviction keep an accurate running total", () => {
+  let now = 1;
+  const cache = new OperationReceipts(() => now, {
+    entries: 5,
+    bytes: 900,
+    ttlMs: 50,
+  });
+  const response = { id: "a", statusCode: 0, statusMessage: "x".repeat(185) };
+  cache.start("a", owner, "g");
+  cache.complete(response, "g");
+  cache.start("b", owner, "g");
+  cache.complete(response, "g");
+  expect(cache.read("a", owner)?.result).toEqual(response);
+  cache.start("a", owner, "g");
+  cache.start("c", owner, "g");
+  expect(cache.read("b", owner)?.outcome).toBe("pending");
+  cache.complete(response, "g");
+  expect(cache.read("b", owner)).toBeUndefined();
+  expect(cache.read("a", owner)?.result).toEqual(response);
+  now = 51;
+  expect(cache.read("c", owner)).toBeUndefined();
+  cache.complete(response, "g");
+  expect(cache.read("a", owner)).toBeUndefined();
+});

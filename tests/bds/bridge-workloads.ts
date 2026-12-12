@@ -3,7 +3,15 @@
 import assert from "node:assert/strict";
 import { agentContext } from "../../src/agent/context.js";
 import { analyzeSurvey } from "../../src/scan/analysis.js";
-import { readVolume } from "../../src/scan/reader.js";
+import { heapStats } from "bun:jsc";
+import { OperationReceipts } from "../../src/transport/operation-receipts.js";
+import {
+  planCube,
+  calculateCubePositions,
+} from "../../src/utils/geometry/cube-calculator.js";
+import { optimizeBlocks } from "../../src/utils/block-optimizer.js";
+import { exportSchematic } from "../../src/scan/export.js";
+import { readPackedVolume, readVolume } from "../../src/scan/reader.js";
 import type { SurfaceObservation } from "../../src/scan/types.js";
 import { SchematicTool } from "../../src/tools/core/schematic.js";
 import type { BlockQueryOpArgs, World } from "../../src/types/minecraft.js";
@@ -103,6 +111,82 @@ if (mode === "plan" || mode === "layers") {
   release();
   await Promise.all(reads);
   assert.equal(requests, 64 * 16);
+} else if (mode === "packed" || mode === "points") {
+  const bounds = { min: { x: 0, y: 0, z: 0 }, max: { x: 31, y: 31, z: 31 } };
+  const states = { weirdo_direction: 2, upside_down_bit: true };
+  const world = {
+    supportsRegionReads: true,
+    async blockQueryOp({ offset, count }: BlockQueryOpArgs) {
+      return {
+        statusCode: 0,
+        statusMessage: "",
+        data: {
+          offset,
+          count,
+          palette: [{ block: "minecraft:oak_stairs", states }],
+          indices: Array<number>(count!).fill(0),
+        },
+      };
+    },
+  } as World;
+  const read = mode === "packed" ? readPackedVolume : readVolume;
+  const times = [];
+  for (let i = 0; i < 11; i++) {
+    const start = performance.now();
+    const result = exportSchematic(await read(world, bounds), undefined, "rle");
+    if (i >= 2) times.push(performance.now() - start);
+    assert.deepEqual(result.voxels, [[32768, 1]]);
+    assert.deepEqual(result.palette, ["", "minecraft:oak_stairs"]);
+    assert.deepEqual(result.paletteStates, [{}, states]);
+  }
+  Bun.gc(true);
+  const before = heapStats().heapSize;
+  const retained = await Promise.all(
+    Array.from({ length: 4 }, () => read(world, bounds))
+  );
+  Bun.gc(true);
+  console.log({
+    medianMs: median(times),
+    retainedHeapBytes: heapStats().heapSize - before,
+    times,
+  });
+  for (const scan of retained) assert.equal(scan.coverage.observed, 32768);
+} else if (mode === "cube" || mode === "cube-points") {
+  const a = { x: 0, y: 0, z: 0 },
+    b = { x: 31, y: 31, z: 31 };
+  const times = [];
+  for (let i = 0; i < 11; i++) {
+    const start = performance.now();
+    const plan: ReturnType<typeof planCube> =
+      mode === "cube"
+        ? planCube(a, b, false)
+        : optimizeBlocks(calculateCubePositions(a, b));
+    if (i >= 2) times.push(performance.now() - start);
+    assert.equal(plan.originalBlockCount, 32768);
+    assert.deepEqual(plan.rectangles, [{ from: a, to: b }]);
+  }
+  console.log({ medianMs: median(times), times });
+} else if (mode === "receipts") {
+  const receipts = new OperationReceipts();
+  const times = [];
+  for (let i = 0; i < 11; i++) {
+    const start = performance.now();
+    for (let n = 0; n < 1000; n++) {
+      const id = String(i * 1000 + n);
+      receipts.start(id, "admin", "generation");
+      receipts.complete(
+        { id, statusCode: 0, statusMessage: "ok" },
+        "generation"
+      );
+    }
+    if (i >= 2) times.push(performance.now() - start);
+    assert.equal(receipts.read(String(i * 1000), "admin"), undefined);
+    assert.equal(
+      receipts.read(String(i * 1000 + 999), "admin")?.outcome,
+      "completed"
+    );
+  }
+  console.log({ medianMs: median(times), times });
 } else if (mode === "survey") {
   const surface: SurfaceObservation = {
     kind: "surface",
@@ -129,6 +213,6 @@ if (mode === "plan" || mode === "layers") {
   console.log({ medianMs: median(times), times });
 } else {
   throw new Error(
-    "Run bun tests/bds/bridge-workloads.ts plan|layers|queue|survey"
+    "Run bun tests/bds/bridge-workloads.ts plan|layers|queue|survey|packed|points|cube|cube-points|receipts"
   );
 }
