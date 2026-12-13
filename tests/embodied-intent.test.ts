@@ -21,6 +21,7 @@ const person = (name: string, yaw = 0, distance = 7) => ({
 });
 const floor = {
   block: "minecraft:grass_block",
+  step_height: 0,
   face: "Up",
   distance: 2.8,
   yaw: 0,
@@ -194,6 +195,39 @@ test("group motion needs visible footing, distance and an unobstructed route", (
   frame.view.visible.push(person("Stranger", 0, 1.4));
   expect(command().tool).toBe("wait");
   frame.view.visible = [person("Kai", 0, 3)];
+  expect(command().tool).toBe("wait");
+});
+
+test("following uses observed step height even for unfamiliar blocks", () => {
+  const frame = scene(person("Kai"));
+  const command = () => options(follow, frame)["follow_group"]!.command.tool;
+  const tread = { ...floor, block: "example:unfamiliar", step_height: 0.5 };
+  frame.view.blocks = [tread];
+  expect(command()).toBe("move");
+  const riser = { ...tread, face: "North", distance: 1.9, pitch: 6 };
+  frame.view.blocks = [riser, tread];
+  expect(command()).toBe("move");
+  frame.view.blocks = [riser, floor];
+  expect(command()).toBe("wait");
+  frame.view.blocks = [{ ...riser, face: "Down" }, tread];
+  expect(command()).toBe("wait");
+  for (const step_height of [undefined, 1, -1.2]) {
+    frame.view.blocks = [{ ...floor, step_height }];
+    expect(command()).toBe("wait");
+  }
+  frame.view.blocks = [{ ...tread, block: "minecraft:magma" }];
+  expect(command()).toBe("wait");
+});
+
+test("followers adjust their gaze and inspect a lower landing before descending", () => {
+  const frame = scene({ ...person("Kai"), pitch: -11 });
+  const command = () => options(follow, frame)["follow_group"]!.command;
+  frame.view.blocks = [{ ...floor, step_height: -1 }];
+  expect(command()).toEqual({ tool: "look", args: { yaw: 0, pitch: 12.5 } });
+  frame.view.pitch = 33.5;
+  frame.view.visible = [{ ...person("Kai"), pitch: -23.5 }];
+  expect(command().tool).toBe("move");
+  frame.view.blocks = [{ ...floor, step_height: -1, yaw: 20 }];
   expect(command().tool).toBe("wait");
 });
 

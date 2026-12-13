@@ -115,6 +115,10 @@ new run on the same character and keeps its local history.
   follow. Use an explicit roster to avoid following bystanders. Pip looks
   toward the visible members and takes short sneaking steps when there is
   clear footing and every visible member is more than four blocks away.
+  The controller checks visible support relative to Pip’s feet, allowing
+  rises up to 0.6 blocks and drops up to one block. Larger descents within
+  this range require looking down at the landing. Nearby hazards still
+  block movement, even when their tops support a player.
 - **Searching.** Pip can check a recent direction, scan up to six sectors,
   inspect footing and explore farther. Only a visible player with an
   unambiguous matching name can be confirmed. Chat, named mobs and old
@@ -293,7 +297,7 @@ against the call budget and may incur charges.
   To retreat, the agent turns away from the middle of the visible group
   or directly away from a nearby creeper. It checks footing before each of
   up to two moves. A 350 ms sprint requires a visible level strip of
-  recognized ground. With only a short step visible, it sneaks instead.
+  solid ground with no known hazards or slippery surfaces. With only a short step visible, it sneaks instead.
   If movement levels the camera, it can check the same route once more
   before switching directions. If knocked airborne while looking at a
   clear floor, it takes one more observation to check for a landing.

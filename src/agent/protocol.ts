@@ -143,6 +143,8 @@ export interface ObservedBlock {
   states: Record<string, string | number | boolean>;
   face: string;
   distance: number;
+  /** Visible top in block-local units. Only full solid tops qualify for sprints. */
+  support?: { height: number; solid: boolean };
 }
 export interface ActionGuard {
   generation: string;

@@ -39,6 +39,7 @@ function encounter(
           visible: visible ? [{ type, yaw: 0, distance: 2.5 }] : [],
           blocks: [
             {
+              step_height: 0,
               face: "Up",
               block: ground(yaw, steps)
                 ? "minecraft:grass_block"

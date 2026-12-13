@@ -136,7 +136,8 @@ const descriptions: Record<Name, string> = {
 };
 
 const round = (v: number) => Math.round(v * 10) / 10;
-function seenBlock(b: ObservedBlock, camera: AgentObservation["camera"]) {
+function seenBlock(b: ObservedBlock, o: AgentObservation) {
+  const { camera, self } = o;
   const x = b.position.x + 0.5 - camera.eye.x,
     y = b.position.y + 0.5 - camera.eye.y,
     z = b.position.z + 0.5 - camera.eye.z;
@@ -145,6 +146,14 @@ function seenBlock(b: ObservedBlock, camera: AgentObservation["camera"]) {
   return {
     block: b.block,
     face: b.face,
+    ...(b.face === "Up" && b.support && self.position
+      ? {
+          step_height:
+            Math.round(
+              (b.position.y + b.support.height - self.position.y) * 100
+            ) / 100,
+        }
+      : {}),
     distance: round(b.distance),
     yaw: round(((yaw - camera.yaw + 540) % 360) - 180),
     pitch: round(pitch - camera.pitch),
@@ -197,8 +206,13 @@ function visibleFloorAhead(o: AgentObservation) {
   const dx = -Math.sin(angle),
     dz = Math.cos(angle);
   const floor = new Map<string, string>();
-  for (const { face, position, block } of o.blocks)
-    if (face === "Up" && Math.abs(position.y + 1 - feet.y) < 0.05)
+  for (const { face, position, block, support } of o.blocks)
+    if (
+      face === "Up" &&
+      support?.solid &&
+      support.height === 1 &&
+      Math.abs(position.y + 1 - feet.y) < 0.05
+    )
       floor.set(position.x + "," + position.z, block);
   const materials = new Set<string>();
   for (let forward = 0.625; forward <= 2.75; forward += 0.125) {
@@ -231,11 +245,11 @@ export function playerView(o: AgentObservation) {
       : null,
     crosshair: o.crosshair
       ? {
-          ...seenBlock(o.crosshair, o.camera),
+          ...seenBlock(o.crosshair, o),
           in_range: o.crosshair.distance <= 4.5,
         }
       : null,
-    blocks: o.blocks.map((b) => seenBlock(b, o.camera)),
+    blocks: o.blocks.map((b) => seenBlock(b, o)),
     visible: o.visible.map((e) => ({
       type: e.type,
       name: e.name,

@@ -84,10 +84,17 @@ blocks. Native reach and visibility checks can still reject an action.
 The structured view samples 45 block rays within 16 blocks and up to 32 visible
 entities within 32 blocks. Missing samples mean unknown. No absolute positions,
 hidden entity list, movement probes, raw action evidence or world receipts are
-returned. When looking down at least 30° while grounded, the optional
+returned. Nearby visible top faces can include `step_height` in blocks
+relative to the player's feet. Positive values indicate a rise. The pack
+uses Bedrock's solidity flag or checks the same ray with passable blocks
+excluded. Thin carpet needs a special case because this filter skips it.
+A missing height means support is unknown. A measured height alone says
+nothing about damage, headroom or the path to the surface.
+
+When looking down at least 30° while grounded, the optional
 `visible_floor_ahead` lists the materials along a half-block-wide strip
 from 0.625 to 2.75 blocks ahead. Every sampled point must fall on an
-already visible top face at foot level. The field is absent if any point
+already visible full, solid top face at foot level. The field is absent if any point
 is unknown. This is a floor sample only. Obstacles and hazards can be missed.
 
 The optional schematic image uses the same first-person renderer as
