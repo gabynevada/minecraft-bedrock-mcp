@@ -1,6 +1,8 @@
 /** Metadata stays outside the model payload. Deadlines bound observation age. */
 export interface DecisionContext {
   agentId: string;
+  /** Optional bounded first-person PNG. Never included in decision history. */
+  firstPersonPng?: string;
   priority?: "combat" | "routine";
   deadline?: number;
   onDispatch?: () => void;

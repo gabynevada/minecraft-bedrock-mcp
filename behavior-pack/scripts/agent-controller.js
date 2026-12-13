@@ -675,7 +675,7 @@ function start(m, input, dequeued = false, jobStep = false) {
                 };
                 break;
             }
-            case "move":
+            case "move": {
                 if (input.firstPerson) {
                     run.cleanup = () => {
                         if (!p.isValid)
@@ -694,14 +694,32 @@ function start(m, input, dequeued = false, jobStep = false) {
                 if (input.guard?.safe_move &&
                     !safeMove(p, input.forward, input.strafe ?? 0))
                     error("UNSAFE_MOVEMENT");
+                // moveRelative clears the native look target. Keep the same heading
+                // on a short forward walk so every step needn't start with a nod.
+                const heading = input.firstPerson &&
+                    input.gait === "walk" &&
+                    input.forward === 1 &&
+                    !input.strafe &&
+                    input.duration_ms <= 350
+                    ? p.getRotation()
+                    : undefined;
                 p.moveRelative(input.strafe ?? 0, input.forward, input.speed ?? 1);
                 run.check = () => {
+                    if (heading) {
+                        const eye = p.getHeadLocation(), d = direction(heading.y, heading.x);
+                        p.lookAtLocation({
+                            x: eye.x + d.x * 96,
+                            y: eye.y + d.y * 96,
+                            z: eye.z + d.z * 96,
+                        });
+                    }
                     if (input.guard?.safe_move &&
                         !safeMove(p, input.forward, input.strafe ?? 0))
                         error("UNSAFE_MOVEMENT");
                     return system.currentTick - now >= Math.ceil(input.duration_ms / 50);
                 };
                 break;
+            }
             case "turn":
                 if (input.position)
                     p.lookAtLocation(input.position);
@@ -747,7 +765,8 @@ function start(m, input, dequeued = false, jobStep = false) {
                 const c = inventory(), source = input.slot, dest = input.hotbar_slot ?? source;
                 if (dest > 8)
                     error("HOTBAR_SLOT_REQUIRED");
-                if (!c.getItem(source))
+                // Selecting an empty hotbar slot frees the hand without swapping items.
+                if (!c.getItem(source) && !(input.firstPerson && source === dest))
                     error("NO_ITEM");
                 if (source !== dest)
                     c.swapItems(source, dest, c);
@@ -883,6 +902,60 @@ function start(m, input, dequeued = false, jobStep = false) {
             }
             case "interact":
             case "attack": {
+                if (input.firstPerson &&
+                    input.action === "interact" &&
+                    (input.if_block || input.if_entity)) {
+                    // Resolve again on the execution tick. Never fall through to
+                    // generic use, place an item or redirect a click to a bystander.
+                    if (inventory().getItem(p.selectedSlotIndex))
+                        error("ACTION_REJECTED");
+                    const entity = playerCrosshair(p, playerReach)?.entity;
+                    if (input.if_entity) {
+                        if (!entity || entity.typeId !== "minecraft:" + input.if_entity)
+                            return error("NO_TARGET");
+                        if (!p.interactWithEntity(entity))
+                            error("ACTION_REJECTED");
+                        finish(m, "completed");
+                        break;
+                    }
+                    const hit = p.getBlockFromViewDirection({
+                        maxDistance: 4.5,
+                        includePassableBlocks: true,
+                        includeLiquidBlocks: true,
+                    });
+                    if (entity || !hit || hit.block.typeId !== input.if_block)
+                        return error("NO_TARGET");
+                    const block = hit.block;
+                    const switchKey = block.typeId === "minecraft:lever"
+                        ? "open_bit"
+                        : block.typeId.endsWith("_button")
+                            ? "button_pressed_bit"
+                            : undefined;
+                    const previous = switchKey && block.permutation.getAllStates()[switchKey];
+                    const expected = input.if_open ??
+                        (typeof previous === "boolean" ? previous : undefined);
+                    const opened = () => {
+                        const states = block.permutation.getAllStates();
+                        return states["upper_block_bit"]
+                            ? undefined
+                            : states[switchKey ?? "open_bit"];
+                    };
+                    if (expected !== undefined && opened() !== expected)
+                        return error("NO_TARGET");
+                    if (!p.interactWithBlock(block.location, hit.face))
+                        return error("ACTION_REJECTED");
+                    if (expected === undefined)
+                        finish(m, "completed");
+                    else
+                        run.check = () => {
+                            if (block.typeId === input.if_block && opened() === !expected)
+                                return true;
+                            if (system.currentTick - now >= 5)
+                                error("NO_BLOCK_CHANGE");
+                            return false;
+                        };
+                    break;
+                }
                 if (input.firstPerson && input.action === "attack") {
                     const hit = playerCrosshair(p, playerReach);
                     if (!hit ||
@@ -1330,7 +1403,9 @@ export function handleAgent(task, jobStep = false) {
             };
         }
         const sample = () => withPerceptionFrame(() => ({
-            ...observeAgent(player(managed), snapshot(managed), task.observation_profile, !!task.access?.playerId),
+            ...observeAgent(player(managed), snapshot(managed), task.observation_profile === "glance"
+                ? "full"
+                : task.observation_profile, !!task.access?.playerId),
             ...(task.access?.playerId
                 ? { senses: senses(managed) }
                 : {

@@ -1,4 +1,3 @@
-import type { Decision } from "../jev.js";
 import type { Frame } from "./transport.js";
 
 type Observation = { frame: Frame; deadline: number };
@@ -12,14 +11,13 @@ const pollIntervalMs = 150;
  * examining any concurrent decision (including a timeout). A late provider
  * answer can never resume this loop or dispatch a command on its own.
  */
-export async function decideWhileWatching(
+export async function decideWhileWatching<T extends object>(
   signal: AbortSignal,
   deadline: number,
-  choose: (signal: AbortSignal) => Promise<Decision>,
-  poll?: () => Promise<{ observation: Observation; urgent: boolean }>
-): Promise<
-  { answer: Decision; recheck?: Observation } | { urgent: Observation }
-> {
+  choose: (signal: AbortSignal) => Promise<T>,
+  poll?: () => Promise<{ observation: Observation; urgent: boolean }>,
+  initialDelayMs = firstPollMs
+): Promise<{ answer: T; recheck?: Observation } | { urgent: Observation }> {
   if (signal.aborted) throw new Error("CANCELLED");
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new Error("JEV_STALE");
@@ -34,13 +32,13 @@ export async function decideWhileWatching(
   const timeout = setTimeout(cancel, remaining);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let settled = false;
-  let delay = firstPollMs;
+  let delay = initialDelayMs;
   try {
     const decision = choose(request.signal).finally(() => {
       settled = true;
     });
     for (;;) {
-      const waits: Promise<Decision | undefined>[] = [decision, cancelled];
+      const waits: Promise<T | undefined>[] = [decision, cancelled];
       if (poll)
         waits.push(
           new Promise<undefined>((resolve) => {

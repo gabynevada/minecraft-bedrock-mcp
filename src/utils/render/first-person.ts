@@ -92,6 +92,7 @@ export interface FirstPersonInput {
   frame: ViewFrame;
   entities?: SceneEntity[];
   title: string;
+  relative?: boolean;
   /** Target output width in px (default 960). */
   maxW?: number;
 }
@@ -465,7 +466,7 @@ export function renderFirstPerson(input: FirstPersonInput): FirstPersonOutput {
   }
 
   // ── HUD: compass tape, crosshair, title ────────────────────────────────
-  for (const [h, name] of HEADINGS) {
+  for (const [h, name] of input.relative ? [] : HEADINGS) {
     const d = wrap180(h - input.yaw);
     if (Math.abs(d) >= 89) continue;
     const ndc = Math.tan((d * Math.PI) / 180) / tanX;

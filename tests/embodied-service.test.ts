@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentContext, type AgentContext } from "../src/agent/context.js";
+import { usablePicture } from "../src/controller/embodied/vision.js";
 import type { AgentTask } from "../src/agent/protocol.js";
 import { AgentService } from "../src/agent/service.js";
 import { hostedMemory } from "../src/controller/embodied/memory.js";
@@ -52,7 +53,9 @@ function setup(
           agent_id: id,
           name: id === agent_id ? "Pip" : "Scout",
           lifecycle: "alive",
-          rotation: { x: 0 },
+          rotation: { x: 0, y: 0 },
+          dimension: "minecraft:overworld",
+          head_position: { x: 13, y: 64, z: 15 },
           health: 18,
           generation: "world",
           action: { state: "completed", evidence: { private: true } },
@@ -65,6 +68,17 @@ function setup(
             task.op === "observe"
               ? {
                   self,
+                  ...(task.observation_profile === "glance"
+                    ? {
+                        glance: {
+                          palette: [],
+                          stride: 6,
+                          rays: Array(48 * 27 * 6).fill(0),
+                        },
+                      }
+                    : {}),
+                  on_ground: true,
+                  camera: { eye: self.head_position, yaw: 0, pitch: 0 },
                   generation: "world",
                   inventory: { selected_slot: 0, slots: [] },
                   visible: [],
@@ -335,4 +349,32 @@ test("an admin can replace an active intent with a fresh bounded intent and new 
   });
   expect(await call(update)).toEqual(changed);
   expect((await call({ ...update, objective: "craft" })).success).toBe(false);
+});
+
+test("a hosted worker gets only its bound first-person picture and projected state", async () => {
+  const sent = Promise.withResolvers<{
+    state: unknown;
+    image: string | undefined;
+  }>();
+  const { call, tasks } = setup({
+    async choose(state, _, __, context) {
+      sent.resolve({ state, image: context?.firstPersonPng });
+      return { choice: "request_plan", confidence: 1 };
+    },
+  });
+  expect(
+    (await call({ ...create, vision: "auto", max_model_calls: 1 })).success
+  ).toBe(true);
+  const { state, image } = await sent.promise;
+  const captures = tasks.filter((t) => t.observation_profile === "glance");
+  expect(captures).toHaveLength(1);
+  expect(captures[0]).toMatchObject({
+    op: "observe",
+    identity: agent_id,
+    access: { principal: "player:" + agent_id, playerId: agent_id },
+  });
+  expect(usablePicture(image)).toBe(true);
+  expect(JSON.stringify(state)).not.toMatch(
+    /head_position|generation|camera|glance|rays|private|agent_demo_pip|data_base64/
+  );
 });

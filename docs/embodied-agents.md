@@ -113,8 +113,10 @@ new run on the same character and keeps its local history.
   recognize names mentioned in the intent once witnessed. If no names match,
   Pip can adopt a visible group of at least two players when it chooses to
   follow. Use an explicit roster to avoid following bystanders. Pip looks
-  toward the visible members and takes short sneaking steps when there is
-  clear footing and every visible member is more than four blocks away.
+  toward the visible members and takes short steps when there is clear
+  footing and every visible member is more than four blocks away. Pip walks
+  on a visible level strip and can sprint to catch up on a longer clear
+  stretch. Shorter or uneven footing can still require sneaking.
   The controller checks visible support relative to Pip’s feet, allowing
   rises up to 0.6 blocks and drops up to one block. Larger descents within
   this range require looking down at the landing. Nearby hazards still
@@ -134,10 +136,60 @@ new run on the same character and keeps its local history.
 - **Progress.** Check `current_goal`, `last_skill`, `recent_goals` (up to
   eight changes) and `milestones` in a running status or the final `result`.
   Ongoing tasks normally run until stopped or limited. After verified oak
-  pickup, crafting, eating or shelter construction, Jev can decide that a
+  pickup, crafting, eating, shelter construction, opening a passage or a
+  native interaction receipt, Jev can decide that a
   one-time intent is satisfied and return `INTENT_SATISFIED`. This is a
   model judgment about the recorded milestones. Use a fixed objective when
   you need its specific completion check.
+
+## First-person vision and interactions
+
+For example, to let a companion follow through a closed door, call
+`embodied_agent` with the character’s ID and this plan.
+
+```json
+{
+  "action": "intent",
+  "agent_id": "agent_example_12345678",
+  "intent": "Follow Kai inside. Open the door if it blocks the way and wait nearby.",
+  "players": ["Kai"],
+  "vision": "auto",
+  "permissions": { "doors": true },
+  "max_actions": 24,
+  "max_model_calls": 12
+}
+```
+
+`vision` defaults to `"off"`. With `"auto"`, the controller can send Jev a
+short-range schematic PNG alongside structured observations at doorways,
+during recovery, for interactions or when a route needs inspection. The
+image can include visible players and labels. TypeSafe’s experimental image
+support may add cost and latency. The controller keeps images out of its
+journal. With a model budget, the first observation can include a picture
+in the same Bedrock request. The controller discards it if the scene does
+not need one. Later captures require a reason and a four-second cooldown.
+No images carry over between decisions. Threats take priority and fresh
+structured observations still guard actions. A missing picture or a capture
+that exceeds 600 ms falls back to text. If Jev rejects an image request, the controller
+disables pictures for that run and retries within the remaining call budget.
+See `vision_attempts`, `vision_requests` and `vision_disabled` in status.
+
+Interactions require an intent and explicit permission. `permissions.doors`
+allows opening reachable non-iron doors and fence gates with an empty hand.
+`permissions.interact` also allows buttons, levers, selected containers,
+crafting tables and some passive entities. Set `doors: false` to exclude
+doors even with broader interaction enabled. The controller can select
+an empty hotbar slot first. Bedrock checks the crosshair at execution and
+verifies a door changed state. A native interaction receipt alone gives
+no assurance of item transfer, trade or other UI effects.
+
+One follow decision can cover up to four more looks or steps within three
+seconds. Every step requires a fresh view of the same companions and the
+route. A pause, nearby door, threat, change of companions or failed move
+ends the continuation. Jev sees up to five recent turns and moves with
+measured horizontal displacement when available. After a stall it can
+inspect either side and try a short detour on checked ground. Status reports
+`follow_continuations` and `blocked_moves`.
 
 ## Start a standalone controller
 
@@ -179,7 +231,7 @@ An optional `intent` then gives Jev context within that objective.
 
 | Objective | Behavior and completion                                                                                                                      |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `explore` | Scan, inspect ground, take short sneaking steps and listen until a limit.                                                                    |
+| `explore` | Scan, inspect ground, take short steps and listen until a limit.                                                                             |
 | `gather`  | Obtain an oak log. Enable `allow_mining` to mine visible oak logs. A broken block alone does not prove pickup.                               |
 | `craft`   | Obtain the requested `recipe`. The default is `oak_planks`. Alternatives are `stick`, `crafting_table` and `torch`. Supply coal for torches. |
 | `shelter` | Requires `allow_building`. Craft planks if needed and build a one-cell shelter with three walls, one roof block and an open entrance.        |
@@ -232,10 +284,11 @@ bun run agent:embodied '{"objective":"explore","self_defense":true,"max_actions"
 ```
 
 With self-defense enabled, the controller checks for danger before routine
-work, while a model decision is pending and before acting on the answer.
-It waits 75 ms before the first extra read and 150 ms after each completed
-read while the model is still deciding. Bridge latency adds to that interval.
-Reads run one at a time. If a decision arrives during a read, the controller
+work, during camera capture or a pending decision and before acting on the answer.
+The first extra safety read starts after 75 ms for a model decision or
+300 ms for a camera request, which also returns a safety observation.
+Further polls start 150 ms after the previous read completes. Bridge latency adds to that interval.
+Only one safety poll runs at a time. If a decision arrives during a read, the controller
 finishes the read and uses it to recheck the command and crosshair. If the
 read finished first, it requests a new observation before acting.
 
@@ -480,7 +533,9 @@ directory before starting a new run. Partial shelters require manual review.
 
 - With the same disposable world in manual mode, run
   `bun tests/bds/embodied-intent.ts` to check group following and a named
-  search with another player in view. This temporarily reconfigures the test
+  search with another player in view. A scripted doorway case also checks
+  image delivery, freeing a hand, opening the door and walking through with
+  the original item intact. This temporarily reconfigures the test
   bridge with a Player Mode credential. Decisions are scripted by default.
   To try live Jev, supply the host process with a private `TYPESAFE_API_KEY`
   and add `--paid` for up to 12 requests across both runs.

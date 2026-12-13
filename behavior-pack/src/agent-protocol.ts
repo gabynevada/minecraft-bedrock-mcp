@@ -76,6 +76,10 @@ export interface AgentInput {
   firstPerson?: true;
   /** Optional type check on the current crosshair. Never selects an entity. */
   if_mob?: (typeof defensiveMobs)[number];
+  /** First-person, empty-hand crosshair checks. Never a target selector. */
+  if_block?: string;
+  if_open?: boolean;
+  if_entity?: string;
   /** First-person placement on a visible upper face during a normal jump. */
   jump?: boolean;
   gait?: "walk" | "sprint" | "sneak";
@@ -132,7 +136,7 @@ export interface AgentTask {
   protection?: ProtectionConfig | null;
   hunt?: HuntConfig | null;
   /** Internal structured sensing profile; omitted preserves full observation. */
-  observation_profile?: ObservationProfile;
+  observation_profile?: ObservationProfile | "glance";
   delegate_owner?: string;
   profile: AgentProfile;
   input: AgentInput;
@@ -146,6 +150,8 @@ export interface ObservedBlock {
   distance: number;
   /** Visible top in block-local units. Only full solid tops qualify for sprints. */
   support?: { height: number; solid: boolean };
+  /** Perpendicular clearance to the visible face of a thin door. */
+  panel_clearance?: number;
 }
 export interface ActionGuard {
   generation: string;
@@ -299,6 +305,21 @@ export interface ObservedItem {
 }
 /** Bounded, sampled first-person perception. Missing blocks/entities are unknown. */
 export type ObservationProfile = "full" | "combat" | "escort" | "personal";
+/** Fixed camera bounds shared by the native sampler and bridge renderer. */
+const glanceWidth = 48,
+  glanceHeight = 27,
+  glanceTanX = Math.tan((40 * Math.PI) / 180);
+export const glanceProjection = {
+  width: glanceWidth,
+  height: glanceHeight,
+  maxDistance: 16,
+  tanX: glanceTanX,
+  tanY: (glanceTanX * glanceHeight) / glanceWidth,
+} as const;
+export interface GlanceObservation extends AgentObservation {
+  /** Internal renderer input. Never forward the world-space rays to MCP. */
+  glance?: { palette: string[]; rays: number[]; stride: number };
+}
 export interface AgentObservation {
   generation: string;
   tick: number;
@@ -558,9 +579,22 @@ export function playerPolicyError(
         );
       case "jump":
       case "mine":
-      case "interact":
       case "shoot":
         return keys();
+      case "interact":
+        if (keys()) return true;
+        return (
+          keys(["if_block", "if_entity", "if_open"]) &&
+          ((typeof a.if_block === "string" &&
+            /^minecraft:[a-z0-9_]{1,80}$/.test(a.if_block) &&
+            a.if_entity === undefined &&
+            (a.if_open === undefined || typeof a.if_open === "boolean")) ||
+            (typeof a.if_entity === "string" &&
+              /^[a-z0-9_]{1,80}$/.test(a.if_entity) &&
+              a.if_entity !== "player" &&
+              a.if_block === undefined &&
+              a.if_open === undefined))
+        );
       case "attack":
         return (
           keys(["if_mob"]) &&
