@@ -1,3 +1,4 @@
+import { passageTurn, sprintFooting } from "./footing.js";
 import type { Memory } from "./memory.js";
 import type { Plan, Skill } from "./skills.js";
 import type { Command, Frame } from "./transport.js";
@@ -25,6 +26,8 @@ export type SocialState = {
   // A turn hint, never permission to move. Invalidated by movement or interruption.
   bearing?: { name: string; yaw: number; at: number };
   scans: number;
+  stalled?: boolean;
+  detour?: number;
 };
 
 function mentioned(intent: string, name: string) {
@@ -90,23 +93,45 @@ export function socialChoices(
         )
       )
     );
-    const aim = Math.abs(yaw) > 10 || (far && Math.abs(view.pitch - pitch) > 3);
+    const align = passageTurn(view);
+    const straighten =
+      far &&
+      align !== undefined &&
+      Math.abs(align) >= 1 &&
+      Math.abs(yaw - align) < 20;
+    const aim =
+      straighten ||
+      Math.abs(yaw) > (align !== undefined ? 20 : 10) ||
+      (far && Math.abs(view.pitch - pitch) > 3);
+    const hurry =
+      group.every((e) => e.distance > 9) &&
+      sprintFooting(frame) &&
+      !view.blocks.some(
+        (b) => b.face !== "Up" && b.distance < 3.5 && Math.abs(b.yaw) < 30
+      ) &&
+      !view.visible.some((e) => e.distance < 4 && Math.abs(e.yaw) < 30);
+    const movement: Command = hurry
+      ? { tool: "move", args: { forward: 1, gait: "sprint", duration_ms: 350 } }
+      : step;
     const approach = far && !aim && clear && !blocked;
-    offers["follow_group"] = {
-      targets,
-      description:
-        "Stay with the visible group. " +
-        (aim
-          ? "Face them and check footing."
+    // A wait is useful near a companion. After waiting once at a blocked
+    // approach, return control to the route inspection choices.
+    if (!state.stalled || !far || aim || approach)
+      offers["follow_group"] = {
+        targets,
+        description:
+          "Stay with the visible group. " +
+          (aim
+            ? "Face them and check footing."
+            : approach
+              ? "Approach one short safe step."
+              : "Hold position and keep watch."),
+        command: aim
+          ? turn(straighten ? align : yaw, pitch - view.pitch)
           : approach
-            ? "Approach one short safe step."
-            : "Hold position and keep watch."),
-      command: aim
-        ? turn(yaw, pitch - view.pitch)
-        : approach
-          ? step
-          : { tool: "wait", args: { after: view.cursor, duration_ms: 400 } },
-    };
+            ? movement
+            : { tool: "wait", args: { after: view.cursor, duration_ms: 400 } },
+      };
     if (named.length === 1 && group.length === 1) {
       const person = group[0]!;
       offers["confirm_found"] = {
@@ -185,6 +210,15 @@ export function updateSearch(
   now: number,
   plan: Plan
 ) {
+  if (skill === "inspect_left" || skill === "inspect_right")
+    state.detour = skill === "inspect_left" ? -1 : 1;
+  else delete state.detour;
+  if (command.tool === "move" || skill === "open_door") delete state.stalled;
+  if (skill === "follow_group" && command.tool === "wait" && targets?.length) {
+    state.stalled = targets.every((name) =>
+      before.view.visible.some((e) => e.name === name && e.distance > 4)
+    );
+  }
   if (skill === "follow_group" && targets) state.group ??= targets;
   if (skill === "search_players") {
     delete state.bearing;

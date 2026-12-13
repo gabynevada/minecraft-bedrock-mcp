@@ -1,3 +1,12 @@
+/** Fixed camera bounds shared by the native sampler and bridge renderer. */
+const glanceWidth = 48, glanceHeight = 27, glanceTanX = Math.tan((40 * Math.PI) / 180);
+export const glanceProjection = {
+    width: glanceWidth,
+    height: glanceHeight,
+    maxDistance: 16,
+    tanX: glanceTanX,
+    tanY: (glanceTanX * glanceHeight) / glanceWidth,
+};
 /** Restricted gameplay policy shared verbatim by bridge and pack. */
 export const gameplayActions = [
     "behavior",
@@ -96,9 +105,21 @@ export function playerPolicyError(input, id, op = "command") {
                     (a.jump === undefined || typeof a.jump === "boolean"));
             case "jump":
             case "mine":
-            case "interact":
             case "shoot":
                 return keys();
+            case "interact":
+                if (keys())
+                    return true;
+                return (keys(["if_block", "if_entity", "if_open"]) &&
+                    ((typeof a.if_block === "string" &&
+                        /^minecraft:[a-z0-9_]{1,80}$/.test(a.if_block) &&
+                        a.if_entity === undefined &&
+                        (a.if_open === undefined || typeof a.if_open === "boolean")) ||
+                        (typeof a.if_entity === "string" &&
+                            /^[a-z0-9_]{1,80}$/.test(a.if_entity) &&
+                            a.if_entity !== "player" &&
+                            a.if_block === undefined &&
+                            a.if_open === undefined)));
             case "attack":
                 return (keys(["if_mob"]) &&
                     (a.if_mob === undefined ||

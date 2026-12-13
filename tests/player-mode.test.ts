@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { agentContext, type AgentContext } from "../src/agent/context.js";
 import { playerTools, playerView } from "../src/tools/core/player-mode.js";
 import { AgentService } from "../src/agent/service.js";
+import { playerPolicyError } from "../src/agent/protocol.js";
 import type {
   AgentInput,
   AgentObservation,
@@ -411,5 +412,71 @@ test("wait projects the inbox delta and optional view from the same receipt with
     });
   } finally {
     await agents.closed(session);
+  }
+});
+
+test("first-person door clearance stays local to one column and motion exposes no endpoints", () => {
+  const door = {
+    ...block,
+    block: "minecraft:spruce_door",
+    panel_clearance: 1.5,
+    states: { open_bit: false },
+  };
+  const frame = structuredClone(observation);
+  frame.blocks = [
+    door,
+    {
+      ...door,
+      face: "West",
+      panel_clearance: 0.3125,
+      position: { ...door.position, y: door.position.y + 1 },
+      states: { upper_block_bit: true, open_bit: false },
+    },
+    { ...door, position: { ...door.position, x: door.position.x + 1 } },
+  ];
+  frame.self.action = {
+    ...frame.self.action!,
+    action: "move",
+    evidence: {
+      initial_position: point,
+      final_position: { ...point, x: point.x + 1.5 },
+    },
+  };
+  const seen = playerView(frame);
+  expect(seen.blocks[0]).toMatchObject({
+    panel_turn: 0,
+    panel_clearance: 0.31,
+    open: false,
+  });
+  expect(seen.blocks[1]).not.toHaveProperty("open");
+  expect(seen.blocks[2]).toMatchObject({
+    panel_turn: -90,
+    panel_clearance: 1.5,
+  });
+  expect(seen.action?.moved).toBe(1.5);
+  expect(JSON.stringify(seen)).not.toMatch(
+    /position|evidence|upper_block_bit|open_bit/
+  );
+});
+
+test("interaction guards cannot designate a player, mix targets or supply world coordinates", () => {
+  const input: AgentInput = { agent_id: id, action: "interact" };
+  for (const args of [
+    {},
+    { if_block: "minecraft:spruce_door", if_open: false },
+    { if_entity: "villager_v2" },
+  ]) {
+    expect(playerPolicyError({ ...input, ...args }, id)).toBeUndefined();
+  }
+  for (const args of [
+    { if_open: true },
+    { if_entity: "player" },
+    { if_entity: "cow", if_block: "minecraft:stone" },
+    { if_block: "minecraft:lever", position: point },
+    { if_entity: "cow", entity_id: "other" },
+  ]) {
+    expect(playerPolicyError({ ...input, ...args }, id)).toBe(
+      "PLAYER_ACTION_FORBIDDEN"
+    );
   }
 });

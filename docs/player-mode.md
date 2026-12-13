@@ -97,10 +97,22 @@ from 0.625 to 2.75 blocks ahead. Every sampled point must fall on an
 already visible full, solid top face at foot level. The field is absent if any point
 is unknown. This is a floor sample only. Obstacles and hazards can be missed.
 
+`level_walk_ahead` checks a shorter strip from 0.875 to 1.625 blocks ahead,
+allowing visible level partial blocks and the player’s own occupied column.
+A completed move can report `action.moved` in horizontal blocks. Nearby door
+samples can include the visible lower half’s `open` state, `panel_clearance`
+in blocks and `panel_turn` in relative degrees to face along the panel.
+Use these together with the crosshair and visible support to judge a passage.
+
 The optional schematic image uses the same first-person renderer as
 [agent observations](agents.md#restricted-agent-mcp), with a 64-block range.
-It precedes the structured snapshot and does not simulate darkness or lighting.
-If rendering fails, the snapshot remains usable.
+Use `{"image":true,"quality":"glance"}` for a 48×27 ray grid with a 16-block
+range, schematic entities and no compass headings. A glance samples the camera
+and structured observation in one Bedrock request. If ray casting crosses a
+tick, the pack checks the character again and drops the image if the pose
+changed significantly. Other qualities refresh the snapshot after rendering.
+Use the structured snapshot for action checks. The renderer does not simulate
+darkness or lighting. If rendering fails, the snapshot remains usable.
 
 ## Controls
 
@@ -114,8 +126,13 @@ If rendering fails, the snapshot remains usable.
   Placement uses the held item against the face under the crosshair.
   `place {"jump":true}` jumps from the ground and tries to place once on
   a top face under the crosshair during ascent. It waits for landing on success.
-  Interactions
-  use Bedrock's native action and do not expose a remote container interface.
+  Interactions use Bedrock's native action and do not expose a remote
+  container interface. For a guarded click, use
+  `interact {"if_block":"minecraft:spruce_door","if_open":false}` or
+  `interact {"if_entity":"villager_v2"}`. These require an empty hand and
+  check the current crosshair type at execution. Entity type checks cannot
+  distinguish two individuals of the same type. Select an empty slot with
+  `equip {"slot":1,"hotbar_slot":1}` if hotbar slot 1 is empty.
 - `attack {}` attempts one native attack against the visible entity under the
   crosshair within three blocks. `observe.crosshair_entity` shows the current
   entity type, distance and `in_reach`, or null. The pack checks again when

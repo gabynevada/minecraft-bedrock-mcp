@@ -102,16 +102,20 @@ export function checkGuard(p, self, guard) {
             throw new Error("PRECONDITION_CHANGED");
     }
 }
-export function observeAgent(p, self, profile = "full", firstPerson = false) {
-    if (p.dimension.id !== "minecraft:overworld")
-        throw new Error("OBSERVE_DIMENSION_UNSUPPORTED");
-    const eye = p.getHeadLocation(), rotation = p.getRotation();
-    const forward = direction(rotation.y, rotation.x), right = direction(rotation.y + 90);
+export function viewAxes(yaw, pitch) {
+    const forward = direction(yaw, pitch), right = direction(yaw + 90);
     const up = {
         x: right.y * forward.z - right.z * forward.y,
         y: right.z * forward.x - right.x * forward.z,
         z: right.x * forward.y - right.y * forward.x,
     };
+    return { forward, right, up };
+}
+export function observeAgent(p, self, profile = "full", firstPerson = false) {
+    if (p.dimension.id !== "minecraft:overworld")
+        throw new Error("OBSERVE_DIMENSION_UNSUPPORTED");
+    const eye = p.getHeadLocation(), rotation = p.getRotation();
+    const { forward, right, up } = viewAxes(rotation.y, rotation.x);
     const blocks = new Map();
     let crosshair;
     const hit = (d, middle) => {
@@ -143,6 +147,14 @@ export function observeAgent(p, self, profile = "full", firstPerson = false) {
         };
         const key = `${pos.x},${pos.y},${pos.z}`;
         const previous = blocks.get(key);
+        if (firstPerson && value.distance < 4 && b.typeId.endsWith("_door")) {
+            // The center of a door's voxel can be in the path even when the
+            // actual panel is beside us. Measure the face we really saw.
+            if (ray.face === "East" || ray.face === "West")
+                value.panel_clearance = Math.abs(point.x - eye.x);
+            if (ray.face === "North" || ray.face === "South")
+                value.panel_clearance = Math.abs(point.z - eye.z);
+        }
         if (firstPerson &&
             ray.face === "Up" &&
             value.distance <= 4 &&

@@ -234,6 +234,58 @@ try {
   console.log(
     "Discarded the stale announcement after a bystander replaced the target."
   );
+  // Real first-person rendering, empty-hand selection and native interaction.
+  // Keep this regression scripted even in paid mode.
+  await command("tp " + friend + " 30 -60 11");
+  await command("tp " + leader + " 20.5 -60 30.5");
+  await command("tp " + name + " 20.5 -60 20.5 0 0");
+  await command("fill 17 -60 22 23 -57 22 stone");
+  try {
+    await command("fill 20 -60 22 20 -59 22 air");
+    await command(
+      'setblock 20 -60 22 spruce_door ["direction"=1,"open_bit"=false]'
+    );
+    await command("replaceitem entity " + name + " slot.hotbar 0 stone 1");
+    await Bun.sleep(300);
+    await client.act({
+      tool: "look",
+      args: { yaw: 0, pitch: 20 - (await observe()).view.pitch },
+    });
+    const actions: string[] = [];
+    const doorRun = await new EmbodiedAgentController(client, {
+      async choose(_, options) {
+        const choice =
+          ["free_hand", "open_door", "aim_interaction", "follow_group"].find(
+            (k) => k in options
+          ) ?? "request_plan";
+        actions.push(choice);
+        return { choice, confidence: 1 };
+      },
+    }).run({
+      intent: "Follow " + leader + " through the door.",
+      players: [leader],
+      vision: "auto",
+      permissions: { doors: true },
+      max_actions: 8,
+      max_model_calls: 8,
+    });
+    assert(
+      doorRun.vision_requests > 0,
+      "No first-person PNG reached the decision provider"
+    );
+    assert.deepEqual(actions.slice(0, 2), ["free_hand", "open_door"]);
+    assert.equal(actions.filter((k) => k === "open_door").length, 1);
+    assert((await position()).z > 23, "Player did not pass through the door");
+    assert.equal(
+      (await observe()).inventory.slots.find((s) => s.slot === 0)?.type,
+      "minecraft:stone"
+    );
+    console.log(
+      "Crossed the door with an empty hand and retained the held item."
+    );
+  } finally {
+    await command("fill 17 -60 22 23 -57 22 air");
+  }
 } finally {
   await witness.close().catch(() => {});
   await client.close().catch(() => {});

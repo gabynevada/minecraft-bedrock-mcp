@@ -411,3 +411,142 @@ test("only fresh requests from a companion can trigger a group reply", () => {
   p.lastChat = 49000;
   expect(reply("Sam", 3)).toBeUndefined();
 });
+
+const doorway = {
+  block: "minecraft:spruce_door",
+  face: "East",
+  distance: 1.3,
+  open: false,
+  panel_turn: 0,
+  panel_clearance: 0.31,
+  yaw: 0,
+  pitch: 2,
+  in_range: true,
+};
+const enter = { ...follow, permissions: { doors: true } };
+test("a door panel needs clearance, alignment and a sightline through to support", () => {
+  const f = scene(person("Kai"));
+  f.view.level_walk_ahead = true;
+  f.view.crosshair = { ...floor, in_range: true };
+  const door = { ...doorway };
+  f.view.blocks.push(door);
+  const movement = () => options(enter, f)["follow_group"]?.command;
+  expect(movement()).toMatchObject({ tool: "move", args: { gait: "walk" } });
+  expect(options(enter, f)["aim_interaction"]).toBeUndefined();
+  door.panel_turn = -6.7;
+  expect(movement()).toMatchObject({ tool: "look", args: { yaw: -6.7 } });
+  door.panel_turn = 0;
+  door.panel_clearance = 0.29;
+  expect(movement()?.tool).toBe("wait");
+  door.panel_clearance = 0.31;
+  f.view.blocks.push({ ...door, panel_turn: 90 });
+  expect(movement()?.tool).toBe("wait");
+  f.view.blocks.pop();
+  f.view.crosshair = null;
+  expect(movement()?.tool).toBe("wait");
+  f.view.crosshair = { ...door, panel_turn: 90 };
+  expect(movement()?.tool).toBe("wait");
+});
+
+test("door permission is narrow, checks inventory and never toggles an open passage", () => {
+  const f = scene();
+  const available = () => options(enter, f);
+  f.view.crosshair = { ...doorway, panel_turn: 90 };
+  expect(options(follow, f)["open_door"]).toBeUndefined();
+  expect(available()["open_door"]?.command).toEqual({
+    tool: "interact",
+    args: { if_block: doorway.block, if_open: false },
+  });
+  f.inventory.slots.push({ slot: 0, type: "minecraft:stone", count: 1 });
+  expect(available()["open_door"]).toBeUndefined();
+  expect(available()["free_hand"]?.command).toEqual({
+    tool: "equip",
+    args: { slot: 1, hotbar_slot: 1 },
+  });
+  f.inventory.slots = [];
+  f.view.crosshair.open = true;
+  expect(available()["open_door"]).toBeUndefined();
+  f.view.crosshair = {
+    ...doorway,
+    panel_turn: 90,
+    block: "minecraft:iron_door",
+  };
+  expect(available()["open_door"]).toBeUndefined();
+  const broader = { ...follow, permissions: { interact: true, doors: false } };
+  expect(options(broader, f)["open_door"]).toBeUndefined();
+  f.view.crosshair.block = "minecraft:lever";
+  expect(available()["interact"]).toBeUndefined();
+  expect(options(broader, f)["interact"]?.command).toEqual({
+    tool: "interact",
+    args: { if_block: "minecraft:lever" },
+  });
+  f.view.crosshair_entity = { type: "player", in_reach: true, distance: 2 };
+  expect(options(broader, f)["interact"]).toBeUndefined();
+  f.view.crosshair_entity.type = "villager_v2";
+  expect(options(broader, f)["interact"]?.command).toEqual({
+    tool: "interact",
+    args: { if_entity: "villager_v2" },
+  });
+});
+
+test("the controller cancels opening if the door changed while Jev decided", async () => {
+  const f = scene();
+  f.view.crosshair = { ...doorway, panel_turn: 90 };
+  const { controller, commands } = fixture(f, () => {
+    f.view.crosshair!.open = true;
+    return "open_door";
+  });
+  expect(await controller.run({ ...enter, max_model_calls: 1 })).toMatchObject({
+    actions: 0,
+    stale: 1,
+  });
+  expect(commands).toEqual([]);
+});
+
+test("a short follow continuation rechecks companions before each step", async () => {
+  const f = scene(person("Kai"));
+  f.view.level_walk_ahead = true;
+  let steps = 0;
+  const { controller, commands } = fixture(
+    f,
+    () => "follow_group",
+    () => {
+      if (++steps === 2) f.view.visible = [person("Sam")];
+    }
+  );
+  expect(await controller.run({ ...follow, max_model_calls: 1 })).toMatchObject(
+    { actions: 2, follow_continuations: 1, model_calls: 1 }
+  );
+  expect(commands.map((c) => c.tool)).toEqual(["move", "move"]);
+});
+
+test("no displacement stops local movement and offers an inspected detour", async () => {
+  const f = scene(person("Kai"));
+  f.view.level_walk_ahead = true;
+  let history: unknown;
+  const { controller, commands } = fixture(
+    f,
+    (offers, state) => {
+      if (offers["detour"]) return "detour";
+      if (offers["inspect_left"]) {
+        history = state;
+        return "inspect_left";
+      }
+      return "follow_group";
+    },
+    (command) => {
+      if (command.tool === "move")
+        f.view.action = {
+          state: "completed",
+          moved: command.args.strafe ? 1 : 0,
+        };
+    }
+  );
+  const result = await controller.run({ ...follow, max_actions: 3 });
+  expect(result).toMatchObject({ blocked_moves: 1, follow_continuations: 0 });
+  expect(history).toMatchObject({
+    recent_motion: [{ action: "follow_group", result: "failed", moved: 0 }],
+  });
+  expect(commands[1]).toMatchObject({ tool: "look", args: { yaw: -55 } });
+  expect(commands[2]).toMatchObject({ tool: "move", args: { strafe: -0.15 } });
+});

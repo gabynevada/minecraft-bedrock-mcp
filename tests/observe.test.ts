@@ -102,3 +102,44 @@ test("a rendered image cannot hide a failed fresh native observation", async () 
     render.mockRestore();
   }
 });
+
+test("glance returns one authorized observation and strips raw camera rays even when truncated", async () => {
+  const calls: unknown[] = [];
+  const rays = Array<number>(48 * 27 * 6).fill(0);
+  const tool = new ObserveTool({
+    observe: async (selector: unknown, profile: string) => {
+      calls.push({ selector, profile });
+      return {
+        success: true,
+        data: {
+          ...native,
+          camera: { ...native.camera, yaw: 0, pitch: 0 },
+          visible: [],
+          glance: { stride: 6, palette: ["private"], rays },
+        },
+      };
+    },
+  } as unknown as AgentService);
+  const first = await tool.execute({ agent: "Builder", quality: "glance" });
+  expect(calls).toEqual([
+    { selector: { agent: "Builder" }, profile: "glance" },
+  ]);
+  expect(first.images?.[0]?.mimeType).toBe("image/png");
+  expect(first.data).toMatchObject({
+    tick: native.tick,
+    render: {
+      status: "available",
+      atomic: false,
+      snapshot_captured_after_render: false,
+    },
+  });
+  expect(JSON.stringify(first.data)).not.toContain("private");
+  rays.pop();
+  const partial = await tool.execute({ agent: "Builder", quality: "glance" });
+  expect(partial.images).toBeUndefined();
+  expect(partial.data).toMatchObject({
+    tick: native.tick,
+    render: { status: "unavailable" },
+  });
+  expect(partial.data).not.toHaveProperty("glance");
+});

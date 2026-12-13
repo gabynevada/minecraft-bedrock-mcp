@@ -35,7 +35,13 @@ import { entityVisual } from "./entity-visual.js";
 import { EntityGroups } from "./entity-groups.js";
 import { handleAgent, agentGeneration } from "./agent-controller.js";
 import { takeAgentChanges, takeJobCompletions } from "./agent-events.js";
-import type { AgentSnapshot } from "./agent-protocol.js";
+import {
+  glanceProjection,
+  type AgentObservation,
+  type AgentTask,
+  type AgentSnapshot,
+} from "./agent-protocol.js";
+import { viewAxes } from "./agent-observation.js";
 import { handleBiomeOp } from "./biome-ops.js";
 import { ReadInbox, runTaskBatch, flushBeforeTask } from "./task-results.js";
 import { ResultOutbox } from "./result-outbox.js";
@@ -652,6 +658,52 @@ function handleScoreboardOp(task: TaskScoreboardOp): TaskResult {
   }
 }
 
+// Derive the camera exclusively from the authorized character. The normal
+// view handler retains its ray cap, glass handling and cooperative tick budget.
+async function glance(
+  task: AgentTask,
+  initial: TaskResult
+): Promise<TaskResult> {
+  const first = initial.data as AgentObservation;
+  const { eye, yaw, pitch } = first.camera;
+  const cast = await handleBlockQueryOp({
+    type: "blockQueryOp",
+    op: "view",
+    id: task.id,
+    eye,
+    ...viewAxes(yaw, Math.max(-89, Math.min(89, pitch))),
+    ...glanceProjection,
+  });
+  // The ray caster may yield. Recheck access and sample the same agent
+  // after a tick change. Never attach a previous pose to a different view.
+  const id = first.self.agent_id;
+  if (!id) return initial;
+  const latest =
+    first.tick === system.currentTick
+      ? initial
+      : handleAgent({
+          ...task,
+          identity: id,
+          input: { action: "status", agent_id: id },
+        });
+  if (latest.statusCode < 0 || cast.statusCode < 0) return latest;
+  const sample = latest.data as AgentObservation;
+  const camera = sample.camera;
+  if (
+    first.self.agent_id !== sample.self.agent_id ||
+    first.self.entity_id !== sample.self.entity_id ||
+    Math.abs(yaw - camera.yaw) > 1 ||
+    Math.abs(pitch - camera.pitch) > 1 ||
+    Math.hypot(
+      eye.x - camera.eye.x,
+      eye.y - camera.eye.y,
+      eye.z - camera.eye.z
+    ) > 0.1
+  )
+    return latest;
+  return { ...latest, data: { ...sample, glance: cast.data } };
+}
+
 async function executeTask(task: Task): Promise<TaskResult> {
   const pause = workBudget.checkpoint();
   if (pause) await pause;
@@ -660,6 +712,12 @@ async function executeTask(task: Task): Promise<TaskResult> {
       return Promise.resolve(handleJob(task));
     case "agentOp": {
       const result = handleAgent(task);
+      if (
+        task.op === "observe" &&
+        task.observation_profile === "glance" &&
+        result.statusCode >= 0
+      )
+        return glance(task, result);
       const state = result.data as AgentSnapshot | undefined;
       if (
         result.statusCode >= 0 &&

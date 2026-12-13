@@ -32,6 +32,7 @@ export function budgetedProvider(
     const onDispatch = () => {
       check();
       budget.model_calls++;
+      request?.onDispatch?.();
     };
     if (!provider.reportsDispatch) onDispatch();
     return { ...request, agentId, onDispatch };

@@ -537,6 +537,11 @@ test("pause aborts pending model work and resume needs a fresh view within the o
   expect(controller.progress).toEqual({
     actions: 0,
     model_calls: 1,
+    vision_attempts: 0,
+    vision_requests: 0,
+    vision_disabled: false,
+    follow_continuations: 0,
+    blocked_moves: 0,
     health: 20,
     lifecycle: "alive",
     observed_at: expect.any(Number),
@@ -680,4 +685,25 @@ test("an uncertain receipt ends the run even when a pause is pending", async () 
     reason: "RESULT_UNKNOWN",
     actions: 1,
   });
+});
+
+test("an urgent sighting cancels a pending picture before any model call", async () => {
+  const { client, seen, actions } = fixture();
+  let capture: AbortSignal | undefined;
+  client.glance = async (signal) => {
+    capture = signal;
+    seen.view.crosshair_entity = husk;
+    return new Promise(() => {});
+  };
+  const result = await new EmbodiedAgentController(client, {
+    choose: async () => inspect,
+  }).run({ vision: "auto", max_actions: 1 });
+  expect(capture?.aborted).toBe(true);
+  expect(result).toMatchObject({
+    vision_attempts: 1,
+    vision_requests: 0,
+    preemptions: 1,
+    model_calls: 0,
+  });
+  expect(actions[0]?.tool).toBe("attack");
 });

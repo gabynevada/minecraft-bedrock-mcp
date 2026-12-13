@@ -10,6 +10,9 @@ const sight = z.object({
   block: z.string(),
   face: z.string(),
   step_height: z.number().optional(),
+  open: z.boolean().optional(),
+  panel_clearance: z.number().nonnegative().optional(),
+  panel_turn: z.number().min(-90).max(90).optional(),
   distance: z.number().nonnegative(),
   yaw: z.number().min(-180).max(180),
   pitch: z.number().min(-180).max(180),
@@ -38,6 +41,7 @@ const event = z.discriminatedUnion("kind", [
 const receipt = z.object({
   action: z
     .object({
+      moved: z.number().nonnegative().optional(),
       state: z.enum(["completed", "failed", "cancelled", "running", "queued"]),
     })
     .nullable(),
@@ -49,6 +53,7 @@ export const viewSchema = receipt.extend({
   hunger: z.number().optional(),
   pitch: z.number().min(-90).max(90),
   on_ground: z.boolean().optional(),
+  level_walk_ahead: z.boolean().optional(),
   visible_floor_ahead: z.array(z.string()).optional(),
   shield_equipped: z.boolean().optional(),
   crosshair: sight.extend({ in_range: z.boolean() }).nullable(),
@@ -89,19 +94,28 @@ export type Command =
   | { tool: "look"; args: { yaw: number; pitch: number } }
   | {
       tool: "move";
-      args: { forward: number; gait: "sneak" | "sprint"; duration_ms: number };
+      args: {
+        forward: number;
+        strafe?: number;
+        gait: "walk" | "sneak" | "sprint";
+        duration_ms: number;
+      };
     }
   | {
       tool: "craft";
       args: { recipe: "oak_planks" | "stick" | "crafting_table" | "torch" };
     }
-  | { tool: "equip"; args: { slot: number } }
+  | { tool: "equip"; args: { slot: number; hotbar_slot?: number } }
   | { tool: "chat"; args: { message: string } }
   | { tool: "wait"; args: { after: number; duration_ms: number } }
   | { tool: "place"; args?: { jump: true } }
   | { tool: "attack"; args: { if_mob: (typeof defensiveMobs)[number] } }
   | { tool: "block"; args: { duration_ms: number } }
-  | { tool: "mine" | "use"; args?: never };
+  | {
+      tool: "interact";
+      args: { if_block: string; if_open?: boolean } | { if_entity: string };
+    }
+  | { tool: "mine" | "use" | "jump"; args?: never };
 
 export function canObserveAfter(command: Command) {
   return (
@@ -115,6 +129,7 @@ type ActionResult = "completed" | "failed" | "NO_TARGET" | "ACTION_REJECTED";
 
 export interface PlayerTransport {
   observe(signal: AbortSignal): Promise<Frame>;
+  glance?(signal: AbortSignal): Promise<{ frame: Frame; png?: string }>;
   act(
     command: Command,
     onObservation?: ReceiveObservation
@@ -125,7 +140,11 @@ type Invoke = (
   name: Command["tool"] | "observe",
   args: Record<string, unknown>,
   signal?: AbortSignal
-) => Promise<Pick<Envelope, "success" | "message" | "outcome" | "data">>;
+) => Promise<
+  Pick<Envelope, "success" | "message" | "outcome" | "data"> & {
+    images?: { mimeType: string; data: string }[];
+  }
+>;
 
 /** Hosted and remote controllers consume exactly the same Player Mode receipts. */
 export class PlayerToolTransport implements PlayerTransport {
@@ -142,6 +161,7 @@ export class PlayerToolTransport implements PlayerTransport {
       if (
         [
           "NO_TARGET",
+          "NO_ITEM",
           "SHIELD_REQUIRED",
           "BLOCK_INTERRUPTED",
           "ACTION_REJECTED",
@@ -160,6 +180,20 @@ export class PlayerToolTransport implements PlayerTransport {
       throw new Error("PLAYER_OPERATION_FAILED");
     }
     return { failed: false, data: result.data } as const;
+  }
+  async glance(signal: AbortSignal) {
+    const result = await this.#invoke(
+      "observe",
+      { image: true, quality: "glance" },
+      signal
+    );
+    const image = result.images?.[0];
+    if (!result.success) throw new Error("CAMERA_UNAVAILABLE");
+    const { inventory, ...view } = observation.parse(result.data);
+    return {
+      frame: { view, inventory },
+      ...(image?.mimeType === "image/png" ? { png: image.data } : {}),
+    };
   }
   async observe(signal: AbortSignal) {
     const result = await this.call("observe", { image: false }, signal);
@@ -225,7 +259,12 @@ export class PlayerClient extends PlayerToolTransport {
         { timeout: 15000, ...(signal ? { signal } : {}) }
       );
       const result = await sdkEnvelope(sdk, response, name, signal);
-      return response.isError ? { ...result, success: false } : result;
+      if (response.isError) return { ...result, success: false };
+      if (args["image"] === true) {
+        const image = response.content.find((part) => part.type === "image");
+        if (image?.type === "image") return { ...result, images: [image] };
+      }
+      return result;
     });
     this.client = client;
   }

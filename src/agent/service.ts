@@ -10,7 +10,6 @@ import type {
   AgentProfile,
   AgentSnapshot,
   AgentTask,
-  ObservationProfile,
   PlayerActionReceipt,
 } from "./protocol.js";
 
@@ -130,7 +129,7 @@ export class AgentService {
     ctx: AgentContext,
     op: AgentTask["op"],
     input: AgentInput,
-    profile?: ObservationProfile
+    profile?: AgentTask["observation_profile"]
   ): Promise<ToolCallResult> {
     if (ctx.access?.playerId) {
       const reason = playerPolicyError(input, ctx.access.playerId, op);
@@ -555,7 +554,7 @@ export class AgentService {
       agent?: string;
       agent_id?: string;
     },
-    profile?: ObservationProfile
+    profile?: AgentTask["observation_profile"]
   ): Promise<ToolCallResult> {
     const ctx = agentContext.getStore();
     if (
