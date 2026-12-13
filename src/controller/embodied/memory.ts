@@ -125,8 +125,24 @@ export function embodiedMemory(
   const key = createHash("sha256")
     .update(JSON.stringify([new URL(url).href, token]))
     .digest("hex");
+  return fileMemory(directory, key);
+}
+
+/** Hosted characters are provisioned without a player token. Keep this
+ * namespace separate from CLI histories, even when sharing a directory. */
+export function hostedMemory(directory: string, agentId: string) {
+  return fileMemory(
+    directory,
+    "hosted-" + createHash("sha256").update(agentId).digest("hex")
+  );
+}
+function fileMemory(
+  directory: string,
+  key: string
+): MemoryStore & { remove(): Promise<void> } {
   const file = join(directory, key + ".json");
   return {
+    remove: () => rm(file, { force: true }),
     async load() {
       try {
         return schema.parse(JSON.parse(await readFile(file, "utf8")));

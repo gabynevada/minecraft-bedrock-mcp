@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { EmbodiedAgentController } from "../src/controller/embodied/controller.js";
+import { RunPause } from "../src/controller/embodied/pause.js";
 import { emptyMemory } from "../src/controller/embodied/memory.js";
 import type { Decision, DecisionProvider } from "../src/controller/jev.js";
 import type {
@@ -512,4 +513,171 @@ test("a fixed camera choice uses the refreshed pitch for small drift only", asyn
       }
     }
   }
+});
+
+test("pause aborts pending model work and resume needs a fresh view within the original budget", async () => {
+  const { client, actions, seen } = fixture();
+  const pause = new RunPause();
+  const started = Promise.withResolvers<AbortSignal>();
+  const decision = Promise.withResolvers<Decision>();
+  const controller = new EmbodiedAgentController(client, {
+    choose: async (_, __, signal) => {
+      started.resolve(signal);
+      return decision.promise;
+    },
+  });
+  const result = controller.run(
+    { max_model_calls: 1, max_actions: 2 },
+    undefined,
+    pause
+  );
+  const request = await started.promise;
+  await pause.pause();
+  expect(request.aborted).toBe(true);
+  expect(controller.progress).toEqual({
+    actions: 0,
+    model_calls: 1,
+    health: 20,
+    lifecycle: "alive",
+    observed_at: expect.any(Number),
+  });
+  decision.resolve(inspect);
+  await Bun.sleep(0);
+  expect(actions).toEqual([]);
+  seen.view.crosshair_entity = husk;
+  client.act = async (command) => {
+    actions.push(command);
+    seen.view.crosshair_entity = null;
+    return "completed";
+  };
+  pause.resume();
+  expect(await result).toMatchObject({
+    reason: "MODEL_CALL_LIMIT",
+    actions: 1,
+    decisions: 0,
+    model_calls: 1,
+  });
+  expect(controller.progress).toBeUndefined();
+  expect(actions).toEqual([{ tool: "attack", args: { if_mob: "husk" } }]);
+});
+
+test("pause drains a dispatched receipt and its journal, then continues a sweep", async () => {
+  const { client, actions } = fixture();
+  const pause = new RunPause();
+  let memory = emptyMemory();
+  const dispatched = Promise.withResolvers<void>();
+  const receipt = Promise.withResolvers<"completed">();
+  client.act = async (command) => {
+    actions.push(command);
+    dispatched.resolve();
+    return receipt.promise;
+  };
+  const result = new EmbodiedAgentController(
+    client,
+    { choose: async () => ({ choice: "sweep_left", confidence: 1 }) },
+    {
+      load: async () => memory,
+      save: async (m) => {
+        memory = structuredClone(m);
+      },
+    }
+  ).run(
+    { proactive_reposition: true, max_actions: 3, max_model_calls: 1 },
+    undefined,
+    pause
+  );
+  await dispatched.promise;
+  let acknowledged = false;
+  const parked = pause.pause().then(() => {
+    acknowledged = true;
+  });
+  await Bun.sleep(0);
+  expect(acknowledged).toBe(false);
+  expect(memory.episodes[0]?.result).toBe("unknown");
+  receipt.resolve("completed");
+  await parked;
+  expect(memory.episodes[0]?.result).toBe("completed");
+  expect(actions).toHaveLength(1);
+  pause.resume();
+  expect(await result).toMatchObject({
+    reason: "CONTROL_LIMIT",
+    model_calls: 1,
+    actions: 3,
+    sweeps: 1,
+    rear_checks: 1,
+    flank_checks: 1,
+  });
+});
+
+test("pause during journal preparation rolls back the pending entry before acknowledgement", async () => {
+  const { client, actions } = fixture();
+  const pause = new RunPause();
+  let memory = emptyMemory();
+  const preparing = Promise.withResolvers<void>();
+  const written = Promise.withResolvers<void>();
+  const result = new EmbodiedAgentController(
+    client,
+    { choose: async () => inspect },
+    {
+      load: async () => memory,
+      save: async (m) => {
+        memory = structuredClone(m);
+        preparing.resolve();
+        await written.promise;
+      },
+    }
+  ).run({ max_model_calls: 1 }, undefined, pause);
+  await preparing.promise;
+  const parked = pause.pause();
+  written.resolve();
+  await parked;
+  expect(memory.episodes).toEqual([]);
+  pause.resume();
+  expect((await result).reason).toBe("MODEL_CALL_LIMIT");
+  expect(actions).toEqual([]);
+});
+
+test("stop and the wall-clock deadline unblock a paused run", async () => {
+  for (const cancel of [true, false]) {
+    const { client } = fixture();
+    const pause = new RunPause();
+    const stop = new AbortController();
+    const parked = pause.pause();
+    const result = new EmbodiedAgentController(client, {
+      choose: async () => inspect,
+    }).run({ duration_ms: cancel ? 5000 : 100 }, stop.signal, pause);
+    await parked;
+    if (cancel) stop.abort();
+    expect(await result).toMatchObject({
+      reason: cancel ? "CANCELLED" : "CONTROL_LIMIT",
+      actions: 0,
+      model_calls: 0,
+    });
+    await pause.pause();
+  }
+});
+
+test("an uncertain receipt ends the run even when a pause is pending", async () => {
+  const { client } = fixture();
+  const pause = new RunPause();
+  const dispatched = Promise.withResolvers<void>();
+  const receipt = Promise.withResolvers<"completed">();
+  client.act = async () => {
+    dispatched.resolve();
+    return receipt.promise;
+  };
+  const controller = new EmbodiedAgentController(client, {
+    choose: async () => inspect,
+  });
+  const result = controller.run({}, undefined, pause);
+  await dispatched.promise;
+  const parked = pause.pause();
+  receipt.reject(new Error("RESULT_UNKNOWN"));
+  await parked;
+  expect(controller.progress).toBeUndefined();
+  expect(await result).toMatchObject({
+    state: "needs_plan",
+    reason: "RESULT_UNKNOWN",
+    actions: 1,
+  });
 });

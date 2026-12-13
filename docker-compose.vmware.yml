@@ -54,7 +54,10 @@ services:
     network_mode: host
     env_file:
       - .env
+    volumes:
+      - ./.local/players:/var/lib/bedrock-mcp/players
     environment:
+      JEV_MEMORY_DIR: /var/lib/bedrock-mcp/players
       MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:?set MCP_BRIDGE_TOKEN in .env}"
       # The pack API has no bearer auth; BDS reaches it over loopback.
       PACK_BIND_HOST: "127.0.0.1"

@@ -38,6 +38,9 @@ services:
       MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:?Run setup to generate a token}"
       MCP_PORT: "8060"
       PACK_BIND_HOST: 0.0.0.0
+      JEV_MEMORY_DIR: /var/lib/bedrock-mcp/players
+    volumes:
+      - ./.local/players:/var/lib/bedrock-mcp/players
     ports:
       - "${MCP_BIND_ADDRESS:-127.0.0.1}:${MCP_PORT:-8060}:8060"
     restart: unless-stopped

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { defensiveMobs } from "../../agent/protocol.js";
 import { MinecraftClient } from "../../client/minecraft-client.js";
 import { sdkEnvelope } from "../../client/mcp-result.js";
+import type { Envelope } from "../../contracts/tool-result.js";
 
 // Parse only the first-person projection. Never feed raw MCP data to a model.
 const sight = z.object({
@@ -119,41 +120,22 @@ export interface PlayerTransport {
   ): Promise<ActionResult>;
 }
 
-export class PlayerClient implements PlayerTransport {
-  private readonly client: MinecraftClient;
-  constructor(url: string, token: string) {
-    const endpoint = new URL(url);
-    if (
-      !["http:", "https:"].includes(endpoint.protocol) ||
-      endpoint.pathname !== "/mcp/player" ||
-      endpoint.search ||
-      endpoint.hash ||
-      endpoint.username ||
-      endpoint.password ||
-      !token.trim()
-    )
-      throw new Error("PLAYER_ENDPOINT_AND_TOKEN_REQUIRED");
-    this.client = new MinecraftClient({ url, token });
+type Invoke = (
+  name: Command["tool"] | "observe",
+  args: Record<string, unknown>,
+  signal?: AbortSignal
+) => Promise<Pick<Envelope, "success" | "message" | "outcome" | "data">>;
+
+/** Hosted and remote controllers consume exactly the same Player Mode receipts. */
+export class PlayerToolTransport implements PlayerTransport {
+  readonly #invoke: Invoke;
+  constructor(invoke: Invoke) {
+    this.#invoke = invoke;
   }
-  connect() {
-    return this.client.connect();
-  }
-  close() {
-    return this.client.close();
-  }
-  private async call(
-    name: string,
-    args: Record<string, unknown>,
-    signal?: AbortSignal
-  ) {
-    const sdk = this.client.sdk;
-    const response = await sdk.callTool(
-      { name, arguments: args },
-      { timeout: 15000, ...(signal ? { signal } : {}) }
-    );
-    const result = await sdkEnvelope(sdk, response, name, signal);
+  private async call(...args: Parameters<Invoke>) {
+    const result = await this.#invoke(...args);
     if (result.outcome === "unknown") throw new Error("RESULT_UNKNOWN");
-    if (response.isError || !result.success) {
+    if (!result.success) {
       if (result.message === "DEAD" || result.message === "NOT_JOINED")
         throw new Error("CHARACTER_NOT_ALIVE");
       if (
@@ -217,5 +199,39 @@ export class PlayerClient implements PlayerTransport {
     }
     if (state === "failed" || state === "cancelled") return "failed";
     throw new Error("RESULT_UNKNOWN");
+  }
+}
+
+export class PlayerClient extends PlayerToolTransport {
+  private readonly client: MinecraftClient;
+  constructor(url: string, token: string) {
+    const endpoint = new URL(url);
+    if (
+      !["http:", "https:"].includes(endpoint.protocol) ||
+      endpoint.pathname !== "/mcp/player" ||
+      endpoint.search ||
+      endpoint.hash ||
+      endpoint.username ||
+      endpoint.password ||
+      !token.trim()
+    )
+      throw new Error("PLAYER_ENDPOINT_AND_TOKEN_REQUIRED");
+    const client = new MinecraftClient({ url, token });
+    super(async (name, args, signal) => {
+      const sdk = client.sdk;
+      const response = await sdk.callTool(
+        { name, arguments: args },
+        { timeout: 15000, ...(signal ? { signal } : {}) }
+      );
+      const result = await sdkEnvelope(sdk, response, name, signal);
+      return response.isError ? { ...result, success: false } : result;
+    });
+    this.client = client;
+  }
+  connect() {
+    return this.client.connect();
+  }
+  close() {
+    return this.client.close();
   }
 }

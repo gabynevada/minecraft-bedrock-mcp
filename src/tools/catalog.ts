@@ -5,6 +5,10 @@ import type { ToolCallResult } from "../types.js";
 import type { World } from "../types/minecraft.js";
 import type { BaseTool } from "./base/tool.js";
 import { AgentGoalTool } from "./core/agent-goal.js";
+import {
+  EmbodiedAgentTool,
+  type EmbodiedSupervisor,
+} from "./core/embodied-agent.js";
 import { JobsTool } from "./core/jobs.js";
 import { ObserveTool } from "./core/observe.js";
 import { playerTools } from "./core/player-mode.js";
@@ -39,6 +43,7 @@ interface GameplayDependencies {
 }
 interface ToolDependencies extends GameplayDependencies {
   agents: GameplayDependencies["agents"] & Pick<AgentService, "self">;
+  embodied: EmbodiedSupervisor;
   jobs: Pick<JobService, "execute" | "commands">;
   command: (command: string) => Promise<ToolCallResult>;
 }
@@ -63,6 +68,7 @@ function gameplayTools({
 
 function adminTools({
   agents,
+  embodied,
   goals,
   jobs,
   command,
@@ -102,6 +108,9 @@ function adminTools({
     tool.setBatchExecutor(batch);
   }
   sequence.setToolRegistry(new Map(tools.map((tool) => [tool.name, tool])));
+  // Starting a paid autonomous run must be an explicit administrative call.
+  // Keep the supervisor out of sequences and omit command/batch executors.
+  tools.push(new EmbodiedAgentTool(embodied));
   return tools;
 }
 

@@ -72,7 +72,7 @@ its controller ownership separate. See [transport configuration and migration](d
 
 ## Capabilities
 
-The administrative `/mcp` endpoint exposes 22 tools for blocks, shapes, schematics,
+The administrative `/mcp` endpoint exposes 23 tools for blocks, shapes, schematics,
 terrain surveys, rendered views, players, world state, commands, and characters.
 The optional `/mcp/agent` endpoint uses separate owner credentials and exposes
 four tools: `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`.
@@ -86,8 +86,10 @@ survival character with first-person observations and physical controls.
   following, farming or protecting a player. They can also use the
   [standalone controller](docs/controller.md).
 - [Embodied Agents](docs/embodied-agents.md) play autonomously through Player Mode.
-  Run `bun run agent:embodied` with a plan to start one. Jev selects among the
-  actions available to that character.
+  Call `embodied_agent` on the admin endpoint with
+  `{"action":"create","name":"Pip","objective":"explore","max_model_calls":4}`
+  to create and start one. The bridge needs manual agent mode, a safe spawn
+  and a private TypeSafe key. The standalone CLI is also available.
 - [Streaming jobs](docs/jobs.md): ordered operations, progress, cancellation, and
   reconnecting after bridge restarts.
 

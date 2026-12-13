@@ -1,5 +1,7 @@
 import { failureDetails } from "./transport/pack-errors.js";
 import { removeTrackedTickingAreas } from "./utils/integration/ensure-loaded.js";
+import { EmbodiedService } from "./controller/embodied/service.js";
+import { configuredJev } from "./controller/jev.js";
 import { GoalService } from "./controller/goals.js";
 import { JobService } from "./jobs/service.js";
 import { httpLifecycleFromEnv } from "./transport/mcp-http-config.js";
@@ -82,6 +84,7 @@ export class MinecraftPackMCPServer {
   private readonly toolPerformance = new ToolPerformance();
   private agents!: AgentService;
   private goals!: GoalService;
+  private embodied!: EmbodiedService;
   private mcpHttp: McpHttpServer | null = null;
   private port = 8059;
   private shuttingDown = false;
@@ -104,13 +107,19 @@ export class MinecraftPackMCPServer {
     this.bridge = new PackBridge(port);
 
     this.agents = new AgentService(this.bridge);
-    this.goals = new GoalService(this.agents);
+    // A single scheduler bounds concurrent Jev requests across both controllers.
+    const provider = process.env["TYPESAFE_API_KEY"]
+      ? configuredJev()
+      : undefined;
+    this.goals = new GoalService(this.agents, process.env, provider);
+    this.embodied = new EmbodiedService(this.agents, provider);
     initializeLocale(locale);
 
     // Build the shared tool set ONCE; all MCP requests delegate to it.
     this.catalog = createToolCatalog({
       agents: this.agents,
       goals: this.goals,
+      embodied: this.embodied,
       jobs: new JobService(this.bridge, this.agents),
       command: (command) => this.executeCommand(command),
     });
@@ -516,7 +525,7 @@ export class MinecraftPackMCPServer {
     }
     this.catalog.dispose();
     this.resultArtifacts.clear();
-    await this.goals.stop();
+    await Promise.all([this.embodied.stop(), this.goals.stop()]);
     await this.agents.stop();
     await removeTrackedTickingAreas(this.bridge.world);
     this.bridge.stop();

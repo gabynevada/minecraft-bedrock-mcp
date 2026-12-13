@@ -103,6 +103,7 @@ test("production factories isolate role schemas, bind both executors and dispose
     agents,
     goals,
     jobs,
+    embodied: { execute: async () => ({ success: true }) },
     command: async (command) => {
       commands.push(command);
       return { success: true };
@@ -140,6 +141,7 @@ test("production factories isolate role schemas, bind both executors and dispose
       "sounds",
       "persistent_data",
       "build_shape",
+      "embodied_agent",
     ]);
     for (const tool of gameplay) {
       expect(admin).not.toContain(tool);
@@ -155,6 +157,15 @@ test("production factories isolate role schemas, bind both executors and dispose
     for (const tool of [...admin, ...gameplay])
       expect(tool["world"]).toBe(bridge.world);
     const sequence = admin.find((t) => t.name === "sequence")!;
+    const rejected = await sequence.execute({
+      steps: [
+        { tool: "execute_command", arguments: { command: "say forbidden" } },
+        { tool: "embodied_agent", arguments: { action: "list" } },
+      ],
+    });
+    expect(rejected.success).toBe(false);
+    expect(rejected.message).toContain("not found in registry");
+    expect(commands).toEqual([]);
     const result = await sequence.execute({
       steps: [
         {

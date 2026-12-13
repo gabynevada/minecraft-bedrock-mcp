@@ -84,7 +84,10 @@ services:
       - "8060:8060"
     env_file:
       - .env
+    volumes:
+      - ./.local/players:/var/lib/bedrock-mcp/players
     environment:
+      JEV_MEMORY_DIR: /var/lib/bedrock-mcp/players
       # MCP_BRIDGE_TOKEN is mandatory (server-pack.ts fails fast without it).
       MCP_BRIDGE_TOKEN: "${MCP_BRIDGE_TOKEN:?set MCP_BRIDGE_TOKEN in .env}"
       MCP_PORT: "${MCP_PORT:-8060}"

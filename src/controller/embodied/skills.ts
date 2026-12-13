@@ -3,7 +3,7 @@ import type { Memory } from "./memory.js";
 import type { Command, Frame } from "./transport.js";
 
 const trait = z.number().min(0).max(1).default(0.5);
-export const embodiedPlan = z
+export const embodiedPlanOptions = z
   .strictObject({
     objective: z
       .enum(["survive", "explore", "gather", "craft", "shelter"])
@@ -33,11 +33,14 @@ export const embodiedPlan = z
   .refine(
     (p) => p.objective !== "shelter" || p.allow_building,
     "Shelter requires allow_building"
-  )
-  .transform((plan) => ({
+  );
+export function resolvePlan(plan: z.output<typeof embodiedPlanOptions>) {
+  return {
     ...plan,
     self_defense: plan.self_defense ?? plan.objective === "survive",
-  }));
+  };
+}
+export const embodiedPlan = embodiedPlanOptions.transform(resolvePlan);
 export type Plan = z.output<typeof embodiedPlan>;
 export type Skill = { description: string; command: Command };
 export type Progress = {
