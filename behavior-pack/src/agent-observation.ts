@@ -208,14 +208,24 @@ export function observeAgent(
       maxDistance: 32,
       closest: 64,
     })) {
-      if (e.id === p.id || (firstPerson && !playerVisible(e)) || !inView(e))
-        continue;
+      if (e.id === p.id || (firstPerson && !playerVisible(e))) continue;
+      const sighted = visiblePoint(e);
+      if (!sighted) continue;
       const delta = {
         x: e.location.x - eye.x,
         y: e.location.y - eye.y,
         z: e.location.z - eye.z,
       };
       const details: Partial<AgentObservation["visible"][number]> = {};
+      if (firstPerson) {
+        details.pitch =
+          -Math.atan2(
+            sighted.y - eye.y,
+            Math.hypot(sighted.x - eye.x, sighted.z - eye.z)
+          ) /
+            radians -
+          rotation.x;
+      }
       try {
         const health = e.getComponent("minecraft:health");
         if (health && Number.isFinite(health.currentValue))
@@ -248,11 +258,13 @@ export function observeAgent(
       });
       if (visible.length === 32) break;
     }
-  function inView(e: Entity): boolean {
+  function visiblePoint(e: Entity): Vector3 | undefined {
     try {
       const b = e.getAABB();
       // Same point must be within the view and unoccluded; avoid hidden entity leaks.
-      const points = [e.getHeadLocation(), b.center];
+      const points = firstPerson
+        ? [b.center, e.getHeadLocation()]
+        : [e.getHeadLocation(), b.center];
       for (const x of [-0.8, 0.8])
         for (const y of [-0.8, 0.8])
           for (const z of [-0.8, 0.8])
@@ -261,7 +273,7 @@ export function observeAgent(
               y: b.center.y + y * b.extent.y,
               z: b.center.z + z * b.extent.z,
             });
-      return points.some((pt) => {
+      return points.find((pt) => {
         const delta = { x: pt.x - eye.x, y: pt.y - eye.y, z: pt.z - eye.z };
         const depth =
           delta.x * forward.x + delta.y * forward.y + delta.z * forward.z;
@@ -277,7 +289,7 @@ export function observeAgent(
         return pointInSight(e.dimension, eye, pt);
       });
     } catch {
-      return false;
+      return undefined;
     }
   }
   const inventory =

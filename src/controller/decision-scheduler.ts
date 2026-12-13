@@ -3,6 +3,7 @@ export interface DecisionContext {
   agentId: string;
   priority?: "combat" | "routine";
   deadline?: number;
+  onDispatch?: () => void;
 }
 interface Waiter {
   context: DecisionContext | undefined;

@@ -2,6 +2,7 @@
  * TYPESAFE_API_KEY is read from the environment and never written to reports.
  * Administrative setup/readback is separate from restricted actor actions.
  */
+import { configuredJevModel } from "../../src/controller/jev.js";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { MinecraftClient } from "../../src/client/minecraft-client.js";
@@ -11,7 +12,7 @@ const key = process.env["TYPESAFE_API_KEY"];
 assert(key, "Set TYPESAFE_API_KEY before running this opt-in evaluation");
 const output = process.env["JEV_EVAL_OUTPUT"] ?? "/tmp/mcp-jev-eval";
 mkdirSync(output, { recursive: true });
-const model = "jev-1.13.0";
+const model = configuredJevModel();
 const modes = (process.env["JEV_EVAL_MODES"] ?? "rules,jev").split(",");
 assert(modes.every((m) => ["rules", "jev", "jev-hybrid"].includes(m)));
 const requests: Record<string, unknown>[] = [];

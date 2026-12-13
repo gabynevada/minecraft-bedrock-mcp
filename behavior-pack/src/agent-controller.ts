@@ -59,6 +59,7 @@ import type {
   AgentInput,
   AgentAction,
   AgentSnapshot,
+  PlayerActionReceipt,
 } from "./agent-protocol.js";
 
 import {
@@ -632,7 +633,7 @@ function start(
       return result;
     }
     const p = player(m, input.action === "respawn");
-    if (input.firstPerson) input = resolveControl(p, input);
+    if (input.firstPerson && !input.jump) input = resolveControl(p, input);
     const run = m.current!;
     if (
       input.guard?.item &&
@@ -877,76 +878,98 @@ function start(
         break;
       }
       case "place": {
-        const pos = input.position!,
-          face = input.face!;
-        visible(p, center(pos), pos);
-        const offsets: Record<string, Vector3> = {
-          Up: { x: 0, y: 1, z: 0 },
-          Down: { x: 0, y: -1, z: 0 },
-          East: { x: 1, y: 0, z: 0 },
-          West: { x: -1, y: 0, z: 0 },
-          North: { x: 0, y: 0, z: -1 },
-          South: { x: 0, y: 0, z: 1 },
-        };
-        const off = offsets[face];
-        const facePoint = {
-          x: pos.x + 0.5 + off.x * 0.499,
-          y: pos.y + 0.5 + off.y * 0.499,
-          z: pos.z + 0.5 + off.z * 0.499,
-        };
-        const eye = p.getHeadLocation(),
-          length = distance(eye, facePoint);
-        const faceHit = p.dimension.getBlockFromRay(
-          eye,
-          {
-            x: (facePoint.x - eye.x) / length,
-            y: (facePoint.y - eye.y) / length,
-            z: (facePoint.z - eye.z) / length,
-          },
-          {
-            // Reach was checked above; extend beyond the face to obtain a native hit.
-            maxDistance: 5,
-            includePassableBlocks: false,
-            includeLiquidBlocks: false,
-          }
-        );
-        result.evidence["support_face"] = faceHit
-          ? {
-              position: faceHit.block.location,
-              face: faceHit.face,
-              requested_face: face,
-            }
-          : null;
-        if (
-          !faceHit ||
-          !sameBlock(faceHit.block.location, pos) ||
-          faceHit.face !== Direction[face]
-        )
-          error("FACE_NOT_VISIBLE");
-        const placed = { x: pos.x + off.x, y: pos.y + off.y, z: pos.z + off.z };
-        const c = inventory(),
-          slot = input.slot ?? p.selectedSlotIndex,
-          item = c.getItem(slot);
-        if (!item) error("NO_ITEM");
-        const before = blockState(p, placed),
-          count = item!.amount;
-        aim();
-        if (!p.useItemInSlotOnBlock(slot, pos, Direction[face]))
-          error("PLACE_REJECTED");
-        run.check = () => {
-          const after = blockState(p, placed);
-          result.evidence = {
-            ...result.evidence,
-            position: placed,
-            before,
-            after,
-            inventory_before: count,
-            inventory_after: c.getItem(slot)?.amount ?? 0,
+        const jumping = input.firstPerson && input.jump;
+        const place = () => {
+          const placedAt = system.currentTick;
+          const pos = input.position!,
+            face = input.face!;
+          visible(p, center(pos), pos);
+          const offsets: Record<string, Vector3> = {
+            Up: { x: 0, y: 1, z: 0 },
+            Down: { x: 0, y: -1, z: 0 },
+            East: { x: 1, y: 0, z: 0 },
+            West: { x: -1, y: 0, z: 0 },
+            North: { x: 0, y: 0, z: -1 },
+            South: { x: 0, y: 0, z: 1 },
           };
-          if (system.currentTick - now < 4) return false;
-          if (before === after) error("NO_BLOCK_CHANGE");
-          return true;
+          const off = offsets[face];
+          const facePoint = {
+            x: pos.x + 0.5 + off.x * 0.499,
+            y: pos.y + 0.5 + off.y * 0.499,
+            z: pos.z + 0.5 + off.z * 0.499,
+          };
+          const eye = p.getHeadLocation(),
+            length = distance(eye, facePoint);
+          const faceHit = p.dimension.getBlockFromRay(
+            eye,
+            {
+              x: (facePoint.x - eye.x) / length,
+              y: (facePoint.y - eye.y) / length,
+              z: (facePoint.z - eye.z) / length,
+            },
+            {
+              // Reach was checked above; extend beyond the face to obtain a native hit.
+              maxDistance: 5,
+              includePassableBlocks: false,
+              includeLiquidBlocks: false,
+            }
+          );
+          result.evidence["support_face"] = faceHit
+            ? {
+                position: faceHit.block.location,
+                face: faceHit.face,
+                requested_face: face,
+              }
+            : null;
+          if (
+            !faceHit ||
+            !sameBlock(faceHit.block.location, pos) ||
+            faceHit.face !== Direction[face]
+          )
+            error("FACE_NOT_VISIBLE");
+          const placed = {
+            x: pos.x + off.x,
+            y: pos.y + off.y,
+            z: pos.z + off.z,
+          };
+          const c = inventory(),
+            slot = input.slot ?? p.selectedSlotIndex,
+            item = c.getItem(slot);
+          if (!item) error("NO_ITEM");
+          const before = blockState(p, placed),
+            count = item!.amount;
+          aim();
+          if (!p.useItemInSlotOnBlock(slot, pos, Direction[face]))
+            error("PLACE_REJECTED");
+          run.check = () => {
+            const after = blockState(p, placed);
+            result.evidence = {
+              ...result.evidence,
+              position: placed,
+              before,
+              after,
+              inventory_before: count,
+              inventory_after: c.getItem(slot)?.amount ?? 0,
+            };
+            if (system.currentTick - placedAt < 4 || (jumping && !p.isOnGround))
+              return false;
+            if (before === after) error("NO_BLOCK_CHANGE");
+            return true;
+          };
         };
+        if (!jumping) place();
+        else {
+          const floor = p.location.y;
+          if (!p.isOnGround || !p.jump()) error("JUMP_REJECTED");
+          run.check = () => {
+            if (system.currentTick - now > 8) error("JUMP_INTERRUPTED");
+            if (p.location.y - floor < 1) return false;
+            input = resolveControl(p, input);
+            if (input.face !== "Up") error("FACE_NOT_VISIBLE");
+            place();
+            return false;
+          };
+        }
         break;
       }
       case "block": {
@@ -964,7 +987,12 @@ function start(
       case "attack": {
         if (input.firstPerson && input.action === "attack") {
           const hit = playerCrosshair(p, playerReach);
-          if (!hit) return error("NO_TARGET");
+          if (
+            !hit ||
+            (input.if_mob !== undefined &&
+              hit.entity.typeId !== "minecraft:" + input.if_mob)
+          )
+            return error("NO_TARGET");
           if (!p.attackEntity(hit.entity)) error("ACTION_REJECTED");
           finish(m, "completed");
           break;
@@ -1478,26 +1506,28 @@ export function handleAgent(
         data,
       };
     }
+    const sample = () =>
+      withPerceptionFrame(() => ({
+        ...observeAgent(
+          player(managed),
+          snapshot(managed),
+          task.observation_profile,
+          !!task.access?.playerId
+        ),
+        ...(task.access?.playerId
+          ? { senses: senses(managed) }
+          : {
+              protection: protectionView(managed.identity, task.owner),
+              hunt: huntView(managed.identity, task.owner),
+            }),
+      }));
     if (task.op === "observe")
-      return withPerceptionFrame(() => ({
+      return {
         id: task.id,
         statusCode: 0,
         statusMessage: "Sampled character observation",
-        data: {
-          ...observeAgent(
-            player(managed),
-            snapshot(managed),
-            task.observation_profile,
-            !!task.access?.playerId
-          ),
-          ...(task.access?.playerId
-            ? { senses: senses(managed) }
-            : {
-                protection: protectionView(managed.identity, task.owner),
-                hunt: huntView(managed.identity, task.owner),
-              }),
-        },
-      }));
+        data: sample(),
+      };
     if (task.op === "perception") {
       const p = player(managed);
       const eye = p.getHeadLocation();
@@ -1687,11 +1717,46 @@ export function handleAgent(
       }
     }
     const failed = action?.state === "failed" || action?.state === "cancelled";
+    const receipt: PlayerActionReceipt = snapshot(
+      managed,
+      action,
+      action?.evidence["fresh_spawn"] === true
+    );
+    if (
+      task.op === "command" &&
+      restricted &&
+      task.access?.playerId &&
+      action?.state === "completed"
+    ) {
+      // A replay may refer to an older action. Sample the live state,
+      // including any currently running action, only for this response.
+      if (
+        task.observation_profile === "full" &&
+        (action.action === "turn" ||
+          action.action === "move" ||
+          action.action === "wait")
+      ) {
+        try {
+          receipt.observation = sample();
+        } catch {
+          // Optional sensing must never obscure a known mutation result.
+        }
+      }
+      // Plain waits need only the inbox. A failed visual sample can still
+      // return the wake events without another world request.
+      if (action.action === "wait" && !receipt.observation) {
+        try {
+          receipt.wait_events = senses(managed);
+        } catch {
+          // The character may no longer be available.
+        }
+      }
+    }
     return {
       id: task.id,
       statusCode: failed ? -1 : 0,
       statusMessage: failed ? (action!.reason ?? action!.state) : "Agent state",
-      data: snapshot(managed, action, action?.evidence["fresh_spawn"] === true),
+      data: receipt,
     };
   } catch (e) {
     return {

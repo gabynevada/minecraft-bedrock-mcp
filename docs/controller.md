@@ -1,6 +1,8 @@
-# Standalone Jev character controller
+# Standalone controller for Managed Agents
 
 [Project overview](../README.md) · [Documentation index](README.md)
+
+For first-person play through `/mcp/player`, see [Embodied Agents](embodied-agents.md).
 
 For embedding or CLI experiments, a separate TypeSafe Jev process can choose
 short actions through `/mcp/agent`. Minecraft executes and verifies them. In this
@@ -15,6 +17,7 @@ affects every character owned by that MCP controller, so use a dedicated connect
 Use the same restricted principal credential to reclaim the character afterward.
 
 Supply `TYPESAFE_API_KEY` and `MCP_AGENT_TOKEN` through your secret environment.
+Jev defaults to `jev-1.14.0`. Set `TYPESAFE_MODEL` to override it.
 Optionally set `MCP_CONTROLLER_URL` (default `http://localhost:8060/mcp/agent`).
 Pass an explicit goal:
 

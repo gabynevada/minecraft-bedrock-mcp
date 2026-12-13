@@ -1175,3 +1175,37 @@ for (const kind of ["damage", "threat", "action", "navigation"] as const) {
     }
   });
 }
+
+for (const reason of [
+  "JEV_AUTH_ERROR",
+  "JEV_REQUEST_REJECTED",
+  "RESULT_UNKNOWN",
+]) {
+  test(`persistent guardians stop on ${reason} without restarting`, async () => {
+    const h = harness({
+      choose: async () => {
+        throw new Error("unexpected");
+      },
+      evaluate: async () => {
+        throw new Error(reason);
+      },
+    });
+    h.hurt();
+    try {
+      const start = await h.start({
+        goal: { type: "protect", player: "Guide", persistent: true },
+      });
+      const status = await h.settled((start.data as GoalStatus).goal_id);
+      expect(status).toMatchObject({
+        state: "needs_plan",
+        reason,
+        model_calls: 1,
+        model_attempts: 1,
+      });
+      expect(status.protection?.guardian?.recoveries).toBe(0);
+    } finally {
+      await h.service.stop();
+      await h.agents.stop();
+    }
+  });
+}

@@ -1,8 +1,8 @@
-# Character goals
+# Managed Agent goals
 
 [Project overview](../README.md) · [Documentation index](README.md)
 
-Use `agent_goal` on either endpoint to delegate a bounded goal to an existing
+Use `agent_goal` on `/mcp` or `/mcp/agent` to delegate a bounded goal to an existing
 named character. The bridge owns the loop, so no CLI, separate MCP connection,
 or manual `release` is needed. The native handoff checks ownership and refuses
 active/queued actions. Only the selected character changes controllers; its
@@ -357,7 +357,11 @@ fresh observations and another Jev request, with 250 ms then 500 ms backoff.
 Authentication errors, rejected requests, malformed responses and invalid provider
 distributions retain distinct sanitized codes and stop for replanning.
 After three consecutive failures the goal returns `needs_plan` with the reason.
-Every attempted request counts against the model budget. Status reports
+`model_attempts` includes local validation and scheduling attempts. Only
+dispatched HTTP requests consume `model_calls`, including failed requests.
+Local rejection, expiry and supersession before dispatch consume no model calls.
+Persistent protection stops for unknown action results, configuration errors
+and malformed provider responses. Status reports
 `decision_source:"jev"`, `decision` (selected activity/action, original confidence
 and probability distributions), `decision_error`, and cumulative `decision_failures`;
 waiting for Jev is reported as impaired coverage. Idle watching and bounded
@@ -403,7 +407,8 @@ For follow, farm, and retreat, `decision` defaults to `auto`: rules choose a sin
 Jev is used only for ambiguous choices when configured. The current bounded
 policies generally produce one eligible action. `rules` never calls a model;
 `jev` explicitly requests model selection. To enable Jev in the bridge, supply
-`TYPESAFE_API_KEY` through its secret environment, optionally `TYPESAFE_MODEL`.
+`TYPESAFE_API_KEY` through its secret environment. Jev defaults to `jev-1.14.0`.
+Set `TYPESAFE_MODEL` to override it.
 Credentials never enter tool arguments or the behavior pack. Those non-protection goals can work without
 an API key. Protection always requires Jev. Failed model calls count against `max_model_calls`.
 

@@ -11,6 +11,7 @@ import type {
   AgentSnapshot,
   AgentTask,
   ObservationProfile,
+  PlayerActionReceipt,
 } from "./protocol.js";
 
 /** Preserve useful machine causes without returning transport payloads or URLs. */
@@ -313,7 +314,10 @@ export class AgentService {
       })
     );
   }
-  async execute(input: AgentInput): Promise<ToolCallResult> {
+  async execute(
+    input: AgentInput,
+    options?: { observeAfter?: boolean }
+  ): Promise<ToolCallResult> {
     const ctx = agentContext.getStore();
     if (
       !ctx?.initialized ||
@@ -359,7 +363,17 @@ export class AgentService {
               request.request_id
             ) ?? 0)
           : 0;
-      let result = await this.send(ctx, "command", request);
+      // Keep sensing out of the mutation payload and its idempotency key.
+      const profile =
+        options?.observeAfter &&
+        ctx.access?.playerId &&
+        (input.action === "turn" ||
+          input.action === "move" ||
+          input.action === "wait")
+          ? "full"
+          : undefined;
+      const submitted = profile ? performance.now() : 0;
+      let result = await this.send(ctx, "command", request, profile);
       let snapshot = result.data as AgentSnapshot | undefined;
       if (
         snapshot?.agent_id &&
@@ -422,12 +436,25 @@ export class AgentService {
             message: "WORLD_RESTARTED",
             data: { action_id: request.request_id },
           };
-        result = await this.send(ctx, "command", {
-          action: "status",
-          agent_id: snapshot.agent_id!,
-          action_id: snapshot.action.action_id,
-        });
-        snapshot = result.data as AgentSnapshot | undefined;
+        // The returned view cannot predate this exact status request. Send a
+        // duration so the client never needs to compare clocks across hosts.
+        const beforePoll = profile
+          ? Math.floor(performance.now() - submitted)
+          : 0;
+        result = await this.send(
+          ctx,
+          "command",
+          {
+            action: "status",
+            agent_id: snapshot.agent_id!,
+            action_id: snapshot.action.action_id,
+          },
+          profile
+        );
+        const receipt = result.data as PlayerActionReceipt | undefined;
+        if (profile && receipt?.observation)
+          receipt.observation_after_ms = beforePoll;
+        snapshot = receipt;
       }
       if (
         waitForAction &&

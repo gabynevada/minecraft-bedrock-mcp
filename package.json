@@ -6,6 +6,9 @@
   "main": "dist/server-pack.js",
   "scripts": {
     "controller": "bun src/controller/cli.ts",
+    "benchmark:embodied": "bun tests/bds/embodied-benchmark.ts",
+    "agent:embodied": "bun src/controller/embodied/cli.ts",
+    "player:jev": "bun src/controller/player/cli.ts",
     "build": "tsc",
     "start": "bun dist/server-pack.js",
     "dev": "bun run src/server-pack.ts",

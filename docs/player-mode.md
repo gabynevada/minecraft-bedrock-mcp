@@ -8,6 +8,8 @@ It has no free camera, coordinate targets, world commands, character management,
 navigation, goals or blueprint jobs. Ordinary gameplay can still damage a build.
 Use a test world or a backup when trying a new controller.
 
+For autonomous play through this interface, see [Embodied Agents](embodied-agents.md).
+
 ## Bind one character
 
 1. Install the matching bridge and behavior pack with Beta APIs enabled.
@@ -64,13 +66,31 @@ and run `MCP_URL=http://localhost:8060/mcp/player bun tools/mcp-client.ts status
 | `observe` | `{"image":false}`                 | Check the new view before walking.                               |
 | `move`    | `{"forward":1,"duration_ms":300}` | Walk ahead briefly, then observe again.                          |
 
-Angles in observations are relative to the eyes. A block's angles point to its
-center. The crosshair shows the hit face and whether the hit is within 4.5
+Set `observe_after` to true on `look`, `move` or `wait` to request a
+first-person view with the completed action. For example, use
+`look {"yaw":30,"pitch":15,"observe_after":true}`. The optional
+`observation` field has the same projection as `observe {"image":false}`.
+`observation_after_ms` gives a lower bound on elapsed time from the
+start of this request to the sample. Check the receipt first. If the
+view is missing, call `observe` separately.
+Reusing a request ID returns the original action result with a newly
+sampled view of the current player. The player's active action may have
+changed since the original request.
+
+The structured observation includes personal `inventory` from the same
+sample. Angles are relative to the eyes. An entity's `pitch` points toward a
+visible point on its body. A block's angles point to its center. The crosshair shows the hit face and whether the hit is within 4.5
 blocks. Native reach and visibility checks can still reject an action.
 The structured view samples 45 block rays within 16 blocks and up to 32 visible
 entities within 32 blocks. Missing samples mean unknown. No absolute positions,
 hidden entity list, movement probes, raw action evidence or world receipts are
-returned. The optional schematic image uses the same first-person renderer as
+returned. When looking down at least 30° while grounded, the optional
+`visible_floor_ahead` lists the materials along a half-block-wide strip
+from 0.625 to 2.75 blocks ahead. Every sampled point must fall on an
+already visible top face at foot level. The field is absent if any point
+is unknown. This is a floor sample only. Obstacles and hazards can be missed.
+
+The optional schematic image uses the same first-person renderer as
 [agent observations](agents.md#restricted-agent-mcp), with a 64-block range.
 It precedes the structured snapshot and does not simulate darkness or lighting.
 If rendering fails, the snapshot remains usable.
@@ -84,12 +104,19 @@ If rendering fails, the snapshot remains usable.
   the item into the hotbar and selects it. The hotbar destination defaults to 0.
   `use {"duration_ms":1800}` uses the held item. Check inventory for the effect.
 - `mine`, `place` and `interact` take no target arguments. Aim first.
-  Placement uses the held item against the face under the crosshair. Interactions
+  Placement uses the held item against the face under the crosshair.
+  `place {"jump":true}` jumps from the ground and tries to place once on
+  a top face under the crosshair during ascent. It waits for landing on success.
+  Interactions
   use Bedrock's native action and do not expose a remote container interface.
 - `attack {}` attempts one native attack against the visible entity under the
   crosshair within three blocks. `observe.crosshair_entity` shows the current
   entity type, distance and `in_reach`, or null. The pack checks again when
-  the action starts. Bedrock's existing world rules govern PvP.
+  the action starts. For example, `attack {"if_mob":"husk"}` returns
+  `NO_TARGET` if the current crosshair no longer points at a husk. This
+  optional check accepts the [self-defense mob types](embodied-agents.md#self-defense)
+  and never selects or tracks an individual. Bedrock's existing world rules
+  govern unguarded attacks.
 - `block {"duration_ms":1000}` holds a shield in the main hand or offhand
   by sneaking for 50–5000 ms. The default is one second. Check
   `inventory.shield_equipped` first. The hold ends on interruption or shield loss.
@@ -113,9 +140,16 @@ If rendering fails, the snapshot remains usable.
   are kept in memory. Targeted chat is excluded.
 - Personal damage wakes `wait` and adds a `damage` event to `observe.events`
   with the amount and Bedrock cause. The event omits the source's identity and location.
+  For up to eight ticks after a melee or projectile hit, `push_yaw` can
+  indicate the player's own horizontal displacement in 45° increments relative
+  to the current view. A value of 0 means the player moved forward. Walking or
+  other motion can affect this cue. No movement vector or coordinates are exposed.
 - `wait {"after":8,"duration_ms":5000}` wakes on new events, health changes or
   timeout. Pass the last `cursor` from `observe` or `wait`. Without `after` it
   waits for events from the start of the action. Maximum wait is 10 seconds.
+  The top-level `events` include only entries newer than that cursor.
+  With `observe_after:true`, the nested view includes the full recent
+  inbox from the same sample. Both report the same latest `cursor`.
 - `respawn` works after death. `release` gives up the current controller's lease
   without despawning the player. Reconnecting to the live character reclaims
   control on the next action. Another active controller can cause `CONTROL_IN_USE`.

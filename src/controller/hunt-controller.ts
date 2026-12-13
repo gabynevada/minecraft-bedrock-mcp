@@ -1,3 +1,4 @@
+import { observationWindowMs } from "./runtime.js";
 import type {
   AgentInput,
   AgentObservation,
@@ -319,7 +320,7 @@ export class HuntController {
           {
             agentId: v.self.agent_id!,
             priority: "combat",
-            deadline: Math.min(o.expiresAt, observedAt + 1500),
+            deadline: Math.min(o.expiresAt, observedAt + observationWindowMs),
           }
         );
         if ("aborted" in decided) break;
@@ -327,7 +328,7 @@ export class HuntController {
         if ("retry" in decided) continue;
         let selected = decided.selected;
         if (o.signal.aborted) break;
-        if (Date.now() - observedAt > 1500) continue;
+        if (Date.now() - observedAt > observationWindowMs) continue;
         // A quick decision acts on its own observation: native guards recheck
         // authority, sight, arena and items every tick. A slower one reobserves.
         if (Date.now() - observedAt > QUICK_DECISION_MS) {

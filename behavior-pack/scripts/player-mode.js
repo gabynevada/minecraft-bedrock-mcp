@@ -30,8 +30,25 @@ export function resolveControl(p, input) {
 }
 const inboxes = new WeakMap();
 const lastChat = new WeakMap();
+// Sample only this character's own motion. Walking, terrain and overlapping
+// hits can all affect it. Never use an attacker's pose or identity.
+const lastImpact = new WeakMap();
 export function senses(m) {
-    return inboxes.get(m)?.slice() ?? [];
+    const events = inboxes.get(m)?.slice() ?? [];
+    const impact = lastImpact.get(m);
+    const player = m.player;
+    if (!impact || !player?.isValid || system.currentTick - impact.tick > 8)
+        return events;
+    const at = player.location;
+    const dx = at.x - impact.x, dz = at.z - impact.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance < 0.15 || distance > 2.5)
+        return events;
+    const relative = (Math.atan2(-dx, dz) * 180) / Math.PI - player.getRotation().y;
+    const yaw = Math.round(relative / 45) * 45;
+    return events.map((e) => e.kind === "damage" && e.id === impact.id
+        ? { ...e, push_yaw: ((yaw + 540) % 360) - 180 }
+        : e);
 }
 export function lastEvent(m) {
     const events = inboxes.get(m);
@@ -86,8 +103,16 @@ export function listen(agents) {
         for (const m of agents.values()) {
             if (!m.playerBound || !m.player?.isValid || m.player.id !== hurtEntity.id)
                 continue;
+            const id = lastEvent(m) + 1;
+            if (damageSource.cause === "entityAttack" ||
+                damageSource.cause === "projectile") {
+                const { x, z } = hurtEntity.location;
+                lastImpact.set(m, { id, x, z, tick: system.currentTick });
+            }
+            else
+                lastImpact.delete(m);
             hear(m, {
-                id: lastEvent(m) + 1,
+                id,
                 kind: "damage",
                 amount: damage,
                 cause: damageSource.cause,

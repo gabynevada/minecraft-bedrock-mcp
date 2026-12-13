@@ -24,15 +24,7 @@ export const reactiveGoal: GoalKind<ControlGoal> = {
           return { choice: eligible[0]!, confidence: 1 };
         if (status.decision === "rules" || !run.provider)
           return { choice: "request_plan", confidence: 1 };
-        if (status.model_calls >= status.limits.max_model_calls) {
-          status.reason = "MODEL_CALL_LIMIT";
-          return { choice: "request_plan", confidence: 1 };
-        }
-        status.model_calls++;
-        return run.provider.choose(state, choices, signal, {
-          ...context,
-          agentId: status.agent_id,
-        });
+        return run.provider.choose(state, choices, signal, context);
       },
     };
     return new ReactiveController(run.transport, provider).run(goal, {

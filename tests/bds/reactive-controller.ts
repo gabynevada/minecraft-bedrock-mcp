@@ -5,6 +5,7 @@ import { MinecraftClient } from "../../src/client/minecraft-client.js";
 import { McpCharacterTransport } from "../../src/controller/mcp.js";
 import { ReactiveController } from "../../src/controller/controller.js";
 import {
+  configuredJevModel,
   JevDecisionProvider,
   type DecisionProvider,
 } from "../../src/controller/jev.js";
@@ -27,7 +28,8 @@ const key = process.env["TYPESAFE_API_KEY"];
 const decisionMs: number[] = [];
 const decisions: unknown[] = [];
 let inputTokens = 0;
-const real = key ? new JevDecisionProvider({ apiKey: key }) : undefined;
+const model = configuredJevModel();
+const real = key ? new JevDecisionProvider({ apiKey: key, model }) : undefined;
 const provider: DecisionProvider = {
   choose: async (state, options, signal) => {
     const start = performance.now();
@@ -45,7 +47,7 @@ function save() {
     "/tmp/reactive-controller-results.json",
     JSON.stringify(
       {
-        provider: real ? "jev-1.13.0" : "deterministic",
+        provider: real ? model : "deterministic",
         inputTokens,
         estimatedCostUsd: (inputTokens * 0.042) / 1e6,
         decisionMs,

@@ -1,6 +1,11 @@
-# Agent-controlled players
+# Managed Agents
 
 [Project overview](../README.md) · [Documentation index](README.md)
+
+Managed Agents are named characters that you can direct with the `agent` tool
+or assign [goals](agent-goals.md). To let an autonomous controller play
+through one character’s eyes, bind that character to [Player Mode](player-mode.md)
+and run an [Embodied Agent](embodied-agents.md).
 
 The pack uses the experimental `@minecraft/server-gametest` module, tested on
 BDS 1.26.70.3 with Beta APIs enabled. Deploy all compiled files in

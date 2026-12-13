@@ -1,3 +1,4 @@
+import { observationWindowMs } from "./runtime.js";
 import type {
   AgentObservation,
   ObservationProfile,
@@ -437,7 +438,7 @@ export class ProtectController {
           {
             agentId: v.self.agent_id!,
             priority: checkIn ? "routine" : "combat",
-            deadline: Math.min(o.expiresAt, observedAt + 1500),
+            deadline: Math.min(o.expiresAt, observedAt + observationWindowMs),
           }
         );
         if ("aborted" in decided) break;
@@ -446,7 +447,7 @@ export class ProtectController {
         let selected = decided.selected;
         t.selected(selected);
         if (o.signal.aborted) break;
-        if (performance.now() - observedMonotonic > 1500) {
+        if (performance.now() - observedMonotonic > observationWindowMs) {
           t.event("decision_discarded", { reason: "DECISION_EXPIRED" });
           continue;
         }
