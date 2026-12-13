@@ -4,8 +4,9 @@
 
 Managed Agents are named characters that you can direct with the `agent` tool
 or assign [goals](agent-goals.md). To let an autonomous controller play
-through one character’s eyes, bind that character to [Player Mode](player-mode.md)
-and run an [Embodied Agent](embodied-agents.md).
+through one character’s eyes, use [`embodied_agent`](embodied-agents.md)
+on the administrator endpoint. A standalone worker can also use
+[Player Mode](player-mode.md).
 
 The pack uses the experimental `@minecraft/server-gametest` module, tested on
 BDS 1.26.70.3 with Beta APIs enabled. Deploy all compiled files in
@@ -147,7 +148,7 @@ One bridge serves three MCP connections to the same world:
 
 | Endpoint                        | Credential                            | Tools                                                                   |
 | ------------------------------- | ------------------------------------- | ----------------------------------------------------------------------- |
-| `/mcp`                          | `MCP_BRIDGE_TOKEN`                    | All 22 administrative tools                                             |
+| `/mcp`                          | `MCP_BRIDGE_TOKEN`                    | All 23 administrative tools                                             |
 | `/mcp/agent`                    | A token from `MCP_AGENT_CREDENTIALS`  | `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`              |
 | [`/mcp/player`](player-mode.md) | A token from `MCP_PLAYER_CREDENTIALS` | First-person observations and controls for one bound survival character |
 

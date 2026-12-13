@@ -2,11 +2,12 @@
 
 [Project overview](../README.md) · [Documentation index](README.md)
 
-The full `/mcp` endpoint registers 22 tools; `/mcp/agent` registers `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`. [Player Mode](player-mode.md) on `/mcp/player` has 21 first-person tools for one character. There is no legacy alias mode.
+The full `/mcp` endpoint registers 23 tools; `/mcp/agent` registers `agent`, `agent_goal`, `observe`, and gameplay-only `jobs`. [Player Mode](player-mode.md) on `/mcp/player` has 21 first-person tools for one character. There is no legacy alias mode.
 
 ### Core Tools
 
 - `agent` - Named simulated players: create, list, join, rename, appearance, status, inventory inspection, navigation, movement, turn, jump, equip, mine, place, interact, use, attack, stop, respawn and gameplay batch; admin-only leave/remove and spawn overrides
+- [`embodied_agent`](embodied-agents.md) - Create and supervise first-person Jev players from the administrator endpoint. Runs can spend model credits.
 - `agent_goal` - Bounded follow, farm, retreat, protect and hunt goals, with ownership, progress and cancellation
 - `player` - Player management (location, items, abilities)
 - `blocks` - Typed block placement and fills, with explicit permutation states and placement modes

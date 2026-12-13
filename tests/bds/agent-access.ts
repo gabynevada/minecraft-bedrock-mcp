@@ -125,7 +125,10 @@ try {
       "jobs",
       "observe",
     ]);
-    assert.equal((await admin.listTools()).length, 22);
+    const names = await admin.listTools();
+    assert.equal(names.length, 23);
+    assert(names.includes("embodied_agent"));
+    assert((await call(a, "embodied_agent", { action: "list" }, true)).isError);
     for (const tool of [
       "execute_command",
       "player",

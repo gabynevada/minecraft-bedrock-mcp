@@ -21,6 +21,7 @@ export function toolAnnotations(name: string, player = false): ToolAnnotations {
       name === "chat" ||
       name === "minecraft_wiki" ||
       name === "agent_goal" ||
+      name === "embodied_agent" ||
       name === "sequence",
   };
 }

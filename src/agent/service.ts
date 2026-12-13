@@ -117,6 +117,15 @@ export class AgentService {
       };
     return this.profiles[ctx.agentId] ?? this.defaults;
   }
+  /** A hosted player must be usable by the restricted default player profile. */
+  playerProvisioningError(ctx: AgentContext) {
+    const profile = this.profile(ctx);
+    if (this.defaults.mode === "off" || profile.mode === "off")
+      return "AGENT_DISABLED";
+    if (profile.gamemode !== "survival" || profile.dimension !== "overworld")
+      return "PLAYER_MODE_UNAVAILABLE";
+    return undefined;
+  }
   private async send(
     ctx: AgentContext,
     op: AgentTask["op"],

@@ -6,6 +6,7 @@ import {
   observationWindowMs,
 } from "../runtime.js";
 import { decideWhileWatching } from "./perception.js";
+import type { RunPause } from "./pause.js";
 import { hasNearbyThreat, SelfDefense } from "./defense.js";
 import { emptyMemory, record, remember, type MemoryStore } from "./memory.js";
 import {
@@ -37,17 +38,30 @@ const transient = new Set([
   "JEV_TRANSPORT_ERROR",
 ]);
 
+type Progress = {
+  actions: number;
+  model_calls: number;
+  health?: number;
+  lifecycle?: Frame["view"]["lifecycle"];
+  observed_at?: number;
+};
+
 export class EmbodiedAgentController {
-  private running = false;
+  private snapshot: (() => Progress) | undefined;
+
+  /** Report the last first-person sample without issuing a competing read. */
+  get progress() {
+    return this.snapshot?.();
+  }
+
   constructor(
     private readonly client: PlayerTransport,
     private readonly provider: DecisionProvider,
     private readonly store?: MemoryStore
   ) {}
-  async run(input: unknown, signal?: AbortSignal) {
-    if (this.running) throw new Error("CONTROLLER_ALREADY_RUNNING");
+  async run(input: unknown, signal?: AbortSignal, pause?: RunPause) {
+    if (this.snapshot) throw new Error("CONTROLLER_ALREADY_RUNNING");
     const plan = embodiedPlan.parse(input);
-    this.running = true;
     const window = new ControlWindow(plan.duration_ms, signal);
     const budget = {
       model_calls: 0,
@@ -97,6 +111,12 @@ export class EmbodiedAgentController {
       stale = 0,
       latency = 0;
     let model: string | undefined;
+    let latest: Pick<Progress, "health" | "lifecycle" | "observed_at"> = {};
+    this.snapshot = () => ({
+      actions,
+      model_calls: budget.model_calls,
+      ...latest,
+    });
     const finish = (
       state: "completed" | "limit" | "needs_plan" | "cancelled",
       reason: string
@@ -164,6 +184,13 @@ export class EmbodiedAgentController {
         if (fresh) inlineObservations++;
         identity ??= frame.view.name;
         if (identity !== frame.view.name) throw new Error("CHARACTER_CHANGED");
+        latest = {
+          observed_at: started,
+          lifecycle: frame.view.lifecycle,
+          ...(frame.view.health !== undefined
+            ? { health: frame.view.health }
+            : {}),
+        };
         if (frame.view.lifecycle !== "alive")
           throw new Error("CHARACTER_NOT_ALIVE");
         if (["running", "queued"].includes(frame.view.action?.state ?? ""))
@@ -205,10 +232,17 @@ export class EmbodiedAgentController {
       };
       let current: Awaited<ReturnType<typeof observe>> | undefined;
       while (!window.closed) {
+        if (pause?.requested) {
+          // The scene can change while parked, even on a very short pause.
+          current = undefined;
+          await pause.wait(window.signal);
+          continue;
+        }
         current ??= await observe();
         const { frame, deadline } = current;
         current = undefined;
         if (window.closed) break;
+        if (pause?.requested) continue;
         if (actions >= plan.max_actions) {
           if (!interruptedShelter && achieved(plan, frame, p))
             return finish("completed", "OBJECTIVE_VERIFIED");
@@ -281,7 +315,9 @@ export class EmbodiedAgentController {
           const started = Date.now();
           try {
             const outcome = await decideWhileWatching(
-              window.signal,
+              pause
+                ? AbortSignal.any([window.signal, pause.signal])
+                : window.signal,
               deadline,
               async (requestSignal) => {
                 const decision = await provider.choose(
@@ -324,6 +360,7 @@ export class EmbodiedAgentController {
             ).finally(() => {
               latency += Date.now() - started;
             });
+            if (pause?.requested) continue;
             if ("urgent" in outcome) {
               current = outcome.urgent;
               preemptions++;
@@ -346,6 +383,7 @@ export class EmbodiedAgentController {
               return finish("needs_plan", "INVALID_DECISION");
             skill = answer.choice;
           } catch (error) {
+            if (pause?.requested) continue;
             const reason =
               error instanceof Error ? error.message : "JEV_UNAVAILABLE";
             if (reason === "JEV_STALE") stale++;
@@ -365,6 +403,7 @@ export class EmbodiedAgentController {
           const reuse =
             recheck && Date.now() < recheck.deadline ? recheck : undefined;
           const fresh = reuse ?? (await observe());
+          if (pause?.requested) continue;
           if (reuse) reusedObservations++;
           before = fresh.frame;
           if (window.closed) break;
@@ -411,8 +450,9 @@ export class EmbodiedAgentController {
           const pending = structuredClone(memory);
           record(pending, skill, "unknown");
           await this.store.save(pending);
-          if (window.closed || Date.now() >= deadline) {
+          if (window.closed || pause?.requested || Date.now() >= deadline) {
             await this.store.save(memory);
+            if (pause?.requested) continue;
             return window.closed
               ? ended()
               : finish("needs_plan", "STALE_OBSERVATION");
@@ -522,7 +562,8 @@ export class EmbodiedAgentController {
       );
     } finally {
       window.close();
-      this.running = false;
+      this.snapshot = undefined;
+      pause?.finish();
     }
   }
 }

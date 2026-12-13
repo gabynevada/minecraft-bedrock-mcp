@@ -1,6 +1,6 @@
 # Tool and resource architecture
 
-The bridge exposes 22 administrator tools on `/mcp` and four gameplay tools on
+The bridge exposes 23 administrator tools on `/mcp` and four gameplay tools on
 `/mcp/agent`: `agent`, `agent_goal`, `observe` and restricted `jobs`. The [Player Mode](player-mode.md) catalog on `/mcp/player` is bound to one character. All three endpoints
 control the same world through the behavior pack's HTTP polling interface. See
 [MCP transport architecture](mcp-modern-architecture.md) for request metadata,
@@ -46,7 +46,10 @@ controller before handing it over.
   `agent_goal`. A [standalone controller](controller.md) can also drive the
   character through `/mcp/agent`.
 - [Embodied Agents](embodied-agents.md) run `EmbodiedAgentController` in
-  `src/controller/embodied/`. Each process uses one [Player Mode](player-mode.md)
+  `src/controller/embodied/`. The admin-only `embodied_agent` tool creates
+  a character under a temporary controller and transfers its lease to a
+  dedicated [Player Mode](player-mode.md) context. Hosted controllers call
+  the same restricted tools in process. Standalone controllers use a player
   credential on `/mcp/player`. The controller builds choices from first-person
   observations, personal inventory, memory and a local plan. It checks action
   results through the same restricted interface. When self-defense is enabled,

@@ -44,7 +44,8 @@ afterAll(async () => {
 
 test("restricted discovery exposes only gameplay and observation with no spawn/lifecycle escape", async () => {
   const all = await admin.listTools();
-  expect(all).toHaveLength(22);
+  expect(all).toHaveLength(23);
+  expect(all).toContain("embodied_agent");
   const limited = await agent.listToolDefinitions();
   expect(limited.map((t) => t.name).sort()).toEqual([
     "agent",
@@ -58,6 +59,9 @@ test("restricted discovery exposes only gameplay and observation with no spawn/l
   expect(JSON.stringify(tool.inputSchema)).not.toContain('"remove"');
 });
 test("hidden tools cannot be called directly or via admin wrappers", async () => {
+  expect(
+    (await agent.callTool("embodied_agent", { action: "list" })).isError
+  ).toBe(true);
   for (const name of [
     "execute_command",
     "sequence",
@@ -73,6 +77,20 @@ test("hidden tools cannot be called directly or via admin wrappers", async () =>
       (await agent.callTool(name, { command: "say escaped" })).isError
     ).toBe(true);
   }
+});
+test("embodied lifecycle validates permissions before provisioning on the admin endpoint", async () => {
+  const list = await admin.callTool("embodied_agent", { action: "list" });
+  expect(list.raw.result?.["structuredContent"]).toMatchObject({
+    success: true,
+    data: { agents: [] },
+  });
+  const result = await admin.callTool("embodied_agent", {
+    action: "create",
+    name: "Pip",
+    objective: "shelter",
+  });
+  expect(result.isError).toBe(true);
+  expect(result.text).toContain("Shelter requires allow_building");
 });
 test("restricted endpoint rejects camera overrides, lifecycle, spawn and nested batches before world access", async () => {
   for (const args of [
@@ -229,6 +247,9 @@ test("gameplay can read goal help while admin capability resources remain hidden
 test("player mode has an isolated physical catalog and only scoped result resources", async () => {
   const c = new McpTestClient(base, "pip-token", "other", "/mcp/player");
   await c.connect();
+  expect((await c.callTool("embodied_agent", { action: "list" })).isError).toBe(
+    true
+  );
   const definitions = await c.listToolDefinitions();
   expect(definitions.map((t) => t.name).sort()).toEqual([
     "act",

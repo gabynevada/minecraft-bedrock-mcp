@@ -10,7 +10,31 @@ afterAll(async () => {
 
 test("all exposed tools have result schemas and truthful annotations", async () => {
   const definitions = await h.client.listToolDefinitions();
-  expect(definitions).toHaveLength(22);
+  expect(definitions).toHaveLength(23);
+  const embodied = definitions.find((t) => t.name === "embodied_agent")!;
+  expect(embodied).toMatchObject({
+    annotations: {
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+      readOnlyHint: false,
+    },
+  });
+  const branches = embodied.inputSchema["oneOf"] as Record<string, unknown>[];
+  expect(
+    branches.every((branch) => branch["additionalProperties"] === false)
+  ).toBe(true);
+  expect(branches).toContainEqual(
+    expect.objectContaining({
+      properties: expect.objectContaining({
+        action: { type: "string", const: "create" },
+        name: expect.any(Object),
+        objective: expect.any(Object),
+        max_model_calls: expect.any(Object),
+      }),
+      required: expect.arrayContaining(["action", "name"]),
+    })
+  );
   for (const definition of definitions) {
     expect(definition).toHaveProperty("outputSchema");
     expect(definition).toHaveProperty("annotations");

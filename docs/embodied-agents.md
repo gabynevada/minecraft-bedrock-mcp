@@ -23,7 +23,66 @@ requested wait duration cannot establish the age of the view.
 Missing, malformed or expired views trigger a separate read. Attacks
 still get a separate observation to check the scene after the hit.
 
-## Start an Embodied Agent
+## Start from the administrator MCP
+
+Set `MCP_AGENT_MODE=manual` and configure a [safe, loaded spawn](agents.md)
+in the Overworld. Keep the selected profile in survival mode. Supply
+`TYPESAFE_API_KEY` privately to the bridge for Jev decisions. Apply the
+configuration once. The bridge can then create and run multiple players
+without generating bearer tokens or restarting between characters.
+
+On `/mcp`, call `embodied_agent` with a short plan. Each model request
+can cost credits. This example permits up to four requests.
+
+```json
+{
+  "action": "create",
+  "name": "Pip",
+  "objective": "explore",
+  "max_actions": 4,
+  "max_model_calls": 4,
+  "request_id": "pip-first-trip"
+}
+```
+
+Save the returned `agent_id`. A successful launch returns immediately.
+Use `{"action":"status","agent_id":"agent_example_12345678"}` with your
+actual ID to check the outcome. Only administrator clients can manage runs.
+Each hosted worker uses the Player Mode tools for exactly one character.
+The bridge shares Jev request capacity across controllers.
+
+| Action      | Behavior                                                                                                                                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `create`    | Provision a named character and start a bounded plan.                                                                                                                                            |
+| `start`     | Start a plan on an existing live character by `agent_id`. It must be idle and available to this administrator.                                                                                   |
+| `list`      | Show the latest run per supervised character in this bridge process, including finished runs.                                                                                                    |
+| `status`    | Show the current plan, run ID, state and progress. A running controller reports the latest sampled health when available. A finished run includes its final `result` with usage and stop reason. |
+| `observe`   | Read a fresh first-person `view` and `inventory` without taking control. Nearby chat is untrusted.                                                                                               |
+| `pause`     | Cancel a pending decision, drain dispatched actions and hold the lease. The character stays vulnerable and the time limit keeps running.                                                         |
+| `resume`    | Recheck the scene and continue the same run with its remaining budgets.                                                                                                                          |
+| `objective` | End the current run and launch a fresh plan with a required `objective`. Set permissions and budgets again.                                                                                      |
+| `stop`      | End the run and release its lease. The character stays in the world.                                                                                                                             |
+| `remove`    | Stop the worker, delete the character and its equipment, and clear hosted memory. Check `memory_removed` for file cleanup.                                                                       |
+
+All actions except `create` and `list` take `agent_id`. Pass plan fields at
+the top level for `create`, `start` and `objective`. Use a unique `request_id`
+for each of these operations. Identical retries return the original response
+for ten minutes within the same bridge process. Check `status` for fresh
+progress. If a handoff fails after creation, use the returned ID to inspect
+the character and retry with `start`. A zero model budget works without a
+key and ends at the first decision requiring Jev.
+
+Runs survive the initiating MCP client disconnecting. A world disconnect
+ends active runs. A bridge restart clears run status and retry history.
+Use `agent` with `{"action":"list"}` to recover IDs and `join` for an absent
+character before calling `embodied_agent` with `start`. No paid runs restart
+automatically. Hosted memory files use `hosted-<sha256 of agent_id>.json`
+under `JEV_MEMORY_DIR` or `~/.bedrock-mcp/players`. The persistent Compose configurations mount
+`.local/players` for persistence. Keep this directory private and separate
+per world. If a pending receipt blocks a run, reconcile the action before
+archiving the file as described under [recovery](#limits-and-recovery).
+
+## Start a standalone controller
 
 1. Install the matching bridge and pack. Follow [Player Mode](player-mode.md)
    to provision a managed character, bind its immutable ID to a unique player
@@ -348,6 +407,15 @@ After reconciling the effect, archive that player's memory file outside the
 directory before starting a new run. Partial shelters require manual review.
 
 ## Evaluation
+
+- On the disposable [local test world](../.agents/skills/local-test-world/SKILL.md)
+  with manual agent mode and the default flat-world test spawn, run
+  `bun tests/bds/embodied-lifecycle.ts` to check provisioning, retry handling,
+  observation, replacement, stop, restart and removal via the admin MCP.
+  For a live test supply the test bridge with a private TypeSafe key and
+  add `--paid`. This permits at most four Jev requests and checks pause,
+  lease exclusion and resume from another MCP client. Remove the disposable
+  stack after testing.
 
 - `bun test tests/embodied*.test.ts` exercises the offline loop, including
   cancellation, recovery, resumption, memory and call budgets.
