@@ -196,6 +196,7 @@ export class EmbodiedService {
       }
       if (
         input.action !== "objective" &&
+        input.action !== "intent" &&
         input.action !== "stop" &&
         input.action !== "remove"
       )
@@ -204,7 +205,7 @@ export class EmbodiedService {
         worker.abort.abort();
         await worker.done;
       }
-      if (input.action === "objective")
+      if (input.action === "objective" || input.action === "intent")
         return await this.launch(id, input.plan);
       if (input.action === "remove") {
         const removed = await this.agents.execute({

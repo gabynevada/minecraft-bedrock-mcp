@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { playerNamePattern, visiblePlayers } from "./social.js";
 import type { Frame } from "./transport.js";
 
 const time = z.number().int().nonnegative();
@@ -27,6 +28,17 @@ const schema = z.strictObject({
       })
     )
     .max(12),
+  people: z
+    .array(
+      z.strictObject({
+        name: z.string().regex(playerNamePattern),
+        at: time,
+        yaw: z.number().min(-180).max(180),
+        distance: z.number().nonnegative(),
+      })
+    )
+    .max(12)
+    .default([]),
   conversations: z
     .array(
       z.strictObject({
@@ -53,11 +65,21 @@ export function emptyMemory(): Memory {
     episodes: [],
     sightings: [],
     conversations: [],
+    people: [],
     experience: [],
   };
 }
 
-export function remember(m: Memory, { view }: Frame, now: number) {
+export function remember(m: Memory, frame: Frame, now: number) {
+  const { view } = frame;
+  for (const { name, yaw, distance } of visiblePlayers(frame)
+    .slice(0, 12)
+    .reverse()) {
+    m.people = m.people
+      .filter((e) => e.name.toLowerCase() !== name.toLowerCase())
+      .slice(-11);
+    m.people.push({ name, yaw, distance, at: now });
+  }
   for (const type of [
     "minecraft:oak_log",
     "minecraft:water",

@@ -116,6 +116,21 @@ try {
   const second = await finish(id);
   console.log(JSON.stringify({ second }));
   assert(second.model_calls <= (paid ? 1 : 0));
+  const adaptive = await call<{
+    run_id: string;
+    plan: { objective: string; self_defense: boolean };
+  }>({
+    action: "intent",
+    ...selector,
+    intent: "Catch up with my group.",
+    players: ["Kai", "Sam"],
+    permissions: { combat: false },
+    max_model_calls: 0,
+  });
+  assert.notEqual(adaptive.run_id, next.run_id);
+  assert.equal(adaptive.plan.objective, "intent");
+  assert.equal(adaptive.plan.self_defense, false);
+  assert.equal((await finish(id)).model_calls, 0);
   const attached = await call({
     action: "start",
     ...selector,
