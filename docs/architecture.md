@@ -51,8 +51,10 @@ controller before handing it over.
   dedicated [Player Mode](player-mode.md) context. Hosted controllers call
   the same restricted tools in process. Standalone controllers use a player
   credential on `/mcp/player`. The controller builds choices from first-person
-  observations, personal inventory, memory and a local plan. It checks action
-  results through the same restricted interface. When self-defense is enabled,
+  observations, personal inventory, memory and a local plan. With an intent,
+  each Jev decision selects a short-term goal and a permitted step together.
+  The controller rechecks the step and any visible targets before dispatch
+  and checks results through the same restricted interface. When self-defense is enabled,
   first-person reads continue during routine model calls. An urgent read can
   cancel a pending choice. A single loop retains ownership of action dispatch,
   receipts and memory updates.

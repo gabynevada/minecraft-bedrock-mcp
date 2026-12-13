@@ -6,7 +6,7 @@ import { embodiedMemory } from "./memory.js";
 import { embodiedPlan } from "./skills.js";
 import { PlayerClient } from "./transport.js";
 
-const usage = `Usage: bun run agent:embodied '{"objective":"explore"}'`;
+const usage = `Usage: bun run agent:embodied '{"intent":"Explore the area and look for oak."}'`;
 
 async function main() {
   const args = process.argv.slice(2);
@@ -37,7 +37,7 @@ async function main() {
       result.state !== "completed" &&
       !(
         result.reason === "CONTROL_LIMIT" &&
-        ["survive", "explore"].includes(plan.objective)
+        ["survive", "explore", "intent"].includes(plan.objective)
       )
     )
       process.exitCode = 1;

@@ -7,15 +7,18 @@ import {
 } from "../runtime.js";
 import { decideWhileWatching } from "./perception.js";
 import type { RunPause } from "./pause.js";
+import { updateSearch } from "./social.js";
 import { hasNearbyThreat, SelfDefense } from "./defense.js";
 import { emptyMemory, record, remember, type MemoryStore } from "./memory.js";
 import {
   achieved,
   buildingShelter,
   clearStep,
+  count,
   choices,
   freshProgress,
   noteOutcome,
+  immediateGoal,
   objectives,
   embodiedPlan,
   verified,
@@ -38,7 +41,14 @@ const transient = new Set([
   "JEV_TRANSPORT_ERROR",
 ]);
 
-type Progress = {
+type Activity = {
+  current_goal?: string;
+  last_skill?: string;
+  recent_goals?: string[];
+  found_player?: string;
+  milestones?: string[];
+};
+type Progress = Activity & {
   actions: number;
   model_calls: number;
   health?: number;
@@ -70,6 +80,21 @@ export class EmbodiedAgentController {
       limits: plan,
     };
     const p = freshProgress();
+    const adaptive = plan.objective === "intent";
+    const goals: string[] = [];
+    const milestones = new Set<string>();
+    let lastSkill: string | undefined;
+    let found: string | undefined;
+    const activity = (): Activity =>
+      adaptive
+        ? {
+            current_goal: goals[goals.length - 1] ?? "observe",
+            ...(lastSkill ? { last_skill: lastSkill } : {}),
+            recent_goals: [...goals],
+            milestones: [...milestones],
+            ...(found ? { found_player: found } : {}),
+          }
+        : {};
     const defense = plan.self_defense
       ? new SelfDefense(plan.proactive_reposition)
       : undefined;
@@ -116,6 +141,7 @@ export class EmbodiedAgentController {
       actions,
       model_calls: budget.model_calls,
       ...latest,
+      ...activity(),
     });
     const finish = (
       state: "completed" | "limit" | "needs_plan" | "cancelled",
@@ -124,6 +150,7 @@ export class EmbodiedAgentController {
       state,
       reason,
       objective: plan.objective,
+      ...activity(),
       actions,
       decisions,
       model_calls: budget.model_calls,
@@ -235,6 +262,7 @@ export class EmbodiedAgentController {
         if (pause?.requested) {
           // The scene can change while parked, even on a very short pause.
           current = undefined;
+          delete p.social.bearing;
           await pause.wait(window.signal);
           continue;
         }
@@ -322,7 +350,15 @@ export class EmbodiedAgentController {
               async (requestSignal) => {
                 const decision = await provider.choose(
                   {
-                    goal: plan.objective,
+                    goal: adaptive ? plan.intent : plan.objective,
+                    ...(adaptive
+                      ? {
+                          ...activity(),
+                          group: plan.players ?? p.social.group,
+                          visible_companions: offers["follow_group"]?.targets,
+                          sectors_checked: p.social.scans,
+                        }
+                      : {}),
                     intent: plan.intent,
                     priorities: objectives(plan, frame, p, offers),
                     personality: plan.personality,
@@ -337,8 +373,19 @@ export class EmbodiedAgentController {
                   },
                   {
                     ...Object.fromEntries(
-                      ids.map((k) => [k, offers[k]!.description])
+                      ids.map((k) => [
+                        k,
+                        adaptive
+                          ? immediateGoal(k) + " — " + offers[k]!.description
+                          : offers[k]!.description,
+                      ])
                     ),
+                    ...(adaptive && milestones.size
+                      ? {
+                          finish_task:
+                            "End a one-time task only if the recorded milestones satisfy the entire intent. Keep going for ongoing travel or exploration.",
+                        }
+                      : {}),
                     request_plan:
                       "Stop if progress requires help or an unavailable ability",
                   },
@@ -377,6 +424,8 @@ export class EmbodiedAgentController {
               answer.confidence > 1
             )
               return finish("needs_plan", "INVALID_DECISION");
+            if (adaptive && milestones.size && answer.choice === "finish_task")
+              return finish("completed", "INTENT_SATISFIED");
             if (answer.choice === "request_plan")
               return finish("needs_plan", "PLANNER_REQUESTED");
             if (!Object.prototype.hasOwnProperty.call(offers, answer.choice))
@@ -397,7 +446,8 @@ export class EmbodiedAgentController {
         let before: Frame = frame;
         if (
           ids.length > 1 &&
-          (defense ||
+          (adaptive ||
+            defense ||
             ["mine", "equip", "craft", "use", "move"].includes(command.tool))
         ) {
           const reuse =
@@ -416,7 +466,20 @@ export class EmbodiedAgentController {
             current = fresh;
             continue;
           }
-          const rechecked = routineChoices(before)[skill]?.command;
+          const freshOffer = routineChoices(before)[skill];
+          const rechecked = freshOffer?.command;
+          const sameTargets =
+            JSON.stringify(offers[skill]?.targets) ===
+            JSON.stringify(freshOffer?.targets);
+          // A walking player can change bearing during deliberation. Recompute
+          // only a turn toward the identical visible group, never a move.
+          if (
+            sameTargets &&
+            offers[skill]?.targets &&
+            command.tool === "look" &&
+            rechecked?.tool === "look"
+          )
+            command = rechecked;
           // Bedrock's pitch can settle by a fraction of a degree while
           // Jev decides. Recompute only these fixed, straight-ahead looks.
           if (
@@ -427,6 +490,7 @@ export class EmbodiedAgentController {
           )
             command = rechecked;
           if (
+            !sameTargets ||
             JSON.stringify(command) !== JSON.stringify(rechecked) ||
             (command.tool === "mine" &&
               JSON.stringify(before.view.crosshair) !==
@@ -460,6 +524,13 @@ export class EmbodiedAgentController {
         }
         retries = 0;
         actions++;
+        if (adaptive) {
+          lastSkill = skill;
+          const goal = response ? "defend" : immediateGoal(skill);
+          if (goals[goals.length - 1] !== goal) goals.push(goal);
+          if (goals.length > 8) goals.shift();
+          if (response) delete p.social.bearing;
+        }
         if (response) {
           // Defense invalidates any planned relative turn.
           p.peek = undefined;
@@ -474,11 +545,12 @@ export class EmbodiedAgentController {
           if (command.tool === "attack") attackAttempts++;
         }
         let success = false;
+        const dispatchedAt = Date.now();
         try {
           const sentAt = performance.now();
-          const dispatched = Date.now();
+
           let inline: Frame | undefined;
-          let earliestSample = dispatched;
+          let earliestSample = dispatchedAt;
           const receipt = await this.client.act(
             command,
             canObserveAfter(command)
@@ -486,7 +558,7 @@ export class EmbodiedAgentController {
                   inline = frame;
                   // Only discount time the bridge spent before requesting
                   // the sample. A wait may wake far earlier than requested.
-                  earliestSample = dispatched + afterMs;
+                  earliestSample = dispatchedAt + afterMs;
                 }
               : undefined
           );
@@ -536,14 +608,46 @@ export class EmbodiedAgentController {
           return finish("needs_plan", "RESULT_UNKNOWN");
         }
         record(memory, skill, success ? "completed" : "failed");
+        if (!success) delete p.social.bearing;
         const failedAttempts = response ? 0 : noteOutcome(p, skill, success);
         await this.store?.save(memory);
         if (success) {
           p.failed = 0;
           if (skill === "shelter") p.building++;
+          if (adaptive && !response) {
+            // The model may end a one-time task only after an observed result.
+            if (
+              current &&
+              count(current.frame, "minecraft:oak_log") >
+                count(before, "minecraft:oak_log")
+            )
+              milestones.add("collected_oak_log");
+            if (command.tool === "craft")
+              milestones.add("crafted_" + command.args.recipe);
+            if (skill === "shelter" && !buildingShelter(p))
+              milestones.add("built_shelter");
+            if (skill === "eat") milestones.add("ate");
+            updateSearch(
+              p.social,
+              skill,
+              command,
+              before,
+              offers[skill]?.targets,
+              dispatchedAt,
+              plan
+            );
+            if (skill === "confirm_found" || skill === "announce_found") {
+              found = offers[skill]!.targets![0]!;
+              return finish("completed", "PLAYER_FOUND");
+            }
+          }
           if (command.tool === "chat") p.lastChat = Date.now();
-          if (skill === "report_oak" || skill === "face_scout")
-            p.answered = frame.view.cursor;
+          if (
+            skill === "report_oak" ||
+            skill === "face_scout" ||
+            skill === "signal_group"
+          )
+            p.answered = before.view.cursor;
         } else if (
           skill === "shelter" ||
           Math.max(failedAttempts, ++p.failed) >=

@@ -5,7 +5,7 @@ Each local controller has one survival character and can act only through
 that character's first-person controls.
 
 The controller sends the character's view, personal inventory, recent
-experience, objective and permitted choices to TypeSafe. Jev selects a skill
+experience, plan and permitted choices to TypeSafe. Jev selects a skill
 or requests help. The controller validates the choice, issues a Player Mode
 action and checks its receipt. The behavior pack enforces reach, visibility
 and survival mode.
@@ -38,7 +38,8 @@ can cost credits. This example permits up to four requests.
 {
   "action": "create",
   "name": "Pip",
-  "objective": "explore",
+  "intent": "Stay with Kai and Sam. Look for them if we get separated.",
+  "players": ["Kai", "Sam"],
   "max_actions": 4,
   "max_model_calls": 4,
   "request_id": "pip-first-trip"
@@ -60,12 +61,13 @@ The bridge shares Jev request capacity across controllers.
 | `observe`   | Read a fresh first-person `view` and `inventory` without taking control. Nearby chat is untrusted.                                                                                               |
 | `pause`     | Cancel a pending decision, drain dispatched actions and hold the lease. The character stays vulnerable and the time limit keeps running.                                                         |
 | `resume`    | Recheck the scene and continue the same run with its remaining budgets.                                                                                                                          |
+| `intent`    | Replace the current plan with a new `intent`. Supply the roster, permissions and budgets again.                                                                                                  |
 | `objective` | End the current run and launch a fresh plan with a required `objective`. Set permissions and budgets again.                                                                                      |
 | `stop`      | End the run and release its lease. The character stays in the world.                                                                                                                             |
 | `remove`    | Stop the worker, delete the character and its equipment, and clear hosted memory. Check `memory_removed` for file cleanup.                                                                       |
 
 All actions except `create` and `list` take `agent_id`. Pass plan fields at
-the top level for `create`, `start` and `objective`. Use a unique `request_id`
+the top level for `create`, `start`, `intent` and `objective`. Use a unique `request_id`
 for each of these operations. Identical retries return the original response
 for ten minutes within the same bridge process. Check `status` for fresh
 progress. If a handoff fails after creation, use the returned ID to inspect
@@ -81,6 +83,57 @@ under `JEV_MEMORY_DIR` or `~/.bedrock-mcp/players`. The persistent Compose confi
 `.local/players` for persistence. Keep this directory private and separate
 per world. If a pending receipt blocks a run, reconcile the action before
 archiving the file as described under [recovery](#limits-and-recovery).
+
+## Give the agent an intent
+
+Pass up to 300 characters in `intent` and omit `objective` for adaptive play.
+Jev picks a short-term goal and its next permitted step in one decision.
+For example, Pip can switch from following to searching, defend against a
+nearby mob, then resume looking for the group. The controller rechecks the
+scene and the selected players before acting. Each run shares one set of
+time, action and request limits across all goals.
+
+To change Pip's assignment, use the ID returned by `create`. This starts a
+new run on the same character and keeps its local history.
+
+```json
+{
+  "action": "intent",
+  "agent_id": "agent_example_12345678",
+  "intent": "Find Kai, announce when you see them, then finish.",
+  "players": ["Kai"],
+  "permissions": { "chat": true },
+  "max_model_calls": 12,
+  "request_id": "pip-find-kai"
+}
+```
+
+- **Following.** Supply `players` with one to eight unique display names to
+  identify companions. Matching ignores case. Without a roster, Pip can
+  recognize names mentioned in the intent once witnessed. If no names match,
+  Pip can adopt a visible group of at least two players when it chooses to
+  follow. Use an explicit roster to avoid following bystanders. Pip looks
+  toward the visible members and takes short sneaking steps when there is
+  clear footing and every visible member is more than four blocks away.
+- **Searching.** Pip can check a recent direction, scan up to six sectors,
+  inspect footing and explore farther. Only a visible player with an
+  unambiguous matching name can be confirmed. Chat, named mobs and old
+  sightings cannot establish a find. A one-time search for one named player
+  can end with `PLAYER_FOUND` and `found_player`. Pip has no hidden player
+  positions or long-range pathfinding. Searching never authorizes PvP.
+- **Permissions.** Mining, construction and chat require `permissions.mining`,
+  `permissions.building` and `permissions.chat`, respectively. Chat enables
+  nearby callouts, replies and announcements using fixed phrases.
+  `permissions.combat` enables local mob self-defense and defaults to true
+  for adaptive play. Set it to false to disable defense. Use either
+  `permissions` or the individual flags described below in a plan.
+- **Progress.** Check `current_goal`, `last_skill`, `recent_goals` (up to
+  eight changes) and `milestones` in a running status or the final `result`.
+  Ongoing tasks normally run until stopped or limited. After verified oak
+  pickup, crafting, eating or shelter construction, Jev can decide that a
+  one-time intent is satisfied and return `INTENT_SATISFIED`. This is a
+  model judgment about the recorded milestones. Use a fixed objective when
+  you need its specific completion check.
 
 ## Start a standalone controller
 
@@ -114,7 +167,11 @@ existing structures when mining or construction is enabled.
 bun run agent:embodied '{"objective":"shelter","allow_building":true,"duration_ms":120000,"max_model_calls":12}'
 ```
 
-## Objectives and preferences
+## Fixed objectives and preferences
+
+If you omit both `intent` and `objective`, the controller runs `survive`.
+Choose one of these objectives to restrict the plan to its existing behavior.
+An optional `intent` then gives Jev context within that objective.
 
 | Objective | Behavior and completion                                                                                                                      |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -124,7 +181,6 @@ bun run agent:embodied '{"objective":"shelter","allow_building":true,"duration_m
 | `shelter` | Requires `allow_building`. Craft planks if needed and build a one-cell shelter with three walls, one roof block and an open entrance.        |
 | `survive` | Default. Defend against nearby mobs, monitor hunger, eat available food, explore and optionally build one shelter.                           |
 
-Optional `intent` gives Jev up to 300 characters of additional context.
 The planner recomputes priorities from the selected objective, hunger,
 materials and progress. It can only choose among implemented skills.
 For a shelter it reports the current plank count, the shortfall and how
@@ -143,7 +199,7 @@ A shelter receipt records verified placement steps. It cannot establish that
 the site remains intact after the player looks away.
 
 ```sh
-bun run agent:embodied '{"objective":"survive","intent":"Scout for oak and stay near the group","cooperate":true,"personality":{"curiosity":0.8,"sociability":0.9,"caution":0.8,"persistence":0.6,"conservation":0.7}}'
+bun run agent:embodied '{"intent":"Scout for oak and stay near the group","permissions":{"chat":true},"personality":{"curiosity":0.8,"sociability":0.9,"caution":0.8,"persistence":0.6,"conservation":0.7}}'
 ```
 
 Traits range from 0 to 1 and default to 0.5. All five guide Jev. Caution
@@ -163,7 +219,7 @@ to delegate goals such as protecting a named player.
 
 ## Self-defense
 
-`self_defense` defaults to true for `survive` and false for the other objectives.
+`self_defense` defaults to true for adaptive play and `survive`, and false for the other fixed objectives.
 Set it explicitly to override that choice. Install the matching bridge and
 behavior pack before enabling it.
 
@@ -396,8 +452,9 @@ The CLI stores bounded JSON memory under `~/.bedrock-mcp/players` or
 per token. Files are keyed by a digest of the endpoint and token. Rotating
 the token starts a fresh history. Never reuse a player token across worlds
 or characters. Files retain up to 16 recent outcomes, 12 historical
-sightings relative to the old viewpoint, 8 chat entries and statistics for
-32 skills. A restart begins a new objective with fresh observations and
+block sightings, 12 distinct player sightings, 8 chat entries and statistics
+for 32 skills. Sightings store relative directions and distances at the time
+of observation. A restart begins a new plan with fresh observations and
 limits. Memory never grants permission to act.
 
 The worker records a pending outcome before dispatch. If a receipt is lost
@@ -416,6 +473,13 @@ directory before starting a new run. Partial shelters require manual review.
   add `--paid`. This permits at most four Jev requests and checks pause,
   lease exclusion and resume from another MCP client. Remove the disposable
   stack after testing.
+
+- With the same disposable world in manual mode, run
+  `bun tests/bds/embodied-intent.ts` to check group following and a named
+  search with another player in view. This temporarily reconfigures the test
+  bridge with a Player Mode credential. Decisions are scripted by default.
+  To try live Jev, supply the host process with a private `TYPESAFE_API_KEY`
+  and add `--paid` for up to 12 requests across both runs.
 
 - `bun test tests/embodied*.test.ts` exercises the offline loop, including
   cancellation, recovery, resumption, memory and call budgets.

@@ -301,3 +301,38 @@ test("controller restart retains a per-character journal without automatically r
     });
   });
 });
+
+test("an admin can replace an active intent with a fresh bounded intent and new permissions", async () => {
+  const model = pendingDecision();
+  const { call } = setup(model.provider);
+  const start = await call({
+    action: "create",
+    name: "Pip",
+    intent: "Stay with Sam.",
+    permissions: { chat: true },
+    players: ["Sam"],
+  });
+  expect(start.data).toMatchObject({
+    plan: { objective: "intent", cooperate: true },
+  });
+  await model.ready;
+  const update = {
+    action: "intent",
+    agent_id,
+    intent: "Look for Kai",
+    request_id: "update",
+    max_model_calls: 2,
+  };
+  const changed = await call(update);
+  expect(changed.data).toMatchObject({
+    state: "running",
+    plan: {
+      objective: "intent",
+      intent: "Look for Kai",
+      cooperate: false,
+      max_model_calls: 2,
+    },
+  });
+  expect(await call(update)).toEqual(changed);
+  expect((await call({ ...update, objective: "craft" })).success).toBe(false);
+});

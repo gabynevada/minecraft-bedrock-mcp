@@ -87,7 +87,7 @@ survival character with first-person observations and physical controls.
   [standalone controller](docs/controller.md).
 - [Embodied Agents](docs/embodied-agents.md) play autonomously through Player Mode.
   Call `embodied_agent` on the admin endpoint with
-  `{"action":"create","name":"Pip","objective":"explore","max_model_calls":4}`
+  `{"action":"create","name":"Pip","intent":"Stay with Kai and Sam.","players":["Kai","Sam"],"max_model_calls":4}`
   to create and start one. The bridge needs manual agent mode, a safe spawn
   and a private TypeSafe key. The standalone CLI is also available.
 - [Streaming jobs](docs/jobs.md): ordered operations, progress, cancellation, and
