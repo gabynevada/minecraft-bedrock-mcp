@@ -76,16 +76,21 @@ export function socialChoices(
   if (group.length) {
     const yaw = group.reduce((sum, e) => sum + e.yaw, 0) / group.length;
     const far = group.every((e) => e.distance > 4);
-    const blocked =
-      view.visible.some(
-        (e) => e.distance < 2.5 && Math.abs(e.yaw) < 25 && e.type !== "item"
-      ) ||
-      view.blocks.some(
-        (b) => b.face !== "Up" && b.distance < 2 && Math.abs(b.yaw) < 20
-      );
-    // Keep the horizon and nearby footing in view together.
-    const aim =
-      Math.abs(yaw) > 10 || (far && (view.pitch < 18 || view.pitch > 24));
+    const blocked = view.visible.some(
+      (e) => e.distance < 2.5 && Math.abs(e.yaw) < 25 && e.type !== "item"
+    );
+    // Keep companions near the top of the 50° vertical view while checking
+    // footing. A fixed pitch misses lower landings and loses uphill players.
+    const pitch = Math.max(
+      0,
+      Math.min(
+        38,
+        ...group.map((e) =>
+          e.pitch === undefined ? 21 : view.pitch + e.pitch + 23.5
+        )
+      )
+    );
+    const aim = Math.abs(yaw) > 10 || (far && Math.abs(view.pitch - pitch) > 3);
     const approach = far && !aim && clear && !blocked;
     offers["follow_group"] = {
       targets,
@@ -97,7 +102,7 @@ export function socialChoices(
             ? "Approach one short safe step."
             : "Hold position and keep watch."),
       command: aim
-        ? turn(yaw, 21 - view.pitch)
+        ? turn(yaw, pitch - view.pitch)
         : approach
           ? step
           : { tool: "wait", args: { after: view.cursor, duration_ms: 400 } },

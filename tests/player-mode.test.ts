@@ -193,12 +193,24 @@ test("visible floor uses only sampled level top faces across the facing directio
     blocks: [1, 2, 3].map((i) => ({
       ...block,
       face: "Up",
+      support: { height: 1, solid: true },
       position: { x: -i, y: 0, z: 0 },
     })),
   };
   const floor = () => playerView(frame).visible_floor_ahead;
   expect(floor()).toEqual(["minecraft:dirt"]);
   const middle = frame.blocks[1]!;
+  middle.support = { height: 0.5, solid: false };
+  expect(floor()).toBeUndefined();
+  expect(playerView(frame).blocks[1]?.step_height).toBe(-0.5);
+  expect(playerView(frame).blocks[1]).not.toHaveProperty("support");
+  middle.support = { height: 1, solid: false };
+  expect(playerView(frame).blocks[1]?.step_height).toBe(0);
+  expect(floor()).toBeUndefined();
+  delete middle.support;
+  expect(playerView(frame).blocks[1]?.step_height).toBeUndefined();
+  expect(floor()).toBeUndefined();
+  middle.support = { height: 1, solid: true };
   middle.block = "minecraft:magma";
   expect(floor()).toEqual(["minecraft:dirt", "minecraft:magma"]);
   middle.face = "North";

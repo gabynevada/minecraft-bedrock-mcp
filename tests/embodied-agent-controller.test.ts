@@ -480,7 +480,9 @@ test("failed crafts are not prioritized while suppressed and surplus materials a
 
 test("the cautious player takes smaller steps and declines nearby hazards", () => {
   const f = frame();
-  f.view.blocks = [{ ...log, block: "minecraft:dirt", face: "Up" }];
+  f.view.blocks = [
+    { ...log, block: "minecraft:dirt", step_height: 0, face: "Up" },
+  ];
   const offer = (caution: number) =>
     choices(
       embodiedPlan.parse({ personality: { caution } }),
@@ -766,6 +768,7 @@ test("low health and creepers prompt a turn followed by a floor check on each st
           ...log,
           block:
             actions.length === 1 ? "minecraft:grass_block" : "minecraft:lava",
+          step_height: 0,
           face: "Up",
         },
       ];
@@ -867,7 +870,9 @@ test("an unknown attack receipt stops dispatch and survives controller restart",
 
 test("a dropped item can be approached over visible ground without permitting a step through a mob", () => {
   const seen = frame();
-  seen.view.blocks = [{ ...log, face: "Up", block: "minecraft:grass_block" }];
+  seen.view.blocks = [
+    { ...log, step_height: 0, face: "Up", block: "minecraft:grass_block" },
+  ];
   const plan = embodiedPlan.parse({ objective: "gather", allow_mining: true });
   const available = () =>
     choices(plan, seen, freshProgress(), emptyMemory(), Date.now());
@@ -1213,7 +1218,12 @@ test("a Jev peek inspects footing, sneaks once and returns with one decision", a
   for (const yaw of [-90, 90]) {
     const seen = wallScene();
     const actions: Command[] = [];
-    const floor = { ...log, block: "minecraft:grass_block", face: "Up" };
+    const floor = {
+      ...log,
+      block: "minecraft:grass_block",
+      step_height: 0,
+      face: "Up",
+    };
     const controller = new EmbodiedAgentController(
       {
         observe: async () => structuredClone(seen),
@@ -1265,7 +1275,12 @@ test("peeks require an opt-in, a close obstacle and a fresh safe side view", () 
   noteOutcome(p, "peek_left", true);
   expect(Object.keys(options())).toEqual(["finish_peek"]);
   f.view.pitch = 50;
-  f.view.crosshair = { ...log, block: "minecraft:stone", face: "Up" };
+  f.view.crosshair = {
+    ...log,
+    block: "minecraft:stone",
+    step_height: 0,
+    face: "Up",
+  };
   f.view.blocks = [f.view.crosshair];
   expect(Object.keys(options())).toEqual(["finish_peek"]);
   f.view.visible_floor_ahead = ["minecraft:lava"];

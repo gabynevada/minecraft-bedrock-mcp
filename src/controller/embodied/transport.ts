@@ -9,6 +9,7 @@ import type { Envelope } from "../../contracts/tool-result.js";
 const sight = z.object({
   block: z.string(),
   face: z.string(),
+  step_height: z.number().optional(),
   distance: z.number().nonnegative(),
   yaw: z.number().min(-180).max(180),
   pitch: z.number().min(-180).max(180),

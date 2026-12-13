@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { clearStep, sprintFooting } from "./footing.js";
 import {
   playerNamePattern,
   socialChoices,
@@ -7,6 +8,8 @@ import {
 } from "./social.js";
 import type { Memory } from "./memory.js";
 import type { Command, Frame } from "./transport.js";
+
+export { clearStep, sprintFooting };
 
 const trait = z.number().min(0).max(1).default(0.5);
 export const embodiedPlanOptions = z
@@ -167,13 +170,6 @@ export function noteOutcome(p: Progress, skill: string, success: boolean) {
 }
 const log = "minecraft:oak_log",
   planks = "minecraft:oak_planks";
-const ground = [
-  "minecraft:grass_block",
-  "minecraft:dirt",
-  "minecraft:stone",
-  "minecraft:sand",
-  "minecraft:gravel",
-];
 export const count = (frame: Frame, item: string) =>
   frame.inventory.slots.reduce(
     (n, s) => (s.type === item ? n + s.count : n),
@@ -200,33 +196,18 @@ const food =
 const noObstruction = (f: Frame) =>
   !f.view.crosshair_entity && f.view.on_ground === true;
 
-export function sprintFooting({ view }: Frame) {
-  const floor = view.visible_floor_ahead;
-  return (
-    floor && floor.length > 0 && floor.every((block) => ground.includes(block))
-  );
-}
-
-export function clearStep(f: Frame) {
-  return (
-    f.view.on_ground === true &&
-    (!f.view.crosshair_entity || f.view.crosshair_entity.type === "item") &&
-    f.view.blocks.some(
-      (b) =>
-        b.face === "Up" &&
-        ground.includes(b.block) &&
-        Math.abs(b.yaw) < 25 &&
-        b.distance < 3.5
-    ) &&
-    !f.view.blocks.some(
-      (b) => /lava|water|fire|magma|cactus/.test(b.block) && b.distance < 4
-    )
-  );
-}
-
 // A one-cell, open-front shelter. From the center of a level cell build
 // three two-high walls, a third block on the final wall and a roof overhead.
 // Each relative look and placement gets its own receipt and observation.
+// Keep placement on the same natural terrain as before. Walking across a
+// finished floor does not make it a site for automatic construction.
+const shelterBases = new Set([
+  "minecraft:grass_block",
+  "minecraft:dirt",
+  "minecraft:stone",
+  "minecraft:sand",
+  "minecraft:gravel",
+]);
 const shelter = [
   [0, 52],
   [0, 26],
@@ -248,7 +229,7 @@ function construction(f: Frame, index: number): Skill | undefined {
   const hit = f.view.crosshair;
   if (!hit?.in_range || Math.abs(f.view.pitch - pitch) > 2) return;
   if (pitch === 52) {
-    if (hit.face !== "Up" || !ground.includes(hit.block)) return;
+    if (hit.face !== "Up" || !shelterBases.has(hit.block)) return;
   } else if (
     hit.block !== planks ||
     (pitch === -54 || pitch === 40
@@ -589,7 +570,8 @@ export function choices(
         );
     }
   }
-  if (!closeWall && clearStep(f))
+  const clear = clearStep(f);
+  if (!closeWall && clear)
     add(
       "advance",
       "Sneak a short step toward visible ground or nearby drops",
@@ -690,7 +672,7 @@ export function choices(
         memory,
         now,
         canChat,
-        clearStep(f),
+        clear,
         step(plan)
       )
     ))

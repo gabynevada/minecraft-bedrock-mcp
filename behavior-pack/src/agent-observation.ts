@@ -158,21 +158,23 @@ export function observeAgent(
   let crosshair: AgentObservation["crosshair"];
   const hit = (d: Vector3, middle: boolean) => {
     const length = Math.hypot(d.x, d.y, d.z);
-    const ray = p.dimension.getBlockFromRay(
-      eye,
-      { x: d.x / length, y: d.y / length, z: d.z / length },
-      {
-        maxDistance: 16,
-        includePassableBlocks: true,
-        includeLiquidBlocks: true,
-      }
-    );
+    const aim = { x: d.x / length, y: d.y / length, z: d.z / length };
+    const ray = p.dimension.getBlockFromRay(eye, aim, {
+      maxDistance: 16,
+      includePassableBlocks: true,
+      includeLiquidBlocks: true,
+    });
     if (!ray) return;
     const b = ray.block,
       pos = b.location;
+    // Bedrock wraps the top of a full cube to local Y=0.
+    const height =
+      firstPerson && ray.face === "Up" && ray.faceLocation.y === 0
+        ? 1
+        : ray.faceLocation.y;
     const point = {
       x: pos.x + ray.faceLocation.x,
-      y: pos.y + ray.faceLocation.y,
+      y: pos.y + height,
       z: pos.z + ray.faceLocation.z,
     };
     const value: ObservedBlock = {
@@ -182,7 +184,51 @@ export function observeAgent(
       face: ray.face,
       distance: Math.hypot(point.x - eye.x, point.y - eye.y, point.z - eye.z),
     };
-    blocks.set(`${pos.x},${pos.y},${pos.z}`, value);
+    const key = `${pos.x},${pos.y},${pos.z}`;
+    const previous = blocks.get(key);
+    if (
+      firstPerson &&
+      ray.face === "Up" &&
+      value.distance <= 4 &&
+      !b.isLiquid &&
+      !b.isWaterlogged &&
+      height > 0 &&
+      height <= 1
+    ) {
+      const solid = b.isSolid;
+      // Glass, slabs and stairs aren't "solid". Recheck only the same
+      // visible ray, stopping at the hit. Never infer a floor behind it.
+      // Carpet is a thin overlay Bedrock skips with passable blocks.
+      let supported =
+        solid || (height === 1 / 16 && b.typeId.endsWith("_carpet"));
+      if (
+        !supported &&
+        !/(?:_fence|_wall|_pane|_trapdoor|_fence_gate|:iron_bars)$/.test(
+          b.typeId
+        )
+      ) {
+        const hit = p.dimension.getBlockFromRay(eye, aim, {
+          maxDistance: value.distance + 0.01,
+          usePreciseRaycast: true,
+          includePassableBlocks: false,
+          includeLiquidBlocks: true,
+        });
+        const at = hit?.block.location;
+        supported =
+          hit?.face === "Up" &&
+          at?.x === pos.x &&
+          at.y === pos.y &&
+          at.z === pos.z;
+      }
+      if (supported) value.support = { height, solid };
+    }
+    // A tread and its riser can both be sampled. Keep the closest supported
+    // top for movement, independent of the exact crosshair below.
+    if (
+      !previous?.support ||
+      (value.support && value.distance < previous.distance)
+    )
+      blocks.set(key, value);
     if (middle) crosshair = { ...value, ...pos };
   };
   if (profile === "full")
