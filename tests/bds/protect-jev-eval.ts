@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import {
+  configuredJevModel,
   JevDecisionProvider,
   type DecisionBatch,
 } from "../../src/controller/jev.js";
@@ -13,7 +14,11 @@ import {
 import type { AgentObservation } from "../../src/agent/protocol.js";
 const key = process.env["TYPESAFE_API_KEY"];
 assert(key, "TYPESAFE_API_KEY required for opt-in paid evaluation");
-const provider = new JevDecisionProvider({ apiKey: key, timeoutMs: 2000 });
+const provider = new JevDecisionProvider({
+  apiKey: key,
+  model: configuredJevModel(),
+  timeoutMs: 2000,
+});
 const goal = protectGoalSchema.parse({
   type: "protect",
   player_entity_id: "ward",

@@ -1,0 +1,466 @@
+# Embodied Agents
+
+An Embodied Agent plays autonomously through [Player Mode](player-mode.md).
+Each local controller has one survival character and can act only through
+that character's first-person controls.
+
+The controller sends the character's view, personal inventory, recent
+experience, objective and permitted choices to TypeSafe. Jev selects a skill
+or requests help. The controller validates the choice, issues a Player Mode
+action and checks its receipt. The behavior pack enforces reach, visibility
+and survival mode.
+
+Use matching versions of the controller, bridge and behavior pack. The
+controller expects personal inventory in every structured observation and
+requests a fresh first-person view with each `look`, `move` and `wait`.
+It checks identity, lifecycle and active controls before using that view.
+`inline_observations` counts views consumed from completed actions.
+
+The 1.5-second freshness window includes the time to request and return
+the sample. The controller discounts only the time the bridge measured
+before the request that produced it. A wait can wake early, so the
+requested wait duration cannot establish the age of the view.
+Missing, malformed or expired views trigger a separate read. Attacks
+still get a separate observation to check the scene after the hit.
+
+## Start an Embodied Agent
+
+1. Install the matching bridge and pack. Follow [Player Mode](player-mode.md)
+   to provision a managed character, bind its immutable ID to a unique player
+   token and release the provisioning controller.
+2. Give the worker only `MCP_PLAYER_TOKEN` and `TYPESAFE_API_KEY` through
+   its private environment. The endpoint defaults to
+   `http://localhost:8060/mcp/player`. Set `MCP_PLAYER_URL` to the player
+   endpoint on your bridge for remote play. Use authenticated TLS or a
+   trusted network. `TYPESAFE_MODEL` defaults to `jev-1.14.0`.
+3. Start with a short exploration run. A real run spends model credits and
+   can move the character or consume food. Ctrl+C stops new decisions. An
+   action already in flight may finish before the controller releases control.
+
+```sh
+bun run agent:embodied '{"objective":"explore","max_actions":8,"max_model_calls":8}'
+```
+
+The previous `bun run player:jev` command uses the same controller, credentials
+and memory files. TypeScript callers can import `EmbodiedAgentController` from
+[`src/controller/embodied/controller.ts`](../src/controller/embodied/controller.ts).
+The previous `PlayerController` import still works.
+
+For a building trial, start centered on a flat grass block facing a cardinal
+direction with space on all sides and overhead. Supply two oak logs or eight
+planks in a single stack. Use a disposable world. The worker can change
+existing structures when mining or construction is enabled.
+
+```sh
+bun run agent:embodied '{"objective":"shelter","allow_building":true,"duration_ms":120000,"max_model_calls":12}'
+```
+
+## Objectives and preferences
+
+| Objective | Behavior and completion                                                                                                                      |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `explore` | Scan, inspect ground, take short sneaking steps and listen until a limit.                                                                    |
+| `gather`  | Obtain an oak log. Enable `allow_mining` to mine visible oak logs. A broken block alone does not prove pickup.                               |
+| `craft`   | Obtain the requested `recipe`. The default is `oak_planks`. Alternatives are `stick`, `crafting_table` and `torch`. Supply coal for torches. |
+| `shelter` | Requires `allow_building`. Craft planks if needed and build a one-cell shelter with three walls, one roof block and an open entrance.        |
+| `survive` | Default. Defend against nearby mobs, monitor hunger, eat available food, explore and optionally build one shelter.                           |
+
+Optional `intent` gives Jev up to 300 characters of additional context.
+The planner recomputes priorities from the selected objective, hunger,
+materials and progress. It can only choose among implemented skills.
+For a shelter it reports the current plank count, the shortfall and how
+many more logs must be crafted. With four planks and one log, it can make
+the remaining four planks. It only offers construction with a stack of
+at least eight, and offers to equip that stack first if necessary.
+Crafting objectives stop offering intermediate recipes once the inventory
+has enough materials for the next step.
+`allow_mining`, `allow_building` and `cooperate` all default to false.
+Construction uses a fixed series of relative turns and placements. After Jev
+commits to the shelter, those steps use fresh observations without additional
+model calls. Budget at least 16 actions for placement and aiming alone.
+A failed support check stops construction and leaves existing work in place.
+Uneven terrain, off-center starts and interruptions can prevent completion.
+A shelter receipt records verified placement steps. It cannot establish that
+the site remains intact after the player looks away.
+
+```sh
+bun run agent:embodied '{"objective":"survive","intent":"Scout for oak and stay near the group","cooperate":true,"personality":{"curiosity":0.8,"sociability":0.9,"caution":0.8,"persistence":0.6,"conservation":0.7}}'
+```
+
+Traits range from 0 to 1 and default to 0.5. All five guide Jev. Caution
+also shortens steps, sociability shortens the chat cooldown and persistence
+sets the retry limit. Cooperation uses nearby chat. A player
+can request oak scouting, report an oak log it currently sees and turn toward
+a visible scout who reported a sighting. Other players can also say those
+phrases. Chat cannot authorize tools or supply arbitrary outgoing text.
+With cooperation enabled, nearby chat is sent to TypeSafe and stored locally.
+With it disabled, the controller excludes chat and earlier conversations
+from model input.
+
+The worker cannot issue world commands, target coordinates, invoke managed
+goals or select a different character. It has no automatic respawn,
+long-distance routing or general free-form planning. Use [Managed Agents](agent-goals.md)
+to delegate goals such as protecting a named player.
+
+## Self-defense
+
+`self_defense` defaults to true for `survive` and false for the other objectives.
+Set it explicitly to override that choice. Install the matching bridge and
+behavior pack before enabling it.
+
+```sh
+bun run agent:embodied '{"objective":"explore","self_defense":true,"max_actions":32}'
+```
+
+With self-defense enabled, the controller checks for danger before routine
+work, while a model decision is pending and before acting on the answer.
+It waits 75 ms before the first extra read and 150 ms after each completed
+read while the model is still deciding. Bridge latency adds to that interval.
+Reads run one at a time. If a decision arrives during a read, the controller
+finishes the read and uses it to recheck the command and crosshair. If the
+read finished first, it requests a new observation before acting.
+
+An urgent observation supersedes the pending decision. The controller
+signals cancellation, ignores late answers and responds locally, one action
+per fresh observation. It waits for receipts from actions already sent.
+Jev gets a fresh choice once the immediate response ends. Defensive actions
+use time and action budgets. A model request already dispatched still counts
+against the call budget and may incur charges.
+
+- A new hit from an entity or projectile can start a bounded search.
+  The agent can look against its own recent displacement when it feels a
+  push. This hint can be wrong when walking or taking several hits.
+  Without a hint it checks behind and to the sides in up to five turns.
+  A steep starting view adds a forward check at 28° below horizontal.
+  A fresh push toward a mob more than three blocks away can prompt a
+  check behind the agent if there's no immediate attack in reach.
+  Damage and movement alone never authorize an attack.
+- Within 4.5 blocks, the agent can face a visible husk, zombie, zombie
+  villager, drowned, skeleton, stray or bogged. It can select an available
+  sword and briefly raise an equipped shield while the mob is out of reach.
+  It may react before the mob hits. Only a mob in reach under the crosshair
+  can trigger an attack. The pack checks the mob type again on execution.
+  Players, neutral mobs and passive animals are excluded.
+  After a completed attack the controller spaces the next attempt at least
+  600 ms from the previous dispatch. If another attack would start too soon,
+  it waits out the interval and checks the view again. It also rechecks
+  before turning upward to follow a nearly centered mob during recovery.
+  Knockback can briefly push a mob beyond 4.5 blocks. After a completed
+  defensive attack, the controller can keep looking at a visible mob of
+  the same type up to six blocks away. These looks share the three-turn
+  tracking limit. Losing sight, falling to 6 HP or less, or a failed
+  action ends the follow-up. Only the mob type carries over. Every turn
+  uses the current view, and attack range stays unchanged.
+- With `proactive_reposition` enabled, the controller can hold its aim
+  for one extra observation after a defensive strike. This replaces a
+  tracking turn when a mob of the same type is under the crosshair just
+  outside reach (up to 3.5 blocks), the nearest threat is aligned within
+  8° horizontally and 12° vertically, and no damage search is pending.
+  A closer threat takes priority. The new view must independently
+  authorize the next action. The 600 ms interval still applies.
+- With `proactive_reposition` enabled, losing sight after a defensive
+  strike can trigger one look straight ahead at 15° below horizontal.
+  This requires more than 6 HP, a pitch more than 25° from level and
+  room in the three-turn tracking limit. Visible threats and damage
+  searches take priority. The controller forgets the previous mob type
+  and checks the new view before acting. `camera_recoveries` counts
+  completed turns. `threats_reacquired` counts those whose first new
+  view shows a recognized threat within 4.5 blocks or in reach under
+  the crosshair. It may be a different mob.
+- At 6 HP or below, the agent can try one immediate counterattack before
+  turning away. This requires a sword already in hand, a valid mob under
+  the crosshair, no nearby visible creeper and no remaining attack delay.
+  A failed attempt also uses the opportunity. It resets after health rises
+  above 6 HP. A nearby creeper always takes priority over attacking.
+  At low health, listening waits for up to 200 ms instead of one second
+  because a mob entering view alone does not wake the listener. This can
+  use the decision budget sooner.
+  To retreat, the agent turns away from the middle of the visible group
+  or directly away from a nearby creeper. It checks footing before each of
+  up to two moves. A 350 ms sprint requires a visible level strip of
+  recognized ground. With only a short step visible, it sneaks instead.
+  If movement levels the camera, it can check the same route once more
+  before switching directions. If knocked airborne while looking at a
+  clear floor, it takes one more observation to check for a landing.
+  It never starts a move in midair. If blocked, it checks up to two
+  diagonal exits. It looks back to reassess the threat.
+  A failed turn or a persistent threat with no usable exit leads to
+  `RETREAT_BLOCKED`. If the threat persists after two retreats, the
+  default is to stop with `RETREAT_STALLED`. The experimental recovery
+  option below allows one last action in a limited situation. Sampled
+  ground can miss hazards.
+- If defense interrupts construction, the controller stops with
+  `SHELTER_INTERRUPTED` after responding. Check the partial build before
+  starting over because the original facing or position may have changed.
+
+`perception_polls` counts reads started during decisions. `reused_observations`
+counts those that also served as the final recheck. `preemptions` counts
+decisions superseded by urgent observations, including answers that arrived
+during a read. `defense_actions` counts defensive actions sent, including turns
+and equipment changes. `attack_attempts` counts attack requests,
+`attack_failures` counts known failed receipts, and `attack_rechecks` counts
+waits followed by a new assessment. `reach_rechecks` counts extra reads
+while holding aim. Two subsets of failed receipts identify the cause.
+`attack_no_target` means the pack could no longer verify a matching mob
+under the crosshair in reach. `attack_rejected` means Bedrock declined
+the action after that check passed. A failed receipt without a specific
+reason contributes only to the total. A completed attack receipt does not
+establish damage or a kill. `landing_rechecks` counts extra observations
+requested during airborne retreats. `follow_up_looks` counts turns
+dispatched beyond the ordinary defense radius after an attack.
+
+### Experimental early repositioning
+
+`proactive_reposition` defaults to false and requires self-defense. Use this
+option to test whether a short sprint creates space before health drops.
+
+```sh
+bun run agent:embodied '{"objective":"survive","proactive_reposition":true}'
+```
+
+At 14 HP or more, the agent can check one exit when at least two visible
+hostile mobs are 3–4.5 blocks away and span at least 20°. After a completed
+defensive attack, it can also check an exit for a narrower group if the
+nearest mob is at least 3.5 blocks away and a mob of the previously hit
+type is still in view. It turns opposite the middle of the group.
+A fresh forward push with a mob within three blocks
+ahead can also prompt a side check. The push is only a clue. No attacker
+position is supplied. A nearby creeper or a valid immediate attack takes
+priority. Starting a check requires three remaining actions and at least
+2.5 seconds left in the plan.
+
+The agent takes a new observation before moving. It needs a clear route,
+visible level footing and a grounded player. It can sprint once for 350 ms
+away from a group or 450 ms to the side after a push and then turn back.
+A blocked route leads to a return turn. A newly visible
+threat on the route takes priority. Another attempt requires three quiet
+observations. This maneuver leaves emergency retreat available. Turning
+can give pursuing mobs time to catch up, so survival can vary.
+
+After a hit, a fresh push can also suggest where to look. If the direction
+opposite the push is within 30° of a qualifying visible follow-up sighting,
+the agent tracks that mob before starting a wider search. A push alone
+never authorizes an attack.
+
+`position_checks` counts initial turns dispatched. Its subsets
+`lateral_position_checks` and `cluster_position_checks` count side checks
+after a shove and checks for narrowly grouped mobs. `reposition_moves` counts
+completed movement receipts. Only in-world readback can establish actual
+displacement or increased separation.
+
+### Recovery after retreat
+
+With `proactive_reposition` enabled, a grounded agent at 4–6 HP can use
+its original counterattack after the first retreat if it had no chance to
+use it before turning away. This still requires a fresh, valid target.
+
+After two retreats, the same option allows one last immediate counterattack
+while grounded at 4–6 HP. Exactly one recognized
+threat must be visible within six blocks. A matching mob must already be
+in reach under the crosshair, the sword must be in hand and the attack
+delay must have elapsed. The agent does not turn, chase, equip, or wait
+for this opportunity. A failed attempt also consumes it. Health must
+rise above 6 HP to reset it. If the threat remains close, the agent
+stops with `RETREAT_STALLED`.
+
+`retreat_turns` counts initial emergency turns dispatched.
+`retreat_counters` counts the extra attempts after two retreats.
+`retreat_counter_failures` counts their known failed receipts.
+
+### Looking around an obstacle
+
+With `proactive_reposition` and self-defense enabled for `survive`, Jev
+can choose `peek_left` or `peek_right` when a block face is within
+1.25 blocks straight ahead. The agent must be grounded, have at least
+14 HP and have three actions and three seconds remaining. A nearby wall
+also rules out the ordinary forward step.
+
+The agent turns 90° and looks down. A fresh view must show clear,
+level footing with no nearby obstacle in the path before the agent
+sneaks forward for 450 ms. After a completed movement receipt, it turns
+125° back, looking 35° inward from its initial heading to check the
+edge. A blocked or failed step leads to a 90° return turn instead.
+Defense cancels the rest of the maneuver. Each side can be checked
+once until the next successful ordinary advance. The controller receives
+no information about what is behind the obstruction.
+
+`peeks` counts completed inspection turns and `side_steps` counts
+completed movement receipts. Neither proves that a hidden mob became
+visible or that the player reached a particular position.
+
+### Checking blind spots
+
+With the same survival options enabled, Jev can start a `sweep_left`
+or `sweep_right` in an open view. The player must be grounded with at
+least 14 HP, have three actions and three seconds left, and be looking
+within 25° of level. When looking steeply up or down, Jev can choose
+`level_view` to check ahead.
+
+When rechecking Jev's `inspect` or `level_view` choice, the controller
+can adjust the turn for up to 0.25° of pitch drift. The same choice
+must still be available in the fresh view. Other actions keep their
+existing checks.
+
+One sweep checks the chosen side, the rear and the opposite side in
+successive 90° turns. Each turn has a separate receipt and observation.
+A failed turn, a close wall, an aimed entity, a visible entity within six
+blocks, loss of footing, health below 14 HP or a defensive response
+cancels the remaining turns. After a full sweep the next routine choice
+excludes another sweep. The player sees only the sampled views, so gaps
+between them can still hide a mob.
+
+`sweeps`, `rear_checks` and `flank_checks` count completed first,
+second and third turns respectively.
+
+## Limits and recovery
+
+Defaults are 60 seconds, 64 actions and 64 model calls. Set `duration_ms`
+(100–3600000), `max_actions` (1–1000) and `max_model_calls` (0–1000).
+The final JSON reports the stop reason, actions, decision time, stale
+decisions, provider attempts, dispatched requests, reported tokens and
+verified placements. A model call counts when the HTTP request is sent.
+The `input_tokens` total includes usage from completed responses discarded
+when a threat appears. If `model_calls_without_usage` is positive, usage is
+incomplete. A cancelled request can still incur charges. `decision_ms`
+includes time spent waiting for a concurrent observation to finish.
+An observation older than 1.5 seconds cannot start a new action.
+
+After a known failure or an unverified result, the agent must try a different
+routine skill before retrying. A successful scan cannot erase a failed craft.
+The controller stops with `ACTION_UNVERIFIED` after two to four consecutive
+failures or that many failures of one skill without a success for that skill.
+A failed shelter step stops immediately. After a left-right or right-left
+scan pair, the next choice excludes another reversal.
+
+The CLI stores bounded JSON memory under `~/.bedrock-mcp/players` or
+`JEV_MEMORY_DIR`. Use a private directory per worker and run one process
+per token. Files are keyed by a digest of the endpoint and token. Rotating
+the token starts a fresh history. Never reuse a player token across worlds
+or characters. Files retain up to 16 recent outcomes, 12 historical
+sightings relative to the old viewpoint, 8 chat entries and statistics for
+32 skills. A restart begins a new objective with fresh observations and
+limits. Memory never grants permission to act.
+
+The worker records a pending outcome before dispatch. If a receipt is lost
+or the worker exits mid-action, later runs stop with `RESULT_UNKNOWN`.
+Inspect the player's status, inventory and view with the same player token.
+After reconciling the effect, archive that player's memory file outside the
+directory before starting a new run. Partial shelters require manual review.
+
+## Evaluation
+
+- `bun test tests/embodied*.test.ts` exercises the offline loop, including
+  cancellation, recovery, resumption, memory and call budgets.
+- `EMBODIED_BENCH_TRIALS=5 bun run benchmark:embodied` runs ten offline
+  scenarios per trial and emits JSON. Choose 1–10 trials (default 1).
+  A nonzero exit signals a regression. Compare appearance-to-dispatch time
+  with the number of reads and model calls. The pending cases introduce a
+  mob 30 ms into a scripted decision with 100–1600 ms remaining. Other cases
+  cover immediate danger, a calm decision, blocked retreats, a side exit and
+  a player crossing between mobs. Simulated reads omit network and game
+  latency. These timings do not predict survival rates.
+- `bun tests/bds/embodied-agent-replay.ts` checks five first-person decision
+  fixtures without a server or API calls. Adding `--paid` explicitly sends
+  up to ten requests to TypeSafe, pairing the same inputs across Jev 1.13
+  and 1.14 in alternating order. It reports choices, expected preferences,
+  latency, token usage and resolved model. A match measures one authored
+  preference and cannot establish gameplay quality.
+- On the disposable [local test world](../.agents/skills/local-test-world/SKILL.md)
+  with `MCP_AGENT_MODE=manual`, `bun tests/bds/player-mode.ts` temporarily
+  reconfigures the test bridge. It uses scripted decisions, real player
+  credentials and independent native block checks. It verifies cooperation,
+  mining, crafting, a jump placement and shelter geometry without paid inference.
+  For one unseeded husk encounter on normal difficulty, add `--defense`
+  for a rear approach or `--preemption` to spawn the mob in front during
+  a scripted 1.1-second decision. The latter checks that the controller
+  cancels the decision before it finishes. The scripted provider can only
+  choose to listen. The fixture checks survival and mob clearance independently.
+
+### Broader native encounters
+
+Use a fresh, disposable flat world with the bridge in manual mode. Keep
+`TYPESAFE_API_KEY` out of the bridge environment. Set it privately for
+the test process only when using `--paid`.
+
+```sh
+bun tests/bds/embodied-encounters.ts --scripted --cases=rear,split
+bun tests/bds/embodied-encounters.ts --scripted --cases=pair,split,pincer --repeats=3
+bun tests/bds/embodied-encounters.ts --scripted --escape-checks
+bun tests/bds/embodied-encounters.ts --scripted --recovery-checks
+bun tests/bds/embodied-encounters.ts --scripted --camera-checks --repeats=2
+bun tests/bds/embodied-encounters.ts --scripted --impact-checks --repeats=3
+bun tests/bds/embodied-encounters.ts --scripted --position-checks --repeats=2
+bun tests/bds/embodied-encounters.ts --scripted --cases=pair,split,pincer,wide --proactive --repeats=2
+bun tests/bds/embodied-encounters.ts --paid
+bun tests/bds/embodied-encounters.ts --paid --proactive --cases=pair,split,pincer --repeats=3
+```
+
+The full suite runs ten independent survival players in sequence, with
+one or two unseeded husks per scenario. It changes difficulty and game rules,
+creates temporary player credentials and restarts the test bridge. Reset the
+test world between runs. The scripted provider always listens. Paid mode
+uses the configured Jev model for up to 38 requests. Each trial allows
+16 seconds, 32 actions and up to four decisions dispatched to the model
+(three for `opening` and `pincer`).
+
+Both modes accept `--repeats=N` for up to ten total encounters per
+world. Paid runs also enforce the 38-request ceiling. The three repetitions
+of `pair,split,pincer` above allow at most 33 requests. Each repetition
+uses a separate player and site. The scripted
+`--escape-checks` suite starts unarmed at 6 HP and stops after the first
+completed move. The fixture checks displacement away from a husk on an
+open sprint and sideways around a wall. Score these short checks separately
+from survival and clearance trials.
+
+The scripted `--recovery-checks` suite starts a player at 5 HP with a
+sword. The fixture moves slowed adult husks into place after each
+two-step retreat. The `delayed` case stops on the first completed
+counterattack after the first retreat. After the second retreat,
+`single` checks for one immediate attempt against a single pursuer and
+`group` checks for zero against a group. Those two cases require a
+bounded stop with the threat still present. These staged checks
+measure the decision and native receipt separately from natural encounters.
+
+The scripted `--camera-checks` suite enables proactive repositioning.
+After one successful attack receipt the fixture lets knockback settle,
+turns the view down 58° and places a slowed adult husk ahead or to the
+side. The first post-hit view must hide the husk. One pitch correction
+must restore the forward view without changing heading, reveal only the
+husk ahead and use zero model calls. The trace records the fixture's
+intervention as `stage_camera`. Score these checks separately from combat
+outcomes.
+
+The scripted `--impact-checks` suite measures knockback without controller
+actions or model calls. Each player starts facing a slowed adult husk
+2.8 blocks ahead at a pitch of 12°. A second slowed husk stays away in
+`still` or moves into contact in `side_push` and `rear_push`. The fixture
+records four subsequent views. The control must retain aim without
+damage or airborne movement. The two push cases require observed damage
+and an airborne sample. The `impact_check` record reports whether aim
+was lost at any point, whether it was present at the end and the largest
+pitch change. Either result for aim is valid in the push cases.
+
+`--proactive` enables early repositioning. Omit it to run the same
+encounters with the default behavior. The optional scripted `wide` case
+starts with two mobile husks farther apart. The scripted `--position-checks`
+suite enables the option automatically and slows two adult husks before placing
+them on opposite sides of the player's view. It checks actual movement and
+final facing on an open route and in front of a wall. These checks end
+after two completed turns and measure the maneuver separately from survival.
+Within each scenario and trial, measure elapsed `ms` from the first
+`look` dispatch (`act`) to the second completed `look` receipt. Each
+`view` records whether it came from `observe` or a `receipt`. The last
+turn cancels the check, so its returned view can appear in the trace
+without being consumed by the controller.
+
+The fixture starts summoning during the first decision except in `wide`,
+`--position-checks`, `--camera-checks`, `--impact-checks` and `--recovery-checks`, which
+stage the mobs first.
+Check the JSON lines
+for actual visibility, damage, receipts and provider responses. Each result
+reports player survival and an independent count of remaining tagged mobs.
+An incomplete run or any encounter without both survival and clearance
+exits nonzero. In `pillar`, a mob can remain entirely hidden and never
+approach. Keep that outcome in the totals and check `sawHusk` before
+interpreting it. In `opening`, the fixture removes the obstruction after
+verifying the spawn. Neither scenario gives the agent the mob's location.

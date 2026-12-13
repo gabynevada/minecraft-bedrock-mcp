@@ -74,6 +74,10 @@ export interface AgentInput {
     | "respawn";
   /** Set by the pack after validating the entire player request. */
   firstPerson?: true;
+  /** Optional type check on the current crosshair. Never selects an entity. */
+  if_mob?: (typeof defensiveMobs)[number];
+  /** First-person placement on a visible upper face during a normal jump. */
+  jump?: boolean;
   gait?: "walk" | "sprint" | "sneak";
   message?: string;
   recipe?: string;
@@ -316,6 +320,8 @@ export interface AgentObservation {
     position: Point;
     distance: number;
     bearing: number;
+    /** First-person pitch delta to a visible point on this entity. */
+    pitch?: number;
     /** Current visible readback only; absent means unknown. */
     health?: number;
     max_health?: number;
@@ -412,6 +418,14 @@ export interface AgentSnapshot {
   fresh_spawn?: boolean;
 }
 
+/** Live first-person samples are attached to responses, never action history. */
+export interface PlayerActionReceipt extends AgentSnapshot {
+  observation?: AgentObservation;
+  wait_events?: PlayerEvent[];
+  /** Bridge time elapsed before requesting the sample, rounded down. */
+  observation_after_ms?: number;
+}
+
 /** Restricted gameplay policy shared verbatim by bridge and pack. */
 export const gameplayActions = [
   "behavior",
@@ -468,13 +482,31 @@ export function gameplayPolicyError(input: AgentInput): string | undefined {
 }
 
 export type PlayerEvent =
-  | { id: number; kind: "damage"; amount: number; cause: string }
+  | {
+      id: number;
+      kind: "damage";
+      amount: number;
+      cause: string;
+      /** Recent horizontal self-motion, in 45-degree steps relative to the current view. */
+      push_yaw?: number;
+    }
   | { id: number; kind: "chat"; from: string; message: string }
   | {
       id: number;
       kind: "block_break" | "block_place";
       direction: "front" | "back" | "left" | "right";
     };
+
+/** Vanilla hostile types eligible for a guarded Player Mode attack. */
+export const defensiveMobs = [
+  "husk",
+  "zombie",
+  "zombie_villager",
+  "drowned",
+  "skeleton",
+  "stray",
+  "bogged",
+] as const;
 
 export const playerRecipes = [
   "oak_planks",
@@ -517,13 +549,22 @@ export function playerPolicyError(
       case "stop":
       case "respawn":
         return !step && keys();
+      case "place":
+        return (
+          keys(["jump"]) &&
+          (a.jump === undefined || typeof a.jump === "boolean")
+        );
       case "jump":
       case "mine":
-      case "place":
       case "interact":
-      case "attack":
       case "shoot":
         return keys();
+      case "attack":
+        return (
+          keys(["if_mob"]) &&
+          (a.if_mob === undefined ||
+            defensiveMobs.some((mob) => mob === a.if_mob))
+        );
       case "block":
         return keys(["duration_ms"]) && duration(5000);
       case "turn":

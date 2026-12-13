@@ -8,8 +8,9 @@ Start with the [project overview and quick start](../README.md).
 - [Tool reference](tools.md): catalog, input contracts, terrain inspection, and results.
 - [Named characters](agents.md): lifecycle, ownership, permissions, and gameplay.
 - [Player Mode](player-mode.md) gives an AI one survival character and first-person controls.
-- [Character goals](agent-goals.md): bounded autonomous behavior.
-- [Standalone controller](controller.md): optional Jev controller configuration.
+- [Managed Agents](agent-goals.md) carry out goals delegated to the bridge.
+- [Embodied Agents](embodied-agents.md) play autonomously through Player Mode.
+- [Standalone controller](controller.md) runs a Managed Agent with Jev outside the bridge.
 - [Streaming jobs](jobs.md): ordered workloads and recovery.
 - [Development](development.md): runtime conventions and shared agent instructions.
 - [Integration testing](INTEGRATION-TESTING.md): fake-world and real-BDS profiles.

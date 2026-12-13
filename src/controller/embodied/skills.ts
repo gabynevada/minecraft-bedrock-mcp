@@ -1,0 +1,596 @@
+import { z } from "zod";
+import type { Memory } from "./memory.js";
+import type { Command, Frame } from "./transport.js";
+
+const trait = z.number().min(0).max(1).default(0.5);
+export const embodiedPlan = z
+  .strictObject({
+    objective: z
+      .enum(["survive", "explore", "gather", "craft", "shelter"])
+      .default("survive"),
+    intent: z.string().trim().min(1).max(300).optional(),
+    recipe: z
+      .enum(["oak_planks", "stick", "crafting_table", "torch"])
+      .default("oak_planks"),
+    personality: z
+      .strictObject({
+        curiosity: trait,
+        sociability: trait,
+        caution: trait,
+        persistence: trait,
+        conservation: trait,
+      })
+      .prefault({}),
+    self_defense: z.boolean().optional(),
+    proactive_reposition: z.boolean().default(false),
+    allow_mining: z.boolean().default(false),
+    allow_building: z.boolean().default(false),
+    cooperate: z.boolean().default(false),
+    max_actions: z.number().int().min(1).max(1000).default(64),
+    max_model_calls: z.number().int().min(0).max(1000).default(64),
+    duration_ms: z.number().int().min(100).max(3600000).default(60000),
+  })
+  .refine(
+    (p) => p.objective !== "shelter" || p.allow_building,
+    "Shelter requires allow_building"
+  )
+  .transform((plan) => ({
+    ...plan,
+    self_defense: plan.self_defense ?? plan.objective === "survive",
+  }));
+export type Plan = z.output<typeof embodiedPlan>;
+export type Skill = { description: string; command: Command };
+export type Progress = {
+  building: number;
+  lastChat: number;
+  answered: number;
+  failed: number;
+  failures: Map<string, number>;
+  retryAfterAlternative: string | undefined;
+  scans: string[];
+  peek: { returnYaw: number; attempted: boolean } | undefined;
+  sweep: { yaw: number; next: "check_rear" | "check_flank" } | undefined;
+  checkedSides: Set<string>;
+};
+export const freshProgress = (): Progress => ({
+  building: 0,
+  lastChat: 0,
+  answered: 0,
+  failed: 0,
+  failures: new Map(),
+  retryAfterAlternative: undefined,
+  scans: [],
+  peek: undefined,
+  sweep: undefined,
+  checkedSides: new Set(),
+});
+
+// A successful look does not prove that a failed craft or pickup recovered.
+// Retry counters belong to this objective and never carry across runs.
+export function noteOutcome(p: Progress, skill: string, success: boolean) {
+  p.retryAfterAlternative = success ? undefined : skill;
+  if (success && (skill === "sweep_left" || skill === "sweep_right"))
+    p.sweep = { yaw: skill === "sweep_left" ? -90 : 90, next: "check_rear" };
+  else if (success && skill === "check_rear" && p.sweep)
+    p.sweep.next = "check_flank";
+  else p.sweep = undefined;
+  if (skill === "peek_left" || skill === "peek_right") {
+    p.checkedSides.add(skill);
+    if (success)
+      p.peek = {
+        returnYaw: skill === "peek_left" ? 90 : -90,
+        attempted: false,
+      };
+  } else if (skill === "step_aside" && p.peek) {
+    // Only angle back toward the edge after a completed step. A rejected
+    // step still leaves us facing sideways, so restore the initial heading.
+    p.peek.attempted = true;
+    if (success) p.peek.returnYaw += Math.sign(p.peek.returnYaw) * 35;
+  } else if (skill === "finish_peek") p.peek = undefined;
+  else if (skill === "advance" && success) p.checkedSides.clear();
+  if (success && (skill === "scan_left" || skill === "scan_right"))
+    p.scans = [...p.scans.slice(-1), skill];
+  else p.scans = [];
+  if (success) {
+    p.failures.delete(skill);
+    return 0;
+  }
+  const attempts = (p.failures.get(skill) ?? 0) + 1;
+  p.failures.set(skill, attempts);
+  return attempts;
+}
+const log = "minecraft:oak_log",
+  planks = "minecraft:oak_planks";
+const ground = [
+  "minecraft:grass_block",
+  "minecraft:dirt",
+  "minecraft:stone",
+  "minecraft:sand",
+  "minecraft:gravel",
+];
+export const count = (frame: Frame, item: string) =>
+  frame.inventory.slots.reduce(
+    (n, s) => (s.type === item ? n + s.count : n),
+    0
+  );
+const held = (frame: Frame) =>
+  frame.inventory.slots.find((s) => s.slot === frame.inventory.selected_slot)
+    ?.type;
+const look = (yaw: number, pitch: number): Command => ({
+  tool: "look",
+  args: { yaw, pitch },
+});
+const step = (plan: Plan): Command => ({
+  tool: "move",
+  args: {
+    forward: 1,
+    gait: "sneak",
+    duration_ms: Math.round(500 - 300 * plan.personality.caution),
+  },
+});
+const equip = (slot: number): Command => ({ tool: "equip", args: { slot } });
+const food =
+  /^minecraft:(apple|bread|cooked_beef|cooked_chicken|cooked_porkchop|cooked_mutton|baked_potato|carrot)$/;
+const noObstruction = (f: Frame) =>
+  !f.view.crosshair_entity && f.view.on_ground === true;
+
+export function sprintFooting({ view }: Frame) {
+  const floor = view.visible_floor_ahead;
+  return (
+    floor && floor.length > 0 && floor.every((block) => ground.includes(block))
+  );
+}
+
+export function clearStep(f: Frame) {
+  return (
+    f.view.on_ground === true &&
+    (!f.view.crosshair_entity || f.view.crosshair_entity.type === "item") &&
+    f.view.blocks.some(
+      (b) =>
+        b.face === "Up" &&
+        ground.includes(b.block) &&
+        Math.abs(b.yaw) < 25 &&
+        b.distance < 3.5
+    ) &&
+    !f.view.blocks.some(
+      (b) => /lava|water|fire|magma|cactus/.test(b.block) && b.distance < 4
+    )
+  );
+}
+
+// A one-cell, open-front shelter. From the center of a level cell build
+// three two-high walls, a third block on the final wall and a roof overhead.
+// Each relative look and placement gets its own receipt and observation.
+const shelter = [
+  [0, 52],
+  [0, 26],
+  [90, 52],
+  [0, 26],
+  [90, 52],
+  [0, 26],
+  [0, 40],
+  [0, -54],
+] as const;
+function construction(f: Frame, index: number): Skill | undefined {
+  const [yaw, pitch] = shelter[Math.floor(index / 2)]!;
+  if (!noObstruction(f) || held(f) !== planks) return;
+  if (index % 2 === 0)
+    return {
+      description: "Aim at the next support",
+      command: look(yaw, pitch - f.view.pitch),
+    };
+  const hit = f.view.crosshair;
+  if (!hit?.in_range || Math.abs(f.view.pitch - pitch) > 2) return;
+  if (pitch === 52) {
+    if (hit.face !== "Up" || !ground.includes(hit.block)) return;
+  } else if (
+    hit.block !== planks ||
+    (pitch === -54 || pitch === 40
+      ? ["Up", "Down"].includes(hit.face)
+      : hit.face !== "Up")
+  )
+    return;
+  return {
+    description: "Place one shelter block",
+    command:
+      pitch === 40
+        ? { tool: "place", args: { jump: true } }
+        : { tool: "place" },
+  };
+}
+
+export const buildingShelter = (p: Progress) =>
+  p.building > 0 && p.building < shelter.length * 2;
+
+export function achieved(plan: Plan, f: Frame, p: Progress) {
+  switch (plan.objective) {
+    case "gather":
+      return count(f, log) > 0;
+    case "craft":
+      return count(f, "minecraft:" + plan.recipe) > 0;
+    case "shelter":
+      return p.building === shelter.length * 2;
+    default:
+      return false;
+  }
+}
+// Per-decision requirements come from the current inventory. Never infer
+// remaining materials from receipts or details carried over from an old run.
+function plankTarget(plan: Plan, frame: Frame) {
+  if (plan.objective !== "craft") return shelter.length;
+  switch (plan.recipe) {
+    case "torch":
+      return count(frame, "minecraft:stick") ? 0 : 2;
+    case "stick":
+      return 2;
+    default:
+      return 4;
+  }
+}
+
+function shelterStack({ inventory }: Frame) {
+  const ready = inventory.slots.filter(
+    (s) => s.type === planks && s.count >= shelter.length
+  );
+  return ready.find((s) => s.slot === inventory.selected_slot) ?? ready[0];
+}
+
+export function objectives(
+  plan: Plan,
+  f: Frame,
+  p: Progress,
+  offers: Record<string, Skill> = {}
+) {
+  const tasks: string[] = [];
+  if (p.retryAfterAlternative)
+    tasks.push(
+      `The last attempt at ${p.retryAfterAlternative} failed. Try another approach or ask for help.`
+    );
+  if ((f.view.hunger ?? 20) < 18) tasks.push("Find and eat food if available");
+  if (offers["peek_left"] || offers["peek_right"])
+    tasks.push(
+      "A nearby obstacle blocks your view. Prefer checking around its edge to scanning from the same spot. What lies beyond it is unknown."
+    );
+  else if (offers["level_view"])
+    tasks.push("Check ahead at eye level before turning away.");
+  else if (offers["sweep_left"] || offers["sweep_right"])
+    tasks.push("Check blind spots for danger before choosing a path.");
+  if (plan.objective === "explore")
+    tasks.push("Explore new surroundings and remember landmarks");
+  else if (plan.objective === "gather") tasks.push("Obtain an oak log");
+  else if (
+    plan.objective === "survive" &&
+    (!plan.allow_building || p.building >= shelter.length * 2)
+  )
+    tasks.push("Stay fed, observe and explore");
+  else {
+    const recipe = plan.objective === "craft" ? plan.recipe : undefined;
+    const needed = plankTarget(plan, f);
+    const available = count(f, planks);
+    const logs = count(f, log);
+    const missing = Math.max(0, needed - available);
+    if (recipe === "torch" && !count(f, "minecraft:coal"))
+      tasks.push("Coal required from inventory or a teammate");
+    if (missing && !p.building) {
+      tasks.push(
+        `Have ${available} of ${needed} oak planks. Need ${missing} more. Have ${logs} oak ${logs === 1 ? "log" : "logs"}.`
+      );
+      if (logs && p.retryAfterAlternative !== "craft_oak_planks")
+        tasks.push(
+          `Craft oak planks now. Each craft consumes one log and makes four planks. ${missing > 4 ? "Two crafts" : "One craft"} remaining.`
+        );
+      else if (!logs) tasks.push("Locate oak and collect a log");
+    }
+    if (recipe === "torch" && !count(f, "minecraft:stick"))
+      tasks.push("Craft sticks");
+    if (recipe) tasks.push("Obtain " + recipe);
+    else if (plan.allow_building && p.building < shelter.length * 2) {
+      if (!missing && !p.building) {
+        const stack = shelterStack(f);
+        if (!stack) tasks.push("Need eight oak planks in one stack");
+        else if (!noObstruction(f))
+          tasks.push(
+            "Check footing and clear the view before starting construction"
+          );
+        else if (stack.slot === f.inventory.selected_slot)
+          tasks.push(
+            "All eight planks are ready. Start the shelter skill to aim and check the first support before placing."
+          );
+        else if (p.retryAfterAlternative !== "prepare_shelter")
+          tasks.push(
+            "Equip the stack of eight or more planks for construction"
+          );
+      }
+      tasks.push("Build shelter on flat clear ground");
+    } else tasks.push("Stay fed, observe and explore");
+  }
+  return tasks;
+}
+
+export function choices(
+  plan: Plan,
+  f: Frame,
+  p: Progress,
+  memory: Memory,
+  now: number,
+  roomForManeuver = true
+): Record<string, Skill> {
+  const { view: v, inventory: i } = f;
+  if (buildingShelter(p)) {
+    const next = construction(f, p.building);
+    return next && plan.allow_building ? { shelter: next } : {};
+  }
+  // The first turn commits only to inspecting a side. Re-evaluate the
+  // actual floor from that pose before taking one short, sneaking step.
+  if (p.peek) {
+    if (
+      !p.peek.attempted &&
+      (v.health ?? 0) >= 14 &&
+      clearStep(f) &&
+      sprintFooting(f) &&
+      v.crosshair?.face === "Up" &&
+      !v.crosshair_entity &&
+      !v.visible.some((e) => e.distance < 3.5 && Math.abs(e.yaw) < 25)
+    )
+      return {
+        step_aside: {
+          description: "Sneak along the checked strip",
+          command: {
+            tool: "move",
+            args: { forward: 1, gait: "sneak", duration_ms: 450 },
+          },
+        },
+      };
+    return {
+      finish_peek: {
+        description: "Look back toward the obstacle",
+        command: look(p.peek.returnYaw, 12 - v.pitch),
+      },
+    };
+  }
+  const closeWall =
+    v.crosshair &&
+    v.crosshair.distance <= 1.25 &&
+    ["North", "South", "East", "West"].includes(v.crosshair.face);
+  const proactive =
+    plan.objective === "survive" &&
+    plan.self_defense &&
+    plan.proactive_reposition &&
+    noObstruction(f) &&
+    (v.health ?? 0) >= 14;
+  const openView =
+    proactive && !closeWall && !v.visible.some((e) => e.distance <= 6);
+  // Each continuation of a Jev sweep requires a fresh, clear view.
+  // A nearby sighting returns control to defense or the next decision.
+  if (p.sweep && openView)
+    return {
+      [p.sweep.next]: {
+        description:
+          p.sweep.next === "check_rear"
+            ? "Check behind"
+            : "Check the opposite flank",
+        command: look(p.sweep.yaw, 15 - v.pitch),
+      },
+    };
+  const offers: Record<string, Skill> = {};
+  const add = (id: string, description: string, command: Command) => {
+    if (id === p.retryAfterAlternative) return;
+    // Left, right, left returns to the same pair of views. Allow a wider
+    // sweep or another skill before offering that reversal again.
+    if (p.scans.length === 2 && p.scans[0] !== p.scans[1] && id === p.scans[0])
+      return;
+    offers[id] = { description, command };
+  };
+  const item = i.slots.find((s) => food.test(s.type) && s.count > 0);
+  if (item && (v.hunger ?? 20) < 18) {
+    if (held(f) === item.type)
+      add("eat", "Eat held food to restore hunger", { tool: "use" });
+    else add("prepare_food", "Select food before eating", equip(item.slot));
+  }
+  const craft = (recipe: "oak_planks" | "stick" | "crafting_table" | "torch") =>
+    add(
+      "craft_" + recipe,
+      recipe === "oak_planks"
+        ? "Convert one oak log into four planks. Repeat while more planks are needed."
+        : "Craft " + recipe,
+      {
+        tool: "craft",
+        args: { recipe },
+      }
+    );
+  if (
+    plan.objective === "craft" ||
+    plan.objective === "shelter" ||
+    (plan.objective === "survive" && plan.allow_building)
+  ) {
+    if (
+      !p.building &&
+      count(f, log) > 0 &&
+      count(f, planks) < plankTarget(plan, f)
+    )
+      craft("oak_planks");
+    if (plan.objective === "craft") {
+      if (count(f, planks) >= 4 && plan.recipe === "crafting_table")
+        craft("crafting_table");
+      if (
+        count(f, planks) >= 2 &&
+        (plan.recipe === "stick" ||
+          (plan.recipe === "torch" && !count(f, "minecraft:stick")))
+      )
+        craft("stick");
+      if (
+        plan.recipe === "torch" &&
+        count(f, "minecraft:coal") &&
+        count(f, "minecraft:stick")
+      )
+        craft("torch");
+    }
+    const stack = shelterStack(f);
+    if (
+      plan.allow_building &&
+      plan.objective !== "craft" &&
+      !p.building &&
+      stack &&
+      noObstruction(f)
+    ) {
+      if (stack.slot !== i.selected_slot)
+        add(
+          "prepare_shelter",
+          "Equip planks to start a small shelter",
+          equip(stack.slot)
+        );
+      else
+        add(
+          "shelter",
+          "Start the eight-plank shelter here. First aim and check ground support. Place only after each support check passes.",
+          construction(f, 0)!.command
+        );
+    }
+  }
+  const tree = v.blocks
+    .filter((b) => b.block === log)
+    .sort((a, b) => a.distance - b.distance)[0];
+  if (plan.allow_mining && plan.objective !== "explore" && noObstruction(f)) {
+    if (v.crosshair?.block === log && v.crosshair.in_range && v.pitch < 70)
+      add("gather", "Mine the oak log under the crosshair", { tool: "mine" });
+    else if (tree && (Math.abs(tree.yaw) > 1 || Math.abs(tree.pitch) > 1))
+      add(
+        "face_oak",
+        "Aim at the closest visible oak log",
+        look(tree.yaw, tree.pitch)
+      );
+  }
+  if (roomForManeuver && proactive && closeWall && Math.abs(v.pitch) <= 25) {
+    for (const side of ["left", "right"]) {
+      const id = "peek_" + side;
+      if (!p.checkedSides.has(id))
+        add(
+          id,
+          "Check around the obstacle on the " +
+            side +
+            ". Inspect footing, take a short step only if clear, then look inward around the edge.",
+          look(side === "left" ? -90 : 90, 50 - v.pitch)
+        );
+    }
+  }
+  if (!closeWall && clearStep(f))
+    add(
+      "advance",
+      "Sneak a short step toward visible ground or nearby drops",
+      step(plan)
+    );
+  if (Math.abs(v.pitch - 45) > 2)
+    add("inspect", "Look down and check footing", look(0, 45 - v.pitch));
+  if (
+    roomForManeuver &&
+    openView &&
+    Math.abs(v.pitch) <= 25 &&
+    memory.episodes[memory.episodes.length - 1]?.skill !== "check_flank"
+  ) {
+    for (const side of ["left", "right"])
+      add(
+        "sweep_" + side,
+        "Check the " +
+          side +
+          " flank for danger, then behind and the opposite flank while clear.",
+        look(side === "left" ? -90 : 90, 15 - v.pitch)
+      );
+  } else {
+    if (proactive && Math.abs(v.pitch) > 25)
+      add(
+        "level_view",
+        "Check straight ahead for danger at eye level",
+        look(0, 15 - v.pitch)
+      );
+    add(
+      "scan_left",
+      "Search to the left for resources and safe paths",
+      look(-60, 10 - v.pitch)
+    );
+    add(
+      "scan_right",
+      "Search to the right for resources and safe paths",
+      look(60, 10 - v.pitch)
+    );
+  }
+  if (
+    plan.cooperate &&
+    now - p.lastChat >= 20000 - 15000 * plan.personality.sociability
+  ) {
+    const ask = v.events.find(
+      (e) =>
+        e.kind === "chat" &&
+        e.id > p.answered &&
+        e.message === "Please scout for oak."
+    );
+    if (ask && tree)
+      add(
+        "report_oak",
+        "Answer a nearby request for oak with a witnessed sighting",
+        { tool: "chat", args: { message: "I see oak near me." } }
+      );
+    else if (
+      !tree &&
+      !count(f, log) &&
+      !memory.episodes.slice(-8).some((e) => e.skill === "request_oak")
+    )
+      add("request_oak", "Ask nearby teammates to scout for oak", {
+        tool: "chat",
+        args: { message: "Please scout for oak." },
+      });
+    const report = v.events.find(
+      (e) =>
+        e.kind === "chat" &&
+        e.id > p.answered &&
+        e.message === "I see oak near me."
+    );
+    if (report?.kind === "chat") {
+      const who = v.visible.find((e) => e.name === report.from);
+      if (who)
+        add(
+          "face_scout",
+          "Look toward a visible scout who reported oak",
+          look(who.yaw, 10 - v.pitch)
+        );
+    }
+  }
+  add("listen", "Watch for nearby activity", {
+    tool: "wait",
+    // A mob moving into view does not wake a native wait until it hits.
+    args: {
+      after: v.cursor,
+      duration_ms: plan.self_defense && (v.health ?? 20) <= 6 ? 200 : 1000,
+    },
+  });
+  return offers;
+}
+
+export function verified(command: Command, before: Frame, after: Frame) {
+  switch (command.tool) {
+    case "equip":
+      return (
+        held(after) ===
+        before.inventory.slots.find((s) => s.slot === command.args.slot)?.type
+      );
+    case "craft":
+      return (
+        count(after, "minecraft:" + command.args.recipe) >
+        count(before, "minecraft:" + command.args.recipe)
+      );
+    case "place":
+      return (
+        count(after, planks) === count(before, planks) - 1 &&
+        after.view.crosshair?.block === planks
+      );
+    case "mine":
+      return (
+        count(after, log) > count(before, log) ||
+        after.view.crosshair?.block !== log ||
+        after.view.crosshair.distance !== before.view.crosshair?.distance
+      );
+    case "use":
+      return (after.view.hunger ?? 0) > (before.view.hunger ?? 0);
+    default:
+      return true;
+  }
+}

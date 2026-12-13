@@ -3,6 +3,12 @@ import {
   type Behavior,
   type BehaviorProgress,
 } from "./behavior.js";
+import {
+  ControlWindow,
+  guardedAction,
+  observationWindowMs,
+  requiresIntervention,
+} from "./runtime.js";
 import { randomUUID } from "node:crypto";
 import type {
   AgentInput,
@@ -80,12 +86,8 @@ export class ReactiveController {
     )
       throw new Error("INVALID_CONTROL_LIMITS");
     this.running = true;
-    const abort = new AbortController(),
-      onAbort = () => abort.abort();
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    if (options.signal?.aborted) abort.abort();
-    const timer = setTimeout(onAbort, duration);
-    const start = Date.now();
+    const abort = new ControlWindow(duration, options.signal);
+    const start = abort.started;
     let actions = 0,
       decisions = 0,
       inputTokens = 0;
@@ -114,7 +116,7 @@ export class ReactiveController {
       elapsedMs: Date.now() - start,
     });
     try {
-      while (actions < maxActions && !abort.signal.aborted) {
+      while (actions < maxActions && !abort.closed) {
         const observedStart = performance.now();
         const observation = await this.transport.observe(
           abort.signal,
@@ -158,7 +160,7 @@ export class ReactiveController {
         });
         if (plan.complete) return finish("completed", "GOAL_REACHED");
         if (plan.reason) return finish("needs_plan", plan.reason);
-        if (abort.signal.aborted) break;
+        if (abort.closed) break;
         let decision: Decision;
         try {
           decision = await this.provider.choose(
@@ -175,12 +177,17 @@ export class ReactiveController {
               priority: "routine",
               deadline:
                 Date.now() +
-                Math.max(0, 1500 - (performance.now() - observedStart)),
+                Math.max(
+                  0,
+                  observationWindowMs - (performance.now() - observedStart)
+                ),
             }
           );
           decisionWaits = 0;
         } catch (error) {
           const reason = error instanceof Error ? error.message : "";
+          if (reason === "MODEL_CALL_LIMIT") return finish("limit", reason);
+          if (requiresIntervention(reason)) return finish("needs_plan", reason);
           if (!["JEV_STALE", "JEV_SUPERSEDED", "JEV_CAPACITY"].includes(reason))
             throw error;
           if (++decisionWaits >= 3) return finish("needs_plan", reason);
@@ -189,8 +196,8 @@ export class ReactiveController {
         }
         decisions++;
         inputTokens += decision.inputTokens ?? 0;
-        if (abort.signal.aborted) break;
-        if (performance.now() - observedStart > 1500)
+        if (abort.closed) break;
+        if (performance.now() - observedStart > observationWindowMs)
           return finish("needs_plan", "STALE_OBSERVATION");
         if (
           !Number.isFinite(decision.confidence) ||
@@ -201,19 +208,13 @@ export class ReactiveController {
         const candidate = plan.candidates[decision.choice];
         if (!candidate) return finish("needs_plan", "INVALID_DECISION");
         if (!candidate.input) return finish("needs_plan", "PLANNER_REQUESTED");
-        const input: AgentInput = {
-          ...candidate.input,
-          request_id: randomUUID(),
-          wait_ms: 3000,
-          guard: {
-            generation,
-            agent_id: identity,
-            tick: observation.tick,
-            max_age_ticks: 40,
-            ...(candidate.blocks ? { blocks: candidate.blocks } : {}),
-            ...(candidate.input.action === "move" ? { safe_move: true } : {}),
-          },
-        };
+        const input = guardedAction(
+          candidate.input,
+          observation,
+          randomUUID(),
+          3000,
+          candidate.blocks
+        );
         actions++;
         pendingMutation = true;
         const result = await this.transport.act(input, abort.signal);
@@ -248,8 +249,7 @@ export class ReactiveController {
           ? finish("limit", "CONTROL_LIMIT")
           : finish("needs_plan", "CONTROLLER_UNAVAILABLE");
     } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
+      abort.close();
       // Stop is idempotent in effect; no action is retried after an unknown result.
       if (actions > 0)
         try {

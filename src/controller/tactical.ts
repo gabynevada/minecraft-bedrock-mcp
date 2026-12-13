@@ -1,3 +1,4 @@
+import { guardedAction } from "./runtime.js";
 import { randomUUID } from "node:crypto";
 import { observationFailureReason } from "../agent/service.js";
 import { ShieldFollowup } from "./shield-followup.js";
@@ -700,19 +701,7 @@ export class Tactics<M extends string = never, E = unknown> {
     );
     let result;
     try {
-      result = await this.transport.act({
-        ...input,
-        request_id: id,
-        wait_ms: 5000,
-        guard: {
-          generation: v.generation,
-          agent_id: v.self.agent_id!,
-          tick: v.tick,
-          max_age_ticks: 40,
-          ...(input.action === "move" ? { safe_move: true } : {}),
-          ...input.guard,
-        },
-      });
+      result = await this.transport.act(guardedAction(input, v, id, 5000));
     } catch (error) {
       this.event(
         "action_result_unknown",

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { agentContext, type AgentContext } from "../src/agent/context.js";
-import { playerTools } from "../src/tools/core/player-mode.js";
+import { playerTools, playerView } from "../src/tools/core/player-mode.js";
 import { AgentService } from "../src/agent/service.js";
 import type {
   AgentInput,
@@ -102,6 +102,7 @@ test("only personal state and relative sightings survive projection, even on fai
       visible: [{ type: "minecraft:pig", distance: 1.3, yaw: 20.1 }],
     });
     const inventory = await invoke("inventory");
+    expect(seen.data).toMatchObject({ inventory: inventory.data });
     expect(inventory.data).toEqual({
       selected_slot: 1,
       slots: [{ type: "minecraft:stone", slot: 1, count: 4 }],
@@ -113,6 +114,16 @@ test("only personal state and relative sightings survive projection, even on fai
       action: "batch",
       agent_id: id,
       steps: [{ action: "turn", yaw: 30, pitch: 0 }, { action: "mine" }],
+    });
+    expect((await invoke("attack", { if_mob: "player" })).success).toBe(false);
+    expect(
+      (await invoke("attack", { if_mob: "husk", entity_id: "foreign" })).success
+    ).toBe(false);
+    expect((await invoke("attack", { if_mob: "husk" })).success).toBe(true);
+    expect(calls[1]).toMatchObject({
+      action: "attack",
+      if_mob: "husk",
+      agent_id: id,
     });
     const err = await invoke("mine");
     expect(err).toEqual({ success: false, message: "OCCLUDED" });
@@ -166,4 +177,227 @@ test("the service blocks foreign selectors and privileged operations before disp
     ["command", id],
     ["release", id],
   ]);
+});
+
+test("visible floor uses only sampled level top faces across the facing direction", () => {
+  const frame: AgentObservation = {
+    ...observation,
+    on_ground: true,
+    self: { ...observation.self, position: { x: 0.5, y: 1, z: 0.5 } },
+    camera: {
+      ...observation.camera,
+      eye: { x: 0.5, y: 2.62, z: 0.5 },
+      yaw: 90,
+      pitch: 45,
+    },
+    blocks: [1, 2, 3].map((i) => ({
+      ...block,
+      face: "Up",
+      position: { x: -i, y: 0, z: 0 },
+    })),
+  };
+  const floor = () => playerView(frame).visible_floor_ahead;
+  expect(floor()).toEqual(["minecraft:dirt"]);
+  const middle = frame.blocks[1]!;
+  middle.block = "minecraft:magma";
+  expect(floor()).toEqual(["minecraft:dirt", "minecraft:magma"]);
+  middle.face = "North";
+  expect(floor()).toBeUndefined();
+  middle.face = "Up";
+  middle.position.y--;
+  expect(floor()).toBeUndefined();
+  middle.position.y++;
+  frame.on_ground = false;
+  expect(floor()).toBeUndefined();
+  frame.on_ground = true;
+  frame.camera.yaw = 0;
+  expect(floor()).toBeUndefined();
+  frame.camera.yaw = 90;
+  frame.blocks.splice(1, 1);
+  expect(floor()).toBeUndefined();
+});
+
+test("motion sensing follows only the exact receipt and projects the bound player's view", async () => {
+  const sent: AgentTask[] = [];
+  const session = { ...context };
+  const generation = "world";
+  let sample = {
+    ...observation,
+    generation,
+    self: { ...observation.self, generation },
+  };
+  const agents = new AgentService(
+    {
+      isConnected: true,
+      agentGeneration: generation,
+      supportsAgentEvents: true,
+      async waitForAgentEvent() {},
+      async enqueueTask(raw) {
+        const task = raw as AgentTask;
+        sent.push(task);
+        const pending = task.input.action === "turn";
+        return {
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "state",
+          data: {
+            ...self,
+            generation,
+            action: {
+              ...self.action,
+              action_id: "player-once",
+              state: pending ? "running" : "completed",
+            },
+            observation: sample,
+          },
+        };
+      },
+    },
+    { MCP_AGENT_MODE: "manual" }
+  );
+  agents.opened(session);
+  try {
+    await agentContext.run(session, async () => {
+      const tools = playerTools(agents);
+      const invoke = (name: string, fields: Record<string, unknown>) =>
+        tools.find((t) => t.name === name)!.execute(fields);
+      const result = await invoke("look", {
+        yaw: 30,
+        request_id: "once",
+        observe_after: true,
+      });
+      expect(sent.map((t) => t.input.action)).toEqual(["turn", "status"]);
+      expect(sent.map((t) => t.observation_profile)).toEqual(["full", "full"]);
+      expect(sent[0]!.input).not.toHaveProperty("observe_after");
+      expect(sent[1]!.input).toEqual({
+        agent_id: id,
+        action: "status",
+        action_id: "player-once",
+      });
+      expect(result.data).toMatchObject({
+        action: { state: "completed" },
+        observation: playerView(sample),
+      });
+      expect(JSON.stringify(result)).not.toMatch(
+        /private|100[0125]|agent_test|position|fingerprint|evidence|camera|entity_id/
+      );
+      expect((await invoke("move", { forward: 1 })).data).not.toHaveProperty(
+        "observation"
+      );
+      expect(sent[sent.length - 1]?.observation_profile).toBeUndefined();
+      expect((await invoke("attack", { observe_after: true })).success).toBe(
+        false
+      );
+      for (const invalid of [
+        { ...sample, generation: "old" },
+        { ...sample, self: { ...sample.self, agent_id: "other" } },
+        { ...sample, blocks: null } as unknown as typeof sample,
+      ]) {
+        sample = invalid;
+        const receipt = await invoke("move", {
+          forward: 1,
+          observe_after: true,
+        });
+        expect(receipt.data).toMatchObject({ action: { state: "completed" } });
+        expect(receipt.data).not.toHaveProperty("observation");
+      }
+    });
+  } finally {
+    await agents.closed(session);
+  }
+});
+
+test("wait projects the inbox delta and optional view from the same receipt without another read", async () => {
+  const sent: AgentTask[] = [];
+  const session = { ...context };
+  const generation = "world";
+  const events: NonNullable<AgentObservation["senses"]> = [
+    { kind: "chat", id: 8, from: "Sam", message: "Hi" },
+    { kind: "damage", id: 9, amount: 1, cause: "entityAttack" },
+  ];
+  const sample = {
+    ...observation,
+    generation,
+    self: { ...observation.self, generation },
+    senses: events,
+  };
+  const agents = new AgentService(
+    {
+      isConnected: true,
+      agentGeneration: generation,
+      supportsAgentEvents: true,
+      async waitForAgentEvent() {
+        await Bun.sleep(10);
+      },
+      async enqueueTask(raw) {
+        const task = raw as AgentTask;
+        sent.push(task);
+        const pending = task.input.action === "wait";
+        const action = {
+          ...self.action,
+          action_id: "player-listen",
+          state: pending ? "running" : "completed",
+          evidence: { wake: "event", after: 8 },
+        };
+        return {
+          id: task.id,
+          statusCode: 0,
+          statusMessage: "state",
+          data: {
+            ...self,
+            generation,
+            action,
+            ...(pending
+              ? {}
+              : task.observation_profile === "full"
+                ? { observation: sample }
+                : { wait_events: events }),
+          },
+        };
+      },
+    },
+    { MCP_AGENT_MODE: "manual" }
+  );
+  agents.opened(session);
+  try {
+    await agentContext.run(session, async () => {
+      const wait = playerTools(agents).find((t) => t.name === "wait")!;
+      for (const full of [false, true]) {
+        sent.length = 0;
+        const result = await wait.execute({
+          request_id: "listen",
+          duration_ms: 1000,
+          observe_after: full,
+        });
+        expect(sent.map((t) => t.input.action)).toEqual(["wait", "status"]);
+        expect(sent.map((t) => t.observation_profile)).toEqual(
+          full ? ["full", "full"] : [undefined, undefined]
+        );
+        expect(sent[0]!.input).not.toHaveProperty("observe_after");
+        expect(sent[1]!.input.action_id).toBe("player-listen");
+        expect(result.data).toMatchObject({
+          action: { state: "completed", wake: "event" },
+          events: [events[1]],
+          cursor: 9,
+        });
+        expect(JSON.stringify(result)).not.toMatch(
+          /private|agent_test|position|evidence|camera|entity_id|generation|wait_events/
+        );
+        if (full) {
+          expect(result.data).toMatchObject({
+            observation: { events, cursor: 9, inventory: { selected_slot: 1 } },
+          });
+          expect(
+            (result.data as { observation_after_ms: number })
+              .observation_after_ms
+          ).toBeGreaterThan(0);
+        } else {
+          expect(result.data).not.toHaveProperty("observation");
+          expect(result.data).not.toHaveProperty("observation_after_ms");
+        }
+      }
+    });
+  } finally {
+    await agents.closed(session);
+  }
 });

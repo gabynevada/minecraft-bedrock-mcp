@@ -5,7 +5,10 @@ import { historicalPrompts } from "../fixtures/tactical-prompt-baselines.js";
  * rejected and are not deployed. Production retains the established combat instructions. */
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { JevDecisionProvider } from "../../src/controller/jev.js";
+import {
+  configuredJevModel,
+  JevDecisionProvider,
+} from "../../src/controller/jev.js";
 import {
   protectGoalSchema,
   protectPlan,
@@ -19,7 +22,11 @@ import {
 
 const key = process.env["TYPESAFE_API_KEY"];
 assert(key, "TYPESAFE_API_KEY required for opt-in paid evaluation");
-const provider = new JevDecisionProvider({ apiKey: key, timeoutMs: 2000 });
+const provider = new JevDecisionProvider({
+  apiKey: key,
+  model: configuredJevModel(),
+  timeoutMs: 2000,
+});
 const reports: Array<{
   goal: string;
   kind: string;

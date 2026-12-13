@@ -59,19 +59,7 @@ function runHunt(goal: HuntGoal, run: GoalRun): Promise<ControlResult> {
           expiresAt: status.expires_at,
           generation: status.generation,
           progress,
-          evaluate: async (state, questions, signal, context) => {
-            if (status.model_calls >= status.limits.max_model_calls) {
-              status.reason = "MODEL_CALL_LIMIT";
-              throw new Error("MODEL_CALL_LIMIT");
-            }
-            if (!run.provider?.evaluate)
-              throw new Error("BATCH_PROVIDER_UNAVAILABLE");
-            status.model_calls++;
-            return run.provider.evaluate(state, questions, signal, {
-              ...context,
-              agentId: status.agent_id,
-            });
-          },
+          evaluate: (...args) => run.provider!.evaluate!(...args),
           onProgress: (p) => {
             status.actions = base.actions + total.actions + p.actions;
             status.decisions = base.decisions + total.decisions + p.decisions;

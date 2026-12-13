@@ -1,7 +1,10 @@
 /** Paid opt-in: one burst of sixteen decisions; no world mutations. */
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { JevDecisionProvider } from "../../src/controller/jev.js";
+import {
+  configuredJevModel,
+  JevDecisionProvider,
+} from "../../src/controller/jev.js";
 import {
   protectGoalSchema,
   protectPlan,
@@ -27,7 +30,11 @@ const instrumented = (async (
     active--;
   }
 }) as unknown as typeof fetch;
-const provider = new JevDecisionProvider({ apiKey: key, fetch: instrumented });
+const provider = new JevDecisionProvider({
+  apiKey: key,
+  model: configuredJevModel(),
+  fetch: instrumented,
+});
 const plan = protectPlan(
   protectGoalSchema.parse({ type: "protect", player_entity_id: "ward" }),
   promptFixture("melee")

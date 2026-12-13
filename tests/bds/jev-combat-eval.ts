@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import {
+  configuredJevModel,
   JevDecisionProvider,
   type ChoiceQuestion,
 } from "../../src/controller/jev.js";
@@ -24,7 +25,11 @@ assert(
   Number.isInteger(trials) && trials >= 1 && trials <= 2,
   "Trials bounded to one or two"
 );
-const provider = new JevDecisionProvider({ apiKey: key, timeoutMs: 2000 });
+const provider = new JevDecisionProvider({
+  apiKey: key,
+  model: configuredJevModel(),
+  timeoutMs: 2000,
+});
 const rows: Array<{
   scenario: string;
   split: string;

@@ -22,6 +22,7 @@ export interface DecisionBatch {
   model?: string;
 }
 export interface DecisionProvider {
+  readonly reportsDispatch?: boolean;
   choose(
     state: unknown,
     options: Record<string, string>,
@@ -35,8 +36,23 @@ export interface DecisionProvider {
     context?: DecisionContext
   ): Promise<DecisionBatch>;
 }
+export const DEFAULT_JEV_MODEL = "jev-1.14.0";
+export function configuredJevModel(
+  env: Record<string, string | undefined> = process.env
+) {
+  return env["TYPESAFE_MODEL"]?.trim() || DEFAULT_JEV_MODEL;
+}
+export function configuredJev(
+  env: Record<string, string | undefined> = process.env
+) {
+  return new JevDecisionProvider({
+    apiKey: env["TYPESAFE_API_KEY"] ?? "",
+    model: configuredJevModel(env),
+  });
+}
 /** Optional external service. All questions evaluate the same state independently. */
 export class JevDecisionProvider implements DecisionProvider {
+  readonly reportsDispatch = true;
   private readonly scheduler: DecisionScheduler;
   constructor(
     private readonly options: {
@@ -97,7 +113,7 @@ export class JevDecisionProvider implements DecisionProvider {
     )
       throw new Error("INVALID_QUESTIONS");
     const payload = decisionPayload(
-      this.options.model ?? "jev-1.13.0",
+      this.options.model ?? DEFAULT_JEV_MODEL,
       state,
       questions
     );
@@ -117,6 +133,7 @@ export class JevDecisionProvider implements DecisionProvider {
       if (signal.aborted) throw new Error("CANCELLED");
       if (context?.deadline !== undefined && Date.now() >= context.deadline)
         throw new Error("JEV_STALE");
+      context?.onDispatch?.();
       const response = await (this.options.fetch ?? fetch)(
         "https://api.typesafe.ai/v1/systemone",
         {
@@ -195,7 +212,7 @@ export class JevDecisionProvider implements DecisionProvider {
     } catch (error) {
       const known =
         error instanceof Error &&
-        /^JEV_(AUTH_ERROR|RATE_LIMITED|OVERLOADED|REQUEST_REJECTED|INVALID_DECISION|TIMEOUT)$/.test(
+        /^(MODEL_CALL_LIMIT|JEV_(AUTH_ERROR|RATE_LIMITED|OVERLOADED|REQUEST_REJECTED|INVALID_DECISION|TIMEOUT))$/.test(
           error.message
         );
       // Provider errors may contain credentials or response bodies; retain only stable codes.

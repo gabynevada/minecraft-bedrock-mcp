@@ -81,11 +81,15 @@ survival character with first-person observations and physical controls.
 
 - [Tool reference](docs/tools.md): inputs, terrain workflows, command execution,
   migration examples, and bounded results with retrievable resources.
-- [Named characters](docs/agents.md): setup, ownership, permissions, and gameplay.
-- [Character goals](docs/agent-goals.md): follow, farm, retreat, protect, and hunt.
+- See [Named characters](docs/agents.md) for setup, ownership and permissions.
+- [Managed Agents](docs/agent-goals.md) carry out delegated goals such as
+  following, farming or protecting a player. They can also use the
+  [standalone controller](docs/controller.md).
+- [Embodied Agents](docs/embodied-agents.md) play autonomously through Player Mode.
+  Run `bun run agent:embodied` with a plan to start one. Jev selects among the
+  actions available to that character.
 - [Streaming jobs](docs/jobs.md): ordered operations, progress, cancellation, and
   reconnecting after bridge restarts.
-- [Standalone controller](docs/controller.md): optional Jev decision loop.
 
 `batch` schedules raw commands, `sequence` chains validated tool calls, and `jobs`
 streams larger workloads with receipts and progress. The [architecture guide](docs/architecture.md)

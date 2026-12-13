@@ -1,3 +1,4 @@
+import { configuredJevModel } from "../../src/controller/jev.js";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -103,7 +104,7 @@ export function provenance() {
         hashes["src/controller/goals.ts"],
       ])
     ),
-    configured_model: process.env["TYPESAFE_MODEL"] ?? "jev-1.13.0",
+    configured_model: configuredJevModel(),
     configured_model_source:
       "local environment/default; resolved model must come from runtime telemetry",
     deployment: process.env["PROTECT_DEPLOYMENT_MANIFEST"]

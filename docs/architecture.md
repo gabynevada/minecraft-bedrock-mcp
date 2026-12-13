@@ -36,6 +36,28 @@ result or an acknowledged poll releases the offer. A lost reply triggers
 result delivery from the outbox before polling again. A world change or
 bridge disconnect invalidates outstanding work. Recovery is in memory.
 
+## Agent control
+
+The same Bedrock character can use either control model. Release its current
+controller before handing it over.
+
+- [Managed Agents](agents.md) accept direct actions and delegated goals through
+  `/mcp` or `/mcp/agent`. The bridge runs [goals](agent-goals.md) with
+  `agent_goal`. A [standalone controller](controller.md) can also drive the
+  character through `/mcp/agent`.
+- [Embodied Agents](embodied-agents.md) run `EmbodiedAgentController` in
+  `src/controller/embodied/`. Each process uses one [Player Mode](player-mode.md)
+  credential on `/mcp/player`. The controller builds choices from first-person
+  observations, personal inventory, memory and a local plan. It checks action
+  results through the same restricted interface. When self-defense is enabled,
+  first-person reads continue during routine model calls. An urgent read can
+  cancel a pending choice. A single loop retains ownership of action dispatch,
+  receipts and memory updates.
+
+Both controllers use `src/controller/runtime.ts` for deadlines and model
+budgets. Jev is a decision model available to both. The MCP credential
+determines which tools the controller can call.
+
 ## Source boundaries
 
 `src/transport/pack-bridge.ts` handles pack transport; `pack-adapters.ts` implements

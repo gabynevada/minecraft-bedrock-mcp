@@ -53,6 +53,16 @@ export function gameplayPolicyError(input) {
     }
     return undefined;
 }
+/** Vanilla hostile types eligible for a guarded Player Mode attack. */
+export const defensiveMobs = [
+    "husk",
+    "zombie",
+    "zombie_villager",
+    "drowned",
+    "skeleton",
+    "stray",
+    "bogged",
+];
 export const playerRecipes = [
     "oak_planks",
     "stick",
@@ -81,13 +91,18 @@ export function playerPolicyError(input, id, op = "command") {
             case "stop":
             case "respawn":
                 return !step && keys();
+            case "place":
+                return (keys(["jump"]) &&
+                    (a.jump === undefined || typeof a.jump === "boolean"));
             case "jump":
             case "mine":
-            case "place":
             case "interact":
-            case "attack":
             case "shoot":
                 return keys();
+            case "attack":
+                return (keys(["if_mob"]) &&
+                    (a.if_mob === undefined ||
+                        defensiveMobs.some((mob) => mob === a.if_mob)));
             case "block":
                 return keys(["duration_ms"]) && duration(5000);
             case "turn":

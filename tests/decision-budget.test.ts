@@ -1,6 +1,11 @@
+import { budgetedProvider } from "../src/controller/runtime.js";
 import { expect, test } from "bun:test";
 import { decisionPayload } from "../src/controller/decision-budget.js";
-import { JevDecisionProvider } from "../src/controller/jev.js";
+import {
+  configuredJevModel,
+  DEFAULT_JEV_MODEL,
+  JevDecisionProvider,
+} from "../src/controller/jev.js";
 import {
   protectPlan,
   protectGoalSchema,
@@ -89,7 +94,7 @@ test("large legal combat plans preserve every criterion and candidate within the
     view
   );
   const state = { observation: plan.state };
-  const payload = decisionPayload("jev-1.13.0", state, plan.questions);
+  const payload = decisionPayload(DEFAULT_JEV_MODEL, state, plan.questions);
   expect(payload.length).toBeLessThanOrEqual(48000);
   const wire = JSON.parse(payload);
   expect(wire.state.decision_context).toEqual(state);
@@ -165,4 +170,55 @@ test("provider distinguishes transport and invalid body failures without leaking
       provider.choose({}, { go: "go" }, new AbortController().signal)
     ).rejects.toThrow(code);
   }
+});
+
+test("admission rejections leave the budget available for the next HTTP dispatch", async () => {
+  const budget = {
+    model_calls: 0,
+    model_attempts: 0,
+    reason: "",
+    limits: { max_model_calls: 1 },
+  };
+  let calls = 0;
+  const real = new JevDecisionProvider({
+    apiKey: "fixture",
+    fetch: (async () => {
+      calls++;
+      return new Response("", { status: 429 });
+    }) as unknown as typeof fetch,
+  });
+  const provider = budgetedProvider(real, "a", budget);
+  const ask = (deadline: number) =>
+    provider.choose({}, { go: "go" }, new AbortController().signal, {
+      agentId: "a",
+      deadline,
+    });
+  await expect(ask(0)).rejects.toThrow("JEV_STALE");
+  expect(budget.model_calls).toBe(0);
+  await expect(ask(Date.now() + 10000)).rejects.toThrow("JEV_RATE_LIMITED");
+  await expect(ask(Date.now() + 10000)).rejects.toThrow("MODEL_CALL_LIMIT");
+  expect(calls).toBe(1);
+  expect(budget).toMatchObject({
+    model_attempts: 2,
+    model_calls: 1,
+    reason: "MODEL_CALL_LIMIT",
+  });
+});
+
+test("single question cap includes the UTF-8 bytes of shared state", () => {
+  expect(() =>
+    decisionPayload(
+      DEFAULT_JEV_MODEL,
+      { text: "地".repeat(10800) },
+      { action: { instructions: "Pick one", options: { wait: "wait" } } }
+    )
+  ).toThrow("DECISION_INPUT_TOO_LARGE");
+});
+
+test("Jev defaults to 1.14 and honors an explicit model pin", () => {
+  expect(configuredJevModel({})).toBe("jev-1.14.0");
+  expect(configuredJevModel({ TYPESAFE_MODEL: "" })).toBe("jev-1.14.0");
+  expect(configuredJevModel({ TYPESAFE_MODEL: "jev-1.13.0" })).toBe(
+    "jev-1.13.0"
+  );
 });

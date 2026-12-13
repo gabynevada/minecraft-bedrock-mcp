@@ -214,7 +214,8 @@ function call(
   op: AgentTask["op"] = "command",
   access?: AgentTask["access"],
   jobStep = false,
-  delegateOwner?: string
+  delegateOwner?: string,
+  observationProfile?: AgentTask["observation_profile"]
 ) {
   return controller.handleAgent(
     {
@@ -223,6 +224,9 @@ function call(
       identity: input.agent_id ?? input.agent ?? "",
       owner,
       ...(delegateOwner ? { delegate_owner: delegateOwner } : {}),
+      ...(observationProfile
+        ? { observation_profile: observationProfile }
+        : {}),
       ...(access ? { access } : {}),
       generation: controller.agentGeneration,
       expires: Date.now() + 10000,
@@ -4361,6 +4365,119 @@ function playerControls(id: string) {
     );
 }
 
+test("completed motion receipts optionally sample the live bound player, even on replay", () => {
+  const id = data(
+    call({ action: "create", name: "Pip", request_id: "create" })
+  ).agent_id!;
+  const send = playerControls(id);
+  const p = players[0]!;
+  Object.assign(p, { getEntitiesFromViewDirection: () => [] });
+  const access = {
+    role: "agent" as const,
+    playerId: id,
+    principal: "player:" + id,
+  };
+  const motion = (input: AgentInput) =>
+    call(
+      { agent_id: id, ...input },
+      "client",
+      "command",
+      access,
+      false,
+      undefined,
+      "full"
+    );
+  const turn: AgentInput = {
+    action: "turn",
+    yaw: 30,
+    pitch: 15,
+    request_id: "check",
+  };
+  const status: AgentInput = { action: "status", action_id: "check" };
+  const pending = motion(turn);
+  expect(data(pending).action?.state).toBe("running");
+  expect(pending.data).not.toHaveProperty("observation");
+  advance(5);
+  expect(send(status).data).not.toHaveProperty("observation");
+  expect(motion({ action: "status" }).data).not.toHaveProperty("observation");
+  expect(motion(status).data).toMatchObject({
+    action: { state: "completed" },
+    observation: { self: { agent_id: id }, senses: [], sampling: { rays: 45 } },
+  });
+  send({ action: "move", forward: 1, duration_ms: 500, request_id: "walk" });
+  p.health = 12;
+  expect(motion(turn).data).toMatchObject({
+    action: { action_id: "check", state: "completed" },
+    observation: {
+      self: { health: 12, action: { action_id: "walk", state: "running" } },
+    },
+  });
+  expect(p.rotation.y).toBeCloseTo(30);
+  const rays = spyOn(dimension, "getBlockFromRay").mockImplementation(() => {
+    throw new Error("no sample");
+  });
+  try {
+    const result = motion(status);
+    expect(result.statusCode).toBe(0);
+    expect(data(result).action?.state).toBe("completed");
+    expect(result.data).not.toHaveProperty("observation");
+  } finally {
+    rays.mockRestore();
+  }
+});
+
+test("completed wait receipts sample the current inbox with or without a view", () => {
+  const id = data(
+    call({ action: "create", name: "Pip", request_id: "create" })
+  ).agent_id!;
+  const send = playerControls(id);
+  const p = players[0]!;
+  Object.assign(p, { getEntitiesFromViewDirection: () => [] });
+  const access = {
+    role: "agent" as const,
+    playerId: id,
+    principal: "player:" + id,
+  };
+  const status: AgentInput = { action: "status", action_id: "listen" };
+  const full = () =>
+    call(
+      { ...status, agent_id: id },
+      "client",
+      "command",
+      access,
+      false,
+      undefined,
+      "full"
+    );
+  send({ action: "wait", duration_ms: 1000, after: 0, request_id: "listen" });
+  expect(full().data).not.toHaveProperty("observation");
+  expect(send(status).data).not.toHaveProperty("wait_events");
+  for (const hurt of hurtCallbacks)
+    hurt({ hurtEntity: p, damage: 2, damageSource: { cause: "entityAttack" } });
+  advance(2);
+  const event = { id: 1, kind: "damage", cause: "entityAttack", amount: 2 };
+  const receipt = send(status).data;
+  expect(receipt).toMatchObject({
+    action: { state: "completed", evidence: { wake: "event", after: 0 } },
+    wait_events: [event],
+  });
+  expect(receipt).not.toHaveProperty("observation");
+  expect(full().data).toMatchObject({
+    observation: { senses: [event], sampling: { rays: 45 } },
+  });
+  const rays = spyOn(dimension, "getBlockFromRay").mockImplementation(() => {
+    throw new Error("no view");
+  });
+  try {
+    const missed = full();
+    expect(missed.statusCode).toBe(0);
+    expect(missed.data).toMatchObject({ wait_events: [event] });
+    expect(missed.data).not.toHaveProperty("observation");
+  } finally {
+    rays.mockRestore();
+  }
+});
+
 test("player attack resolves the current visible crosshair and never automatically turns", () => {
   const id = data(
     call({ action: "create", name: "Pip", request_id: "create" })
@@ -4393,7 +4510,20 @@ test("player attack resolves the current visible crosshair and never automatical
   expect(hits).toEqual([]);
   expect(send({ action: "attack", request_id: "once" }).statusCode).toBe(0);
   expect(send({ action: "attack", request_id: "once" }).statusCode).toBe(0);
+  const guarded = { action: "attack", if_mob: "husk" } as const;
+  for (const type of [
+    "minecraft:player",
+    "minecraft:cow",
+    "minecraft:zombie",
+    "custom:husk",
+  ]) {
+    e.typeId = type;
+    expect(send(guarded).statusMessage).toBe("NO_TARGET");
+  }
   expect(hits).toEqual([e.id]);
+  e.typeId = "minecraft:husk";
+  expect(send(guarded).statusCode).toBe(0);
+  expect(hits).toEqual([e.id, e.id]);
   expect(p.getRotation()).toEqual({ x: 0, y: 0 });
 });
 
@@ -4448,6 +4578,21 @@ test("player damage wakes wait and discloses only personal harm", () => {
   expect(
     JSON.stringify(send({ action: "status" }, "observe").data)
   ).not.toContain(hidden.id);
+  // Only Pip moves. The hint follows that displacement and current facing,
+  // independent of the hidden source, and never persists in the inbox.
+  const damage = () =>
+    (send({ action: "status" }, "observe").data as { senses: unknown[] })
+      .senses[0];
+  const event = { id: 1, kind: "damage", amount: 2, cause: "entityAttack" };
+  expect(damage()).toEqual(event);
+  p.location.x += 0.5;
+  expect(damage()).toEqual({ ...event, push_yaw: -90 });
+  p.rotation.y = -45;
+  expect(damage()).toEqual({ ...event, push_yaw: -45 });
+  hidden.location.z += 8;
+  expect(damage()).toEqual({ ...event, push_yaw: -45 });
+  advance(9);
+  expect(damage()).toEqual(event);
 });
 
 test("player shots preserve the current view, discard interrupted charges and deduplicate releases", async () => {

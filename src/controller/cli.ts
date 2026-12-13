@@ -1,5 +1,5 @@
 import { McpCharacterTransport } from "./mcp.js";
-import { JevDecisionProvider } from "./jev.js";
+import { configuredJev } from "./jev.js";
 import { ReactiveController } from "./controller.js";
 import { goalSchema } from "./policy.js";
 
@@ -21,9 +21,7 @@ const client = new McpCharacterTransport({
   token: process.env["MCP_AGENT_TOKEN"] ?? "",
   agent: name,
 });
-const provider = new JevDecisionProvider({
-  apiKey: process.env["TYPESAFE_API_KEY"] ?? "",
-});
+const provider = configuredJev();
 const abort = new AbortController();
 process.once("SIGINT", () => abort.abort());
 process.once("SIGTERM", () => abort.abort());

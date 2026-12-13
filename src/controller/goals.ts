@@ -14,7 +14,8 @@ import type { ToolCallResult } from "../types.js";
 import type { ControlResult } from "./controller.js";
 import { behaviorSchema, type BehaviorProgress } from "./behavior.js";
 import { goalSchema, type ControlGoal, type PolicyState } from "./policy.js";
-import { JevDecisionProvider, type DecisionProvider } from "./jev.js";
+import { budgetedProvider } from "./runtime.js";
+import { configuredJev, type DecisionProvider } from "./jev.js";
 import type { GoalKind } from "./goal-kind.js";
 import { reactiveGoal } from "./reactive-goal.js";
 import { protectGoal } from "./protect-goal.js";
@@ -168,6 +169,7 @@ export interface GoalStatus {
   actions: number;
   decisions: number;
   model_calls: number;
+  model_attempts: number;
   input_tokens: number;
   protection?: ProtectProgress;
   hunt?: HuntProgress;
@@ -220,13 +222,7 @@ export class GoalService {
     provider?: DecisionProvider
   ) {
     this.provider =
-      provider ??
-      (env["TYPESAFE_API_KEY"]
-        ? new JevDecisionProvider({
-            apiKey: env["TYPESAFE_API_KEY"]!,
-            ...(env["TYPESAFE_MODEL"] ? { model: env["TYPESAFE_MODEL"] } : {}),
-          })
-        : undefined);
+      provider ?? (env["TYPESAFE_API_KEY"] ? configuredJev(env) : undefined);
   }
   private prune() {
     const cutoff = Date.now() - 600000;
@@ -449,6 +445,7 @@ export class GoalService {
         actions: 0,
         decisions: 0,
         model_calls: 0,
+        model_attempts: 0,
         input_tokens: 0,
       },
       scope: scope(caller),
@@ -586,7 +583,9 @@ export class GoalService {
             transport,
             base,
             agents: this.agents,
-            provider: this.provider,
+            provider:
+              this.provider &&
+              budgetedProvider(this.provider, r.status.agent_id, r.status),
             progress: r.progress,
             behaviorProgress: r.behaviorProgress,
           });

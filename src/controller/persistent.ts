@@ -1,3 +1,4 @@
+import { requiresIntervention } from "./runtime.js";
 import { randomUUID } from "node:crypto";
 import type { AgentService } from "../agent/service.js";
 import type {
@@ -71,6 +72,7 @@ export async function revive(
     request_id: randomUUID(),
     wait_ms: 10000,
   });
+  if (result.outcome === "unknown") throw new Error("RESULT_UNKNOWN");
   if (!result.success)
     throw new Error(result.message ?? `${action.toUpperCase()}_FAILED`);
   return action;
@@ -104,6 +106,7 @@ export async function prepareCombatant(
       position: chest,
       behavior: { kind: "resupply", registration: "" },
     });
+    if (done.outcome === "unknown") throw new Error("RESULT_UNKNOWN");
     if (!done.success) {
       const left = (done.data as AgentSnapshot | undefined)?.action?.evidence[
         "remaining_distance"
@@ -118,6 +121,7 @@ export async function prepareCombatant(
         "taken"
       ] as string[]) ?? [];
   } catch (e) {
+    if (e instanceof Error && requiresIntervention(e.message)) throw e;
     // A missing or unreachable chest must not stop the character.
     recovery.last_resupply = e instanceof Error ? e.message : String(e);
   } finally {
@@ -177,6 +181,7 @@ export async function runSessions(
     if (
       !o.persistent ||
       result.state !== "needs_plan" ||
+      requiresIntervention(result.reason) ||
       run.signal.aborted ||
       run.status.reason === "MODEL_CALL_LIMIT" ||
       Date.now() >= run.status.expires_at ||
