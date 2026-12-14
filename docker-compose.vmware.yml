@@ -19,6 +19,8 @@ services:
     # emulation to be installed on the VM host.
     platform: linux/amd64
     network_mode: host
+    # The image's grep-based port check can fail under x86 emulation.
+    entrypoint: ["/bin/bash", "/opt/wait-for-bedrock.sh"]
     # The startup workaround can wait up to 118s. Require the NetherNet
     # join endpoint even if an unrelated UDP discovery probe succeeds.
     healthcheck:
@@ -56,6 +58,7 @@ services:
         limits:
           memory: 4G
     volumes:
+      - ./tools/wait-for-bedrock.sh:/opt/wait-for-bedrock.sh:ro
       - "${BDS_DATA_DIR:?set BDS_DATA_DIR in .env}:/data"
       - ./behavior-pack/manifest.json:/data/behavior_packs/mcp-bridge/manifest.json:ro
       - ./behavior-pack/permissions.json:/data/behavior_packs/mcp-bridge/permissions.json:ro

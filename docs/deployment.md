@@ -119,7 +119,9 @@ docker compose up -d --build bridge
 For console LAN discovery, run BDS inside a bridged Linux VM instead of
 macOS/OrbStack NAT. The VM deployment uses `docker-compose.vmware.yml` with host
 networking so BDS owns the VM's LAN ports directly. The pinned container
-image waits for old TCP connections to clear on restart. This works around
+image waits for old TCP connections to clear on restart. A Bash check
+also runs before the image entrypoint because the image's own check uses
+`grep`, which can crash under x86 emulation on ARM. This works around
 [BDS-23133](https://github.com/itzg/docker-minecraft-bedrock-server/issues/709),
 which can leave the game running without a NetherNet listener. The image
 digest pins the launcher. The Minecraft server download still follows the
