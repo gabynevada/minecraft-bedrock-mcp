@@ -22,11 +22,16 @@ services:
     # The startup workaround can wait up to 118s. Require the NetherNet
     # join endpoint even if an unrelated UDP discovery probe succeeds.
     healthcheck:
+      # The listener can respond with an empty version and online=-1
+      # while the world is still loading. Wait for real game metadata.
       test:
-        [
-          "CMD-SHELL",
-          'mc-monitor status-bedrock --protocol nethernet --host 127.0.0.1 --port "$$SERVER_PORT"',
-        ]
+        - CMD
+        - bash
+        - -ec
+        - |
+          result=$$(mc-monitor status-bedrock --protocol nethernet --host 127.0.0.1 --port "$$SERVER_PORT")
+          echo "$$result"
+          [[ "$$result" =~ version=[0-9].*online=[0-9] ]]
       start_period: 150s
       interval: 15s
       timeout: 10s
