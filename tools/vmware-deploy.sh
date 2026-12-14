@@ -142,6 +142,7 @@ REMOTE_HOME="$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" 'printf %s "$HOME"')"
 echo "Syncing repo to $SSH_TARGET:$REMOTE_ROOT..."
 rsync -az \
   -e "ssh ${SSH_OPTS[*]}" \
+  --exclude .local \
   --exclude .git \
   --exclude .env \
   --exclude node_modules \
@@ -178,7 +179,7 @@ if [[ "$START_REMOTE" == "1" ]]; then
     cd '$REMOTE_ROOT'
     docker_cmd='docker'
     if ! docker info >/dev/null 2>&1; then docker_cmd='sudo docker'; fi
-    \$docker_cmd compose -f docker-compose.vmware.yml up -d --build
+    \$docker_cmd compose -f docker-compose.vmware.yml up -d --build --wait --wait-timeout 240
     \$docker_cmd compose -f docker-compose.vmware.yml ps
   "
 fi

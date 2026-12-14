@@ -5,18 +5,39 @@
 # VM's LAN interface, so Bedrock LAN discovery broadcasts can reach it.
 #
 # Run from the repo root in the VM:
-#   docker compose -f docker-compose.vmware.yml up -d --build
+#   docker compose -f docker-compose.vmware.yml up -d --build --wait --wait-timeout 240
 
 name: minecraft-bedrock
 
 services:
   minecraft-bedrock:
-    image: itzg/minecraft-bedrock-server
+    # Host networking retains TCP sockets across restarts. This image waits
+    # for the game port to clear before starting BDS (BDS-23133).
+    image: itzg/minecraft-bedrock-server@sha256:2132baf1b5a16b7a8bc4da35f91493158fe1e8cdd86e6840057529c14a5fcbd0
     container_name: minecraft-bedrock
     # BDS is x86_64-only. On an ARM Linux VM this requires binfmt/qemu
     # emulation to be installed on the VM host.
     platform: linux/amd64
     network_mode: host
+    # The image's grep-based port check can fail under x86 emulation.
+    entrypoint: ["/bin/bash", "/opt/wait-for-bedrock.sh"]
+    # The startup workaround can wait up to 118s. Require the NetherNet
+    # join endpoint even if an unrelated UDP discovery probe succeeds.
+    healthcheck:
+      # The listener can respond with an empty version and online=-1
+      # while the world is still loading. Wait for real game metadata.
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          result=$$(mc-monitor status-bedrock --protocol nethernet --host 127.0.0.1 --port "$$SERVER_PORT")
+          echo "$$result"
+          [[ "$$result" =~ version=[0-9].*online=[0-9] ]]
+      start_period: 150s
+      interval: 15s
+      timeout: 10s
+      retries: 3
     extra_hosts:
       # behavior-pack/src/main.ts polls http://bridge:8059. With host
       # networking, the bridge service also listens on the VM loopback.
@@ -37,6 +58,7 @@ services:
         limits:
           memory: 4G
     volumes:
+      - ./tools/wait-for-bedrock.sh:/opt/wait-for-bedrock.sh:ro
       - "${BDS_DATA_DIR:?set BDS_DATA_DIR in .env}:/data"
       - ./behavior-pack/manifest.json:/data/behavior_packs/mcp-bridge/manifest.json:ro
       - ./behavior-pack/permissions.json:/data/behavior_packs/mcp-bridge/permissions.json:ro

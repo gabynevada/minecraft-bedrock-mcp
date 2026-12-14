@@ -16,7 +16,7 @@ Environment overrides:
   REMOTE_ROOT=minecraft-bedrock-mcp   Repo path under the remote user's home.
   REMOTE_DATA=minecraft-bedrock/data  BDS data path under the remote user's home.
   SSH_KEY=~/.ssh/id_ed25519          Private SSH key (default: ssh agent/config).
-  RESTART_BDS=0                      Restart BDS after sync. Set to 1 for behavior-pack changes.
+  RESTART_BDS=0                      Recreate BDS after sync. Set to 1 for pack or image changes.
   NO_CACHE=0                         Rebuild the bridge without Docker cache.
 
 For first-time VM setup or world-data migration, use tools/vmware-deploy.sh.
@@ -119,6 +119,7 @@ REMOTE_HOME="$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" 'printf %s "$HOME"')"
 echo "Syncing repo changes to $SSH_TARGET:$REMOTE_ROOT..."
 rsync -az --delete \
   -e "ssh ${SSH_OPTS[*]}" \
+  --exclude .local \
   --exclude .git \
   --exclude .env \
   --exclude node_modules \
@@ -153,12 +154,14 @@ ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "set -e
   if ! docker info >/dev/null 2>&1; then docker_cmd='sudo docker'; fi
   if [ '$NO_CACHE' = '1' ]; then
     \$docker_cmd compose -f docker-compose.vmware.yml build --no-cache bridge
-    \$docker_cmd compose -f docker-compose.vmware.yml up -d bridge
   else
-    \$docker_cmd compose -f docker-compose.vmware.yml up -d --build bridge
+    \$docker_cmd compose -f docker-compose.vmware.yml build bridge
   fi
+  \$docker_cmd compose -f docker-compose.vmware.yml up -d --wait --wait-timeout 90 bridge
   if [ '$RESTART_BDS' = '1' ]; then
-    \$docker_cmd compose -f docker-compose.vmware.yml restart minecraft-bedrock
+    \$docker_cmd compose -f docker-compose.vmware.yml up -d --force-recreate --wait --wait-timeout 240 minecraft-bedrock
+  else
+    \$docker_cmd compose -f docker-compose.vmware.yml exec -T minecraft-bedrock mc-monitor status-bedrock --protocol nethernet --host 127.0.0.1 --port 19132
   fi
   \$docker_cmd compose -f docker-compose.vmware.yml ps
 "
@@ -166,5 +169,5 @@ ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "set -e
 echo
 echo "Done. MCP bridge updated at http://${SSH_TARGET#*@}:$MCP_PORT/mcp"
 if [[ "$RESTART_BDS" != "1" ]]; then
-  echo "BDS was not restarted. Use RESTART_BDS=1 tools/vmware-update.sh for behavior-pack changes."
+  echo "BDS was not restarted. Use RESTART_BDS=1 tools/vmware-update.sh for pack or image changes."
 fi

@@ -118,7 +118,14 @@ docker compose up -d --build bridge
 
 For console LAN discovery, run BDS inside a bridged Linux VM instead of
 macOS/OrbStack NAT. The VM deployment uses `docker-compose.vmware.yml` with host
-networking so BDS owns the VM's LAN `19132/udp` directly.
+networking so BDS owns the VM's LAN ports directly. The pinned container
+image waits for old TCP connections to clear on restart. A Bash check
+also runs before the image entrypoint because the image's own check uses
+`grep`, which can crash under x86 emulation on ARM. This works around
+[BDS-23133](https://github.com/itzg/docker-minecraft-bedrock-server/issues/709),
+which can leave the game running without a NetherNet listener. The image
+digest pins the launcher. The Minecraft server download still follows the
+image's default version policy.
 
 1. Create an Ubuntu VM in VMware Fusion.
 2. Set the VM network adapter to **Bridged**, not NAT/shared.
@@ -155,11 +162,17 @@ For routine code/config updates after the VM exists:
 tools/vmware-update.sh user@VM_IP   # or set VM_TARGET in .env
 ```
 
-Use this when behavior-pack files changed so BDS reloads the pack:
+Use this after pack or image changes to recreate Bedrock with the pinned image:
 
 ```bash
 RESTART_BDS=1 tools/vmware-update.sh user@VM_IP
 ```
+
+On initial deployment and recreation, Compose waits up to 240 seconds for
+readiness. The game check queries the NetherNet join endpoint on TCP port 19132. A bridge-only update checks the running game without restarting it.
+If the check fails, inspect the game logs and container health before retrying.
+A successful probe verifies local connectivity. A LAN client still needs to
+be able to reach the VM.
 
 Use the heavier `tools/vmware-deploy.sh` only for first-time setup or when
 intentionally re-syncing world data from the Mac to the VM.
