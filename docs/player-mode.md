@@ -79,10 +79,16 @@ changed since the original request.
 
 The structured observation includes personal `inventory` from the same
 sample. Angles are relative to the eyes. An entity's `pitch` points toward a
-visible point on its body. A block's angles point to its center. The crosshair shows the hit face and whether the hit is within 4.5
+visible point on its body. For players, the head is preferred when it is in
+view and unobstructed. A block’s angles point to its center. The crosshair
+shows the hit face and whether the hit is within 4.5
 blocks. Native reach and visibility checks can still reject an action.
 The structured view samples 45 block rays within 16 blocks and up to 32 visible
-entities within 32 blocks. Missing samples mean unknown. No absolute positions,
+entities within 32 blocks. While grounded at a pitch from −2° to just under
+30°, nine additional rays sample the lower periphery below the central
+image. They start at the eyes and fan across the next short step. Each
+reports only its first hit within 3.5 blocks. They leave the crosshair,
+entity visibility and image unchanged. Missing samples mean unknown. No absolute positions,
 hidden entity list, movement probes, raw action evidence or world receipts are
 returned. Nearby visible top faces can include `step_height` in blocks
 relative to the player's feet. Positive values indicate a rise. The pack

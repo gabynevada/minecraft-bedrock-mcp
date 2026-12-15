@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { EmbodiedAgentController } from "../src/controller/embodied/controller.js";
+import { Role } from "../src/controller/embodied/role.js";
+import { RunPause } from "../src/controller/embodied/pause.js";
 import { emptyMemory, remember } from "../src/controller/embodied/memory.js";
 import {
   choices,
@@ -31,7 +33,7 @@ function scene(...players: Frame["view"]["visible"]): Frame {
   return {
     view: {
       name: "Pip",
-      pitch: 21,
+      pitch: 0,
       on_ground: true,
       health: 20,
       action: null,
@@ -184,7 +186,7 @@ test("group motion needs visible footing, distance and an unobstructed route", (
   const frame = scene(person("Kai"));
   const command = () => options(follow, frame)["follow_group"]!.command;
   expect(command().tool).toBe("move");
-  frame.view.pitch = 0;
+  frame.view.blocks = [];
   expect(command()).toEqual({ tool: "look", args: { yaw: 0, pitch: 21 } });
   frame.view.pitch = 21;
   frame.view.blocks = [];
@@ -195,12 +197,15 @@ test("group motion needs visible footing, distance and an unobstructed route", (
   frame.view.visible.push(person("Stranger", 0, 1.4));
   expect(command().tool).toBe("wait");
   frame.view.visible = [person("Kai", 0, 3)];
+  expect(command()).toEqual({ tool: "look", args: { yaw: 0, pitch: -21 } });
+  frame.view.pitch = 0;
   expect(command().tool).toBe("wait");
 });
 
 test("following uses observed step height even for unfamiliar blocks", () => {
   const frame = scene(person("Kai"));
   const command = () => options(follow, frame)["follow_group"]!.command.tool;
+  frame.view.pitch = 21;
   const tread = { ...floor, block: "example:unfamiliar", step_height: 0.5 };
   frame.view.blocks = [tread];
   expect(command()).toBe("move");
@@ -222,6 +227,7 @@ test("following uses observed step height even for unfamiliar blocks", () => {
 test("followers adjust their gaze and inspect a lower landing before descending", () => {
   const frame = scene({ ...person("Kai"), pitch: -11 });
   const command = () => options(follow, frame)["follow_group"]!.command;
+  frame.view.pitch = 21;
   frame.view.blocks = [{ ...floor, step_height: -1 }];
   expect(command()).toEqual({ tool: "look", args: { yaw: 0, pitch: 12.5 } });
   frame.view.pitch = 33.5;
@@ -426,6 +432,7 @@ const doorway = {
 const enter = { ...follow, permissions: { doors: true } };
 test("a door panel needs clearance, alignment and a sightline through to support", () => {
   const f = scene(person("Kai"));
+  f.view.pitch = 28;
   f.view.level_walk_ahead = true;
   f.view.crosshair = { ...floor, in_range: true };
   const door = { ...doorway };
@@ -446,6 +453,25 @@ test("a door panel needs clearance, alignment and a sightline through to support
   expect(movement()?.tool).toBe("wait");
   f.view.crosshair = { ...door, panel_turn: 90 };
   expect(movement()?.tool).toBe("wait");
+});
+
+test("a distant floor hit through a door still needs a closer, verified top", () => {
+  const f = scene(person("Kai", 0, 10));
+  f.view.pitch = 20;
+  f.view.level_walk_ahead = true;
+  f.view.blocks.push({ ...doorway, open: true });
+  f.view.crosshair = {
+    ...floor,
+    distance: 4.4,
+    step_height: undefined,
+    in_range: true,
+  };
+  const command = () => options(enter, f)["follow_group"]?.command;
+  expect(command()).toEqual({ tool: "look", args: { yaw: 0, pitch: 8 } });
+  f.view.pitch = 28;
+  expect(command()?.tool).toBe("wait");
+  f.view.crosshair = { ...floor, in_range: true };
+  expect(command()?.tool).toBe("move");
 });
 
 test("door permission is narrow, checks inventory and never toggles an open passage", () => {
@@ -549,4 +575,484 @@ test("no displacement stops local movement and offers an inspected detour", asyn
   });
   expect(commands[1]).toMatchObject({ tool: "look", args: { yaw: -55 } });
   expect(commands[2]).toMatchObject({ tool: "move", args: { strafe: -0.15 } });
+});
+
+const role = {
+  mode: "role",
+  intent: "Be Kai's adventure companion.",
+  players: ["Kai"],
+  max_model_calls: 1,
+};
+
+test("companions follow a visible face and level out on a clear route", () => {
+  const f = scene({ ...person("Kai", 4, 3), pitch: -32 });
+  const command = () => options(role, f)["follow_group"]!.command;
+  f.view.pitch = 25;
+  expect(command()).toEqual({ tool: "look", args: { yaw: 4, pitch: -32 } });
+  f.view.visible = [{ ...person("Kai"), pitch: -25 }];
+  f.view.level_walk_ahead = true;
+  expect(command()).toEqual({ tool: "look", args: { yaw: 0, pitch: -25 } });
+  f.view.pitch = 0;
+  f.view.visible = [{ ...person("Kai"), pitch: 0 }];
+  f.view.crosshair_entity = { type: "player", distance: 6.2, in_reach: false };
+  expect(command()).toMatchObject({ tool: "move", args: { gait: "walk" } });
+  expect(options(role, f)["advance"]).toBeUndefined();
+  f.view.crosshair_entity = { type: "player", distance: 2.8, in_reach: true };
+  expect(command().tool).toBe("wait");
+  f.view.crosshair_entity = { type: "zombie", distance: 4, in_reach: false };
+  expect(command().tool).toBe("wait");
+});
+
+test("a downward inspection uses fresh support once, then looks ahead again", () => {
+  const f = scene(person("Kai"));
+  const plan = embodiedPlan.parse(role);
+  const p = freshProgress();
+  const command = () =>
+    choices(plan, f, p, emptyMemory(), 100)["follow_group"]!.command;
+  f.view.blocks = [];
+  const down = command();
+  expect(down).toEqual({ tool: "look", args: { yaw: 0, pitch: 21 } });
+  updateSearch(p.social, "follow_group", down, f, ["Kai"], 100, plan);
+  f.view.pitch = 21;
+  expect(command().tool).toBe("wait");
+  f.view.blocks = [floor];
+  f.view.level_walk_ahead = true;
+  const move = command();
+  expect(move).toMatchObject({ tool: "move", args: { gait: "walk" } });
+  f.view.blocks.push({ ...floor, block: "minecraft:lava" });
+  expect(command().tool).not.toBe("move");
+  f.view.blocks.pop();
+  updateSearch(p.social, "follow_group", move, f, ["Kai"], 200, plan);
+  expect(command()).toEqual({ tool: "look", args: { yaw: 0, pitch: -21 } });
+});
+
+test("idle roles glance to alternate sides, keep companions in view and recenter on fresh bearings", () => {
+  const f = scene(person("Kai", 0, 3));
+  const plan = embodiedPlan.parse(role);
+  const p = freshProgress();
+  const command = (now: number) =>
+    choices(plan, f, p, emptyMemory(), now)["follow_group"]!.command;
+  function perform(now: number) {
+    const action = command(now);
+    updateSearch(p.social, "follow_group", action, f, ["Kai"], now, plan);
+    return action;
+  }
+  expect(perform(0).tool).toBe("wait");
+  expect(perform(4999).tool).toBe("wait");
+  f.view.visible.push({ ...person("mob"), type: "zombie" });
+  expect(command(5000).tool).toBe("wait");
+  f.view.visible.pop();
+  f.view.visible.push({ ...person("animal", 0, 25), type: "horse" });
+  expect(perform(5000)).toEqual({ tool: "look", args: { yaw: 16, pitch: 0 } });
+  f.view.visible = [person("Kai", -12, 3)];
+  expect(perform(5100)).toEqual({ tool: "look", args: { yaw: -12, pitch: 0 } });
+  f.view.visible = [person("Kai", 0, 3)];
+  expect(perform(5200).tool).toBe("wait");
+  expect(command(10100)).toEqual({
+    tool: "look",
+    args: { yaw: -16, pitch: 0 },
+  });
+  expect(
+    choices(embodiedPlan.parse(follow), f, p, emptyMemory(), 10100)[
+      "follow_group"
+    ]?.command.tool
+  ).toBe("wait");
+  f.view.visible = [person("Kai", -27, 3), person("Sam", 27, 3)];
+  expect(
+    choices(
+      embodiedPlan.parse({ ...follow, mode: "role" }),
+      f,
+      p,
+      emptyMemory(),
+      10100
+    )["follow_group"]?.command.tool
+  ).toBe("wait");
+  updateSearch(
+    p.social,
+    "search_players",
+    { tool: "look", args: { yaw: 60, pitch: 0 } },
+    scene(),
+    undefined,
+    10100,
+    plan
+  );
+  expect(p.social.idle).toBeUndefined();
+});
+
+test("roles require an adaptive intent, round-trip and keep explicit budgets", () => {
+  for (const input of [
+    { mode: "role" },
+    { ...role, objective: "craft" },
+    { ...role, max_actions: 10801 },
+    { mode: "task", max_actions: 1001 },
+  ])
+    expect(embodiedPlan.safeParse(input).success).toBe(false);
+  expect(embodiedPlan.parse({})).toMatchObject({
+    mode: "task",
+    max_actions: 64,
+  });
+  const session = embodiedPlan.parse({ ...role, duration_ms: 3600000 });
+  expect(session).toMatchObject({ max_actions: 10800, max_model_calls: 1 });
+  expect(embodiedPlan.parse(session)).toEqual(session);
+  expect(embodiedPlan.parse({ ...role, max_actions: 2 }).max_actions).toBe(2);
+});
+
+test("a role only holds near a named companion and searches on loss without new calls", async () => {
+  const f = scene(person("Kai", 0, 3));
+  let i = 0;
+  const { controller, commands } = fixture(
+    f,
+    (offered) => {
+      for (const id of ["finish_task", "confirm_found", "announce_found"])
+        expect(offered[id]).toBeUndefined();
+      return "follow_group";
+    },
+    () => {
+      if (++i === 8) f.view.visible = [person("Stranger")];
+      if (i === 9) f.view.visible = [person("Kai")];
+    }
+  );
+  const result = await controller.run({
+    ...role,
+    permissions: { chat: true },
+    max_actions: 10,
+  });
+  expect(result).toMatchObject({
+    state: "limit",
+    reason: "CONTROL_LIMIT",
+    actions: 10,
+    model_calls: 1,
+    role: {
+      local_actions: 9,
+      strategy: "accompany",
+      lost_contact: ["Stranger"],
+    },
+    recent_goals: ["follow", "find", "follow"],
+    milestones: ["joined_group"],
+  });
+  expect(commands.map((c) => c.tool)).toEqual([
+    ...Array(8).fill("wait"),
+    "look",
+    "move",
+  ]);
+});
+
+test("a role cannot finish via a stale or invented terminal choice after a milestone", async () => {
+  for (const terminal of ["finish_task", "confirm_found", "announce_found"]) {
+    const f = scene(person("Kai", 0, 3));
+    let calls = 0;
+    const { controller, commands } = fixture(
+      f,
+      (offers) => {
+        expect(offers[terminal]).toBeUndefined();
+        return ++calls === 1 ? "follow_group" : terminal;
+      },
+      () => {
+        f.view.events = [
+          { kind: "chat", id: 1, from: "Kai", message: "Hello" },
+        ];
+      }
+    );
+    expect(
+      await controller.run({
+        ...role,
+        permissions: { chat: true },
+        max_model_calls: 2,
+      })
+    ).toMatchObject({
+      reason: "INVALID_DECISION",
+      milestones: ["joined_group"],
+      actions: 1,
+    });
+    expect(commands[0]?.tool).toBe("wait");
+  }
+});
+
+test("planner recovery waits for a changed scene and keeps the original call budget", async () => {
+  const f = scene();
+  let steps = 0;
+  const { controller, commands } = fixture(
+    f,
+    (offers) => (offers["follow_group"] ? "follow_group" : "request_plan"),
+    () => {
+      if (++steps === 4) f.view.visible = [person("Kai")];
+    }
+  );
+  expect(
+    await controller.run({ ...role, max_actions: 5, max_model_calls: 2 })
+  ).toMatchObject({
+    reason: "CONTROL_LIMIT",
+    role: { recoveries: 1, review_reason: "contact_changed" },
+    model_calls: 2,
+  });
+  expect(commands.map((c) => c.tool)).toEqual([
+    "wait",
+    "wait",
+    "wait",
+    "wait",
+    "move",
+  ]);
+  const finite = fixture(scene(), () => "request_plan");
+  expect((await finite.controller.run(follow)).reason).toBe(
+    "PLANNER_REQUESTED"
+  );
+});
+
+test("role decisions are invalidated by new companion requests even when the command still matches", async () => {
+  const f = scene(person("Kai"));
+  const { controller, commands } = fixture(f, () => {
+    f.view.events = [
+      { kind: "chat", id: 1, from: "Kai", message: "Please scout for oak." },
+    ];
+    return "follow_group";
+  });
+  expect(
+    await controller.run({
+      ...role,
+      permissions: { combat: false, chat: true },
+    })
+  ).toMatchObject({
+    reason: "MODEL_CALL_LIMIT",
+    actions: 0,
+    stale: 1,
+  });
+  expect(commands).toEqual([]);
+});
+
+test("a failed follow move inspects a side, checks fresh support and restores heading", async () => {
+  for (const safe of [true, false]) {
+    const f = scene(person("Kai"));
+    f.view.level_walk_ahead = true;
+    const { controller, commands } = fixture(
+      f,
+      () => "follow_group",
+      (command) => {
+        if (command.tool === "move")
+          f.view.action = {
+            state: "completed",
+            moved: command.args.strafe ? 1 : 0,
+          };
+        if (command.tool === "look" && command.args.yaw === -55) {
+          f.view.visible = [];
+          if (!safe) f.view.blocks.push({ ...floor, block: "minecraft:lava" });
+        }
+      }
+    );
+    expect(
+      await controller.run({ ...role, max_actions: safe ? 4 : 3 })
+    ).toMatchObject({
+      reason: "CONTROL_LIMIT",
+      blocked_moves: 1,
+      model_calls: 1,
+      role: { recoveries: 1 },
+    });
+    expect(commands[1]).toMatchObject({ tool: "look", args: { yaw: -55 } });
+    if (safe)
+      expect(commands[2]).toMatchObject({
+        tool: "move",
+        args: { strafe: -0.15 },
+      });
+    expect(commands[commands.length - 1]).toMatchObject({
+      tool: "look",
+      args: { yaw: 55 },
+    });
+  }
+});
+
+test("a companion opens a blocking door only with permission and a fresh empty hand", async () => {
+  for (const doors of [true, false]) {
+    const f = scene(person("Kai"));
+    f.inventory.slots = [{ slot: 0, type: "minecraft:stone", count: 1 }];
+    const { controller, commands } = fixture(
+      f,
+      () => "follow_group",
+      (c) => {
+        if (c.tool === "move") {
+          f.view.crosshair = { ...doorway, panel_turn: 90 };
+          f.view.visible = [];
+        }
+        if (c.tool === "equip") f.inventory.selected_slot = c.args.slot;
+        if (c.tool === "interact") {
+          f.view.crosshair = null;
+          f.view.visible = [person("Kai", 0, 3)];
+        }
+      }
+    );
+    await controller.run({ ...role, permissions: { doors }, max_actions: 4 });
+    expect(commands.map((c) => c.tool)).toEqual(
+      doors
+        ? ["move", "equip", "interact", "wait"]
+        : ["move", "look", "look", "look"]
+    );
+  }
+});
+
+test("roles eat from current inventory before resuming the same strategy", async () => {
+  const f = scene(person("Kai", 0, 3));
+  let step = 0;
+  const { controller, commands } = fixture(
+    f,
+    () => "follow_group",
+    (c) => {
+      if (++step === 1) {
+        f.view.hunger = 12;
+        f.inventory.slots = [{ slot: 2, type: "minecraft:bread", count: 1 }];
+      }
+      if (c.tool === "equip") f.inventory.selected_slot = c.args.slot;
+      if (c.tool === "use") f.view.hunger = 20;
+    }
+  );
+  expect(await controller.run({ ...role, max_actions: 4 })).toMatchObject({
+    model_calls: 1,
+    actions: 4,
+    recent_goals: ["follow", "eat", "follow"],
+    milestones: ["joined_group", "ate"],
+  });
+  expect(commands.map((c) => c.tool)).toEqual(["wait", "equip", "use", "wait"]);
+});
+
+test("a visible hazard wakes a companion for a permissioned warning and stops forward movement", async () => {
+  const f = scene(person("Kai"));
+  const { controller, commands } = fixture(
+    f,
+    (offers) => (offers["warn_group"] ? "warn_group" : "follow_group"),
+    (c) => {
+      if (c.tool === "move")
+        f.view.blocks.push({ ...floor, block: "minecraft:lava" });
+    }
+  );
+  const result = await controller.run({
+    ...role,
+    permissions: { chat: true },
+    max_model_calls: 2,
+    max_actions: 4,
+  });
+  expect(result).toMatchObject({
+    model_calls: 2,
+    role: { review_reason: "opportunity" },
+    milestones: ["warned_group"],
+  });
+  expect(commands.map((c) => c.tool)).toEqual(["move", "chat", "wait", "wait"]);
+  expect(options(role, f)["warn_group"]).toBeUndefined();
+  f.view.visible = [person("Stranger")];
+  expect(
+    options({ ...role, permissions: { chat: true } }, f)["warn_group"]
+  ).toBeUndefined();
+});
+
+test("role review uses elapsed time, backs off twice and parks until a change", () => {
+  const session = new Role(embodiedPlan.parse(role));
+  const f = scene();
+  const p = freshProgress();
+  const next = (now: number) => session.next(f, p, options(role, f), now);
+  session.select("listen", f, 0);
+  expect(next(9999)).toBe("listen");
+  expect(next(10000)).toBeUndefined();
+  session.select("request_plan", f, 10000);
+  expect(next(14999)).toBe("listen");
+  expect(next(15000)).toBeUndefined();
+  session.select("request_plan", f, 15000);
+  expect(next(24999)).toBe("listen");
+  expect(next(25000)).toBeUndefined();
+  session.select("request_plan", f, 25000);
+  expect(next(600000)).toBe("listen");
+  expect(session.status()).toMatchObject({
+    strategy: "recover",
+    recoveries: 3,
+  });
+  f.view.visible = [person("Kai")];
+  expect(next(600001)).toBeUndefined();
+});
+
+test("a role rechecks a moving scene while Jev is pending even with defense disabled", async () => {
+  const f = scene(person("Kai"));
+  let aborted = false;
+  const controller = new EmbodiedAgentController(
+    {
+      observe: async () => structuredClone(f),
+      act: async () => {
+        throw Error("unexpected action");
+      },
+    },
+    {
+      choose: async (_, __, signal) => {
+        f.view.visible = [person("Stranger")];
+        await new Promise<void>((resolve) =>
+          signal.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              resolve();
+            },
+            { once: true }
+          )
+        );
+        return { choice: "follow_group", confidence: 1 };
+      },
+    }
+  );
+  expect(
+    await controller.run({ ...role, permissions: { combat: false } })
+  ).toMatchObject({
+    reason: "MODEL_CALL_LIMIT",
+    actions: 0,
+    model_calls: 1,
+    preemptions: 1,
+    role: { lost_contact: ["Kai"], review_reason: "scene_changed" },
+  });
+  expect(aborted).toBe(true);
+});
+
+test("resuming a role discards local movement and keeps the spent budget", async () => {
+  const pause = new RunPause();
+  const parked = Promise.withResolvers<void>();
+  const { controller, commands } = fixture(
+    scene(person("Kai")),
+    () => "follow_group",
+    () => {
+      void pause.pause().then(parked.resolve);
+    }
+  );
+  const run = controller.run(role, undefined, pause);
+  await parked.promise;
+  expect(controller.progress).toMatchObject({
+    actions: 1,
+    model_calls: 1,
+    role: { strategy: "reassess" },
+  });
+  pause.resume();
+  expect(await run).toMatchObject({ actions: 1, reason: "MODEL_CALL_LIMIT" });
+  expect(commands).toHaveLength(1);
+});
+
+test("death and uncertain receipts stop a role without retrying", async () => {
+  for (const reason of ["CHARACTER_NOT_ALIVE", "RESULT_UNKNOWN"]) {
+    const memory = emptyMemory();
+    const controller = new EmbodiedAgentController(
+      {
+        observe: async () => scene(person("Kai")),
+        act: async () => {
+          throw new Error(reason);
+        },
+      },
+      { choose: async () => ({ choice: "follow_group", confidence: 1 }) },
+      {
+        load: async () => structuredClone(memory),
+        save: async (m) => {
+          Object.assign(memory, structuredClone(m));
+        },
+      }
+    );
+    expect(await controller.run(role)).toMatchObject({
+      state: "needs_plan",
+      reason,
+      actions: 1,
+    });
+    if (reason === "RESULT_UNKNOWN")
+      expect(await controller.run(role)).toMatchObject({
+        reason,
+        actions: 0,
+        model_calls: 0,
+      });
+  }
 });

@@ -124,3 +124,48 @@ test("embodied lifecycle requires an active administrator even when called direc
     );
   expect(calls).toHaveLength(0);
 });
+
+test("the admin tool exposes role mode for creation, start and intent changes", async () => {
+  const { tool, calls } = supervisor();
+  const role = {
+    mode: "role",
+    intent: "Be a companion to Kai.",
+    players: ["Kai"],
+    permissions: { doors: true },
+  };
+  const contract = compileToolInputSchema(tool)["~standard"];
+  await agentContext.run(admin, async () => {
+    for (const action of ["create", "start", "intent"]) {
+      const input = {
+        action,
+        ...(action === "create" ? { name: "Pip" } : { agent_id }),
+        ...role,
+      };
+      expect((await contract.validate(input)).issues).toBeUndefined();
+      expect((await tool.execute(input)).success).toBe(true);
+    }
+    expect(
+      (await tool.execute({ action: "start", agent_id, mode: "role" })).success
+    ).toBe(false);
+    expect(
+      (
+        await tool.execute({
+          action: "objective",
+          agent_id,
+          ...role,
+          objective: "gather",
+        })
+      ).success
+    ).toBe(false);
+  });
+  expect(calls).toHaveLength(3);
+  for (const call of calls)
+    expect(call).toMatchObject({
+      plan: {
+        mode: "role",
+        objective: "intent",
+        allow_doors: true,
+        max_actions: 180,
+      },
+    });
+});

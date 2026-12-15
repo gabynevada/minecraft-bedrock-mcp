@@ -19,6 +19,7 @@
     "test:coverage": "bun test --coverage",
     "test:auto": "bun run tests/auto-test.ts",
     "test:auto:watch": "bun --watch run tests/auto-test.ts",
+    "test:record": "bash scripts/record-embodied.sh",
     "test:bds": "bun run tests/bds/verify.ts",
     "test:bds:full": "bash scripts/run-bds-e2e.sh",
     "lint": "oxlint --type-aware --deny-warnings",

@@ -322,12 +322,13 @@ test("an admin can replace an active intent with a fresh bounded intent and new 
   const start = await call({
     action: "create",
     name: "Pip",
+    mode: "role",
     intent: "Stay with Sam.",
     permissions: { chat: true },
     players: ["Sam"],
   });
   expect(start.data).toMatchObject({
-    plan: { objective: "intent", cooperate: true },
+    plan: { mode: "role", objective: "intent", cooperate: true },
   });
   await model.ready;
   const update = {
@@ -343,6 +344,7 @@ test("an admin can replace an active intent with a fresh bounded intent and new 
     plan: {
       objective: "intent",
       intent: "Look for Kai",
+      mode: "task",
       cooperate: false,
       max_model_calls: 2,
     },

@@ -1,8 +1,10 @@
 /** Disposable local test world only. Reconfigures temporary player credentials.
- * Only --paid sends model requests, up to 12 across the two runs. */
+ * Only --paid sends model requests, up to 20 across the four runs. */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { EmbodiedAgentController } from "../../src/controller/embodied/controller.js";
+import { recordingDirectory, trial } from "../helpers/recording/trial.js";
+import { joinClips } from "../helpers/recording/video.js";
+import { followCamera } from "../helpers/recording/spectator.js";
 import {
   PlayerClient,
   type Frame,
@@ -31,6 +33,8 @@ const area = "group" + nonce;
 const created: string[] = [];
 const token = randomUUID();
 const client = new PlayerClient(base + "/mcp/player", token);
+const leaderToken = randomUUID();
+const leaderClient = new PlayerClient(base + "/mcp/player", leaderToken);
 const witnessToken = randomUUID();
 const witness = new PlayerClient(base + "/mcp/player", witnessToken);
 async function configure(id?: string) {
@@ -42,7 +46,13 @@ async function configure(id?: string) {
         TYPESAFE_API_KEY: "",
         MCP_AGENT_MODE: "manual",
         MCP_PLAYER_CREDENTIALS: JSON.stringify(
-          id ? { [id]: { token }, [created[2]!]: { token: witnessToken } } : {}
+          id
+            ? {
+                [id]: { token },
+                [created[1]!]: { token: leaderToken },
+                [created[2]!]: { token: witnessToken },
+              }
+            : {}
         ),
       },
       stdout: "ignore",
@@ -61,6 +71,25 @@ const command = (command: string) => call("execute_command", { command });
 const observe = () => client.observe(AbortSignal.timeout(5000));
 const position = async () =>
   (await call("agent", { action: "status", agent: name })).position!;
+const spectator = process.argv
+  .find((a) => a.startsWith("--spectator="))
+  ?.slice("--spectator=".length);
+const recording = process.argv.includes("--record") || spectator !== undefined;
+if (
+  spectator !== undefined &&
+  (!spectator || process.env["BDS_SPECTATOR"] !== "1")
+)
+  throw Error("Use BDS_SPECTATOR=1 with --spectator=<exact player name>");
+const settings = recording
+  ? {
+      root: await recordingDirectory(),
+      glance: client.glance.bind(client),
+      live: paid,
+      ...(spectator && {
+        spectator: { camera: followCamera(admin, spectator), position },
+      }),
+    }
+  : undefined;
 function provider(order: string[]): DecisionProvider {
   return {
     reportsDispatch: !!live,
@@ -80,6 +109,11 @@ function provider(order: string[]): DecisionProvider {
         JSON.stringify({
           players: frame.view.visible.filter((e) => e.type === "player"),
           pitch: frame.view.pitch,
+          level: frame.view.level_walk_ahead,
+          aimed: frame.view.crosshair_entity,
+          nearby: frame.view.visible
+            .filter((e) => e.type !== "player")
+            .map((e) => [e.type, e.distance]),
           choice: decision.choice,
         })
       );
@@ -122,6 +156,11 @@ try {
   await configure(created[0]);
   await client.connect();
   await witness.connect();
+  // Bind the other test players before a long recording or paid run hits
+  // the pack's 60-second suspension timeout for unclaimed characters.
+  await leaderClient.connect();
+  await leaderClient.observe(AbortSignal.timeout(5000));
+  await witness.observe(AbortSignal.timeout(5000));
   await command("tp " + name + " 20.5 -60 20.5 0 0");
   await Bun.sleep(300);
   const first = await observe();
@@ -131,8 +170,86 @@ try {
     ),
     new Set([leader, friend])
   );
+  // Keep one assignment through approach, a quiet interval, losing sight
+  // of the leader and reacquisition. Only the fixture can relocate anyone.
+  const start = await position();
+  const companionActions = paid ? 16 : 24;
+  let holds = 0;
+  let walkedForward = false;
+  let facedLeader = false;
+  let separated = false;
+  let reunited = false;
+  const companion = await trial(
+    settings,
+    "companion",
+    {
+      observe: (signal) => client.observe(signal),
+      async act(commandToRun, receive) {
+        if (
+          !separated &&
+          (commandToRun.tool === "move" || commandToRun.tool === "wait")
+        ) {
+          const { view } = await observe();
+          const target = view.visible.find((e) => e.name === leader);
+          if (commandToRun.tool === "move") {
+            walkedForward ||=
+              commandToRun.args.gait === "walk" && Math.abs(view.pitch) <= 8;
+          } else if (
+            target &&
+            target.distance <= 4 &&
+            Math.abs(target.pitch ?? 90) <= 5 &&
+            Math.abs(view.pitch) <= 5
+          )
+            facedLeader = true;
+        }
+        const relocate = commandToRun.tool === "wait" && ++holds === 3;
+        const result = await client.act(
+          commandToRun,
+          relocate ? undefined : receive
+        );
+        if (relocate) {
+          const here = await position();
+          await command("tp " + leader + " 14.5 -60 " + here.z);
+          await Bun.sleep(200);
+          separated = !(await observe()).view.visible.some(
+            (e) => e.name === leader
+          );
+        }
+        if (separated && commandToRun.tool === "look")
+          reunited ||= (await observe()).view.visible.some(
+            (e) => e.name === leader
+          );
+        return result;
+      },
+    },
+    provider(["follow_group", "search_players"])
+  ).run({
+    mode: "role",
+    intent:
+      "Be " +
+      leader +
+      "'s adventure companion. Follow them, stay nearby and look for them if separated.",
+    players: [leader],
+    max_actions: companionActions,
+    max_model_calls: 4,
+    duration_ms: 30000,
+  });
+  console.log(JSON.stringify({ companion, holds, separated, reunited }));
+  assert.equal(companion.reason, "CONTROL_LIMIT");
+  assert.equal(companion.actions, companionActions);
+  assert(companion.model_calls < companion.actions);
+  assert(companion.recent_goals?.includes("find"));
+  assert(separated && reunited && (await position()).z > start.z + 0.15);
+  assert.equal(companion.current_goal, "follow");
+  assert(walkedForward, "No forward-facing walk on the flat approach");
+  assert(facedLeader, "Did not face the nearby companion at eye level");
+  await command("tp " + leader + " 19 -60 27.5");
+  await command("tp " + name + " 20.5 -60 20.5 0 0");
+  await Bun.sleep(300);
   const initial = await position();
-  const follow = await new EmbodiedAgentController(
+  const follow = await trial(
+    settings,
+    "group",
     client,
     provider(["follow_group"])
   ).run({
@@ -170,7 +287,9 @@ try {
   // cannot pass the announcement check.
   const listen = () => witness.observe(AbortSignal.timeout(5000));
   const cursor = (await listen()).view.cursor;
-  const search = await new EmbodiedAgentController(
+  const search = await trial(
+    settings,
+    "search",
     client,
     provider(["announce_found", "search_players"])
   ).run({
@@ -211,15 +330,20 @@ try {
 
   // Change the scene while deliberating. This probe always uses a scripted
   // choice and no extra Jev requests, even during a paid trial.
-  const swap = await new EmbodiedAgentController(client, {
-    async choose(_, options) {
-      assert(options["announce_found"]);
-      await command("tp " + leader + " 27.5 -60 " + after.z);
-      await command("tp " + friend + " 14.5 -60 " + after.z);
-      await Bun.sleep(250);
-      return { choice: "announce_found", confidence: 1 };
-    },
-  }).run({
+  const swap = await trial(
+    settings && { ...settings, live: false },
+    "bystander",
+    client,
+    {
+      async choose(_, options) {
+        assert(options["announce_found"]);
+        await command("tp " + leader + " 27.5 -60 " + after.z);
+        await command("tp " + friend + " 14.5 -60 " + after.z);
+        await Bun.sleep(250);
+        return { choice: "announce_found", confidence: 1 };
+      },
+    }
+  ).run({
     intent: "Find " + leader + " and announce when found.",
     players: [leader],
     permissions: { chat: true, combat: false },
@@ -252,16 +376,21 @@ try {
       args: { yaw: 0, pitch: 20 - (await observe()).view.pitch },
     });
     const actions: string[] = [];
-    const doorRun = await new EmbodiedAgentController(client, {
-      async choose(_, options) {
-        const choice =
-          ["free_hand", "open_door", "aim_interaction", "follow_group"].find(
-            (k) => k in options
-          ) ?? "request_plan";
-        actions.push(choice);
-        return { choice, confidence: 1 };
-      },
-    }).run({
+    const doorRun = await trial(
+      settings && { ...settings, live: false },
+      "door",
+      client,
+      {
+        async choose(_, options) {
+          const choice =
+            ["free_hand", "open_door", "aim_interaction", "follow_group"].find(
+              (k) => k in options
+            ) ?? "request_plan";
+          actions.push(choice);
+          return { choice, confidence: 1 };
+        },
+      }
+    ).run({
       intent: "Follow " + leader + " through the door.",
       players: [leader],
       vision: "auto",
@@ -275,7 +404,17 @@ try {
     );
     assert.deepEqual(actions.slice(0, 2), ["free_hand", "open_door"]);
     assert.equal(actions.filter((k) => k === "open_door").length, 1);
-    assert((await position()).z > 23, "Player did not pass through the door");
+    const exit = await position();
+    if (exit.z <= 23)
+      assert.fail(
+        "Player did not pass through the door " +
+          JSON.stringify({
+            exit,
+            actions,
+            doorRun,
+            view: (await observe()).view,
+          })
+      );
     assert.equal(
       (await observe()).inventory.slots.find((s) => s.slot === 0)?.type,
       "minecraft:stone"
@@ -283,10 +422,56 @@ try {
     console.log(
       "Crossed the door with an empty hand and retained the held item."
     );
+
+    // Repeat in role mode. Check the physical crossing independently of
+    // the chosen strategy, which may cover several steps.
+    await command("tp " + name + " 20.5 -60 20.5 0 0");
+    await command("fill 20 -60 22 20 -59 22 air");
+    await command(
+      'setblock 20 -60 22 spruce_door ["direction"=1,"open_bit"=false]'
+    );
+    await Bun.sleep(300);
+    await client.act({ tool: "equip", args: { slot: 0, hotbar_slot: 0 } });
+    await client.act({
+      tool: "look",
+      args: { yaw: 0, pitch: 20 - (await observe()).view.pitch },
+    });
+    const passage = await trial(
+      settings,
+      "passage",
+      client,
+      provider(["free_hand", "open_door", "aim_interaction", "follow_group"])
+    ).run({
+      mode: "role",
+      intent:
+        "Be " +
+        leader +
+        "'s companion. Open the door and follow them through it. Stay near them.",
+      players: [leader],
+      permissions: { doors: true },
+      vision: "auto",
+      max_actions: 12,
+      max_model_calls: 4,
+    });
+    console.log(JSON.stringify({ passage }));
+    assert(passage.milestones?.includes("opened_passage"));
+    assert.equal(passage.actions, 12);
+    assert((await position()).z > 23, "Companion did not cross the door");
+    const beyond = (await observe()).view;
+    assert(
+      Math.abs(beyond.pitch) <= 8 &&
+        beyond.visible.some((e) => e.name === leader),
+      "Did not look up toward the companion after crossing"
+    );
+    assert.equal(
+      (await observe()).inventory.slots.find((s) => s.slot === 0)?.type,
+      "minecraft:stone"
+    );
   } finally {
     await command("fill 17 -60 22 23 -57 22 air");
   }
 } finally {
+  await leaderClient.close().catch(() => {});
   await witness.close().catch(() => {});
   await client.close().catch(() => {});
   for (const agent_id of created)
@@ -299,3 +484,9 @@ try {
   await admin.close();
   await configure();
 }
+if (settings)
+  await joinClips(
+    settings.root,
+    ["companion", "group", "search", "bystander", "door", "passage"],
+    !!spectator
+  );
