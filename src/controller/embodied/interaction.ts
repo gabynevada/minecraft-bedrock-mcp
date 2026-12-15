@@ -18,12 +18,13 @@ export function interactionChoices(
     return offers;
   const entity = v.crosshair_entity;
   const empty = !i.slots.some((s) => s.slot === i.selected_slot);
-  function freeHand(target: string) {
+  function freeHand(target: string, passage = false) {
     const slot = Array.from({ length: 9 }, (_, n) => n).find(
       (n) => !i.slots.some((s) => s.slot === n)
     );
     if (slot !== undefined)
       offers["free_hand"] = {
+        passage,
         description:
           "Select an empty hotbar slot now so you can " +
           target +
@@ -58,9 +59,11 @@ export function interactionChoices(
       return freeHand(
         passage
           ? "open the closed door or gate blocking the path"
-          : "operate the " + hit.block
+          : "operate the " + hit.block,
+        passage
       );
     offers[passage ? "open_door" : "interact"] = {
+      passage,
       description: passage
         ? "Open the closed door or gate under the crosshair to continue through it."
         : "Operate the targeted " +
@@ -78,6 +81,7 @@ export function interactionChoices(
     .sort((a, b) => Math.abs(a.yaw) - Math.abs(b.yaw))[0];
   if (target && (Math.abs(target.yaw) > 1 || Math.abs(target.pitch) > 1))
     offers["aim_interaction"] = {
+      passage: door.test(target.block),
       description:
         "Look directly at the visible " +
         target.block +
@@ -94,6 +98,7 @@ export function interactionChoices(
   ) {
     // At close range the lower half can be entirely below the view.
     offers["aim_interaction"] = {
+      passage: true,
       description: "Look down to check the door state before opening it.",
       command: {
         tool: "look",

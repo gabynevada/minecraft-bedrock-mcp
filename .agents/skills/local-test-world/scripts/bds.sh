@@ -18,6 +18,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE/../../../.."
 
 C=(docker compose -f docker-compose.bds-e2e.yml)
+if [[ "${BDS_SPECTATOR:-0}" == 1 ]]; then C+=(-f tests/bds/spectator.compose.yml); fi
 STAGE=.bds-e2e
 TEMPLATE=tests/bds/world-template/mcpworld.mcworld
 WAIT_SECS="${WAIT_SECS:-600}"

@@ -44,10 +44,18 @@ export function levelStep({ view }: Frame) {
   return view.level_walk_ahead === true;
 }
 
-export function clearStep({ view }: Frame) {
+export function clearStep({ view }: Frame, following = false) {
+  const aimed = view.crosshair_entity;
   if (
     !view.on_ground ||
-    (view.crosshair_entity && view.crosshair_entity.type !== "item")
+    (aimed &&
+      aimed.type !== "item" &&
+      !(
+        following &&
+        aimed.type === "player" &&
+        !aimed.in_reach &&
+        aimed.distance >= 3
+      ))
   )
     return false;
 

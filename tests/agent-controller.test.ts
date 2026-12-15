@@ -4039,6 +4039,104 @@ test("observation profiles avoid omitted world queries and retain the full defau
   }
 });
 
+test("grounded first-person walking samples only short forward rays from the eyes and never changes the crosshair", async () => {
+  const { observeAgent } =
+    await import("../behavior-pack/src/agent-observation.js");
+  const p = Object.assign(new FakePlayer("Observer"), {
+    isOnGround: true,
+    getEntitiesFromViewDirection: () => [],
+  });
+  const observe = () =>
+    observeAgent(p as never, {} as AgentSnapshot, "full", true);
+  const rays = spyOn(dimension, "getBlockFromRay");
+  const blocks = spyOn(dimension, "getBlock");
+  try {
+    const view = observe();
+    expect(view.sampling.rays).toBe(54);
+    expect(view.crosshair).toBeUndefined();
+    expect(blocks).not.toHaveBeenCalled();
+    expect(rays).toHaveBeenCalledTimes(54);
+    for (const [eye, direction] of rays.mock.calls.slice(45) as unknown as [
+      unknown,
+      { x: number; y: number; z: number },
+    ][]) {
+      expect(eye).toEqual(p.getHeadLocation());
+      expect(direction.y).toBeLessThan(0);
+      expect(direction.z).toBeGreaterThan(0);
+      expect(Math.abs(direction.x / direction.z)).toBeLessThan(0.3);
+    }
+    // A higher ray budget for diagonal voxel crossings cannot extend
+    // the periphery beyond the next few blocks or replace the center ray.
+    let z = 21;
+    rays.mockImplementation((...args: unknown[]) => {
+      if ((args[2] as { maxDistance: number }).maxDistance !== 8) return;
+      return {
+        block: {
+          ...dimension.getBlock({ x: 24, y: -61, z }),
+          location: { x: 24, y: -61, z },
+        },
+        face: "Up",
+        faceLocation: { x: 0.1, y: 0, z: 0.1 },
+      } as never;
+    });
+    const near = observe();
+    expect(near.blocks).toHaveLength(1);
+    expect(near.blocks[0]?.support).toEqual({ height: 1, solid: true });
+    expect(near.crosshair).toBeUndefined();
+    z = 25;
+    expect(observe().blocks).toHaveLength(0);
+    p.rotation.x = -30;
+    expect(observe().sampling.rays).toBe(45);
+    p.rotation.x = 35;
+    expect(observe().sampling.rays).toBe(45);
+    p.rotation.x = 0;
+    p.isOnGround = false;
+    expect(observe().sampling.rays).toBe(45);
+  } finally {
+    blocks.mockRestore();
+    rays.mockRestore();
+  }
+});
+
+test("a first-person sighting prefers the visible head and falls back to the body when the head leaves the view", async () => {
+  const { observeAgent } =
+    await import("../behavior-pack/src/agent-observation.js");
+  const p = Object.assign(new FakePlayer("Observer"), {
+    getEntitiesFromViewDirection: () => [],
+  });
+  const other = Object.assign(new FakePlayer("Kai"), {
+    getEffect: () => undefined,
+    location: { x: 24, y: -60, z: 24 },
+    getAABB: () => ({
+      center: { x: 24, y: -59.1, z: 24 },
+      extent: { x: 0.3, y: 0.9, z: 0.3 },
+    }),
+  });
+  const nearby = spyOn(dimension, "getEntities").mockReturnValue([
+    other,
+  ] as never);
+  const observe = () =>
+    observeAgent(p as never, {} as AgentSnapshot, "full", true);
+  try {
+    p.rotation.x = 15;
+    expect(observe().visible[0]?.pitch).toBeCloseTo(-15);
+    p.rotation.x = 30;
+    expect(observe().visible[0]?.pitch).toBeCloseTo(-20.07, 1);
+    const blocked = spyOn(dimension, "getBlockFromRay").mockReturnValue(
+      {} as never
+    );
+    try {
+      expect(
+        observeAgent(p as never, {} as AgentSnapshot, "combat", true).visible
+      ).toHaveLength(0);
+    } finally {
+      blocked.mockRestore();
+    }
+  } finally {
+    nearby.mockRestore();
+  }
+});
+
 test("threat estimation rejects irrelevant candidates before visibility rays", async () => {
   const { estimateThreats } =
     await import("../behavior-pack/src/agent-perception.js");

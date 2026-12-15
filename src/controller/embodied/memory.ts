@@ -80,17 +80,19 @@ export function remember(m: Memory, frame: Frame, now: number) {
       .slice(-11);
     m.people.push({ name, yaw, distance, at: now });
   }
-  for (const type of [
-    "minecraft:oak_log",
-    "minecraft:water",
-    "minecraft:crafting_table",
-    "minecraft:oak_planks",
-    "minecraft:lava",
-  ]) {
-    const seen = view.blocks
-      .filter((b) => b.block === type)
-      .sort((a, b) => a.distance - b.distance)[0];
-    if (!seen) continue;
+  const landmarks = new Map<string, Frame["view"]["blocks"][number]>();
+  for (const seen of view.blocks) {
+    if (
+      !/^minecraft:(oak_log|water|crafting_table|oak_planks|lava|fire|cactus|magma|campfire|powder_snow|ladder|(?:\w+_)?fence_gate|\w+_(?:door|stairs))$/.test(
+        seen.block
+      )
+    )
+      continue;
+    const nearest = landmarks.get(seen.block);
+    if (!nearest || seen.distance < nearest.distance)
+      landmarks.set(seen.block, seen);
+  }
+  for (const [type, seen] of landmarks) {
     const latest = m.sightings
       .slice()
       .reverse()

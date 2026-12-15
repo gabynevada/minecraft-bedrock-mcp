@@ -8,7 +8,8 @@ import {
 import { decideWhileWatching } from "./perception.js";
 import type { RunPause } from "./pause.js";
 import { sameView, Vision, visionReason } from "./vision.js";
-import { updateSearch } from "./social.js";
+import { Role } from "./role.js";
+import { updateSearch, visiblePlayers } from "./social.js";
 import { hasNearbyThreat, SelfDefense } from "./defense.js";
 import { emptyMemory, record, remember, type MemoryStore } from "./memory.js";
 import {
@@ -43,6 +44,7 @@ const transient = new Set([
 ]);
 
 type Activity = {
+  role?: ReturnType<Role["status"]>;
   current_goal?: string;
   last_skill?: string;
   recent_goals?: string[];
@@ -98,6 +100,7 @@ export class EmbodiedAgentController {
     let continued = 0,
       stuck = 0;
     const adaptive = plan.objective === "intent";
+    const role = plan.mode === "role" ? new Role(plan) : undefined;
     const goals: string[] = [];
     const milestones = new Set<string>();
     let lastSkill: string | undefined;
@@ -105,6 +108,7 @@ export class EmbodiedAgentController {
     const activity = (): Activity =>
       adaptive
         ? {
+            ...(role && { role: role.status() }),
             current_goal: goals[goals.length - 1] ?? "observe",
             ...(lastSkill ? { last_skill: lastSkill } : {}),
             recent_goals: [...goals],
@@ -172,6 +176,7 @@ export class EmbodiedAgentController {
       state,
       reason,
       objective: plan.objective,
+      mode: plan.mode,
       ...activity(),
       actions,
       decisions,
@@ -258,25 +263,27 @@ export class EmbodiedAgentController {
             (e) => e.kind !== "chat"
           );
         defense?.observe(frame);
+        role?.observe(frame);
         remember(memory, frame, Date.now());
         return {
           frame,
           deadline: Math.min(window.expiresAt, started + observationWindowMs),
         };
       };
-      const poll = defense
-        ? async () => {
-            perceptionPolls++;
-            const fresh = await observe();
-            return {
-              observation: fresh,
-              urgent:
-                !window.closed &&
-                Date.now() < fresh.deadline &&
-                !!defense.next(fresh.frame, clearStep(fresh.frame)),
-            };
-          }
-        : undefined;
+      const poll =
+        defense || role
+          ? async () => {
+              perceptionPolls++;
+              const fresh = await observe();
+              return {
+                observation: fresh,
+                urgent:
+                  !window.closed &&
+                  Date.now() < fresh.deadline &&
+                  !!defense?.next(fresh.frame, clearStep(fresh.frame)),
+              };
+            }
+          : undefined;
       const routineChoices = (frame: Frame) => {
         const now = Date.now();
         return choices(
@@ -298,6 +305,15 @@ export class EmbodiedAgentController {
           delete p.social.bearing;
           follow = undefined;
           delete p.social.detour;
+          delete p.social.returnYaw;
+          delete p.social.idle;
+          delete p.social.inspectedFooting;
+          if (role) {
+            role.invalidate("resume");
+            delete p.social.stalled;
+            p.social.scans = 0;
+            p.peek = p.sweep = undefined;
+          }
           await pause.wait(window.signal);
           continue;
         }
@@ -419,6 +435,7 @@ export class EmbodiedAgentController {
           return finish("completed", "OBJECTIVE_VERIFIED");
         const offers = response ? {} : routineChoices(frame);
         if (p.sweep && !offers[p.sweep.next]) p.sweep = undefined;
+        const local = !response && role?.next(frame, p, offers, Date.now());
         const nextFollow = offers["follow_group"];
         // One Jev choice can cover a short run of travel. Never carry it
         // across a pause, new obstacle, bystander swap or lost sighting.
@@ -438,13 +455,18 @@ export class EmbodiedAgentController {
           !frame.view.blocks.some(
             (b) => /_door$|fence_gate$/.test(b.block) && b.distance < 3
           );
-        const ids = continuing ? ["follow_group"] : Object.keys(offers);
+        const ids = local
+          ? [local]
+          : continuing
+            ? ["follow_group"]
+            : Object.keys(offers);
         if (continuing && follow) {
           follow.left--;
         } else follow = undefined;
         let skill = response?.skill ?? ids[0];
         if (!skill) return finish("needs_plan", "SHELTER_SITE_UNSUITABLE");
         let recheck: Awaited<ReturnType<typeof observe>> | undefined;
+        let selection: string | undefined;
         if (ids.length > 1) {
           const provider = (selected ??= budgetedProvider(
             this.provider,
@@ -503,14 +525,15 @@ export class EmbodiedAgentController {
                           : offers[k]!.description,
                       ])
                     ),
-                    ...(adaptive && milestones.size
+                    ...(!role && adaptive && milestones.size
                       ? {
                           finish_task:
                             "End a one-time task only if the recorded milestones satisfy the entire intent. Keep going for ongoing travel or exploration.",
                         }
                       : {}),
-                    request_plan:
-                      "Stop if progress requires help or an unavailable ability",
+                    request_plan: role
+                      ? "Wait and reassess if no available strategy can make progress."
+                      : "Stop if progress requires help or an unavailable ability",
                   },
                   requestSignal,
                   {
@@ -538,7 +561,19 @@ export class EmbodiedAgentController {
                 }
                 return decision;
               },
-              poll
+              role && poll
+                ? async () => {
+                    const result = await poll();
+                    if (
+                      !result.urgent &&
+                      role.changed(frame, result.observation.frame)
+                    ) {
+                      role.invalidate("scene_changed");
+                      result.urgent = true;
+                    }
+                    return result;
+                  }
+                : poll
             ).finally(() => {
               latency += Date.now() - started;
             });
@@ -559,13 +594,24 @@ export class EmbodiedAgentController {
               answer.confidence > 1
             )
               return finish("needs_plan", "INVALID_DECISION");
-            if (adaptive && milestones.size && answer.choice === "finish_task")
+            if (
+              !role &&
+              adaptive &&
+              milestones.size &&
+              answer.choice === "finish_task"
+            )
               return finish("completed", "INTENT_SATISFIED");
-            if (answer.choice === "request_plan")
-              return finish("needs_plan", "PLANNER_REQUESTED");
-            if (!Object.prototype.hasOwnProperty.call(offers, answer.choice))
-              return finish("needs_plan", "INVALID_DECISION");
-            skill = answer.choice;
+            if (answer.choice === "request_plan") {
+              if (!role) return finish("needs_plan", "PLANNER_REQUESTED");
+              if (!offers["listen"])
+                return finish("needs_plan", "ACTION_UNVERIFIED");
+              skill = "listen";
+            } else {
+              if (!Object.prototype.hasOwnProperty.call(offers, answer.choice))
+                return finish("needs_plan", "INVALID_DECISION");
+              skill = answer.choice;
+            }
+            selection = answer.choice;
           } catch (error) {
             if (pause?.requested) continue;
             const reason =
@@ -613,7 +659,11 @@ export class EmbodiedAgentController {
             current = fresh;
             continue;
           }
-          if (defense?.next(before, clearStep(before))) {
+          if (
+            defense?.next(before, clearStep(before)) ||
+            role?.changed(frame, before)
+          ) {
+            role?.invalidate("scene_changed");
             stale++;
             current = fresh;
             continue;
@@ -643,6 +693,7 @@ export class EmbodiedAgentController {
             command = rechecked;
           if (
             !sameTargets ||
+            (role && offers[skill]?.passage !== freshOffer?.passage) ||
             JSON.stringify(command) !== JSON.stringify(rechecked) ||
             (command.tool === "interact" &&
               "if_entity" in command.args &&
@@ -681,7 +732,9 @@ export class EmbodiedAgentController {
         }
         retries = 0;
         actions++;
-        if (continuing) continued++;
+        if (selection)
+          role?.select(selection, before, Date.now(), offers[skill]?.passage);
+        if (continuing || local === "follow_group") continued++;
         if (adaptive) {
           lastSkill = skill;
           const goal = response ? "defend" : immediateGoal(skill);
@@ -690,6 +743,10 @@ export class EmbodiedAgentController {
           if (response) {
             delete p.social.bearing;
             delete p.social.detour;
+            delete p.social.returnYaw;
+            delete p.social.idle;
+            delete p.social.inspectedFooting;
+            role?.invalidate("defense");
           }
         }
         if (response) {
@@ -788,7 +845,8 @@ export class EmbodiedAgentController {
           delete p.social.detour;
           stuck++;
         }
-        if (!success || response) follow = undefined;
+        if (!response) role?.performed(!!local, skill, success);
+        if (role || !success || response) follow = undefined;
         else if (
           !continuing &&
           skill === "follow_group" &&
@@ -831,7 +889,24 @@ export class EmbodiedAgentController {
               dispatchedAt,
               plan
             );
-            if (skill === "confirm_found" || skill === "announce_found") {
+            if (
+              role &&
+              skill === "follow_group" &&
+              current &&
+              visiblePlayers(current.frame).some(
+                (e) =>
+                  offers[skill]?.targets?.includes(e.name) && e.distance <= 4
+              )
+            )
+              milestones.add("joined_group");
+            if (skill === "warn_group") {
+              milestones.add("warned_group");
+              p.lastWarning = Date.now();
+            }
+            if (
+              !role &&
+              (skill === "confirm_found" || skill === "announce_found")
+            ) {
               found = offers[skill]!.targets![0]!;
               return finish("completed", "PLAYER_FOUND");
             }

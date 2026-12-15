@@ -84,6 +84,59 @@ under `JEV_MEMORY_DIR` or `~/.bedrock-mcp/players`. The persistent Compose confi
 per world. If a pending receipt blocks a run, reconcile the action before
 archiving the file as described under [recovery](#limits-and-recovery).
 
+## Choose a task or an ongoing role
+
+The default `mode` is `"task"`. Use it for a request such as “Find Kai and
+announce when you see them.” Choose `"role"` for an ongoing assignment.
+A role requires a free-form `intent` and accepts no fixed objective.
+Finding Kai, reaching the group or opening a door can change Pip’s next
+goal. Only a task can finish on a sighting or a milestone.
+
+```json
+{
+  "action": "start",
+  "agent_id": "agent_example_12345678",
+  "mode": "role",
+  "intent": "Be Kai’s adventure companion. Use your judgment to help along the way.",
+  "players": ["Kai"],
+  "permissions": { "doors": true },
+  "vision": "auto",
+  "duration_ms": 300000,
+  "max_model_calls": 48
+}
+```
+
+Use the same plan fields on `create` or the standalone CLI. Repeat
+`"mode": "role"` when replacing an intent. Each role ends on stop, a
+limit, or a failure that needs intervention. Roles never restart themselves.
+
+Jev selects a strategy. During steady travel or watch, Pip normally reviews
+it after ten seconds. A one-off skill generally leads to a five-second watch.
+New requests, injuries, lost contact or a blocked route can change the next
+step sooner. A role keeps observing while Jev decides, even with self-defense
+disabled. It discards answers that no longer fit the scene.
+
+- Pip can follow, hold nearby, sweep for a lost companion and resume
+  following within one decision. A failed approach can prompt a side
+  inspection, a short detour on visible support and a turn back. Permitted
+  doors can be opened on the way. Every step uses current Player Mode evidence.
+- Pip can select and eat available food when hungry. With chat enabled, Pip
+  can answer requests and warn visible companions about nearby dangerous
+  terrain. Warnings have a one-minute cooldown. Pip cannot read another
+  player’s health or inventory.
+- If Jev requests help, Pip watches and checks again after five seconds,
+  then ten. After three consecutive requests for help, Pip waits for a
+  relevant change before consulting Jev again. This uses the same budgets.
+  Death, disconnection and unknown action results still stop the run.
+
+Check `current_goal`, `recent_goals` and `milestones` for progress. The
+`role` section of status and the result includes the strategy, review reason,
+local actions and recoveries. `contacts` shows visible names, distances and
+distance changes since the previous sample. `lost_contact` lists recently
+missing names. These and the current strategy are local to the run.
+Historical sightings of doors, stairs, hazards and resources describe past
+views and cannot authorize movement.
+
 ## Give the agent an intent
 
 Pass up to 300 characters in `intent` and omit `objective` for adaptive play.
@@ -117,6 +170,12 @@ new run on the same character and keeps its local history.
   footing and every visible member is more than four blocks away. Pip walks
   on a visible level strip and can sprint to catch up on a longer clear
   stretch. Shorter or uneven footing can still require sneaking.
+  On level ground Pip looks ahead. When close, Pip looks toward the
+  companions’ visible faces. After five quiet seconds a companion in role
+  mode can glance 16° to one side, then turn back using the latest sighting.
+  These glances keep the group in view and pause around hazards or mobs.
+  A doorway or uncertain landing can prompt a downward look. Pip checks
+  the new view before stepping and looks up again on clear level ground.
   The controller checks visible support relative to Pip’s feet, allowing
   rises up to 0.6 blocks and drops up to one block. Larger descents within
   this range require looking down at the landing. Nearby hazards still
@@ -183,7 +242,7 @@ an empty hotbar slot first. Bedrock checks the crosshair at execution and
 verifies a door changed state. A native interaction receipt alone gives
 no assurance of item transfer, trade or other UI effects.
 
-One follow decision can cover up to four more looks or steps within three
+In task mode one follow decision can cover up to four more looks or steps within three
 seconds. Every step requires a fresh view of the same companions and the
 route. A pause, nearby door, threat, change of companions or failed move
 ends the continuation. Jev sees up to five recent turns and moves with
@@ -486,8 +545,12 @@ second and third turns respectively.
 
 ## Limits and recovery
 
-Defaults are 60 seconds, 64 actions and 64 model calls. Set `duration_ms`
-(100–3600000), `max_actions` (1–1000) and `max_model_calls` (0–1000).
+Both modes default to 60 seconds and 64 model calls. Set `duration_ms`
+(100–3600000) and `max_model_calls` (0–1000). Tasks default to 64 actions
+and accept `max_actions` from 1 to 1000. Roles default to three actions
+per second of requested duration, rounded up, and accept 1 to 10800 actions.
+This is a total budget. Increasing the duration never raises the model
+call cap. A long run can exhaust its calls before its time is up.
 The final JSON reports the stop reason, actions, decision time, stale
 decisions, provider attempts, dispatched requests, reported tokens and
 verified placements. A model call counts when the HTTP request is sent.
@@ -520,6 +583,65 @@ Inspect the player's status, inventory and view with the same player token.
 After reconciling the effect, archive that player's memory file outside the
 directory before starting a new run. Partial shelters require manual review.
 
+## Record a test
+
+Run `bun run test:record` with Docker, Bun, npm and FFmpeg with libx264.
+This starts the disposable Bedrock world, runs six scenarios with scripted
+decisions and tears down the stack it started. It spends no model credits.
+If the local test stack is already running, the command uses that stack,
+temporarily reconfigures the test bridge and leaves it running. Use this
+only in a disposable test environment with no concurrent tests.
+
+The command prints a private directory under `.local/recordings/`. Open
+`pov.mp4` there to watch the whole suite. Each scenario also has its own
+clip, timestamped `events.jsonl` and `report.json`. The report includes the
+controller outcome, captured and dropped frames, token usage and timing.
+A status such as `CONTROL_LIMIT` describes why the controller stopped.
+The test assertions check whether the behavior was correct.
+
+The POV is a schematic rendering of the character’s actual view. The
+recorder requests up to five glances per second, one at a time. Playback
+holds the last frame through gaps and adds about one second at the end
+for the stop reason. The overlay shows elapsed time, intent, strategy,
+skill, movement, health, hunger, decisions, blocked moves and recoveries.
+The header shows the camera pitch of the latest captured image in degrees.
+Zero is level and positive angles point down. A look action shows the
+requested change in yaw and pitch. Decision time includes
+provider overhead. Scripted decisions also count as calls in the test
+harness. Recording adds world reads and can affect timing, so leave it
+off for latency benchmarks.
+
+For real Jev decisions, provide `TYPESAFE_API_KEY` privately to the host
+and run `bun run test:record --paid`. This allows up to 20 paid requests.
+Two regression cases always use scripted decisions. The recording feed
+never enters Jev’s input. The agent’s own optional vision still works
+independently. Videos and reports can contain names and the test intent.
+
+### Add a graphical spectator
+
+Use a dedicated Bedrock client and an OBS scene showing only its game
+window. The recorder controls only the explicitly named observer's camera.
+It captures the OBS Virtual Camera without audio and also produces
+`spectator.mp4` with the same overlay. The observer remains in the world,
+so keep them out of the test area.
+
+1. Start a fresh local stack with the following commands. This opt-in
+   configuration publishes the offline Bedrock port on loopback only.
+
+   ```sh
+   export BDS_SPECTATOR=1
+   MCP_AGENT_MODE=manual .agents/skills/local-test-world/scripts/bds.sh up
+   ```
+
+2. Join `127.0.0.1` on UDP port `19132` from a compatible local graphical
+   client. Start OBS Virtual Camera at 30 fps. On Linux also set
+   `OBS_VIDEO_DEVICE` to the OBS loopback device, for example `/dev/video10`.
+3. In the same shell, run `bun run test:record --spectator="Observer"`
+   with the exact connected name. Each shot follows the agent from a fixed
+   offset. Walls can obscure the view. The harness resets the camera on
+   completion and the shots also expire if updates stop.
+4. Run `.agents/skills/local-test-world/scripts/bds.sh down` when finished.
+
 ## Evaluation
 
 - On the disposable [local test world](../.agents/skills/local-test-world/SKILL.md)
@@ -533,12 +655,13 @@ directory before starting a new run. Partial shelters require manual review.
 
 - With the same disposable world in manual mode, run
   `bun tests/bds/embodied-intent.ts` to check group following and a named
-  search with another player in view. A scripted doorway case also checks
+  search with another player in view. The role trial checks separation,
+  reacquisition and continued following. Doorway trials check
   image delivery, freeing a hand, opening the door and walking through with
   the original item intact. This temporarily reconfigures the test
   bridge with a Player Mode credential. Decisions are scripted by default.
   To try live Jev, supply the host process with a private `TYPESAFE_API_KEY`
-  and add `--paid` for up to 12 requests across both runs.
+  and add `--paid` for up to 20 requests across four runs.
 
 - `bun test tests/embodied*.test.ts` exercises the offline loop, including
   cancellation, recovery, resumption, memory and call budgets.

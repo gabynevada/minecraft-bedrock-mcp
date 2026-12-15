@@ -87,9 +87,12 @@ survival character with first-person observations and physical controls.
   [standalone controller](docs/controller.md).
 - [Embodied Agents](docs/embodied-agents.md) play autonomously through Player Mode.
   Call `embodied_agent` on the admin endpoint with
-  `{"action":"create","name":"Pip","intent":"Stay with Kai and Sam.","players":["Kai","Sam"],"max_model_calls":4}`
-  to create and start one. The bridge needs manual agent mode, a safe spawn
+  `{"action":"create","name":"Pip","mode":"role","intent":"Stay with Kai and Sam.","players":["Kai","Sam"],"max_model_calls":4}`
+  to start an ongoing role. Omit `mode` for a task that can finish early.
+  The bridge needs manual agent mode, a safe spawn
   and a private TypeSafe key. The standalone CLI is also available.
+  [Record a local Bedrock test](docs/embodied-agents.md#record-a-test)
+  with `bun run test:record` to get annotated MP4s and event logs.
 - [Streaming jobs](docs/jobs.md): ordered operations, progress, cancellation, and
   reconnecting after bridge restarts.
 

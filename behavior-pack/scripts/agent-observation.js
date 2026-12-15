@@ -118,11 +118,14 @@ export function observeAgent(p, self, profile = "full", firstPerson = false) {
     const { forward, right, up } = viewAxes(rotation.y, rotation.x);
     const blocks = new Map();
     let crosshair;
-    const hit = (d, middle) => {
+    let rays = 0;
+    const hit = (d, middle, peripheral = false) => {
+        rays++;
         const length = Math.hypot(d.x, d.y, d.z);
         const aim = { x: d.x / length, y: d.y / length, z: d.z / length };
         const ray = p.dimension.getBlockFromRay(eye, aim, {
-            maxDistance: 16,
+            // Bedrock counts voxel crossings. Bound the actual peripheral hit below.
+            maxDistance: peripheral ? 8 : 16,
             includePassableBlocks: true,
             includeLiquidBlocks: true,
         });
@@ -138,12 +141,15 @@ export function observeAgent(p, self, profile = "full", firstPerson = false) {
             y: pos.y + height,
             z: pos.z + ray.faceLocation.z,
         };
+        const distance = Math.hypot(point.x - eye.x, point.y - eye.y, point.z - eye.z);
+        if (peripheral && distance > 3.5)
+            return;
         const value = {
             position: { ...pos },
             block: b.typeId,
             states: b.permutation.getAllStates(),
             face: ray.face,
-            distance: Math.hypot(point.x - eye.x, point.y - eye.y, point.z - eye.z),
+            distance,
         };
         const key = `${pos.x},${pos.y},${pos.z}`;
         const previous = blocks.get(key);
@@ -203,6 +209,23 @@ export function observeAgent(p, self, profile = "full", firstPerson = false) {
                     z: forward.z + right.z * x + up.z * y,
                 }, row === 0 && col === 0);
             }
+    // A narrow lower periphery for the next walking step. Only first hits
+    // from the eyes, never a vertical probe from above the destination.
+    if (firstPerson &&
+        profile === "full" &&
+        p.isOnGround &&
+        rotation.x >= -2 &&
+        rotation.x < 30) {
+        const ahead = direction(rotation.y);
+        const down = p.location.y - eye.y;
+        for (const distance of [0.875, 1.25, 1.625])
+            for (const side of [-0.25, 0, 0.25])
+                hit({
+                    x: ahead.x * distance + right.x * side,
+                    y: down,
+                    z: ahead.z * distance + right.z * side,
+                }, false, true);
+    }
     const visible = [];
     const scanEntities = profile !== "escort" && profile !== "personal";
     const scanMovement = scanEntities && !firstPerson;
@@ -268,7 +291,7 @@ export function observeAgent(p, self, profile = "full", firstPerson = false) {
         try {
             const b = e.getAABB();
             // Same point must be within the view and unoccluded; avoid hidden entity leaks.
-            const points = firstPerson
+            const points = firstPerson && e.typeId !== "minecraft:player"
                 ? [b.center, e.getHeadLocation()]
                 : [e.getHeadLocation(), b.center];
             for (const x of [-0.8, 0.8])
@@ -353,7 +376,7 @@ export function observeAgent(p, self, profile = "full", firstPerson = false) {
             right: scanMovement && safeMove(p, 0, 1),
         },
         sampling: {
-            rays: profile === "full" ? 45 : 0,
+            rays,
             entity_limit: scanEntities ? 32 : 0,
             complete: false,
             profile,

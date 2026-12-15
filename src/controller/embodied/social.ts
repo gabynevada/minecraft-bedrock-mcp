@@ -21,13 +21,24 @@ export function visiblePlayers(frame: Frame) {
   );
 }
 
+export function visibleHazard({ view }: Frame) {
+  return view.blocks.some(
+    (b) =>
+      b.distance < 5 &&
+      /^minecraft:(lava|fire|soul_fire|magma|powder_snow)$/.test(b.block)
+  );
+}
+
 export type SocialState = {
   group?: string[];
   // A turn hint, never permission to move. Invalidated by movement or interruption.
   bearing?: { name: string; yaw: number; at: number };
   scans: number;
+  idle?: { since: number; side: number };
+  inspectedFooting?: boolean;
   stalled?: boolean;
   detour?: number;
+  returnYaw?: number;
 };
 
 function mentioned(intent: string, name: string) {
@@ -38,12 +49,68 @@ function mentioned(intent: string, name: string) {
   ).test(intent);
 }
 
+const idleInterval = 5000;
 const ask = "Can someone in my group call out?";
 const reply = "I'm here. Look for me nearby.";
 const turn = (yaw: number, pitch: number): Command => ({
   tool: "look",
   args: { yaw, pitch },
 });
+
+// Only the current observation authorizes movement. When a glance reveals
+// a safe step, take it before lifting the view or we can lose the same
+// evidence and oscillate between the two angles.
+function followPitch(
+  frame: Frame,
+  group: Person[],
+  far: boolean,
+  needsCheck: boolean,
+  inspected: boolean
+) {
+  const { view } = frame;
+  const faces = group.map((e) =>
+    e.pitch === undefined ? 0 : view.pitch + e.pitch
+  );
+  if (!far) return faces.reduce((sum, p) => sum + p, 0) / faces.length;
+  if (inspected && !needsCheck) return view.pitch;
+  const panel = view.blocks.some(
+    (b) => b.block.endsWith("_door") && b.distance < 2.5 && Math.abs(b.yaw) < 25
+  );
+  if (panel)
+    return passageTurn(view) !== undefined
+      ? view.pitch
+      : Math.max(28, view.pitch);
+  if (view.level_walk_ahead) return 0;
+  const lower = view.blocks.some(
+    (b) =>
+      b.face === "Up" &&
+      (b.step_height ?? 0) < -0.6 &&
+      b.distance < 3.5 &&
+      Math.abs(b.yaw) < 25
+  );
+  if (lower) return Math.max(0, Math.min(38, Math.min(...faces) + 23.5));
+  if (needsCheck && !visibleHazard(frame)) return Math.max(view.pitch, 21);
+  return view.pitch;
+}
+
+function idleGlance(
+  idle: SocialState["idle"],
+  frame: Frame,
+  group: Person[],
+  now: number
+) {
+  if (
+    !idle ||
+    now - idle.since < idleInterval ||
+    visibleHazard(frame) ||
+    frame.view.visible.some(
+      (e) => e.distance <= 8 && e.type !== "player" && e.type !== "item"
+    )
+  )
+    return 0;
+  const yaw = idle.side * 16;
+  return group.every((e) => Math.abs(e.yaw - yaw) < 34) ? yaw : 0;
+}
 
 export function socialChoices(
   plan: Plan,
@@ -82,27 +149,32 @@ export function socialChoices(
     const blocked = view.visible.some(
       (e) => e.distance < 2.5 && Math.abs(e.yaw) < 25 && e.type !== "item"
     );
-    // Keep companions near the top of the 50° vertical view while checking
-    // footing. A fixed pitch misses lower landings and loses uphill players.
-    const pitch = Math.max(
-      0,
-      Math.min(
-        38,
-        ...group.map((e) =>
-          e.pitch === undefined ? 21 : view.pitch + e.pitch + 23.5
-        )
-      )
-    );
     const align = passageTurn(view);
+    const pitch = followPitch(
+      frame,
+      group,
+      far,
+      !clear && !blocked,
+      !!state.inspectedFooting
+    );
+    const glance =
+      plan.mode === "role" &&
+      !far &&
+      Math.abs(yaw) <= 6 &&
+      Math.abs(view.pitch - pitch) <= 4
+        ? idleGlance(state.idle, frame, group, now)
+        : 0;
     const straighten =
       far &&
       align !== undefined &&
       Math.abs(align) >= 1 &&
       Math.abs(yaw - align) < 20;
+    const yawTolerance = !far ? 6 : align !== undefined ? 20 : 10;
     const aim =
       straighten ||
-      Math.abs(yaw) > (align !== undefined ? 20 : 10) ||
-      (far && Math.abs(view.pitch - pitch) > 3);
+      glance !== 0 ||
+      Math.abs(yaw) > yawTolerance ||
+      Math.abs(view.pitch - pitch) > 4;
     const hurry =
       group.every((e) => e.distance > 9) &&
       sprintFooting(frame) &&
@@ -127,12 +199,32 @@ export function socialChoices(
               ? "Approach one short safe step."
               : "Hold position and keep watch."),
         command: aim
-          ? turn(straighten ? align : yaw, pitch - view.pitch)
+          ? turn(straighten ? align : glance || yaw, pitch - view.pitch)
           : approach
             ? movement
             : { tool: "wait", args: { after: view.cursor, duration_ms: 400 } },
       };
-    if (named.length === 1 && group.length === 1) {
+    if (
+      plan.mode === "role" &&
+      canChat &&
+      roster &&
+      visibleHazard(frame) &&
+      !memory.episodes.some(
+        (e) => e.skill === "warn_group" && now - e.at < 60000
+      )
+    )
+      offers["warn_group"] = {
+        targets,
+        description:
+          "Warn visible companions about the hazard you can see nearby.",
+        command: {
+          tool: "chat",
+          args: {
+            message: "Watch your step. I see dangerous terrain near me.",
+          },
+        },
+      };
+    if (plan.mode === "task" && named.length === 1 && group.length === 1) {
       const person = group[0]!;
       offers["confirm_found"] = {
         targets,
@@ -210,6 +302,14 @@ export function updateSearch(
   now: number,
   plan: Plan
 ) {
+  // A side inspection can find a dead end. Restore the heading even if
+  // there is no safe diagonal step to take.
+  if (
+    plan.mode === "role" &&
+    (skill === "inspect_left" || skill === "inspect_right")
+  )
+    state.returnYaw = skill === "inspect_left" ? 55 : -55;
+  else if (skill !== "detour") delete state.returnYaw;
   if (skill === "inspect_left" || skill === "inspect_right")
     state.detour = skill === "inspect_left" ? -1 : 1;
   else delete state.detour;
@@ -219,6 +319,25 @@ export function updateSearch(
       before.view.visible.some((e) => e.name === name && e.distance > 4)
     );
   }
+  state.inspectedFooting =
+    skill === "follow_group" &&
+    command.tool === "look" &&
+    command.args.pitch > 0 &&
+    before.view.pitch + command.args.pitch >= 17;
+  if (
+    plan.mode === "role" &&
+    skill === "follow_group" &&
+    command.tool === "wait" &&
+    !state.stalled
+  )
+    state.idle ??= { since: now, side: 1 };
+  else if (state.idle && skill === "follow_group" && command.tool === "look") {
+    const { side, since } = state.idle;
+    state.idle = {
+      since: now,
+      side: now - since >= idleInterval ? -side : side,
+    };
+  } else delete state.idle;
   if (skill === "follow_group" && targets) state.group ??= targets;
   if (skill === "search_players") {
     delete state.bearing;

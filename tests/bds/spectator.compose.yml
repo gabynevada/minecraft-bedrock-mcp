@@ -1,0 +1,5 @@
+# Local graphical observer only. This server uses offline authentication.
+services:
+  minecraft-bedrock:
+    ports:
+      - "127.0.0.1:19132:19132/udp"
