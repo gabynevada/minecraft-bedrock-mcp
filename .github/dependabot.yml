@@ -10,6 +10,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Pinned by hand to the stable server's beta builds; the registry tags
+    # point at previews and older betas. See docs/development.md.
+    ignore:
+      - dependency-name: "@minecraft/*"
   - package-ecosystem: github-actions
     directory: /
     schedule:
