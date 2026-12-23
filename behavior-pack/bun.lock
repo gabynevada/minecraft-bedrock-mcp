@@ -7,7 +7,7 @@
       "devDependencies": {
         "@minecraft/server": "2.13.0-beta.1.26.71-stable",
         "@minecraft/server-gametest": "1.0.0-beta.1.26.71-stable",
-        "@minecraft/server-net": "1.0.0-beta.1.26.71-stable",
+        "@minecraft/server-net": "1.0.0-beta.11940b24",
         "typescript": "^7.1.2",
       },
     },
@@ -17,11 +17,11 @@
 
     "@minecraft/server": ["@minecraft/server@2.13.0-beta.1.26.71-stable", "", { "peerDependencies": { "@minecraft/common": "^1.2.0", "@minecraft/vanilla-data": ">=1.20.70" } }, "sha512-j7infev0MH+bSjId0iwJcs9HN0T3x3AF1s7UAd9jTNpyePM86tzTPKdrBnClkzlhWuGeA560KrRo8zKMu2XWog=="],
 
-    "@minecraft/server-admin": ["@minecraft/server-admin@1.0.0-beta.release.1.19.50", "", {}, "sha512-RVHU4LLs0gZeTntbfcUEc+WM9DEWXbl1kK+vh02kCta8KSWWmW2aGX+vNdrJjrlyAVy3+uZgzLAb3O67g24xig=="],
+    "@minecraft/server-admin": ["@minecraft/server-admin@1.0.0-beta.11940b24", "", {}, "sha512-UZ8YyB8mvF31f22+uM67gJums9d6NDgz9AQ2l4a++EHUP9uen0m3aaBaqM9RyumJpRBJbv/hslAKOyeDT01qew=="],
 
     "@minecraft/server-gametest": ["@minecraft/server-gametest@1.0.0-beta.1.26.71-stable", "", { "peerDependencies": { "@minecraft/common": "^1.0.0", "@minecraft/server": "^1.17.0 || ^2.0.0 || ^2.13.0-beta.1.26.71-stable" } }, "sha512-z8oBEIbPf3x8NUUO7z0KChfNwpXj0oVmkqWVjDhwudPxeA98lZkOe+1XJQLBN1Nb865Om6wDJx9jEz5RPXl1xA=="],
 
-    "@minecraft/server-net": ["@minecraft/server-net@1.0.0-beta.1.26.71-stable", "", { "peerDependencies": { "@minecraft/common": "^1.0.0", "@minecraft/server": "^1.17.0 || ^2.0.0", "@minecraft/server-admin": "^1.0.0-beta.1.26.71-stable" } }, "sha512-5a1Szc6Lg4U/90W0WVaE+qbRNC6QBBgrviKJ/LNjpbguXVNn2CNOB1qIPW7++zPnOgjBT/qc3/IwVQdj6MvlSg=="],
+    "@minecraft/server-net": ["@minecraft/server-net@1.0.0-beta.11940b24", "", { "dependencies": { "@minecraft/server-admin": "1.0.0-beta.11940b24" } }, "sha512-jiL03mGNpADCfvPDyydheEAhdi7J++nx5nB7Gyu3GImDlV5pv9uTwKCrnmILrLs4qJTtxhuRLKBKRlVyYDpKMw=="],
 
     "@minecraft/vanilla-data": ["@minecraft/vanilla-data@1.26.70", "", {}, "sha512-LAAogBCLjHxLHzseAeZffEB8za5eK+vJ6V8H0g5hYjCsDi+9UQR/uFrt3azSMc5nUVEb/S/sqvGrHItNd6Q/xw=="],
 
