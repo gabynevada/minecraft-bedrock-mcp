@@ -24,6 +24,7 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`               |
 | `block_query`     | `get`, `get_many`, `find`                       | `read`                   |
 | `look`            | Any player's eyes or a free camera              | Managed-player selectors |
+| `scan`            | `inspect` with `bounds`                         | `survey`, `validate_site`, snapshots, `plans` |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
 shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
@@ -34,6 +35,8 @@ agents and per-player access, none of which exist here.
 - `mcp.blood`: the MCP endpoint.
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
 - `world.blood`, `effects.blood`, `sounds.blood`, `blocks.blood`: one tool each.
+- `reader.blood`: reads a box of blocks, in slices, with its chunks loaded if necessary.
+- `scan.blood`: the `scan` tool.
 - `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
@@ -63,14 +66,22 @@ comparison of the languages.
 | One block read, Bedrock 1.26.71.1 | 101 ms | 104 ms     |
 | Eight block reads at once         | 99 ms  | 101 ms     |
 | One command                       | 202 ms | 200 ms     |
+| Scan of 16x16x16 blocks           | 401 ms | 400 ms     |
+| Scan of 32x32x32, the most        | 2.2 s  | 2.3 s      |
+| Scan of 32x32x32 blocks of air    | 300 ms | 301 ms     |
 
-The game's 50 ms ticks set the last three rows, not the language. Repeat them with:
+The scans are medians of a noisy, shared machine; the large ones varied by 0.5 s on both
+sides. The game's 50 ms ticks and its block reads set the last six rows, not the language. Repeat them with:
 
 ```sh
 bun run build                        # from the repository root
 blood build -o /tmp/blood-bridge     # from this directory
 parity/real.sh parity/reads.ts blood=/tmp/blood-bridge ts=../../dist/bedrock-mcp
+parity/real.sh parity/scan-real.ts blood=/tmp/blood-bridge ts=../../dist/bedrock-mcp
 ```
+
+`bun parity/scan.ts /tmp/blood-bridge` compares `scan` with the TypeScript bridge on fake
+worlds, without Minecraft. Its `DIFFERENCES` list names every intended difference.
 
 ## The first-person view
 
@@ -100,6 +111,8 @@ and is no faster than zlib.
 ## Known limits
 
 - At most 32 tool calls wait for the game at once. Another 256 may queue.
+- Scans share the pack in the order they ask. The TypeScript bridge also shares fairly between
+  callers, limits how many scans run at once and stops when the caller hangs up.
 - Jobs, agent events and bulk writes are not implemented.
 - `blocks` always probes whether chunks are loaded and always sends placement modes,
   without checking that an older pack supports them.

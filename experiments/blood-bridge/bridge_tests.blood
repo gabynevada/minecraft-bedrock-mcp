@@ -9,6 +9,10 @@ priv fn connected() -> State {
     s
 }
 
+priv fn State.collect(mut s: State, id: str) -> Option<str> {
+    if s.check(id) is .Ready(text) { .Some(text.clone()) } else { .None }
+}
+
 priv fn rpc(method: str, params: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}"
 }
@@ -65,7 +69,7 @@ test "registration reads the world and its players" {
 }
 
 test "MCP answers discovery, lists tools and refuses what it does not know" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
         let found = answer(hub, rpc("server/discover", ""))
@@ -74,7 +78,7 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
         let tools = listed.field("result")?.field("tools")?
         let names: Vec<str> = []
         while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
-        assert names == ["execute_command", "world", "effects", "sounds", "blocks", "block_query", "look"]
+        assert names == ["execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "scan"]
         assert answer(hub, rpc("nope", "")).status == 404
         assert answer(hub, "{").status == 400
         assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).status == 400
@@ -83,7 +87,7 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
 }
 
 test "tools check their arguments and report a missing pack" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
         let wrong = answer(hub, rpc("tools/call", r#""name":"execute_command","arguments":{"command":5},"#))
@@ -102,7 +106,7 @@ test "only local hosts on the right port may connect" {
 }
 
 test "a poll needs the current token, and one without a token never waits" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
         let gone: str = r#"{"tasks":[],"connected":false}"#
@@ -137,7 +141,7 @@ test "an offer holds the leading reads, repeats until confirmed and then is gone
 }
 
 test "a result reply carries the next read only when the pack asks" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(modern())
         defer Shared.release_mutex(move hub)
         Shared.with_mutex(hub, { mut s => for _ in 0..2 { let _ = s.enqueue(READ, 0) ?? "" } })

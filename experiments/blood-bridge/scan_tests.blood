@@ -1,0 +1,113 @@
+/// Unit tests for block volumes and the `scan` tool. `parity/scan.ts` compares both with the
+/// TypeScript bridge.
+namespace bridge
+
+const ALL_READS: Features = Features { regions: true, ranges: true, uniform: true, sparse: true, readiness: true }
+
+priv fn cell(x: i64, y: i64, z: i64) -> render.Cell { render.Cell { x, y, z } }
+
+priv fn world_named(generation: Option<str>) -> Registration {
+    Registration { world: "W", players: [], generation: generation.clone(), features: ALL_READS }
+}
+
+priv fn new_scan(b: Bounds, features: Features) -> Scan {
+    Scan {
+        bounds: b, size: b.size(), features, epoch: 0
+        volume: render.Volume { origin: b.min, size: b.size(), indices: Vec.filled(b.cells(), 0u16), palette: [] }
+        slots: Map.new<str, u16>()
+    }
+}
+
+priv fn scan_why(given: str) -> str {
+    try { let _ = read_scan_args(std.json.Cursor.new(given))?; "" } catch { BadArgs { why } => why.clone() }
+}
+
+test "a poll that another thread records later does not make the clock run backwards" {
+    let s = State.new("secret", "run")
+    s.register(world_named(.None), 1000, std.time.Timestamp { ns: 0 })
+    assert s.alive(999) && s.alive(PACK_SILENCE_NS) && !s.alive(1000 + PACK_SILENCE_NS)
+}
+
+test "one poll takes two full slices, and always at least one task" {
+    let s = State.new("secret", "run")
+    s.register(world_named(.None), 0, std.time.Timestamp { ns: 0 })
+    for _ in 0..3 { let _ = s.enqueue_sized("\"type\":\"blockQueryOp\"", 40, 0)? }
+    let _ = s.enqueue_sized("\"type\":\"cmd\"", 500, 0)?
+    let taken: Vec<u64> = []
+    for _ in 0..4 { taken.push(std.json.Value.parse(s.take_tasks())?.len()) }
+    assert taken == [2, 1, 1, 0]
+}
+
+test "a lost connection fails its tasks, and the same world later removes its ticking areas" {
+    let s = State.new("secret", "run")
+    s.register(world_named(.Some("g")), 0, std.time.Timestamp { ns: 0 })
+    let task = s.enqueue("\"type\":\"cmd\"", 0)?
+    let area = s.claim_area(5)
+    s.disconnect()
+    assert s.check(task) is .Lost && s.epoch == 1 && s.queued() == 0
+    s.register(world_named(.Some("g")), 1, std.time.Timestamp { ns: 0 })
+    let sent = s.take_tasks()
+    assert sent.contains("tickingarea remove $area") && s.cleaning()
+    let id = std.json.Value.parse(sent)?.at(0)?.get("id")?.as_str() ?? ""
+    assert !s.complete(id, r#"{"statusCode":0}"#) && !s.cleaning() && s.areas.len() == 0
+}
+
+test "another world does not get the areas of the last one" {
+    let s = State.new("secret", "run")
+    s.register(world_named(.Some("g")), 0, std.time.Timestamp { ns: 0 })
+    let _ = s.claim_area(5)
+    s.register(world_named(.Some("h")), 1, std.time.Timestamp { ns: 0 })
+    assert s.epoch == 1 && s.areas.len() == 0 && s.queued() == 0
+}
+
+test "a feature counts only with the one it builds on" {
+    let hello = r#"{"worldName":"W","players":[],"capabilities":{"regionReads":true,"sparseRegions":true,"regionRanges":1}}"#
+    assert read_registration(hello)?.features == Features { regions: true }
+    assert read_registration(hello.replace("regionRanges\":1", "uniformRegions\":true"))?.features == Features { regions: true, uniform: true, sparse: true }
+    assert read_registration(HELLO)?.features == Features {}
+}
+
+test "a retry reads untouched slices in full, large gaps as runs and small ones as cells" {
+    let s = new_scan(Bounds.of(cell(0, 0, 0), cell(127, 0, 63)), ALL_READS)
+    let start = s.plan()
+    assert start.slices.len() == 4 && start.cells.len() == 0 && start.whole
+    s.first = false
+    s.volume.indices = Vec.filled(8192, 1u16)
+    for i in 0..2048 { s.volume.indices[i] = 0 }
+    s.untouched = [0]
+    for i in 0..600 { s.volume.indices[2048 + i * 2] = 0 }
+    for i in 0..513 { s.volume.indices[4096 + i] = 0 }
+    s.volume.indices[8191] = 0
+    let plan = s.plan()
+    assert plan.slices.len() == 3 && plan.cells.len() == 1 && !plan.whole
+    assert s.task(plan.slices[0]).ends_with(r#""offset":0,"count":2048"#)
+    assert s.task(plan.slices[1]).contains(r#""ranges":[[0,1],[2,1],"#)
+    assert s.task(plan.slices[2]).contains(r#""ranges":[[0,513]],"#)
+    assert s.task(plan.cells[0]).ends_with(r#""locations":[{"x":127,"y":0,"z":63}]"#)
+}
+
+test "block IDs and states are checked, and equal states are one entry" {
+    assert is_block_id("minecraft:stone", true) && is_block_id("my.mod:a/b-c", true)
+    for bad in ["stone", ":a", "a:", "a:b:c", "a/b:c", "Mod:a", "a:b c", ""] { assert !is_block_id(bad, true) }
+    let s = new_scan(Bounds.of(cell(0, 0, 0), cell(2, 0, 0)), ALL_READS)
+    let answer = r#"{"statusCode":0,"data":{"offset":0,"count":3,"palette":[{"block":"minecraft:oak_slab","states":{"b":1,"minecraft:vertical_half":"top"}},{"states":{"minecraft:vertical_half":"top","b":1},"block":"minecraft:oak_slab"},{"block":"minecraft:oak_slab","states":{"b":[]}}],"indices":[0,1,2]}}"#
+    assert s.take(Read.Slice { offset: 0, count: 3, wanted: [] }, answer)
+    assert s.volume.indices == [1, 1, 0] && s.volume.palette.len() == 1 && s.volume.palette[0].top_half
+    assert s.volume.palette[0].states == r#"{"b":1,"minecraft:vertical_half":"top"}"#
+}
+
+test "wrong arguments are named, or refused as a whole when a type is wrong" {
+    let bounds = r#""bounds":{"min":{"x":0,"y":0,"z":0},"max":{"x":1,"y":400,"z":1}}"#
+    assert scan_why("{\"action\":\"inspect\",$bounds,\"b\":1}") == "bounds.max.y: Too big: expected number to be <=319, Unrecognized key: \"b\""
+    assert scan_why("{\"action\":\"inspect\",$bounds,\"dimension\":5}") == "Invalid input"
+    assert scan_why("{\"action\":\"survey\"}").starts_with("action: ")
+    assert scan_why("{\"action\":\"inspect\",\"snapshot_id\":\"x\"}").starts_with("snapshot_id: ")
+}
+
+test "a cross-section takes the plane that shows most, from the top down" {
+    let palette: Vec<render.BlockKind> = [render.BlockKind { id: "minecraft:air" }, render.BlockKind { id: "minecraft:glass" }]
+    let v = render.Volume { origin: cell(5, 9, 7), size: cell(2, 2, 2), indices: [1, 1, 2, 1, 1, 1, 0, 1], palette: move palette }
+    assert cross_section(v, 2) == "CROSS-SECTION at z=8  (Y↑, +X→E)\ny   10 ! \ny    9 G "
+    assert cross_section(v, 1) == "CROSS-SECTION at z=8  (Y↑, +X→E)\ny    9 G "
+    assert iso_time(1_798_064_673_005) == "2026-12-23T22:24:33.005Z"
+}

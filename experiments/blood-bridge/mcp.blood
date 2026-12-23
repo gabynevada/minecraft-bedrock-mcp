@@ -23,6 +23,7 @@ fn tool_list() -> str {
         tool_entry("blocks", BLOCKS_DESCRIPTION, BLOCKS_SCHEMA, false),
         tool_entry("block_query", BLOCK_QUERY_DESCRIPTION, BLOCK_QUERY_SCHEMA, true),
         tool_entry("look", LOOK_DESCRIPTION, LOOK_SCHEMA, true),
+        entry_for_scan(),
     ]
     "[${std.text.join(tools, ",")}]"
 }
@@ -46,7 +47,7 @@ fn tool_reply(id: str, done: Outcome) -> Reply {
 }
 
 fn call(hub: Shared<Mutex<State>>, id: str, root: std.json.Cursor) -> Reply
-    needs { std.sys.Clock } fails { std.json.Bad }
+    needs { std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad }
 {
     let params = root.field("params")?
     let name = params.field("name")?.as_str()?
@@ -64,7 +65,7 @@ fn call(hub: Shared<Mutex<State>>, id: str, root: std.json.Cursor) -> Reply
 }
 
 /// Answers one JSON-RPC request body.
-pub fn answer(hub: Shared<Mutex<State>>, body: [u8]) -> Reply needs { std.sys.Clock } {
+pub fn answer(hub: Shared<Mutex<State>>, body: [u8]) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
     let id: str = "null"
     try {
         let root = std.json.Cursor.new(body)
@@ -130,7 +131,7 @@ layer McpRoutes: http.Exchange {
     }
 }
 
-layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock } {
+layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock, std.tasks.Tasks } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if access.refusal(req) is .Some(refused) { return http.Outcome.Reply(refused.clone()) }
         let done = answer(hub, req.body_bytes())
