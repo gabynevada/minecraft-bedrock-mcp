@@ -2,7 +2,7 @@
 
 Generated from installed dependencies. Each component retains its own license.
 
-## @modelcontextprotocol/client@2.5.0
+## @modelcontextprotocol/client@2.6.0
 
 License: Apache-2.0
 
@@ -227,7 +227,7 @@ CC-BY-4.0. See https://creativecommons.org/licenses/by/4.0/legalcode for
 the full license text.
 ````
 
-## @modelcontextprotocol/core@2.5.0
+## @modelcontextprotocol/core@2.6.0
 
 License: Apache-2.0
 
@@ -452,7 +452,7 @@ CC-BY-4.0. See https://creativecommons.org/licenses/by/4.0/legalcode for
 the full license text.
 ````
 
-## @modelcontextprotocol/server@2.5.0
+## @modelcontextprotocol/server@2.6.0
 
 License: Apache-2.0
 

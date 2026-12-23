@@ -13,8 +13,8 @@
     "start": "bun dist/server-pack.js",
     "dev": "bun run src/server-pack.ts",
     "debug": "bun --inspect src/server-pack.ts",
-    "pack:build": "cd behavior-pack && npm ci && npm run build",
-    "test": "bun test",
+    "pack:build": "cd behavior-pack && bun install --frozen-lockfile && bun run build",
+    "test": "bun test --parallel=4",
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage",
     "test:auto": "bun run tests/auto-test.ts",
@@ -22,7 +22,7 @@
     "test:record": "bash scripts/record-embodied.sh",
     "test:bds": "bun run tests/bds/verify.ts",
     "test:bds:full": "bash scripts/run-bds-e2e.sh",
-    "lint": "oxlint --type-aware --deny-warnings",
+    "lint": "bun lint --type-aware --max-warnings=0",
     "typecheck": "bun check",
     "typecheck:tests": "bun check -p tests/tsconfig.json",
     "format": "bun fmt",
@@ -31,17 +31,15 @@
     "release:package": "bash scripts/package-release.sh"
   },
   "dependencies": {
-    "@modelcontextprotocol/client": "^2.5.0",
-    "@modelcontextprotocol/server": "^2.5.0",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/server": "^2.6.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5",
-    "bedrock-protocol": "^3.61.0",
-    "oxlint": "^1.97.0",
-    "oxlint-tsgolint": "^7.0.2009",
+    "@types/bun": "^1.5.0",
+    "bedrock-protocol": "^3.62.0",
     "prismarine-nbt": "^2.8.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "cmake-js": "9.0.0",
@@ -66,7 +64,7 @@
   ],
   "license": "MIT",
   "engines": {
-    "bun": ">=1.4.4"
+    "bun": ">=1.5.0"
   },
   "repository": {
     "type": "git",

@@ -17,13 +17,13 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
       - name: Check shared sources before regeneration
-        run: npm --prefix behavior-pack run sync:check
+        run: bun run --cwd behavior-pack sync:check
 
       # Before lint: type-aware rules need the pack's @minecraft types.
       - name: Build behavior pack
@@ -42,7 +42,7 @@ jobs:
         run: bun run format:check
 
       - name: Test runtime architecture and behavior
-        run: bun test
+        run: bun run test
 
       - name: Build
         run: bun run build

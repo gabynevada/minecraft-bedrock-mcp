@@ -18,7 +18,7 @@ pack. The pack polls the bridge over HTTP; there is no `/connect` step.
 
 Install dependencies with `bun install --frozen-lockfile`. Use the scripts in
 `package.json`: `bun run typecheck`, `bun run typecheck:tests`, `bun run lint`,
-`bun run format:check`, `bun test`, and `bun run build`. Run checks relevant to
+`bun run format:check`, `bun run test`, and `bun run build`. Run checks relevant to
 the change. CI runs all of these after `bun run pack:build` and checks that
 the committed pack output matches its source.
 
@@ -28,7 +28,7 @@ Shared sources are canonical in `src/transport/task-protocol.ts`,
 `bun run pack:build` generates their pack-compatible copies with
 `scripts/sync-pack-sources.mjs` before compiling.
 Edit the canonical sources, and commit the generated pack sources and scripts.
-Use `npm --prefix behavior-pack run sync:check` to check for stale copies.
+Use `bun run --cwd behavior-pack sync:check` to check for stale copies.
 
 For changes that need real Minecraft validation, use the `local-test-world`
 skill. For in-game building, player actions, and verification, select the
