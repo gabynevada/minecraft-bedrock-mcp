@@ -129,7 +129,7 @@ fn run() needs { std.sys.Stdio } fails { std.sys.IoError, bridge.geometry.Endles
     std.sys.Stdio.write_out(out)?
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn main() -> u8 needs { std.sys.Host } {
     try { run()? } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("parity: $kind $path")

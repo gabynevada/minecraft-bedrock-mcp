@@ -43,6 +43,30 @@ fn cuboid(x: f64, y: f64, z: f64, x2: f64, y2: f64, z2: f64) -> Cuboid {
     Cuboid { from: Point { x, y, z }, to: Point { x: x2, y: y2, z: z2 } }
 }
 
+/// Points that follow each other along z, one step apart.
+@derive(Copy) struct Strip { from: Point, count: u64 }
+
+/// Gathers the points into strips, in the order given. Most shapes list their blocks along z, so
+/// that few strips are left to sort.
+fn strips_of(points: [Point]) -> Vec<Strip> {
+    let out: Vec<Strip> = []
+    let start = points[0]
+    let last = start.z
+    let count: u64 = 0
+    for p in points {
+        if count > 0 && p.z == last + 1.0 && p.x == start.x && p.y == start.y {
+            count += 1
+        } else {
+            if count > 0 { out.push(Strip { from: start, count }) }
+            start = p
+            count = 1
+        }
+        last = p.z
+    }
+    out.push(Strip { from: start, count })
+    out
+}
+
 /// The different coordinates of some points along one axis, in order.
 struct Scale {
     values: Vec<f64>
@@ -55,24 +79,38 @@ const ABSENT: u32 = 0xffff_ffff
 /// The longest table of coordinates.
 const MAX_REACH: f64 = 65_536.0
 
-/// Finds the coordinates that `pick` takes from each point.
-fn Scale.of(points: [Point], pick: |Point| -> f64) -> Scale {
-    let low = pick(points[0])
+/// Finds the coordinates that `pick` takes from the start of each strip. With `along`, the strips
+/// run along this axis, and all of their coordinates count.
+fn Scale.of(strips: [Strip], along: bool, pick: |Point| -> f64) -> Scale {
+    let low = pick(strips[0].from)
     let high = low
-    for p in points {
-        let v = pick(p)
+    for s in strips {
+        let v = pick(s.from)
         low = std.f64.min(low, v)
-        high = std.f64.max(high, v)
+        high = std.f64.max(high, if along { v + (s.count - 1).to_f64() } else { v })
     }
     let values: Vec<f64> = []
     if high - low < MAX_REACH {
-        let found: Vec<f64> = Vec.filled((high - low + 0.5).to_u64() + 1, std.f64.NAN)
+        let found: Vec<f64> = Vec.filled((high - low).to_u64() + 3, std.f64.NAN)
         let even = true
-        for p in points {
+        // The longest stretch of `found` that one strip filled.
+        let known: u64 = 0
+        let known_end: u64 = 0
+        for s in strips {
             // Adding zero turns -0 into 0.
-            let v = pick(p) + 0.0
+            let v = pick(s.from) + 0.0
             let i = (v - low + 0.5).to_u64()
-            if std.f64.is_nan(found[i]) { found[i] = v } else if found[i] != v { even = false }
+            let end = i + if along { s.count } else { 1 }
+            // Equal numbers stay equal as one is added to both again and again.
+            if i >= known && end <= known_end && found[i] == v { continue }
+            for k in i..end {
+                if std.f64.is_nan(found[k]) { found[k] = v } else if found[k] != v { even = false }
+                v += 1.0
+            }
+            if end - i > known_end - known {
+                known = i
+                known_end = end
+            }
         }
         if even {
             let places: Vec<u32> = Vec.filled(found.len(), ABSENT)
@@ -84,7 +122,13 @@ fn Scale.of(points: [Point], pick: |Point| -> f64) -> Scale {
             return Scale { values: move values, places: move places }
         }
     }
-    for p in points { values.push(pick(p) + 0.0) }
+    for s in strips {
+        let v = pick(s.from) + 0.0
+        for _ in 0..if along { s.count } else { 1 } {
+            values.push(v)
+            v += 1.0
+        }
+    }
     std.slice.sort_f64(mut values.view_of_mut())
     values.dedup()
     Scale { values: move values, places: [] }
@@ -97,6 +141,17 @@ fn Scale.place(s: Scale, v: f64) -> u64 {
 
 /// Whether coordinate `i` directly follows the one before it, so that one fill can hold both.
 fn Scale.touches(s: Scale, i: u64) -> bool { s.values[i] == s.values[i - 1] + 1.0 }
+
+/// For each coordinate, how many follow each other from it on, itself included.
+fn Scale.stretches(s: Scale) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(s.values.len(), 1u64)
+    let i = s.values.len() - 1
+    while i > 0 {
+        if s.touches(i) { out[i - 1] = out[i] + 1 }
+        i -= 1
+    }
+    out
+}
 
 /// The blocks that no fill covers yet. A row holds the blocks that share x and y, one bit for each
 /// coordinate along z. Only rows with blocks exist, ordered by x and then y.
@@ -142,28 +197,29 @@ fn Rows.run(r: Rows, row: u64, z: u64, most: u64) -> u64 {
     std.num.min(found, most)
 }
 
-/// Clears `count` blocks of a row from `z` on.
-fn Rows.clear(mut r: Rows, row: u64, z: u64, count: u64) {
+/// Adds `count` blocks to a row from `z` on, or takes them away.
+fn Rows.mark(mut r: Rows, row: u64, z: u64, count: u64, present: bool) {
     let at = z
     let left = count
     while left > 0 {
         let here = std.num.min(left, 64 - at % 64)
         let mask = (0xffff_ffff_ffff_ffff >> (64 - here)) << (at % 64)
-        r.bits[row * r.width + at / 64] &= ~mask
+        let word = row * r.width + at / 64
+        r.bits[word] = if present { r.bits[word] | mask } else { r.bits[word] & ~mask }
         at += here
         left -= here
     }
 }
 
-/// Sorts the points into rows.
-fn Rows.of(points: [Point], xs: Scale, ys: Scale, zs: Scale) -> Rows {
+/// Sorts the strips into rows.
+fn Rows.of(strips: [Strip], xs: Scale, ys: Scale, zs: Scale) -> Rows {
     let depth = ys.values.len()
     let width = (zs.values.len() + 63) / 64
     let cells = xs.values.len() * depth
     let r = Rows { x: [], y: [], bits: [], width, depth, table: [] }
-    if cells <= points.len() * 4 + 65_536 {
+    if cells <= strips.len() * 4 + 65_536 {
         let table: Vec<u32> = Vec.filled(cells, ABSENT)
-        for p in points { table[xs.place(p.x) * depth + ys.place(p.y)] = 0 }
+        for s in strips { table[xs.place(s.from.x) * depth + ys.place(s.from.y)] = 0 }
         for i in 0..cells {
             if table[i] == ABSENT { continue }
             table[i] = r.x.len().to_u32()
@@ -172,8 +228,8 @@ fn Rows.of(points: [Point], xs: Scale, ys: Scale, zs: Scale) -> Rows {
         }
         r.table = move table
     } else {
-        let keys: Vec<u64> = Vec.with_capacity<u64>(points.len())
-        for p in points { keys.push(xs.place(p.x) * depth + ys.place(p.y)) }
+        let keys: Vec<u64> = Vec.with_capacity<u64>(strips.len())
+        for s in strips { keys.push(xs.place(s.from.x) * depth + ys.place(s.from.y)) }
         keys.sort()
         keys.dedup()
         for key in keys {
@@ -182,10 +238,18 @@ fn Rows.of(points: [Point], xs: Scale, ys: Scale, zs: Scale) -> Rows {
         }
     }
     r.bits = Vec.filled(r.x.len() * width, 0u64)
-    for p in points {
-        let row = r.find(xs.place(p.x), ys.place(p.y)) ?? continue
-        let z = zs.place(p.z)
-        r.bits[row * width + z / 64] |= 1u64 << (z % 64)
+    for s in strips {
+        let row = r.find(xs.place(s.from.x), ys.place(s.from.y)) ?? continue
+        if zs.places.len() > 0 {
+            r.mark(row, zs.place(s.from.z), s.count, true)
+        } else {
+            // Other coordinates may lie between those of the strip.
+            let z = s.from.z
+            for _ in 0..s.count {
+                r.mark(row, zs.place(z), 1, true)
+                z += 1.0
+            }
+        }
     }
     r
 }
@@ -195,11 +259,13 @@ fn Rows.of(points: [Point], xs: Scale, ys: Scale, zs: Scale) -> Rows {
 pub fn optimize(points: [Point]) -> Plan {
     let fills: Vec<Cuboid> = []
     if points.len() == 0 { return Plan { fills: move fills, blocks: 0.0 } }
-    let xs = Scale.of(points, { p => p.x })
-    let ys = Scale.of(points, { p => p.y })
-    let zs = Scale.of(points, { p => p.z })
-    let rows = Rows.of(points, xs, ys, zs)
+    let strips = strips_of(points)
+    let xs = Scale.of(strips, false, { p => p.x })
+    let ys = Scale.of(strips, false, { p => p.y })
+    let zs = Scale.of(strips, true, { p => p.z })
+    let rows = Rows.of(strips, xs, ys, zs)
     let blocks = rows.bits.fold(0u64, { sum, word => sum + word.popcount() })
+    let stretches = zs.stretches()
     // The rows that the current fill covers.
     let covered: Vec<u64> = []
     for first in 0..rows.x.len() {
@@ -231,10 +297,9 @@ pub fn optimize(points: [Point]) -> Plan {
                     }
                     y2 += 1
                 }
-                let depth: u64 = 1
-                while z + depth < zs.values.len() && zs.touches(z + depth) { depth += 1 }
+                let depth = stretches[z]
                 for row in covered { depth = rows.run(row, z, depth) }
-                for row in covered { rows.clear(row, z, depth) }
+                for row in covered { rows.mark(row, z, depth, false) }
                 fills.push(Cuboid {
                     from: Point { x: xs.values[x], y: ys.values[y], z: zs.values[z] }
                     to: Point { x: xs.values[x2], y: ys.values[y2], z: zs.values[z + depth - 1] }

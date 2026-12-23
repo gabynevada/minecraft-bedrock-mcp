@@ -97,16 +97,41 @@ fn Ruler.around(center: f64, reach: f64, unit: f64) -> Ruler fails { Endless } {
     Ruler { at: move at, square: move square }
 }
 
+/// The part of a row along z that lies within some distance of the centre: from `low` up to but not
+/// including `high`. It changes little from one row to the next, so each search starts at the last.
+@derive(Copy) struct Reach { low: u64, high: u64 }
+
+/// Finds the part for the next row. `inside` must hold for one stretch around `middle`, or nowhere.
+fn Reach.follow(mut r: Reach, middle: u64, count: u64, inside: |u64| -> bool) {
+    if !inside(middle) {
+        r.low = middle
+        r.high = middle
+        return
+    }
+    while r.low > 0 && inside(r.low - 1) { r.low -= 1 }
+    while !inside(r.low) { r.low += 1 }
+    if r.high <= middle { r.high = middle + 1 }
+    while r.high < count && inside(r.high) { r.high += 1 }
+    while !inside(r.high - 1) { r.high -= 1 }
+}
+
 /// The blocks whose distance from the centre lies between `inner` and `outer`.
 fn ball(xs: Ruler, ys: Ruler, zs: Ruler, inner: f64, outer: f64) -> Vec<Point> {
     let out: Vec<Point> = []
+    let count = zs.at.len()
+    let middle: u64 = 0
+    for k in 1..count { if zs.square[k] < zs.square[middle] { middle = k } }
+    let solid = Reach { low: middle, high: middle }
+    let hole = Reach { low: middle, high: middle }
     for i in 0..xs.at.len() {
         for j in 0..ys.at.len() {
             let flat = xs.square[i] + ys.square[j]
-            for k in 0..zs.at.len() {
-                let d = (flat + zs.square[k]).sqrt()
-                if d <= outer && d >= inner { out.push(Point { x: xs.at[i], y: ys.at[j], z: zs.at[k] }) }
-            }
+            // Squares, sums and roots all round without changing the order, so each row has one part.
+            solid.follow(middle, count) { k => (flat + zs.square[k]).sqrt() <= outer }
+            if solid.low == solid.high { continue }
+            if inner > 0.0 { hole.follow(middle, count) { k => (flat + zs.square[k]).sqrt() < inner } }
+            for k in solid.low..hole.low { out.push(Point { x: xs.at[i], y: ys.at[j], z: zs.at[k] }) }
+            for k in hole.high..solid.high { out.push(Point { x: xs.at[i], y: ys.at[j], z: zs.at[k] }) }
         }
     }
     out
@@ -128,34 +153,61 @@ pub fn ellipsoid(center: Point, radius: Point, hollow: bool) -> Vec<Point> fails
     ball(xs, ys, zs, if hollow { 0.8 } else { 0.0 }, 1.0)
 }
 
-/// Adds a disc, or a ring, that lies across `axis` and `offset` blocks along it.
-fn add_circle(mut out: Vec<Point>, center: Point, radius: f64, axis: Axis, offset: f64, hollow: bool) {
+/// `count` blocks of a disc in a row, from `b` on, at `a` across it.
+@derive(Copy) struct Chord { a: f64, b: f64, count: u64 }
+
+/// The rows of a disc, or of a ring.
+fn chords(radius: f64, hollow: bool) -> Vec<Chord> {
     let reach = radius.floor()
-    let inner = if hollow { radius - 1.0 } else { 0.0 }
+    let out: Vec<Chord> = []
+    // How far a row goes to each side, and how far its hole does. The hole is -1 where there is none.
+    let far = 0.0
+    let hole = -1.0
     // At a radius below one, JavaScript counts from -0, which a centre at -0 lets through.
     let a = -reach
     while a <= reach {
-        let b = -reach
-        while b <= reach {
-            let d = (a * a + b * b).sqrt()
-            if d <= radius && d >= inner {
-                out.push(match axis {
-                    .Y => Point { x: center.x + a, y: center.y + offset, z: center.z + b },
-                    .X => Point { x: center.x + offset, y: center.y + a, z: center.z + b },
-                    .Z => Point { x: center.x + a, y: center.y + b, z: center.z + offset },
-                })
-            }
-            b += 1.0
+        let flat = a * a
+        while far < reach && (flat + (far + 1.0) * (far + 1.0)).sqrt() <= radius { far += 1.0 }
+        while far > 0.0 && (flat + far * far).sqrt() > radius { far -= 1.0 }
+        if hollow {
+            while hole < far && (flat + (hole + 1.0) * (hole + 1.0)).sqrt() < radius - 1.0 { hole += 1.0 }
+            while hole >= 0.0 && (flat + hole * hole).sqrt() >= radius - 1.0 { hole -= 1.0 }
+        }
+        let start = if reach == 0.0 { -0.0 } else { 0.0 - far }
+        if hole < 0.0 {
+            out.push(Chord { a, b: start, count: (2.0 * far).to_u64() + 1 })
+        } else if hole < far {
+            let count = (far - hole).to_u64()
+            out.push(Chord { a, b: start, count })
+            out.push(Chord { a, b: hole + 1.0, count })
         }
         a += 1.0
+    }
+    out
+}
+
+/// Adds a disc that lies across `axis`, `offset` blocks along it.
+fn add_disc(mut out: Vec<Point>, disc: [Chord], center: Point, axis: Axis, offset: f64) {
+    let c = center
+    for row in disc {
+        let b = row.b
+        for _ in 0..row.count {
+            out.push(match axis {
+                .Y => Point { x: c.x + row.a, y: c.y + offset, z: c.z + b },
+                .X => Point { x: c.x + offset, y: c.y + row.a, z: c.z + b },
+                .Z => Point { x: c.x + row.a, y: c.y + b, z: c.z + offset },
+            })
+            b += 1.0
+        }
     }
 }
 
 pub fn cylinder(center: Point, radius: f64, height: f64, axis: Axis, hollow: bool) -> Vec<Point> {
     let out: Vec<Point> = []
+    let disc = chords(radius, hollow)
     let level = 0.0
     while level < height {
-        add_circle(mut out, center, radius, axis, level, hollow)
+        add_disc(mut out, disc, center, axis, level)
         level += 1.0
     }
     out
@@ -172,7 +224,7 @@ pub fn paraboloid(center: Point, radius: f64, height: f64, opening: Opening, hol
         let y = if opening == .Up { level } else { height - 1.0 - level }
         let reach = radius * (level / (height - 1.0)).sqrt()
         if reach > 0.0 {
-            add_circle(mut out, Point { x: center.x, y: center.y + y, z: center.z }, reach, .Y, 0.0, hollow)
+            add_disc(mut out, chords(reach, hollow), Point { x: center.x, y: center.y + y, z: center.z }, .Y, 0.0)
         }
         level += 1.0
     }
@@ -187,37 +239,70 @@ pub fn hyperboloid(center: Point, radius: f64, height: f64, waist: f64, hollow: 
         let y = level - height / 2.0
         let along = y / (height / 2.0)
         let reach = radius * (waist * waist + along * along).sqrt()
-        add_circle(mut out, Point { x: center.x, y: center.y + y, z: center.z }, reach, .Y, 0.0, hollow)
+        add_disc(mut out, chords(reach, hollow), Point { x: center.x, y: center.y + y, z: center.z }, .Y, 0.0)
         level += 1.0
     }
     out
 }
 
-/// The sines and cosines of `count` angles spread evenly over a full turn.
-fn turn_table(count: f64) -> Vec<(f64, f64)> {
-    let out: Vec<(f64, f64)> = []
-    let i = 0.0
-    while i < count {
-        out.push(bridge.render.sin_cos(std.f64.TAU * i / count))
-        i += 1.0
-    }
-    out
+/// How close to the middle between two blocks a sampled coordinate counts as undecided.
+const UNSURE: f64 = 0.000001
+/// Coordinates beyond this are never decided from an estimate.
+const SURE_LIMIT: f64 = 1.0e9
+
+/// Whether an estimate of `x`, off by a few of its last bits, rounds to the same block as `x`, and
+/// to the same zero.
+fn is_sure(x: f64) -> bool {
+    let size = x.abs()
+    size > UNSURE && size < SURE_LIMIT && (size - size.floor() - 0.5).abs() > UNSURE
+}
+
+/// Angles spread evenly over a full turn, with their sines and cosines. The exact ones take far
+/// longer, so each is only worked out when an estimate cannot decide which block a point is in.
+struct Turns { count: f64, estimates: Vec<(f64, f64)>, exact: Vec<Option<(f64, f64)>> }
+
+fn Turns.of(count: f64) -> Turns {
+    let n = count.to_u64()
+    let estimates = Vec.from_fn<(f64, f64)>(n, { i => std.f64.sin_cos(std.f64.TAU * i.to_f64() / count) })
+    Turns { count, estimates: move estimates, exact: Vec.filled(n, Option<(f64, f64)>.None) }
+}
+
+fn Turns.at(mut t: Turns, i: u64) -> (f64, f64) {
+    if t.exact[i] is .Some(known) { return known }
+    let found = bridge.render.sin_cos(std.f64.TAU * i.to_f64() / t.count)
+    t.exact[i] = .Some(found)
+    found
+}
+
+/// A point on the surface of a ring, before it is rounded.
+fn ring_point(center: Point, major: f64, minor: f64, u: (f64, f64), v: (f64, f64)) -> Point {
+    let ring = major + minor * v.1
+    Point { x: center.x + ring * u.1, y: center.y + minor * v.0, z: center.z + ring * u.0 }
+}
+
+fn rounded(p: Point) -> Point {
+    Point { x: bridge.render.js_round(p.x), y: bridge.render.js_round(p.y), z: bridge.render.js_round(p.z) }
 }
 
 /// Points sampled on the surface of a ring. Several may fall on one block.
 pub fn torus(center: Point, major: f64, minor: f64, hollow: bool) -> Vec<Point> {
-    let around = turn_table(std.f64.max(16.0, bridge.render.js_round(major * 6.0)))
-    let across = turn_table(std.f64.max(8.0, bridge.render.js_round(minor * 8.0)))
-    let out: Vec<Point> = []
-    for u in around {
-        for v in across {
-            if hollow && !(v.1.abs() > 0.6) { continue }
-            let ring = major + minor * v.1
-            out.push(Point {
-                x: bridge.render.js_round(center.x + ring * u.1)
-                y: bridge.render.js_round(center.y + minor * v.0)
-                z: bridge.render.js_round(center.z + ring * u.0)
-            })
+    let around = Turns.of(std.f64.max(16.0, bridge.render.js_round(major * 6.0)))
+    let across = Turns.of(std.f64.max(8.0, bridge.render.js_round(minor * 8.0)))
+    let out: Vec<Point> = Vec.with_capacity<Point>(around.estimates.len() * across.estimates.len())
+    let kept: Vec<bool> = []
+    for j in 0..across.estimates.len() {
+        let near = across.estimates[j].1.abs()
+        let cos = if (near - 0.6).abs() > UNSURE { near } else { across.at(j).1.abs() }
+        kept.push(!hollow || cos > 0.6)
+    }
+    for i in 0..around.estimates.len() {
+        for j in 0..across.estimates.len() {
+            if !kept[j] { continue }
+            let p = ring_point(center, major, minor, around.estimates[i], across.estimates[j])
+            if !(is_sure(p.x) && is_sure(p.y) && is_sure(p.z)) {
+                p = ring_point(center, major, minor, around.at(i), across.at(j))
+            }
+            out.push(rounded(p))
         }
     }
     out
@@ -252,6 +337,17 @@ fn Seen.add(mut s: Seen, p: Point) {
     s.slots[i] = s.points.len().to_u32()
 }
 
+/// The point of a spiral at an angle and a height above `start`, before it is rounded.
+fn spiral_point(start: Point, axis: Axis, radius: f64, turn: (f64, f64), rise: f64) -> Point {
+    let a = turn.1 * radius
+    let b = turn.0 * radius
+    match axis {
+        .Y => Point { x: start.x + a, y: start.y + rise, z: start.z + b },
+        .X => Point { x: start.x + rise, y: start.y + a, z: start.z + b },
+        .Z => Point { x: start.x + a, y: start.y + b, z: start.z + rise },
+    }
+}
+
 /// A spiral that starts beside `start` and climbs `height` blocks along `axis`.
 pub fn helix(start: Point, height: f64, radius: f64, turns: f64, axis: Axis) -> Vec<Point> {
     let along = std.f64.TAU * radius * turns
@@ -260,16 +356,13 @@ pub fn helix(start: Point, height: f64, radius: f64, turns: f64, axis: Axis) -> 
     let i = 0.0
     while i <= count {
         let progress = i / count
-        let (sin, cos) = bridge.render.sin_cos(turns * 2.0 * std.f64.PI * progress)
-        let a = cos * radius
-        let b = sin * radius
+        let angle = turns * 2.0 * std.f64.PI * progress
         let rise = height * progress
-        let p = match axis {
-            .Y => Point { x: start.x + a, y: start.y + rise, z: start.z + b },
-            .X => Point { x: start.x + rise, y: start.y + a, z: start.z + b },
-            .Z => Point { x: start.x + a, y: start.y + b, z: start.z + rise },
+        let p = spiral_point(start, axis, radius, std.f64.sin_cos(angle), rise)
+        if !(is_sure(p.x) && is_sure(p.y) && is_sure(p.z)) {
+            p = spiral_point(start, axis, radius, bridge.render.sin_cos(angle), rise)
         }
-        seen.add(Point { x: bridge.render.js_round(p.x), y: bridge.render.js_round(p.y), z: bridge.render.js_round(p.z) })
+        seen.add(rounded(p))
         i += 1.0
     }
     let Seen { points, .. } = move seen
