@@ -49,6 +49,8 @@ interface Side {
 /** Changes both outcomes so that the rest compares strictly, after checking the difference. */
 type Settle = (ts: Outcome, blood: Outcome, side: Side) => Promise<void> | void;
 
+const INVALID_REPLY = "The pack returned an invalid result";
+
 const KNOWN_DIFFERENCES = {
   connectTime: {
     reason:
@@ -106,9 +108,91 @@ const KNOWN_DIFFERENCES = {
       blood.envelope!["message"] = a;
     },
   },
+  engineError: {
+    reason:
+      "When the pack's reply lacks a part, TypeScript reports its JavaScript engine's own error text. Blood says that the result is invalid.",
+    settle: (ts, blood) => {
+      const [a, b] = [ts, blood].map((o) => words(o.envelope?.["message"]));
+      const start = /^(?:\w+ )*error: /.exec(a!)![0];
+      assert.match(
+        a!.slice(start.length),
+        /^(?:undefined|null) is not (?:an object|a function)|is not a function/
+      );
+      assert.equal(b, `${start}${INVALID_REPLY}`);
+      blood.envelope!["message"] = a!;
+    },
+  },
+  madeUpValue: {
+    reason:
+      "When a value in the pack's reply is missing or has the wrong type, TypeScript shows undefined or NaN, or converts it. Blood reports an invalid result instead.",
+    settle: (ts, blood) => {
+      assert.match(
+        words(ts.envelope?.["message"]),
+        /undefined|NaN|\[object Object\]|Matched 7 /
+      );
+      assert.equal(blood.envelope!["success"], false);
+      assert(words(blood.envelope!["message"]).endsWith(INVALID_REPLY));
+      // TypeScript may go on searching with what it made up.
+      assert.deepEqual(ts.tasks.slice(0, blood.tasks.length), blood.tasks);
+      Object.assign(ts, structuredClone(blood));
+    },
+  },
+  randomScatter: {
+    reason:
+      "A scatter without a seed is random on both bridges. Each must keep its points within the radius.",
+    settle: (ts, blood) => {
+      for (const { tasks } of [ts, blood]) {
+        const spawn = tasks.find((t) => t["op"] === "spawn_owned")!;
+        const points = spawn["positions"] as Array<Record<string, number>>;
+        assert.equal(points.length, 40);
+        assert(new Set(points.map((p) => JSON.stringify(p))).size > 20);
+        for (const p of points)
+          // Rounding down moves a point by less than one block each way.
+          assert(Math.hypot(p["x"]! + 0.5, p["z"]! + 0.5) <= 9 + Math.SQRT1_2);
+        const low = ["x", "y", "z"].map((k) =>
+          Math.min(...points.map((p) => p[k]!))
+        );
+        const high = ["x", "y", "z"].map((k) =>
+          Math.max(...points.map((p) => p[k]!))
+        );
+        const box = [...low, ...high].join(" ");
+        assert.equal(tasks[0]!["cmd"], `tickingarea add ${box} AREA_0`);
+        const corner = ([x, y, z]: number[]) => ({ x, y, z });
+        assert.deepEqual(tasks[1]!["from"], corner(low));
+        assert.deepEqual(tasks[1]!["to"], corner(high));
+      }
+      for (const o of [ts, blood]) {
+        const spawn = o.tasks.find((t) => t["op"] === "spawn_owned")!;
+        const entities = dataOf(o)["entities"] as JsonObject[];
+        assert.deepEqual(
+          entities.map((e) => e["location"]),
+          spawn["positions"]
+        );
+        for (const entity of entities) entity["location"] = "RANDOM";
+        const { tasks } = o;
+        spawn["positions"] = "RANDOM";
+        tasks[0]!["cmd"] = tasks[1]!["from"] = tasks[1]!["to"] = "RANDOM";
+      }
+    },
+  },
+  noCapabilities: {
+    reason:
+      "hub.blood does not keep the pack's capabilities. TypeScript refuses what an older pack lacks; Blood sends the task and reports the pack's own refusal.",
+    settle: (ts, blood) => {
+      const text = words(ts.envelope?.["message"]);
+      assert.match(text, /[Cc]onnected behavior pack does not support/);
+      assert(!ts.tasks.some((t) => /entityOp|biomeOp/.test(words(t["type"]))));
+      assert.equal(blood.envelope!["success"], false);
+      assert.match(
+        words(blood.envelope!["message"]),
+        /Unknown (?:entity|biome)Op/
+      );
+      Object.assign(ts, structuredClone(blood));
+    },
+  },
   unsupported: {
     reason:
-      "`sequence` and block_query `read` are out of scope. Blood neither advertises nor accepts them.",
+      "`sequence`, block_query `read` and spawns without owned:true (which run as pack jobs) are out of scope. Blood neither advertises nor accepts them.",
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts this call");
       assert(blood.invalid, "Blood refuses this call");
@@ -125,6 +209,9 @@ const OTHER_DIFFERENCES = [
   "Tool descriptions leave out what Blood does not support; DESCRIPTION_EDITS lists the changes.",
   "The advertised result schema leaves out `error` and `delivery`, which Blood never sends.",
   "Ticking-area names differ. The script checks that each bridge adds and removes the same name.",
+  "Group handles are random. The script checks that each is a new version 4 UUID and used throughout.",
+  "The entities schema requires owned:true for a spawn; SCHEMA_EDITS makes the same change to TypeScript's.",
+  "The look schema states with dependentRequired what TypeScript states with branches, so only its members are compared here. first-person.ts and look-real.ts compare the tool.",
 ];
 
 const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
@@ -144,25 +231,147 @@ const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
       ".",
     ],
   ],
+  look: [
+    [
+      " Use it to check a room from inside, a view from a window, or how a build looks from where someone will stand. For overhead/plan/elevation views use `scan`.",
+      "",
+    ],
+  ],
+  entities: [
+    [
+      "spawn requires entityType,count,x,y,z; optional",
+      "spawn requires entityType,count,x,y,z and owned:true; optional",
+    ],
+    [
+      "Set owned:true to capture exact IDs and return group_id.",
+      "It captures exact IDs and returns group_id.",
+    ],
+  ],
+  biome: [],
 };
+
+/** Changes a TypeScript schema, once its references are gone, to what Blood supports. */
+const SCHEMA_EDITS: Record<string, (schema: JsonObject) => JsonObject> = {
+  entities: (schema) => {
+    const spawn = (schema["anyOf"] as JsonObject[])[0]!;
+    const members = spawn["properties"] as Record<string, JsonObject>;
+    assert.equal(members["op"]!["const"], "spawn");
+    members["owned"]!["const"] = true;
+    (spawn["required"] as Json[]).push("owned");
+    return schema;
+  },
+  look: (schema) => {
+    const properties = membersOf(schema);
+    const player = properties["player_name"] as JsonObject;
+    const [before, after] = ["the local/first player", "the first player"];
+    assert(words(player["description"]).includes(before));
+    player["description"] = words(player["description"]).replace(before, after);
+    return { properties };
+  },
+};
+
+/** Every member that some branch allows, except the selectors of managed players. */
+function membersOf(schema: JsonObject): JsonObject {
+  const all: JsonObject = {};
+  for (const branch of (schema["anyOf"] ?? [schema]) as JsonObject[])
+    for (const [name, member] of Object.entries(
+      branch["properties"] as JsonObject
+    ))
+      if (!("not" in (member as JsonObject)) && !name.startsWith("agent"))
+        all[name] = member;
+  return all;
+}
 
 class ScriptedWorld extends FakeWorld {
   script: Script | undefined;
+  /** The handle of the newest group, which `"$GROUP"` in later arguments stands for. */
+  group = "";
+  private readonly groups = new Map<string, { owner: string; ids: string[] }>();
+  private spawned = 0;
 
   override executeTask(task: Task): TaskResult {
+    if (task.type === "entityOp" && task.op === "spawn_owned")
+      this.group = task.groupId!;
     const reply = this.script?.(task);
-    if (!reply) return super.executeTask(task);
+    if (!reply)
+      return task.type === "entityOp" && task.groupId && this.ownsGroups
+        ? this.runGroupTask(task)
+        : super.executeTask(task);
     // A reply for an unknown task is ignored, so the caller waits until it gives up.
     if (reply === "silence")
       return { id: "nobody", statusCode: 0, statusMessage: "" };
     return { id: task.id, statusCode: 0, statusMessage: "", ...reply };
   }
+
+  /** False stands for a pack from before owned groups. */
+  ownsGroups = true;
+
+  /** Owned groups as in behavior-pack/src/entity-groups.ts, with predictable entity IDs. */
+  private runGroupTask(task: Extract<Task, { type: "entityOp" }>): TaskResult {
+    const { id, op, owner, groupId } = task;
+    if (op === "spawn_owned") {
+      const ids = task.positions!.map((location) => {
+        const entity = {
+          id: `owned-${++this.spawned}`,
+          typeId: task.entityType!,
+          location,
+          nameTag: "",
+          tags: [`mcp_group_${groupId!}`],
+        };
+        this.entities.push(entity);
+        return entity.id;
+      });
+      this.groups.set(groupId!, { owner: owner!, ids });
+    }
+    const group = this.groups.get(groupId!);
+    if (!group || group.owner !== owner)
+      return {
+        id,
+        statusCode: -1,
+        statusMessage: "Error: ENTITY_GROUP_NOT_FOUND",
+      };
+    const removed = op === "group_remove" ? group.ids.splice(0).length : 0;
+    if (removed)
+      this.entities = this.entities.filter(
+        (e) => !e.tags.includes(`mcp_group_${groupId!}`)
+      );
+    const entities = this.entities.filter((e) => group.ids.includes(e.id));
+    return {
+      id,
+      statusCode: 0,
+      statusMessage: "",
+      data: {
+        group_id: groupId,
+        entity_ids: group.ids,
+        entities: entities.map((e) => ({
+          id: e.id,
+          typeId: e.typeId,
+          location: e.location,
+        })),
+        count: entities.length,
+        unavailable_ids: [],
+        ...(op === "spawn_owned" ? { spawned: group.ids.length } : {}),
+        ...(op === "group_query" ? {} : { failures: [] }),
+        ...(op === "group_remove" ? { removed, complete: true } : {}),
+      },
+    };
+  }
 }
 
-function newWorld(): ScriptedWorld {
+/** What a lane needs beyond the usual pack and its two players. */
+interface Setup {
+  players?: string[];
+  /** A pack from before owned groups and biomes. */
+  oldPack?: boolean;
+}
+
+function newWorld(setup: Setup): ScriptedWorld {
   const world = new ScriptedWorld({
-    players: [makePlayer("Gaby"), makePlayer("Ann Lee")],
+    players: (setup.players ?? ["Gaby", "Ann Lee"]).map((name) =>
+      makePlayer(name)
+    ),
   });
+  world.ownsGroups = !setup.oldPack;
   world.time = { absoluteTime: 54321, timeOfDay: 6321, day: 2 };
   world.setBlockDirect(3, 70, 4, "minecraft:oak_log", {
     pillar_axis: "x",
@@ -170,6 +379,30 @@ function newWorld(): ScriptedWorld {
     age: 3,
   });
   world.setBlockDirect(0, 64, 0, "minecraft:stone");
+  world.biomeTypes.push(
+    { id: "minecraft:lush_caves", tags: ["overworld", "caves"] },
+    { id: "minecraft:ice_plains", tags: ["overworld", "frozen"] },
+    { id: "minecraft:ice_plains_spikes", tags: ["overworld", "frozen"] },
+    { id: "minecraft:mesa", tags: ["overworld", "mesa"] },
+    { id: "minecraft:mesa_bryce", tags: ["overworld", "mesa"] },
+    { id: "minecraft:mesa2", tags: ["overworld", "mesa"] },
+    { id: "wiki:odd-place.one", tags: [] }
+  );
+  const site = (biome: string, x: number, z: number, more = {}) =>
+    world.biomeSites.push({
+      biome: `minecraft:${biome}`,
+      dimension: "overworld",
+      location: { x, y: 90, z },
+      ...more,
+    });
+  site("cherry_grove", 700, -300);
+  // Big boxes miss the nearer sites, so only a closer look finds them.
+  site("ice_plains", -1500, 1200);
+  site("ice_plains", -600, 500, { maxBox: 2000 });
+  site("ice_plains", -90, 200, { maxBox: 800 });
+  site("lush_caves", 3, 4);
+  site("mesa", 0, 0);
+  site("hell", 40, -41, { dimension: "nether" });
   return world;
 }
 
@@ -232,7 +465,10 @@ async function readRetained(side: Side, index: string): Promise<JsonObject> {
 async function call(side: Side, c: Case): Promise<Outcome> {
   side.pack.clearLog();
   side.world.script = c.script;
-  const args = typeof c.args === "string" ? c.args : JSON.stringify(c.args);
+  const args = (
+    typeof c.args === "string" ? c.args : JSON.stringify(c.args)
+  ).replace("$GROUP", side.world.group);
+  const before = side.world.group;
   const started = Date.now();
   const result = (await rpc(
     side,
@@ -250,6 +486,8 @@ async function call(side: Side, c: Case): Promise<Outcome> {
   for (const task of tasks) delete task["id"];
   hideAreaNames(tasks);
 
+  hideGroup(side, tasks, before);
+
   const envelope = result.structuredContent;
   if (!envelope) {
     assert.equal(result.isError, true, `${side.name} gave no result object`);
@@ -261,6 +499,11 @@ async function call(side: Side, c: Case): Promise<Outcome> {
   assert.deepEqual(JSON.parse(result.content[0]!.text), envelope);
   assert.equal(result.isError, envelope["success"] !== true);
   hideTimestamp(side, envelope, started);
+  if (side.world.group)
+    Object.assign(
+      envelope,
+      JSON.parse(JSON.stringify(envelope).replaceAll(side.world.group, "GROUP"))
+    );
   const data = envelope["data"] as JsonObject | undefined;
   if (typeof data?.["id"] === "string") {
     assert.equal(
@@ -283,6 +526,21 @@ function hideTimestamp(side: Side, envelope: JsonObject, since: number): void {
     `${side.name}: timestamp ${JSON.stringify(stamp)} is not from this call`
   );
   data["timestamp"] = "NOW";
+}
+
+/** Hides the handle of the newest group, once it is known to be a new random UUID. */
+function hideGroup(side: Side, tasks: JsonObject[], before: string): void {
+  for (const task of tasks) {
+    if (task["op"] === "spawn_owned") {
+      const id = words(task["groupId"]);
+      assert.match(
+        id,
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+      );
+      assert.notEqual(id, before, `${side.name}: the group is not new`);
+    }
+    if (task["groupId"] === side.world.group) task["groupId"] = "GROUP";
+  }
 }
 
 /** Replaces generated ticking-area names with their order of appearance. */
@@ -332,7 +590,9 @@ function plainSchema(node: Json, defs: JsonObject): Json {
 async function compareTools(ts: Side, blood: Side): Promise<number> {
   const list = async (side: Side) =>
     ((await rpc(side, "tools/list", "")) as { tools: JsonObject[] }).tools;
-  const [theirs, ours] = await Promise.all([list(ts), list(blood)]);
+  const [theirs, all] = await Promise.all([list(ts), list(blood)]);
+  // scan.ts compares that tool.
+  const ours = all.filter((tool) => tool["name"] !== "scan");
   assert.deepEqual(
     new Set(ours.map((tool) => tool["name"])),
     new Set(Object.keys(DESCRIPTION_EDITS))
@@ -351,9 +611,16 @@ async function compareTools(ts: Side, blood: Side): Promise<number> {
     assert.deepEqual(tool["annotations"], other["annotations"], name);
     const [a, b] = [other, tool].map((t) => {
       const schema = t["inputSchema"] as JsonObject;
-      return plainSchema(schema, (schema["$defs"] ?? {}) as JsonObject);
+      return plainSchema(
+        schema,
+        (schema["$defs"] ?? {}) as JsonObject
+      ) as JsonObject;
     });
-    assert.deepEqual(b, a, `${name}: input schema`);
+    assert.deepEqual(
+      name === "look" ? { properties: membersOf(b!) } : b,
+      SCHEMA_EDITS[name]?.(a!) ?? a,
+      `${name}: input schema`
+    );
     const [full, part] = [other, tool].map(
       (t) => (t["outputSchema"] as { properties: JsonObject }).properties
     );
@@ -994,6 +1261,585 @@ const queryCases: Case[] = [
   ),
 ];
 
+const spawn = (more: JsonObject = {}): JsonObject => ({
+  op: "spawn",
+  entityType: "armor_stand",
+  count: 4,
+  x: 10,
+  y: 64,
+  z: -20,
+  owned: true,
+  ...more,
+});
+const near = { x: 10, y: 64, z: -20, maxDistance: 32 };
+const uuid = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+const entityReply = (reply: Partial<TaskResult> | "silence") => ({
+  script: only("entityOp", reply),
+});
+const groupData = { group_id: "g", entity_ids: ["a"], count: 1 };
+
+const entitiesCases: Case[] = [
+  ok("entities", { op: "count", entityType: "armor_stand" }),
+  // Every layout, at sizes where a rounding error of one bit would move a point.
+  ...[1, 2, 3, 4, 6, 8, 12, 24, 36, 100, 200].flatMap((count) =>
+    ["ring", "grid"].map((pattern) => ok("entities", spawn({ count, pattern })))
+  ),
+  ...[0, 1, 7, 123, 4294967295].map((seed) =>
+    ok("entities", spawn({ count: 60, pattern: "scatter", seed, radius: 21.5 }))
+  ),
+  ok(
+    "entities",
+    spawn({ count: 40, pattern: "scatter", radius: 9, x: 0, z: 0 }),
+    { known: "randomScatter" }
+  ),
+  // The random points must not disturb the searches below.
+  ok("entities", { op: "group_remove", group_id: "$GROUP" }),
+  ok("entities", spawn()),
+  ok("entities", { op: "group_query", group_id: "$GROUP" }),
+  ok("entities", { op: "group_remove", group_id: "$GROUP" }),
+  ok("entities", { op: "group_remove", group_id: "$GROUP" }),
+  ok("entities", { op: "group_query", group_id: "$GROUP" }),
+  fails("entities", { op: "group_query", group_id: uuid }),
+  fails("entities", { op: "group_remove", group_id: uuid.toUpperCase() }),
+  ...[
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    "3f2504e0-4f89-81d3-bA0c-0305e82c3301",
+  ].map((group_id) => fails("entities", { op: "group_query", group_id })),
+  // Odd numbers: fractions, no radius, a huge place, and sums beyond the largest number.
+  ok(
+    "entities",
+    spawn({ count: 3.9, x: 0.5, y: 64.9, z: -0.5, y_offset: -2.5 })
+  ),
+  ok("entities", spawn({ count: 5, radius: 0 })),
+  ok("entities", spawn({ count: 5, radius: 0.4, pattern: "grid" })),
+  ok("entities", spawn({ entityType: "minecraft:zombie", seed: 5 })),
+  ok("entities", spawn({ entityType: 'odd "id"', radius: 1e21 })),
+  ok("entities", spawn({ x: 1e300, z: -1e21, radius: 3 })),
+  ok("entities", spawn({ x: 1e308, z: 0, radius: 1.7e308 })),
+  ok("entities", spawn({ pattern: "grid", count: 9, radius: 1.7e308 })),
+  ok("entities", spawn({ y: 1.7e308, y_offset: 1.7e308 })),
+  ok(
+    "entities",
+    '{"op":"spawn","entityType":"pig","count":2e0,"x":-0,"y":6.4e1,"z":0.0,"owned":true,"radius":-0.0,"seed":7.0}'
+  ),
+  // The ticking area is refused, or its chunks never report ready.
+  ok("entities", spawn(), { script: only("cmd", refuse("Too many areas")) }),
+  ok("entities", spawn(), {
+    script: only("blockQueryOp", { data: { loaded: false } }),
+  }),
+  fails("entities", spawn(), entityReply(refuse("INVALID_SPAWN_POSITIONS"))),
+  fails("entities", spawn(), entityReply(refuse(""))),
+  fails("entities", spawn(), entityReply(refuse("Unknown entity nope"))),
+  fails(
+    "entities",
+    spawn(),
+    entityReply({
+      data: { ...groupData, spawned: 3, failures: [{ index: 1, error: "x" }] },
+    })
+  ),
+  fails(
+    "entities",
+    spawn({ seed: 9 }),
+    entityReply({
+      data: { spawned: 0, failures: [{}, {}], pattern: "mine", radius: "mine" },
+    })
+  ),
+  fails(
+    "entities",
+    spawn(),
+    entityReply({ data: { spawned: 0, failures: [] } })
+  ),
+  ...[null, {}, { spawned: 4 }, { spawned: 4, failures: null }].map((data) =>
+    fails("entities", spawn(), {
+      ...entityReply({ data }),
+      known: "engineError",
+    })
+  ),
+  fails("entities", spawn(), { ...entityReply({}), known: "engineError" }),
+  fails(
+    "entities",
+    { op: "group_query", group_id: uuid },
+    entityReply(refuse(""))
+  ),
+  fails(
+    "entities",
+    { op: "group_remove", group_id: uuid },
+    entityReply(refuse("ENTITY_GROUP_BUSY"))
+  ),
+  fails(
+    "entities",
+    { op: "group_remove", group_id: uuid },
+    entityReply({
+      data: {
+        ...groupData,
+        removed: 2,
+        complete: false,
+        unavailable_ids: ["a"],
+      },
+    })
+  ),
+  fails(
+    "entities",
+    { op: "group_remove", group_id: uuid },
+    entityReply({ data: {} })
+  ),
+  ok(
+    "entities",
+    { op: "group_remove", group_id: uuid },
+    entityReply({ data: { complete: true, removed: null } })
+  ),
+  ...["group_query", "group_remove"].map((op) =>
+    fails(
+      "entities",
+      { op, group_id: uuid },
+      { ...entityReply({ data: null }), known: "engineError" }
+    )
+  ),
+  ok(
+    "entities",
+    { op: "group_query", group_id: uuid },
+    { ...entityReply({ data: {} }), known: "madeUpValue" }
+  ),
+  // Searches, over the entities that the spawns above left behind.
+  ok("entities", { op: "query", ...near }),
+  ok("entities", { op: "query", ...near, closest: 3 }),
+  ok("entities", { op: "query", closest: 1.5 }),
+  ok("entities", { op: "query", entityType: "minecraft:zombie" }),
+  ok("entities", { op: "query", entityType: "", closest: 2, tags: [] }),
+  ok("entities", { op: "count", ...near }),
+  ok("entities", { op: "count", maxDistance: 0 }),
+  ok("entities", { op: "count", tags: ["a", 'b "c"'] }),
+  ok("entities", '{"op":"count","closest":1e2,"x":-0,"y":1.50,"z":1e21}'),
+  ok("entities", {
+    op: "tag_add",
+    entityType: "minecraft:zombie",
+    tagName: "é one",
+  }),
+  ok("entities", { op: "query", tags: ["é one"] }),
+  ok("entities", { op: "tag_remove", tags: ["é one"], tagName: "é one" }),
+  ok("entities", { op: "count", tags: ["é one"] }),
+  ok("entities", { op: "remove", entityType: "zombie", ...near }),
+  ok("entities", { op: "remove", entityType: "minecraft:zombie" }),
+  ok("entities", { op: "count", entityType: "zombie" }),
+  ...["query", "count", "remove", "tag_add", "tag_remove"].flatMap((op) => {
+    const args = {
+      op,
+      closest: 1,
+      ...(op.startsWith("tag_") ? { tagName: "t" } : {}),
+    };
+    return [
+      fails("entities", args, entityReply(refuse("Invalid entity"))),
+      fails("entities", args, entityReply(refuse(""))),
+      ok("entities", args, entityReply({})),
+      ok("entities", args, entityReply({ data: null })),
+      ok(
+        "entities",
+        args,
+        entityReply({
+          data: { op: "from pack", count: null, extra: [1.0, { a: null }] },
+        })
+      ),
+    ];
+  }),
+  ok(
+    "entities",
+    { op: "query", closest: 1 },
+    entityReply({ data: { entities: [], count: 70, truncated: true } })
+  ),
+  ok(
+    "entities",
+    { op: "query", closest: 1 },
+    { ...entityReply({ data: { count: "7" } }), known: "madeUpValue" }
+  ),
+  ok(
+    "entities",
+    { op: "count", closest: 1 },
+    { ...entityReply({ data: { count: { n: 1 } } }), known: "madeUpValue" }
+  ),
+  ...[{}, { owned: false }].map((more) => {
+    const args = spawn(more);
+    if (!("owned" in more)) delete args["owned"];
+    return ok("entities", args, { known: "unsupported" });
+  }),
+  ...invalid(
+    "entities",
+    {},
+    { op: "nope", entityType: "pig" },
+    { op: "spawn_owned", entityType: "pig" },
+    { op: "query" },
+    { op: "query", entityType: "" },
+    { op: "query", tags: [] },
+    { op: "query", tags: [], entityType: "" },
+    { op: "query", x: 1, y: 2, z: 3 },
+    { op: "query", entityType: "pig", x: 1 },
+    { op: "query", entityType: "pig", x: 1, y: 2 },
+    { op: "query", entityType: "pig", x: null },
+    { op: "query", entityType: 5, closest: 1 },
+    { op: "query", closest: 0 },
+    { op: "query", closest: 0.5 },
+    { op: "query", closest: "1" },
+    { op: "query", maxDistance: -1 },
+    { op: "query", tags: "a" },
+    { op: "query", tags: ["a", 5] },
+    { op: "query", tags: [null] },
+    { op: "query", entityType: "pig", tagName: "t" },
+    { op: "query", entityType: "pig", owner: "admin:admin" },
+    { op: "query", entityType: "pig", count: 5 },
+    { op: "tag_add", entityType: "pig" },
+    { op: "tag_add", entityType: "pig", tagName: "" },
+    { op: "tag_add", tagName: "t" },
+    { op: "tag_remove", entityType: "pig", tagName: 5 },
+    { op: "group_query" },
+    { op: "group_query", group_id: "" },
+    { op: "group_query", group_id: "nope" },
+    { op: "group_query", group_id: uuid.replaceAll("-", "") },
+    { op: "group_query", group_id: `${uuid} ` },
+    { op: "group_query", group_id: uuid.replace("-41d3", "-01d3") },
+    { op: "group_query", group_id: uuid.replace("-41d3", "-91d3") },
+    { op: "group_query", group_id: uuid.replace("-9a0c", "-7a0c") },
+    { op: "group_query", group_id: uuid.replace("3f", "3g") },
+    { op: "group_query", group_id: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" },
+    { op: "group_remove", group_id: uuid, entityType: "pig" },
+    { op: "group_remove", group_id: uuid, owner: "admin:other" },
+    spawn({ count: 0 }),
+    spawn({ count: 0.5 }),
+    spawn({ count: 201 }),
+    spawn({ count: null }),
+    spawn({ radius: -1 }),
+    spawn({ pattern: "line" }),
+    spawn({ y_offset: "1" }),
+    spawn({ owned: "yes" }),
+    spawn({ seed: 1.5 }),
+    spawn({ seed: -1 }),
+    spawn({ seed: 4294967296 }),
+    spawn({ entityType: "" }),
+    spawn({ maxDistance: 5 }),
+    spawn({ group_id: uuid }),
+    { op: "spawn", entityType: "pig", count: 1, x: 1, y: 2, owned: true },
+    { op: "spawn", count: 1, ...at, owned: true },
+    { op: "spawn", entityType: "pig", ...at, owned: true }
+  ),
+];
+
+const locate = (biome: string, more: JsonObject = {}): JsonObject => ({
+  op: "locate",
+  biome,
+  x: 0,
+  z: 0,
+  ...more,
+});
+const biomeReply = (reply: Partial<TaskResult> | "silence") => ({
+  script: only("biomeOp", reply),
+});
+/** Answers a search and lets the list through. */
+const locateReply = (reply: Partial<TaskResult> | "silence") => ({
+  script: ((task) =>
+    task.type === "biomeOp" && task.op === "locate"
+      ? reply
+      : undefined) as Script,
+});
+const locatedAt = (
+  found: Json,
+  more: JsonObject = {}
+): Partial<TaskResult> => ({
+  data: {
+    found,
+    origin: { x: 0, y: 64, z: 0 },
+    dimension: "overworld",
+    size: 512,
+    elapsedMs: 2.5,
+    ...more,
+  },
+});
+
+const biomeCases: Case[] = [
+  // The first call asks for the list, and the later ones must not.
+  ok("biome", { op: "list" }),
+  ok("biome", { op: "list" }),
+  ...["", " ", "ice", " NETHER ", "minecraft:", "frozen", "froz", "none"].map(
+    (filter) => ok("biome", { op: "list", filter })
+  ),
+  ok("biome", { op: "get", ...at }),
+  ok("biome", { op: "get", x: -0.5, z: 1e21 }),
+  ok("biome", { op: "get", x: 1, z: 2, dimension: "nether" }),
+  ok("biome", { op: "get", player: "Ann Lee" }),
+  ok("biome", { op: "get", player: "Gaby", dimension: "overworld" }),
+  fails("biome", { op: "get", player: "Gaby", dimension: "the_end" }),
+  fails("biome", { op: "get", player: "Nobody" }),
+  fails("biome", { op: "get" }),
+  fails("biome", { op: "locate", biome: "plains" }),
+  fails("biome", { op: "get", ...at }, biomeReply(refuse(""))),
+  fails(
+    "biome",
+    { op: "get", ...at },
+    biomeReply(refuse("Out of world bounds"))
+  ),
+  fails(
+    "biome",
+    { op: "get", ...at },
+    biomeReply({
+      data: {
+        biome: null,
+        location: at,
+        dimension: "overworld",
+        loaded: false,
+      },
+    })
+  ),
+  ...[null, {}, { biome: "a:b", loaded: true }].map((data) =>
+    fails(
+      "biome",
+      { op: "get", ...at },
+      {
+        ...biomeReply({ data }),
+        known: "engineError",
+      }
+    )
+  ),
+  ok(
+    "biome",
+    { op: "get", ...at },
+    {
+      ...biomeReply({
+        data: { loaded: true, location: { x: 1 }, dimension: "n" },
+      }),
+      known: "madeUpValue",
+    }
+  ),
+  // Names: IDs, Java names, fragments, and advice for the rest.
+  ...[
+    "cherry_grove",
+    " Cherry  Grove ",
+    "MINECRAFT:cherry-grove",
+    "cherry\u00a0grove",
+    "grove",
+    "mushroom_fields",
+    "Nether Wastes",
+    "end",
+    "snowy plains",
+    "ice_spikes",
+    "lush",
+    "badlands",
+    "mesa_",
+  ].map((name) => ok("biome", locate(name))),
+  ...[
+    "ice",
+    "chery_grov",
+    "plans",
+    "mes",
+    " ",
+    "-",
+    "minecraft:",
+    "e",
+    "É",
+    "plainé",
+    "😀",
+    "xyzzy",
+    'no "such" biome \\ at all, with a long name to widen the limit of the search',
+    "constructor",
+    "minecraft:minecraft:plains",
+    "wiki:odd place.one",
+  ].map((name) => fails("biome", locate(name))),
+  // Searches: near, far, refined, at the origin, in other dimensions, and in vain.
+  ok("biome", locate("ice_plains")),
+  ok("biome", locate("ice_plains", { x: -1490.5, y: 10.5, z: 1210.25 })),
+  ok("biome", locate("ice_plains", { max_radius: 64 })),
+  ok("biome", locate("ice_plains", { max_radius: 1000.3 })),
+  ok("biome", locate("ice_plains", { max_radius: 4000 })),
+  ok("biome", locate("cherry_grove", { max_radius: 256 })),
+  ok("biome", locate("cherry_grove", { x: 700, z: -300 })),
+  ok("biome", locate("hell")),
+  ok("biome", locate("hell", { dimension: "overworld" })),
+  ok("biome", locate("hell", { dimension: "nether", x: 40, z: -30 })),
+  ok("biome", locate("the_end", { max_radius: 100 })),
+  ok("biome", { op: "locate", biome: "lush_caves", player: "Gaby" }),
+  fails("biome", { op: "locate", biome: "hell", player: "Gaby" }),
+  fails("biome", { op: "locate", biome: "mesa", player: "Nobody" }),
+  // All directions, including both sides of every rounding of the compass.
+  ...Array.from({ length: 48 }, (_, i) => {
+    const turn = (i * Math.PI) / 24;
+    return ok(
+      "biome",
+      locate("mesa", {
+        x: Math.round(Math.sin(turn) * 200),
+        z: Math.round(Math.cos(turn) * 200),
+      })
+    );
+  }),
+  ok("biome", locate("mesa"), {
+    script: only("dimQuery", {
+      data: { blockName: "minecraft:air", location: at },
+    }),
+  }),
+  fails("biome", locate("mesa"), {
+    script: only("dimQuery", refuse("Unloaded")),
+  }),
+  fails("biome", locate("mesa"), { script: only("dimQuery", { data: null }) }),
+  fails("biome", locate("mesa"), {
+    script: only("dimQuery", { data: { blockName: "a:b" } }),
+    known: "engineError",
+  }),
+  fails("biome", locate("mesa"), locateReply(refuse(""))),
+  fails("biome", locate("mesa"), locateReply(refuse("Unknown block here"))),
+  // The wide search works, and a tile of the closer look fails.
+  fails("biome", locate("mesa", { x: 300 }), {
+    script: (task) =>
+      task.type === "biomeOp" && task.op === "locate" && task.location!.z !== 0
+        ? refuse(`Failed at ${task.location!.x}`)
+        : undefined,
+  }),
+  ok(
+    "biome",
+    locate("mesa"),
+    locateReply(locatedAt({ x: 5.5, y: 1, z: -7.25 }))
+  ),
+  ok(
+    "biome",
+    locate("mesa"),
+    locateReply(locatedAt(false, { elapsedMs: null }))
+  ),
+  ok(
+    "biome",
+    locate("mesa"),
+    locateReply({
+      data: { found: null, origin: at, dimension: "overworld", size: 1 },
+    })
+  ),
+  fails("biome", locate("mesa"), {
+    ...locateReply({ data: null }),
+    known: "engineError",
+  }),
+  ok("biome", locate("mesa"), {
+    ...locateReply(locatedAt({ y: 5 })),
+    known: "madeUpValue",
+  }),
+  ...invalid(
+    "biome",
+    {},
+    { op: "find" },
+    { op: "list", filter: 5 },
+    { op: "list", biome: "mesa" },
+    { op: "list", player: "Gaby" },
+    { op: "get", x: 1 },
+    { op: "get", y: 1 },
+    { op: "get", x: 1, y: 1 },
+    { op: "get", y: 1, z: 1 },
+    { op: "get", x: "1", z: 1 },
+    { op: "get", player: "" },
+    { op: "get", player: null },
+    { op: "get", player: "Gaby", x: 1, z: 1 },
+    { op: "get", player: "Gaby", y: 1 },
+    { op: "get", dimension: "end" },
+    { op: "get", ...at, biome: "mesa" },
+    { op: "get", ...at, max_radius: 100 },
+    { op: "locate" },
+    { op: "locate", x: 1, z: 1 },
+    locate(""),
+    locate("mesa", { x: null }),
+    locate("mesa", { player: "Gaby" }),
+    locate("mesa", { dimension: "minecraft:nether" }),
+    locate("mesa", { max_radius: 63.9 }),
+    locate("mesa", { max_radius: 4001 }),
+    locate("mesa", { max_radius: "100" }),
+    locate("mesa", { filter: "x" })
+  ),
+];
+
+/** Each needs a connection that has not seen the biome list yet. */
+const freshBiomeCases: Case[] = [
+  fails("biome", { op: "list" }, biomeReply(refuse(""))),
+  fails("biome", locate("mesa"), biomeReply(refuse("Unknown biomeOp"))),
+  fails(
+    "biome",
+    { op: "list" },
+    { ...biomeReply({ data: null }), known: "engineError" }
+  ),
+  fails("biome", { op: "list" }, { ...biomeReply({}), known: "engineError" }),
+  // Neither bridge keeps a failure, so this asks again. Then a locate can use the list.
+  ok("biome", locate("mesa")),
+  ok("biome", { op: "list", filter: "mesa" }),
+];
+/** TypeScript also keeps a list that it cannot use, so nothing may follow these. */
+const badBiomeLists: Case[] = [{}, { biomes: [{ tags: [] }] }].map((data) =>
+  fails(
+    "biome",
+    { op: "list" },
+    { ...biomeReply({ data }), known: "engineError" }
+  )
+);
+
+/** A pack from before owned groups and biomes. */
+const oldPackCases: Case[] = [
+  fails(
+    "entities",
+    { op: "group_query", group_id: uuid },
+    { known: "noCapabilities" }
+  ),
+  fails(
+    "entities",
+    { op: "group_remove", group_id: uuid },
+    { known: "noCapabilities" }
+  ),
+  ok("entities", { op: "count", closest: 5 }),
+  ...[{ op: "list" }, { op: "get", ...at }, locate("mesa")].map((args) =>
+    fails("biome", args, {
+      ...biomeReply(refuse("Unknown biomeOp")),
+      known: "noCapabilities",
+    })
+  ),
+];
+
+/** Without an origin, the only online player counts. */
+const playerCountCases = (found: boolean): Case[] =>
+  [
+    { op: "get" },
+    { op: "locate", biome: "mesa" },
+    { op: "get", dimension: "overworld" },
+  ].map((args) => (found ? ok : fails)("biome", args));
+
+/** Lost answers, which take the ten-second timeout. */
+const slowEntityCases: Case[] = [
+  fails("entities", spawn(), { ...entityReply("silence"), known: "noReceipt" }),
+  fails(
+    "entities",
+    { op: "remove", closest: 1 },
+    { ...entityReply("silence"), known: "noReceipt" }
+  ),
+  fails(
+    "entities",
+    { op: "group_remove", group_id: uuid },
+    { ...entityReply("silence"), known: "noReceipt" }
+  ),
+  // The area may exist although its answer got lost, so it is removed.
+  ok("entities", spawn(), {
+    script: (task) =>
+      task.type === "cmd" && task.cmd.startsWith("tickingarea add")
+        ? "silence"
+        : undefined,
+  }),
+  fails(
+    "biome",
+    { op: "get", ...at },
+    { ...biomeReply("silence"), known: "noReceipt" }
+  ),
+  fails("biome", locate("mesa"), {
+    ...locateReply("silence"),
+    known: "noReceipt",
+  }),
+];
+/** A tile of the closer look gets no answer. The next locate must not wait for it. */
+const lostTileCases: Case[] = [
+  fails("biome", locate("mesa", { x: 300 }), {
+    script: (task) =>
+      task.type === "biomeOp" && task.op === "locate" && task.location!.z !== 0
+        ? "silence"
+        : undefined,
+    known: "noReceipt",
+  }),
+  ok("biome", locate("mesa", { x: 300 })),
+];
+
 const commandCases: Case[] = [
   ok("execute_command", { command: "say hi" }),
   ok("execute_command", { command: "/give Gaby stone 5", ignored: true }),
@@ -1130,6 +1976,16 @@ function mutatedCases(count: number): Case[] {
     ["block_query", { op: "get", ...at }],
     ["block_query", { op: "get_many", locations: [p0, p1] }],
     ["block_query", { op: "find", from: at, to: corner, blockType: "stone" }],
+    ["entities", { op: "query", entityType: "pig", ...near, closest: 3 }],
+    ["entities", { op: "count", tags: ["a"], ...at }],
+    ["entities", { op: "remove", closest: 1 }],
+    ["entities", { op: "tag_add", entityType: "pig", tagName: "t" }],
+    ["entities", spawn({ radius: 4, pattern: "ring", seed: 3 })],
+    ["entities", { op: "group_query", group_id: uuid }],
+    ["biome", { op: "list", filter: "ice" }],
+    ["biome", { op: "get", ...at, dimension: "nether" }],
+    ["biome", { op: "get", player: "Gaby" }],
+    ["biome", locate("mesa", { max_radius: 300 })],
   ];
   const values: readonly Json[] = [
     null,
@@ -1181,6 +2037,12 @@ function mutatedCases(count: number): Case[] {
     "volume",
     "bounds",
     "type",
+    "entityType",
+    "tags",
+    "closest",
+    "dimension",
+    "biome",
+    "seed",
   ];
   return Array.from({ length: count }, (): Case => {
     const [tool, template] = pick(templates);
@@ -1211,6 +2073,13 @@ const offlineCases: Case[] = [
   fails("block_query", { op: "get_many", locations: [p0] }),
   fails("block_query", { op: "find", from: at, to: at, blockType: "stone" }),
   fails("execute_command", { command: "say hi" }, { known: "noPortInMessage" }),
+  fails("entities", { op: "count", closest: 1 }),
+  fails("entities", { op: "group_query", group_id: uuid }),
+  fails("entities", spawn()),
+  ...invalid("entities", spawn({ count: 0 })),
+  fails("biome", { op: "list" }),
+  fails("biome", { op: "get" }),
+  fails("biome", locate("mesa")),
   ...invalid("world", { action: "set_time", time: -1 }),
 ];
 
@@ -1238,7 +2107,46 @@ async function freePorts(): Promise<[number, number]> {
   return [ports[0]!, ports[1]!];
 }
 
-async function startBlood(executable: string) {
+/** Registers again, because FakePack does not say that it has owned groups. */
+async function sayCapabilities(
+  baseUrl: string,
+  { worldName, players }: ScriptedWorld,
+  setup: Setup
+): Promise<void> {
+  const [local, ...others] = players.map(({ name }, i) => ({
+    name,
+    uniqueId: `uid-${name}`,
+    isLocalPlayer: i === 0,
+  }));
+  const response = await fetch(`${baseUrl}/api/hello`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      packVersion: "1.0.0",
+      worldName,
+      localPlayer: local ?? null,
+      players: local ? [local, ...others] : [],
+      capabilities: {
+        biomes: !setup.oldPack,
+        ownedEntityGroups: !setup.oldPack,
+        blockWriteModes: true,
+        regionReadiness: true,
+        bulkBlockWrites: true,
+        smallWriteBatches: true,
+        guardedWrites: true,
+        materialDefaults: true,
+        regionReads: true,
+        regionRanges: true,
+        compactReads: true,
+        guardedViews: true,
+        uniformRegions: true,
+      },
+    }),
+  });
+  assert.equal(response.status, 200);
+}
+
+async function startBlood(executable: string, setup: Setup) {
   const [packPort, mcpPort] = await freePorts();
   const token = "parity-token";
   const server = Bun.spawn(
@@ -1259,23 +2167,23 @@ async function startBlood(executable: string) {
     assert(i < 200 && server.exitCode === null, "Blood did not start");
     await Bun.sleep(25);
   }
-  const world = newWorld();
+  const world = newWorld(setup);
   const pack = new FakePack({ baseUrl, world });
   await pack.start();
+  await sayCapabilities(baseUrl, world, setup);
   const url = `http://127.0.0.1:${mcpPort}/mcp`;
   return { side: { name: "Blood", url, token, pack, world }, server };
 }
 
 /** One bridge of each kind, with its own pack and world. */
-async function startPair(executable: string) {
+async function startPair(executable: string, setup: Setup = {}) {
   const harness = await startHarness({ pollIntervalMs: 5 });
   await harness.pack.stop();
-  const world = newWorld();
-  const pack = new FakePack({
-    baseUrl: `http://127.0.0.1:${harness.packPort}`,
-    world,
-  });
+  const world = newWorld(setup);
+  const baseUrl = `http://127.0.0.1:${harness.packPort}`;
+  const pack = new FakePack({ baseUrl, world });
   await pack.start();
+  await sayCapabilities(baseUrl, world, setup);
   const ts: Side = {
     name: "TypeScript",
     url: `http://127.0.0.1:${harness.mcpPort}/mcp`,
@@ -1284,7 +2192,7 @@ async function startPair(executable: string) {
     pack,
     world,
   };
-  const { side: blood, server } = await startBlood(executable);
+  const { side: blood, server } = await startBlood(executable, setup);
   const disconnect = () => Promise.all([ts.pack.stop(), blood.pack.stop()]);
   const stop = async () => {
     await disconnect();
@@ -1337,12 +2245,52 @@ async function compare(
   console.log(`${group}: ${matched}/${cases.length} match`);
 }
 
+/** Several locates at once: both bridges must finish one before they start the next. */
+async function compareTogether({ ts, blood }: Pair): Promise<void> {
+  const names = ["ice_plains", "cherry_grove", "mesa_bryce", "lush_caves"];
+  const run = async (side: Side) => {
+    side.pack.clearLog();
+    side.world.script = undefined;
+    const found = await Promise.all(
+      names.map((name) =>
+        rpc(
+          side,
+          "tools/call",
+          `"name":"biome","arguments":${JSON.stringify(locate(name))},`
+        )
+      )
+    );
+    const order: string[] = [];
+    const tasks: Record<string, Json[]> = {};
+    for (const task of side.pack.tasksSeen) {
+      if (task.type !== "biomeOp" || task.op !== "locate") continue;
+      const { id: _id, ...rest } = task;
+      if (order.at(-1) !== task.biome) order.push(task.biome!);
+      (tasks[task.biome!] ??= []).push(rest as unknown as JsonObject);
+    }
+    assert.equal(order.length, names.length, `${side.name}: ${order.join()}`);
+    const results = found.map(
+      (r) => (r as { structuredContent: Json }).structuredContent
+    );
+    return { tasks, results };
+  };
+  total++;
+  try {
+    const [a, b] = await Promise.all([run(ts), run(blood)]);
+    assert.deepEqual(b, a);
+    console.log("biome, four locates at once: 1/1 match");
+  } catch (error) {
+    failures.push(`four locates at once\n${String(error)}`);
+  }
+}
+
 const executable = resolve(
   process.argv[2] ?? resolve(import.meta.dir, "../bridge")
 );
 const mutated = mutatedCases(600);
 /** Lanes run side by side, each on its own pair of bridges. Groups in a lane run in order. */
-const lanes: Array<Array<[string, Case[]]>> = [
+type Lane = Array<[string, Case[]]>;
+const lanes: Array<Lane | { setup: Setup; groups: Lane }> = [
   [["world", worldCases]],
   [
     ["effects", effectsCases],
@@ -1354,23 +2302,37 @@ const lanes: Array<Array<[string, Case[]]>> = [
     ["blocks", blocksCases],
     ["block_query", queryCases],
   ],
-  ...slowCases.map((c, i): Array<[string, Case[]]> => [
-    [`blocks, slow ${i + 1}`, [c]],
-  ]),
+  ...slowCases.map((c, i): Lane => [[`blocks, slow ${i + 1}`, [c]]]),
+  [["entities", entitiesCases]],
+  [["biome", biomeCases]],
+  [["biome, no list yet", freshBiomeCases]],
+  ...badBiomeLists.map((c, i): Lane => [[`biome, bad list ${i + 1}`, [c]]]),
+  [["biome, lost tile", lostTileCases]],
+  ...slowEntityCases.map((c, i): Lane => [[`lost answer ${i + 1}`, [c]]]),
+  { setup: { oldPack: true }, groups: [["old pack", oldPackCases]] },
+  ...[[], ["Ann Lee"]].map((players) => ({
+    setup: { players },
+    groups: [
+      [`${players.length} players`, playerCountCases(players.length > 0)],
+    ] as Lane,
+  })),
   [["numbers", numberCases(150)]],
   [["mutated arguments, first half", mutated.slice(0, 300)]],
   [["mutated arguments, second half", mutated.slice(300)]],
 ];
 
 await Promise.all(
-  lanes.map(async (groups, i) => {
-    const pair = await startPair(executable);
+  lanes.map(async (lane, i) => {
+    const { setup, groups } =
+      "groups" in lane ? lane : { setup: {}, groups: lane };
+    const pair = await startPair(executable, setup);
     try {
       if (i === 0) {
         const tools = await compareTools(pair.ts, pair.blood);
         console.log(`tools/list: ${tools}/${tools} match`);
       }
       for (const [group, cases] of groups) await compare(pair, group, cases);
+      if (groups[0]![0] === "biome") await compareTogether(pair);
       if (i === 0) {
         await pair.disconnect();
         await compare(pair, "no pack", offlineCases);

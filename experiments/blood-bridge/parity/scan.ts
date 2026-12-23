@@ -10,6 +10,7 @@
  * case sends both the same arguments and compares `success`, `message` and
  * `data`, and what the two packs were asked to do. Exits 1 on any mismatch.
  */
+import { decodePng } from "./harness.js";
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
@@ -49,7 +50,6 @@ const DIFFERENCES = {
     "Blood checks cut_y before it reads, not after, so a bad cut costs no reads.",
   delivery:
     "The TypeScript bridge moves a result over 32 KB to an MCP resource. Blood has no resources and returns it in full.",
-  images: "Blood has no renderer yet, so an image scan returns no images.",
   unsupported:
     "Blood refuses survey, validate_site, snapshot_id and plans, and says so. Its schema does not offer them.",
 } as const;
@@ -357,12 +357,22 @@ interface Result {
   success: boolean | undefined;
   message: string;
   data: unknown;
-  images: number;
+  /** The size and a hash of the pixels of each picture. */
+  images: string[];
 }
 
+let compared = 0;
 const used = new Map<Difference, number>();
 const note = (d: Difference) => used.set(d, (used.get(d) ?? 0) + 1);
 const TIME = /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g;
+
+function fingerprint(image: { data: string; mimeType: string }): string {
+  assert.equal(image.mimeType, "image/png");
+  const { width, height, pixels } = decodePng(
+    Buffer.from(image.data, "base64")
+  );
+  return `${width}x${height} ${Bun.hash(pixels)}`;
+}
 
 function read(call: ToolCallOutcome): Result {
   const structured = call.raw.result?.["structuredContent"] as
@@ -373,7 +383,7 @@ function read(call: ToolCallOutcome): Result {
       success: undefined,
       message: call.text,
       data: undefined,
-      images: call.images.length,
+      images: call.images.map(fingerprint),
     };
   // The text must repeat the structured result.
   assert.deepEqual(JSON.parse(call.text), structured);
@@ -382,7 +392,7 @@ function read(call: ToolCallOutcome): Result {
     success: structured.success,
     message: structured.message ?? "",
     data: structured.data,
-    images: call.images.length,
+    images: call.images.map(fingerprint),
   };
 }
 
@@ -497,10 +507,8 @@ async function compare(ts: Side, blood: Side, test: Case): Promise<string[]> {
     check("expected failure", want.message, test.fails);
   want = withoutSnapshot(withoutTimes(want));
   got = withoutTimes(got);
-  if (want.images > 0) {
-    note("images");
-    check("images", got.images, 0);
-  } else check("images", got.images, want.images);
+  check("images", got.images, want.images);
+  compared += want.images.length;
   check("success", got.success, want.success);
   check("message", got.message, want.message);
   check("data", got.data, want.data);
@@ -1551,5 +1559,7 @@ for (const [name, reason] of Object.entries(DIFFERENCES))
   console.log(
     `intended difference, ${used.get(name as Difference) ?? 0} cases: ${name}: ${reason}`
   );
-console.log(`${cases.length} cases, ${failed} mismatches`);
+console.log(
+  `${cases.length} cases, ${compared} pictures, ${failed} mismatches`
+);
 process.exit(failed ? 1 : 0);

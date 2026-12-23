@@ -439,6 +439,8 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
             "block_query" => block_query(hub, given)?,
             "look" => look(hub, given)?,
             "scan" => scan(hub, args)?,
+            "entities" => entities(hub, given)?,
+            "biome" => biome(hub, given)?,
             _ => return .None,
         }
     } catch {
