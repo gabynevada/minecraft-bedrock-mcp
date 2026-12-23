@@ -14,6 +14,18 @@ assert(url && token && name);
 const client = new MinecraftClient({ url, token });
 await client.connect();
 
+/** Armor stands stay where they are put, so both bridges see them at the same places. */
+const stand = {
+  op: "spawn",
+  entityType: "armor_stand",
+  x: 9,
+  y: -60,
+  z: 9,
+  radius: 4,
+  owned: true,
+};
+const nearby = { x: 9, y: -60, z: 9, maxDistance: 12 };
+const origin = { x: 0, z: 0 };
 const cube = { x: 2, y: -58, z: 2, x2: 5, y2: -56, z2: 5 };
 const calls: [string, Record<string, unknown>][] = [
   ["execute_command", { command: "gamerule dodaylightcycle false" }],
@@ -77,6 +89,46 @@ const calls: [string, Record<string, unknown>][] = [
   ["player", { action: "get_info" }],
   ["player", { action: "get_location", player_name: "Nobody" }],
   ["player", { action: "send_message", message: "hi", player_name: "Nobody" }],
+  ["entities", { ...stand, count: 6 }],
+  ["entities", { op: "query", entityType: "armor_stand", ...nearby }],
+  ["entities", { op: "group_query", group_id: "$GROUP" }],
+  ["entities", { op: "tag_add", ...nearby, closest: 2, tagName: "near" }],
+  ["entities", { op: "count", tags: ["near"] }],
+  ["entities", { op: "tag_remove", tags: ["near"], tagName: "near" }],
+  ["entities", { op: "count", tags: ["near"] }],
+  ["entities", { op: "group_remove", group_id: "$GROUP" }],
+  ["entities", { op: "group_remove", group_id: "$GROUP" }],
+  ["entities", { op: "count", entityType: "minecraft:armor_stand" }],
+  ["entities", { ...stand, count: 9, pattern: "grid" }],
+  ["entities", { op: "remove", entityType: "armor_stand", ...nearby }],
+  ["entities", { op: "group_query", group_id: "$GROUP" }],
+  ["entities", { ...stand, count: 5, pattern: "scatter", seed: 42 }],
+  ["entities", { op: "group_remove", group_id: "$GROUP" }],
+  // Far from everything, so this needs the temporary loading area.
+  ["entities", { ...stand, count: 3, x: 7000, z: -7000 }],
+  ["entities", { ...stand, count: 2, entityType: "not_an_entity" }],
+  ["entities", { ...stand, count: 1, y: 400 }],
+  ["entities", { op: "query", entityType: "not_an_entity" }],
+  ["entities", { op: "count", closest: 1 }],
+  ["entities", { op: "group_query", group_id: crypto.randomUUID() }],
+  ["biome", { op: "list" }],
+  ["biome", { op: "list", filter: "nether" }],
+  ["biome", { op: "get", x: 8.5, y: -58, z: 8 }],
+  ["biome", { op: "get", x: 90000, z: 0 }],
+  ["biome", { op: "get" }],
+  ["biome", { op: "get", player: "Nobody" }],
+  ["biome", { op: "locate", biome: "Cherry Grove", ...origin }],
+  ["biome", { op: "locate", biome: "snowy plains", x: 3000, z: -2000 }],
+  ["biome", { op: "locate", biome: "lush", max_radius: 4000, ...origin }],
+  ["biome", { op: "locate", biome: "plains", ...origin }],
+  ["biome", { op: "locate", biome: "plains", x: 90000, z: 0 }],
+  ["biome", { op: "locate", biome: "crimson", ...origin }],
+  ["biome", { op: "locate", biome: "end", ...origin }],
+  [
+    "biome",
+    { op: "locate", biome: "mushroom fields", max_radius: 64, ...origin },
+  ],
+  ["biome", { op: "locate", biome: "ice", ...origin }],
 ];
 
 /** Writes, reads and deletes values of every kind, so that nothing is left for the next bridge. */
@@ -141,12 +193,16 @@ function storeCalls(): [string, Record<string, unknown>][] {
  * what the world held before: two runs of the TypeScript bridge differ too. So keys are sorted.
  */
 function settle(value: unknown): unknown {
+  const changing = ["id", "timestamp", "executionMs", "nativeMs"];
   return JSON.parse(
     JSON.stringify(value, (key, v: unknown) => {
-      if (["id", "timestamp", "executionMs"].includes(key)) return undefined;
-      if (key !== "keys" || !Array.isArray(v)) return v;
-      return (v as string[]).toSorted((a, b) => (a < b ? -1 : 1));
-    })
+      if (changing.includes(key)) return undefined;
+      if (!Array.isArray(v)) return v;
+      if (/^(?:entity|unavailable)_ids$/.test(key)) return v.length;
+      if (key === "keys")
+        return (v as string[]).toSorted((a, b) => (a < b ? -1 : 1));
+      return v as unknown[];
+    }).replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "UUID")
   );
 }
 
@@ -162,6 +218,7 @@ for (const command of [
 await Bun.sleep(1000);
 for (const command of [
   "fill 0 -60 0 15 -50 15 stone",
+  "kill @e[type=armor_stand]",
   "tickingarea remove_all",
 ])
   await client.sdk.callTool({
@@ -170,20 +227,33 @@ for (const command of [
   });
 
 const results: { call: string; result: unknown }[] = [];
+/** The newest group, which `$GROUP` stands for. */
+let group = "";
 for (const [tool, args] of calls) {
-  const got = await client.sdk.callTool({ name: tool, arguments: args });
+  const got = await client.sdk.callTool({
+    name: tool,
+    arguments:
+      args["group_id"] === "$GROUP" ? { ...args, group_id: group } : args,
+  });
+  const data = (got.structuredContent as { data?: { group_id?: string } })
+    ?.data;
+  if (args["op"] === "spawn") group = data?.group_id ?? "";
   results.push({
-    call: `${tool} ${JSON.stringify(args)}`,
+    call: settle(`${tool} ${JSON.stringify(args)}`) as string,
     result: settle(got.structuredContent ?? got.content),
   });
   if (JSON.stringify(args).includes("tickingarea add")) await Bun.sleep(1500);
 }
 
-const file = join(tmpdir(), "blood-parity-tools.json");
+// real.sh gives the runs that it compares a folder of their own.
+const file = join(
+  process.env["PARITY_DIR"] ?? tmpdir(),
+  "blood-parity-tools.json"
+);
 if (process.env["PARITY_FIRST"] === name || !existsSync(file)) {
   writeFileSync(file, JSON.stringify(results));
   console.log(`${name}: recorded ${results.length} results`);
-  for (const { call, result } of results.slice(8, 17))
+  for (const { call, result } of results.slice(8))
     console.log(
       `  ${call.slice(0, 70)} -> ${JSON.stringify(result).slice(0, 130)}`
     );

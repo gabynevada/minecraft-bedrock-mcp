@@ -153,29 +153,27 @@ fn player_strings(args: Fields, name: str) fails { BadArgs } {
 /// The named player, or the usual one when the name is absent or empty.
 fn player_find(hub: Shared<Mutex<State>>, wanted: str) -> Player fails { Outcome } {
     let found = Shared.with_mutex(hub, { s =>
-        let name = if wanted.len() > 0 { wanted.clone() } else { s.local.clone() }
-        for p in s.players { if p.name == name { return Option.Some(p.clone()) } }
-        // The pack may name a usual player that it leaves out of its list.
-        if wanted.len() == 0 && name.len() > 0 { Option.Some(Player { name, id: "" }) } else { Option<Player>.None }
+        if wanted.len() == 0 { return s.local.clone() }
+        for p in s.players { if p.name == wanted { return Option.Some(p.clone()) } }
+        Option<Player>.None
     })
     if found is .Some(p) { return p.clone() }
     let why = if wanted.len() > 0 { "Player $wanted not found" } else { "No player available" }
     fail Outcome { success: false, message: why, code: "TOOL_ERROR" }
 }
 
-/// HUB GAP: `hub.blood` keeps only a player's name, ID and local flag. These are the values that
-/// the behavior pack sends for the rest, except that its `rawName` is the player's name tag.
-/// Once `Player` has these fields, read them here.
+fn player_text(value: Option<str>) -> str { if value is .Some(text) { std.json.encode(text) } else { "null" } }
+
 fn player_facts(p: Player) -> Fields {
     let facts = Fields {}
     facts.set_str("name", p.name)
-    facts.set_str("rawName", p.name)
+    facts.set_str("rawName", if p.raw_name.len() > 0 { p.raw_name.clone() } else { p.name.clone() })
     facts.set("uniqueId", if p.id.len() > 0 { std.json.encode(p.id) } else { "null" })
-    facts.set("uuid", "null")
-    facts.set("deviceId", "null")
-    facts.set("xuid", "null")
-    facts.set("isValid", "true")
-    facts.set("isLoaded", "true")
+    facts.set("uuid", player_text(p.uuid))
+    facts.set("deviceId", player_text(p.device_id))
+    facts.set("xuid", player_text(p.xuid))
+    facts.set("isValid", "${p.is_valid}")
+    facts.set("isLoaded", "${p.is_loaded}")
     facts.set("isLocalPlayer", "${p.is_local}")
     facts
 }

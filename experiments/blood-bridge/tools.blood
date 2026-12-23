@@ -425,7 +425,7 @@ fn find_outcome(got: Answer, kind: str, now: i64) -> Outcome fails { std.json.Ba
 
 /// Runs a tool, or answers `None` when no tool has that name.
 pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) -> Option<Outcome>
-    needs { std.sys.Clock } fails { BadArgs }
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     let raw = args.raw() catch { std.json.Bad { .. } => fail BadArgs { why: "arguments: Invalid JSON" } }
     let given = read_args(raw, "arguments")?
@@ -438,6 +438,9 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
             "blocks" => blocks(hub, given)?,
             "block_query" => block_query(hub, given)?,
             "look" => look(hub, given)?,
+            "scan" => scan(hub, args)?,
+            "entities" => entities(hub, given)?,
+            "biome" => biome(hub, given)?,
             "player" => player(hub, given)?,
             "persistent_data" => persistent_data(hub, given)?,
             _ => return .None,

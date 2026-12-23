@@ -67,6 +67,14 @@ if (first) {
     await command(step);
 }
 
+/** Pictures of the scan tool, drawn from the blocks themselves. */
+const house = { min: { x: -9, y: -61, z: -6 }, max: { x: 23, y: -50, z: 15 } };
+const scans: Record<string, Record<string, unknown>> = {
+  corners: { views: ["iso_ne", "iso_sw"] },
+  inside: { views: ["iso_nw", "top"], cut_y: -58 },
+  walls: { views: ["north", "east"] },
+};
+
 const shots: Record<string, Record<string, unknown>> = {
   front: {
     x: -1.5,
@@ -122,13 +130,43 @@ function pixels(png: Buffer): Buffer {
   return out;
 }
 
+/** What must be the same: everything but times, and the snapshot that only TypeScript keeps. */
+function settle(message: string, data: Record<string, unknown>): string {
+  const {
+    capture: _capture,
+    snapshot_id: _id,
+    expires_at: _expires,
+    ...rest
+  } = data;
+  return JSON.stringify([
+    message
+      .replace(/Snapshot: [\w-]+\. /, "")
+      .replaceAll(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "TIME"),
+    Object.fromEntries(
+      Object.entries(rest).sort(([a], [b]) => (a < b ? -1 : 1))
+    ),
+  ]);
+}
+
+const calls = [
+  ...Object.entries(shots).map(([shot, args]) => ({
+    shot,
+    tool: "look",
+    args,
+  })),
+  ...Object.entries(scans).map(([shot, render]) => ({
+    shot,
+    tool: "scan",
+    args: { action: "inspect", bounds: house, render },
+  })),
+];
 let wrong = 0;
-for (const [shot, args] of Object.entries(shots)) {
+for (const { shot, tool, args } of calls) {
   const times: number[] = [];
   let result;
   for (let i = 0; i < 3; i++) {
     const start = performance.now();
-    result = await client.sdk.callTool({ name: "look", arguments: args });
+    result = await client.sdk.callTool({ name: tool, arguments: args });
     times.push(performance.now() - start);
   }
   const body = result!.structuredContent as {
@@ -137,29 +175,35 @@ for (const [shot, args] of Object.entries(shots)) {
     data: Record<string, unknown>;
   };
   assert(body?.success, JSON.stringify(result!.content).slice(0, 400));
-  const image = (result!.content as { type: string; data?: string }[]).find(
-    (part) => part.type === "image"
-  );
-  assert(image?.data);
-  const png = Buffer.from(image.data, "base64");
-  writeFileSync(join(dir, `${shot}-${name}.png`), png);
-  const facts = JSON.stringify([body.message, body.data]);
+  const facts = settle(body.message, body.data);
+  const images = (result!.content as { type: string; data?: string }[])
+    .filter((part) => part.type === "image")
+    .map((part) => Buffer.from(part.data!, "base64"));
+  assert(images.length);
   const file = join(dir, `${shot}.json`);
   const speed = `${times.map((t) => t.toFixed(0)).join(", ")} ms`;
+  images.forEach((png, i) =>
+    writeFileSync(
+      join(dir, `${shot}${i || ""}-${first ? "first" : name}.png`),
+      png
+    )
+  );
   if (first) {
     writeFileSync(file, facts);
-    writeFileSync(join(dir, `${shot}-first.png`), png);
     console.log(`${shot}: recorded, ${speed}`);
     continue;
   }
-  const a = pixels(readFileSync(join(dir, `${shot}-first.png`)));
-  const b = pixels(png);
-  let off = a.length === b.length ? 0 : Infinity;
-  for (let i = 0; i < a.length && off < Infinity; i++) if (a[i] !== b[i]) off++;
+  let off = 0;
+  images.forEach((png, i) => {
+    const a = pixels(readFileSync(join(dir, `${shot}${i || ""}-first.png`)));
+    const b = pixels(png);
+    if (a.length !== b.length) off = Infinity;
+    for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) off++;
+  });
   const same = facts === readFileSync(file, "utf8");
   if (off || !same) wrong++;
   console.log(
-    `${shot}: ${off} of ${a.length} bytes differ, text ${same ? "matches" : `differs\n  first ${readFileSync(file, "utf8")}\n  ${name} ${facts}`}, ${speed}`
+    `${shot}: ${images.length} pictures, ${off} bytes differ, text ${same ? "matches" : `differs\n  first ${readFileSync(file, "utf8")}\n  ${name} ${facts}`}, ${speed}`
   );
 }
 process.exit(wrong ? 1 : 0);

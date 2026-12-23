@@ -1,0 +1,430 @@
+/// The `entities` tool: find, count, remove, tag and spawn overworld entities, as in
+/// `src/tools/core/entities.ts` and `spawn.ts`. A spawn must set `owned`: any other spawn runs as a
+/// job of the pack, and this bridge has no jobs.
+namespace bridge
+
+const ENTITIES_DESCRIPTION: str = "Query/filter/operate on overworld entities. spawn requires entityType,count,x,y,z and owned:true; optional radius,pattern:ring/grid/scatter,y_offset,seed. It captures exact IDs and returns group_id. group_query/group_remove require that handle and the same credentials; cleanup never uses broad filters. Missing/unloaded IDs remain reported and retained for retry. Groups survive bridge reconnects, not world restarts; 128 retained groups, empty receipts expire after ten minutes. query returns max 64; count counts matches; remove despawns matches (players skipped); tag_add/tag_remove require tagName. Non-group operations require entityType, maxDistance+location, closest, or tags. Search origin defaults to the first player."
+
+/// The branches that do not depend on filters.
+const ENTITIES_GROUP_SCHEMAS: str = r##"{"type":"object","properties":{"op":{"type":"string","const":"spawn"},"radius":{"type":"number","minimum":0,"description":"spawn: spread radius (default 6)"},"pattern":{"type":"string","enum":["ring","grid","scatter"],"description":"spawn: placement pattern (default ring)"},"y_offset":{"type":"number","description":"spawn: offset from center Y (default 0)"},"owned":{"type":"boolean","const":true,"description":"spawn: record exact IDs for safe group cleanup"},"seed":{"type":"integer","minimum":0,"maximum":4294967295,"description":"spawn: reproducible scatter seed"},"entityType":{"minLength":1,"$ref":"#/$defs/entityType"},"count":{"type":"number","minimum":1,"maximum":200,"description":"spawn: entity count (1-200)"},"x":{"$ref":"#/$defs/x"},"y":{"$ref":"#/$defs/y"},"z":{"$ref":"#/$defs/z"}},"required":["op","entityType","count","x","y","z","owned"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"group_query"},"group_id":{"$ref":"#/$defs/group"}},"required":["op","group_id"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"group_remove"},"group_id":{"$ref":"#/$defs/group"}},"required":["op","group_id"],"additionalProperties":false}"##
+const ENTITIES_SCHEMA_PARTS: str = r##"{"none":{"not":{}},"entityType":{"type":"string","description":"Entity type id filter, e.g. minecraft:zombie, minecraft:item"},"x":{"type":"number","description":"Center X (search origin)"},"y":{"type":"number","description":"Center Y (search origin)"},"z":{"type":"number","description":"Center Z (search origin)"},"maxDistance":{"type":"number","minimum":0,"description":"Search radius in blocks from the center"},"closest":{"type":"number","minimum":1,"description":"Limit to the N nearest entities to the center"},"tags":{"type":"array","items":{"type":"string","description":"Tag"},"description":"Entity must have ALL listed tags"},"tagName":{"type":"string","minLength":1,"description":"Tag to add/remove (required for tag_add/tag_remove)"},"group":{"type":"string","minLength":1,"format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$","description":"Owned group handle from spawn; scoped to these credentials"}}"##
+
+const ENTITIES_ERROR: str = "Entities error: "
+const ENTITIES_GROUP_ERROR: str = "Owned group error: "
+const ENTITIES_SPAWN_ERROR: str = "Owned spawn error: "
+/// Who owns every group. The pack keeps groups by this text, and the one token of this bridge is
+/// what the TypeScript bridge calls the administrator, so either bridge can clean up after the other.
+const ENTITIES_OWNER: str = "admin:admin"
+
+/// The input schema. Every search takes one of four filters, with or without an origin, so its
+/// forty branches are put together here.
+fn entities_schema() -> str {
+    let branches: Vec<str> = [ENTITIES_GROUP_SCHEMAS.clone()]
+    for op in ["query", "count", "remove", "tag_add", "tag_remove"] {
+        for filter in ["entityType", "maxDistance", "closest", "tags"] {
+            for placed in [false, true] { branches.push(entities_search_schema(op, filter, placed)) }
+        }
+    }
+    "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(branches, ",")}],\"$$defs\":$ENTITIES_SCHEMA_PARTS}"
+}
+
+fn entities_search_schema(op: str, filter: str, placed: bool) -> str {
+    let members = Fields {}
+    members.set("op", "{\"type\":\"string\",\"const\":\"$op\"}")
+    for name in ["entityType", "x", "y", "z", "maxDistance", "closest", "tags"] {
+        let absent = !placed && (name == "x" || name == "y" || name == "z")
+        members.set(name, "{\"$$ref\":\"#/$$defs/${if absent { "none" } else { name }}\"}")
+    }
+    let needed: str = "\"op\""
+    if filter == "entityType" { members.set(filter, "{\"minLength\":1,\"$$ref\":\"#/$$defs/entityType\"}") }
+    if filter == "tags" { members.set(filter, "{\"minItems\":1,\"type\":\"array\",\"items\":{\"type\":\"string\"}}") }
+    // The TypeScript schema lists the origin before the filters that come after it.
+    if filter == "entityType" { needed.push(",\"entityType\"") }
+    if placed { needed.push(",\"x\",\"y\",\"z\"") }
+    if filter != "entityType" { needed.push(",\"$filter\"") }
+    if op.starts_with("tag_") {
+        members.set("tagName", "{\"$$ref\":\"#/$$defs/tagName\"}")
+        needed.push(",\"tagName\"")
+    }
+    "{\"type\":\"object\",\"properties\":${members.json()},\"required\":[$needed],\"additionalProperties\":false}"
+}
+
+fn entities(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    let ops = ["query", "count", "remove", "tag_add", "tag_remove", "spawn", "group_query", "group_remove"]
+    let op = need(args.word("op", ops)?, "op")?
+    match op {
+        "spawn" => spawn_owned(hub, SpawnArgs.read(args)?)?,
+        "group_query" | "group_remove" => entities_group(hub, args, op)?,
+        _ => search_entities(hub, args, op)?,
+    }
+}
+
+/// A coordinate or another number without limits.
+fn entities_number(args: Fields, name: str) -> Option<f64> fails { BadArgs } {
+    args.number(name, -std.f64.MAX, std.f64.MAX)?
+}
+
+// ── Searches ───────────────────────────────────────────────────────────────
+
+/// Checks a search and writes its task.
+fn entities_search_task(args: Fields, op: str) -> str fails { BadArgs } {
+    let tagging = op == "tag_add" || op == "tag_remove"
+    if tagging {
+        args.only(["op", "entityType", "x", "y", "z", "maxDistance", "closest", "tags", "tagName"])?
+    } else {
+        args.only(["op", "entityType", "x", "y", "z", "maxDistance", "closest", "tags"])?
+    }
+    let kind = args.text("entityType")? ?? ""
+    let origin = read_point(args, "x", "y", "z")?
+    let reach = args.number("maxDistance", 0.0, std.f64.MAX)?
+    let closest = args.number("closest", 1.0, std.f64.MAX)?
+    let tags = read_tags(args)?
+    if kind.len() == 0 && reach.is_none() && closest.is_none() && tags.len() == 0 {
+        fail BadArgs { why: "At least one filter is required (entityType, maxDistance, closest, or tags)." }
+    }
+    let task = Fields {}
+    task.set_str("type", "entityOp")
+    task.set_str("op", op)
+    if kind.len() > 0 { task.set_str("entityType", kind) }
+    if origin is .Some(at) { task.set("location", point_json(at)) }
+    if reach is .Some(blocks) { task.set("maxDistance", js_number(blocks)) }
+    if closest is .Some(n) { task.set("closest", js_number(n)) }
+    if tags.len() > 0 { task.set("tags", "[${std.text.join(tags, ",")}]") }
+    if tagging { task.set_str("tagName", args.filled("tagName")?) }
+    task_fields(task)
+}
+
+/// The wanted tags, each as JSON text.
+fn read_tags(args: Fields) -> Vec<str> fails { BadArgs } {
+    let tags: Vec<str> = []
+    let raw = args.raw("tags") ?? return tags
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { fail BadArgs { why: "tags: Invalid input: expected array" } }
+        while list.next_elem()? is .Some(tag) {
+            if tag.kind()? != .Str { fail BadArgs { why: "tags.${tags.len()}: Invalid input: expected string" } }
+            tags.push(std.json.encode(tag.as_str()?))
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadArgs { why: "tags: Invalid JSON" },
+        BadArgs { why } => fail BadArgs { why },
+    }
+    tags
+}
+
+fn search_entities(hub: Shared<Mutex<State>>, args: Fields, op: str) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    let task = entities_search_task(args, op)?
+    need_world(hub, .None)?
+    let got = ask(hub, ENTITIES_ERROR, task)?
+    entities_outcome(got, op, wall_ms()) catch { std.json.Bad { .. } => failed("$ENTITIES_ERROR$BAD_RESULT") }
+}
+
+/// A count in the pack's reply. One that is left out is 0, but one that is no number is an error.
+fn entities_count(found: Fields, name: str) -> str fails { std.json.Bad } {
+    let raw = found.raw(name) ?? "null"
+    if raw == "null" { return "0" }
+    js_number(std.json.Cursor.new(raw).as_f64()?)
+}
+
+fn entities_outcome(got: Answer, op: str, now: i64) -> Outcome fails { std.json.Bad } {
+    if got.failed { return failed(if got.message.len() > 0 { got.message.clone() } else { "Entity operation failed" }) }
+    let found = got.fields()?
+    let message: str = match op {
+        "query" => {
+            let cut: str = if found.raw("truncated") == .Some("true") { " (returning first 64)" } else { "" }
+            "Matched ${entities_count(found, "count")?} entit(y/ies)$cut"
+        },
+        "count" => "${entities_count(found, "count")?} entit(y/ies) match",
+        "remove" => "Removed ${entities_count(found, "removed")?} entit(y/ies)",
+        "tag_add" => "Tagged ${entities_count(found, "affected")?} entit(y/ies)",
+        _ => "Untagged ${entities_count(found, "affected")?} entit(y/ies)",
+    }
+    let data = Fields {}
+    data.set_str("op", op)
+    data.merge(found.json())?
+    data.set("timestamp", "$now")
+    done(message, data)
+}
+
+// ── Owned groups ───────────────────────────────────────────────────────────
+
+/// Whether `id` is a UUID of any version, or the all-zero or all-`f` one.
+fn is_group_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    if id == "ffffffff-ffff-ffff-ffff-ffffffffffff" || id == "00000000-0000-0000-0000-000000000000" { return true }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+            continue
+        }
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex || (i == 14 && !(c >= '1' && c <= '8')) { return false }
+        if i == 19 && !(c == '8' || c == '9' || c == 'a' || c == 'b' || c == 'A' || c == 'B') { return false }
+    }
+    true
+}
+
+/// Ends the call when the pack is too old to know owned groups. `label` starts the message.
+fn need_owned_groups(hub: Shared<Mutex<State>>, label: str) fails { Outcome } {
+    if Shared.with_mutex(hub, { s => s.features.entity_groups }) { return }
+    fail Outcome {
+        success: false
+        message: "${label}Connected behavior pack does not support owned entity groups; rebuild and redeploy it."
+        code: "ENTITY_GROUPS_UNSUPPORTED"
+        outcome: "not_started"
+        retryable: .Some(true)
+    }
+}
+
+fn entities_group(hub: Shared<Mutex<State>>, args: Fields, op: str) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    args.only(["op", "group_id"])?
+    let id = args.filled("group_id")?
+    if !is_group_id(id) { fail BadArgs { why: "group_id: Invalid UUID" } }
+    need_world(hub, .None)?
+    need_owned_groups(hub, ENTITIES_GROUP_ERROR)?
+    let got = ask(hub, ENTITIES_GROUP_ERROR, "\"type\":\"entityOp\",\"op\":\"$op\",\"owner\":\"$ENTITIES_OWNER\",\"groupId\":\"$id\"")?
+    group_outcome(got, op == "group_remove") catch { std.json.Bad { .. } => failed("$ENTITIES_GROUP_ERROR$BAD_RESULT") }
+}
+
+fn group_outcome(got: Answer, removing: bool) -> Outcome fails { std.json.Bad } {
+    if got.failed { return failed(got.message) }
+    // Unlike a search, a group's reply is never empty.
+    let found = Fields {}
+    found.merge(got.data)?
+    if !removing {
+        let count = std.json.Cursor.new(found.raw("count") ?? "null").as_f64()?
+        return done("Owned group has ${js_number(count)} available entities", found)
+    }
+    let complete = found.raw("complete") == .Some("true")
+    let state: str = if complete { "complete" } else { "incomplete (retain group_id and retry)" }
+    let result = done("Removed ${entities_count(found, "removed")?} owned entities; cleanup $state", found)
+    if !complete {
+        // The pack still knows the entities that are left, so asking again is safe.
+        result.success = false
+        result.code = "TOOL_ERROR"
+        result.outcome = "partial"
+        result.retryable = .Some(true)
+    }
+    result
+}
+
+// ── Owned spawns ───────────────────────────────────────────────────────────
+
+/// A checked owned spawn.
+struct SpawnArgs {
+    /// As the caller wrote it.
+    entity: str
+    count: u64
+    center: bridge.render.Vec3
+    radius: f64
+    pattern: str
+    seed: Option<i64>
+}
+
+fn SpawnArgs.read(args: Fields) -> SpawnArgs fails { BadArgs } {
+    args.only(["op", "entityType", "count", "x", "y", "z", "radius", "pattern", "y_offset", "owned", "seed"])?
+    if !need(args.flag("owned")?, "owned")? {
+        fail BadArgs { why: "owned: Invalid input: expected true. This bridge only spawns owned groups." }
+    }
+    let count = need(args.number("count", 1.0, 200.0)?, "count")?
+    let y = need(entities_number(args, "y")?, "y")?
+    SpawnArgs {
+        entity: args.filled("entityType")?
+        count: count.floor().to_u64()
+        center: bridge.render.Vec3 {
+            x: need(entities_number(args, "x")?, "x")?
+            y: y + (entities_number(args, "y_offset")? ?? 0.0)
+            z: need(entities_number(args, "z")?, "z")?
+        }
+        radius: args.number("radius", 0.0, std.f64.MAX)? ?? 6.0
+        pattern: args.word("pattern", ["ring", "grid", "scatter"])? ?? "ring"
+        seed: args.whole("seed", 0, 4_294_967_295)?
+    }
+}
+
+/// Where each entity goes, on whole coordinates. `luck` seeds a scatter when the caller gave no seed.
+fn SpawnArgs.layout(s: SpawnArgs, luck: u64) -> Vec<bridge.render.Vec3> {
+    let points: Vec<bridge.render.Vec3> = []
+    if s.radius == 0.0 || s.count == 1 {
+        for _ in 0..s.count { points.push(s.at(0.0, 0.0)) }
+        return points
+    }
+    if s.pattern == "grid" {
+        let side = s.count.to_f64().sqrt().ceil()
+        let step = std.f64.max(1.0, (s.radius * 2.0 / side).floor())
+        let start = -(side / 2.0).floor()
+        for i in 0..s.count {
+            let row = (i / side.to_u64()).to_f64()
+            let column = (i % side.to_u64()).to_f64()
+            points.push(s.at((start + row) * step, (start + column) * step))
+        }
+        return points
+    }
+    let state = if s.seed is .Some(seed) { seed.to_u64() } else { luck & 0xffff_ffff }
+    for i in 0..s.count {
+        let turn = i.to_f64() / s.count.to_f64()
+        let reach = s.radius
+        if s.pattern == "scatter" {
+            state = next_random(state)
+            turn = state.to_f64() / 4294967296.0
+            state = next_random(state)
+            reach = (state.to_f64() / 4294967296.0).sqrt() * s.radius
+        }
+        let (sin, cos) = bridge.render.sin_cos(turn * std.f64.PI * 2.0)
+        points.push(s.at(cos * reach, sin * reach))
+    }
+    points
+}
+
+/// The generator of the TypeScript bridge, so that a seed gives the same scatter on both.
+fn next_random(state: u64) -> u64 { (state * 1_664_525 + 1_013_904_223) & 0xffff_ffff }
+
+fn SpawnArgs.at(s: SpawnArgs, dx: f64, dz: f64) -> bridge.render.Vec3 {
+    bridge.render.Vec3 { x: (s.center.x + dx).floor(), y: s.center.y.floor(), z: (s.center.z + dz).floor() }
+}
+
+/// A number as JavaScript shows it in text. Huge coordinates can add up to infinity.
+fn show_number(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if std.f64.is_infinite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    js_number(x)
+}
+
+/// A number as `JSON.stringify` writes it: `null` when it is not finite.
+fn json_number(x: f64) -> str { if std.f64.is_finite(x) { js_number(x) } else { "null" } }
+
+fn point_json(p: bridge.render.Vec3) -> str {
+    "{\"x\":${json_number(p.x)},\"y\":${json_number(p.y)},\"z\":${json_number(p.z)}}"
+}
+
+/// 32 bytes that nobody without the hub's secret can guess, different on every call. A tool has
+/// no source of random bytes of its own.
+fn fresh_bytes(hub: Shared<Mutex<State>>) -> [u8; 32] {
+    Shared.with_mutex(hub, { mut s =>
+        s.next_id += 1
+        std.crypto.hmac_sha256(s.token, "entities ${s.next_id}")
+    })
+}
+
+/// A version 4 UUID made of the first 16 of `bytes`.
+fn uuid_from(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let b = bytes[i]
+        if i == 6 { b = (b & 0x0f) | 0x40 }
+        if i == 8 { b = (b & 0x3f) | 0x80 }
+        let high = (b >> 4).to_u64()
+        let low = (b & 0x0f).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+/// The smallest box around some points.
+@derive(Copy)
+struct SpawnBox { low: bridge.render.Vec3, high: bridge.render.Vec3 }
+
+fn SpawnBox.around(points: Vec<bridge.render.Vec3>) -> SpawnBox {
+    let low = points[0]
+    let high = points[0]
+    // Unlike `min` and `max`, these keep NaN, as in JavaScript.
+    for p in points {
+        low = bridge.render.Vec3 { x: std.f64.minimum(low.x, p.x), y: std.f64.minimum(low.y, p.y), z: std.f64.minimum(low.z, p.z) }
+        high = bridge.render.Vec3 { x: std.f64.maximum(high.x, p.x), y: std.f64.maximum(high.y, p.y), z: std.f64.maximum(high.z, p.z) }
+    }
+    SpawnBox { low, high }
+}
+
+/// Waits until the box is loaded, or for the settling time when the pack cannot tell. Like
+/// `settle`, but for coordinates of any size.
+fn SpawnBox.settle(b: SpawnBox, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let probe = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${point_json(b.low)},\"to\":${point_json(b.high)}"
+    let ready = try { std.json.Cursor.new(ask_ok(hub, "", probe)?.data).field("loaded")?.as_bool()? } catch {
+        Outcome { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    let spent = std.sys.Clock.now() - started
+    if !ready && spent < SETTLE_NS { std.sys.Clock.sleep(std.time.nanos(SETTLE_NS - spent)) }
+}
+
+fn SpawnBox.corners(b: SpawnBox) -> str {
+    let low = "${show_number(b.low.x)} ${show_number(b.low.y)} ${show_number(b.low.z)}"
+    "$low ${show_number(b.high.x)} ${show_number(b.high.y)} ${show_number(b.high.z)}"
+}
+
+/// Spawns a group while a temporary ticking area keeps its chunks loaded. The task is sent once:
+/// after an answer that never came, a second one could double the group.
+fn spawn_owned(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+    need_world(hub, .None)?
+    let bytes = fresh_bytes(hub)
+    let group = uuid_from(bytes)
+    let luck: u64 = 0
+    for i in 16..20u64 { luck = luck * 256 + bytes[i].to_u64() }
+    let points = s.layout(luck)
+    let places: Vec<str> = []
+    for p in points { places.push(point_json(p)) }
+    let kind: str = std.json.encode(with_namespace(s.entity))
+    let task = "\"type\":\"entityOp\",\"op\":\"spawn_owned\",\"owner\":\"$ENTITIES_OWNER\",\"groupId\":\"$group\",\"entityType\":$kind,\"positions\":[${std.text.join(places, ",")}]"
+    let ground = SpawnBox.around(points)
+    let name = area_name(hub)
+    let held = false
+    let unsure = false
+    try { held = !ask(hub, "", command_task("tickingarea add ${ground.corners()} $name"))?.failed } catch {
+        Outcome { outcome, .. } => unsure = outcome == "unknown",
+    }
+    if held { ground.settle(hub) }
+    let result = try {
+        need_owned_groups(hub, ENTITIES_SPAWN_ERROR)?
+        s.outcome(ask(hub, ENTITIES_SPAWN_ERROR, task)?, group)?
+    } catch {
+        std.json.Bad { .. } => failed("$ENTITIES_SPAWN_ERROR$BAD_RESULT"),
+        lost => lost,
+    }
+    // An unanswered add may still have worked, and removing a missing area does no harm.
+    if held || unsure { let _ = remove_area(hub, name) }
+    if result.data.len() == 0 {
+        // Some entities may exist, so the caller needs the handle that cleans them up.
+        result.data = "{\"group_id\":\"$group\"}"
+        if result.outcome.len() == 0 {
+            result.outcome = "unknown"
+            result.retryable = .Some(false)
+        }
+    }
+    result
+}
+
+/// Turns the pack's reply into the tool's result, without data when the spawn failed.
+fn SpawnArgs.outcome(s: SpawnArgs, got: Answer, group: str) -> Outcome fails { std.json.Bad } {
+    if got.failed { return failed(got.message) }
+    let data = Fields {}
+    data.merge(got.data)?
+    let spawned = std.json.Cursor.new(data.raw("spawned") ?? "null").as_f64()?
+    let failures: u64 = 0
+    let list = std.json.Cursor.new(data.raw("failures") ?? "null")
+    while list.next_elem()? is .Some(_) { failures += 1 }
+    data.set("requested", "${s.count}")
+    data.set_str("pattern", s.pattern)
+    data.set("radius", js_number(s.radius))
+    if s.seed is .Some(seed) { data.set("seed", "$seed") }
+    let result = done("Spawned ${js_number(spawned)}/${s.count} ${s.entity} in owned group $group. Retain group_id for exact cleanup.", data)
+    if failures > 0 {
+        result.outcome = "partial"
+        result.retryable = .Some(false)
+    }
+    if spawned <= 0.0 || failures > 0 {
+        result.success = false
+        result.code = "TOOL_ERROR"
+    }
+    result
+}
