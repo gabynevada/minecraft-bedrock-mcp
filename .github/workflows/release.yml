@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
       - name: Plan release
         id: plan
         env:
@@ -50,10 +50,10 @@ jobs:
           fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
       - run: bun install --frozen-lockfile
       - run: bun run release:package
-      - run: bun run typecheck && bun run typecheck:tests && bun run lint && bun run format:check && bun test
+      - run: bun run typecheck && bun run typecheck:tests && bun run lint && bun run format:check && bun run test
       - name: Check generated output
         run: git diff --exit-code -- behavior-pack/src behavior-pack/scripts THIRD_PARTY_NOTICES.md
       - name: Verify real Bedrock behavior

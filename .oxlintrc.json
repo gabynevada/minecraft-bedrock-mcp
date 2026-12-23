@@ -1,5 +1,4 @@
 {
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["eslint", "typescript", "unicorn", "oxc"],
   "categories": {
     "correctness": "error"
@@ -20,7 +19,7 @@
     "no-var": "error",
     "prefer-const": "error",
     "typescript/ban-ts-comment": "error",
-    // Type-aware (oxlint-tsgolint): unhandled or misused promises.
+    // Type-aware (bun lint --type-aware): unhandled or misused promises.
     "typescript/no-floating-promises": "error",
     "typescript/no-misused-promises": "error",
     "typescript/await-thenable": "error"

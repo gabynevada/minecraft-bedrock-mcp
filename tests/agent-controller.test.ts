@@ -4502,7 +4502,15 @@ test("completed motion receipts optionally sample the live bound player, even on
     action: { state: "completed" },
     observation: { self: { agent_id: id }, senses: [], sampling: { rays: 45 } },
   });
-  send({ action: "move", forward: 1, duration_ms: 500, request_id: "walk" });
+  const walk = send({
+    action: "move",
+    forward: 1,
+    strafe: 0,
+    gait: "walk",
+    duration_ms: 500,
+    request_id: "walk",
+  });
+  expect(data(walk).action?.state).toBe("running");
   p.health = 12;
   expect(motion(turn).data).toMatchObject({
     action: { action_id: "check", state: "completed" },

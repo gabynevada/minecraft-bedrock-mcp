@@ -4,15 +4,15 @@
   "description": "Behavior pack that connects BDS to the MCP bridge server",
   "private": true,
   "scripts": {
-    "sync": "node ../scripts/sync-pack-sources.mjs",
-    "sync:check": "node ../scripts/sync-pack-sources.mjs --check",
-    "build": "npm run sync && tsc",
-    "dev": "npm run sync && tsc --watch"
+    "sync": "bun ../scripts/sync-pack-sources.mjs",
+    "sync:check": "bun ../scripts/sync-pack-sources.mjs --check",
+    "build": "bun run sync && tsc",
+    "dev": "bun run sync && tsc --watch"
   },
   "devDependencies": {
-    "@minecraft/server": "2.13.0-beta.1.26.70-stable",
-    "@minecraft/server-gametest": "1.0.0-beta.1.26.70-stable",
-    "@minecraft/server-net": "1.0.0-beta.1.26.70-stable",
-    "typescript": "^7.0.2"
+    "@minecraft/server": "2.13.0-beta.1.26.71-stable",
+    "@minecraft/server-gametest": "1.0.0-beta.1.26.71-stable",
+    "@minecraft/server-net": "1.0.0-beta.1.26.71-stable",
+    "typescript": "^7.1.2"
   }
 }

@@ -40,6 +40,6 @@ for (const [source, destination] of sources) {
   }
 }
 if (stale) {
-  console.error("Run npm --prefix behavior-pack run build to regenerate.");
+  console.error("Run bun run --cwd behavior-pack build to regenerate.");
   process.exitCode = 1;
 }

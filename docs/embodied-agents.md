@@ -585,7 +585,7 @@ directory before starting a new run. Partial shelters require manual review.
 
 ## Record a test
 
-Run `bun run test:record` with Docker, Bun, npm and FFmpeg with libx264.
+Run `bun run test:record` with Docker, Bun and FFmpeg with libx264.
 This starts the disposable Bedrock world, runs six scenarios with scripted
 decisions and tears down the stack it started. It spends no model credits.
 If the local test stack is already running, the command uses that stack,

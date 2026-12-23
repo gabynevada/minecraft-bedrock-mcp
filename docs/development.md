@@ -3,13 +3,13 @@
 [Project overview](../README.md) · [Documentation index](README.md)
 
 This project is **pure ESM** (`"type": "module"`) and runs on the **Bun** runtime.
-Use Bun **1.4.4 or newer**. CI and Docker images pin **1.4.5**.
+Use Bun **1.5.0 or newer**. CI and Docker images pin **1.5.0**.
 
 ```bash
 bun run dev      # run TypeScript source directly (no build step)
 bun run build    # type-check + emit ESM to dist/ via tsc
 bun start        # run the compiled dist/server-pack.js
-bun test         # run the test suite
+bun run test     # run the test suite in four parallel workers
 ```
 
 `bun run typecheck` and `bun run typecheck:tests` use
@@ -21,7 +21,8 @@ behavior-pack build still use `tsc` to emit JavaScript and declaration files.
 [`bun fmt`](https://bun.com/docs/format), which reads the existing
 `.oxfmtrc.json` options and exclusions without an `oxfmt` dependency.
 `bun fmt --changed=origin/main` can format only changes from the main branch.
-`bun run lint` uses Oxlint with type-aware rules.
+`bun run lint` uses [`bun lint`](https://bun.com/docs/lint) with type-aware rules.
+It reads `.oxlintrc.json` without an `oxlint` dependency.
 
 After switching revisions that remove or rename source files, remove `dist/`
 before running `bun run build`. TypeScript emits current modules but does not
@@ -67,7 +68,7 @@ protocol at `src/types/block-writes.ts`, and job protocol and scheduler at
 `behavior-pack/src/`. Do not edit those generated copies directly.
 
 `bun run pack:build` installs pack dependencies, synchronizes shared sources,
-and compiles the pack. `npm --prefix behavior-pack run sync:check` checks that
+and compiles the pack. `bun run --cwd behavior-pack sync:check` checks that
 copies are current. Commit generated TypeScript copies and compiled scripts
 with their canonical source changes.
 

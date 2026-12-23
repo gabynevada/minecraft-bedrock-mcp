@@ -110,7 +110,7 @@ scene() { bun "$HERE/scene.ts"; }
 
 # behavior-pack/src -> behavior-pack/scripts/main.js (committed; CI checks it).
 compile_pack() {
-  (cd behavior-pack && { [[ -d node_modules ]] || npm ci; } && npm run build)
+  (cd behavior-pack && { [[ -d node_modules ]] || bun install --frozen-lockfile; } && bun run build)
 }
 
 cmd="${1:-}"

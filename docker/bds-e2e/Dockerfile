@@ -1,5 +1,5 @@
 # The core fixtures use the bridge's result schema to validate paged responses.
-FROM oven/bun:1.4.5-alpine
+FROM oven/bun:1.5.0-alpine
 WORKDIR /app
 
 COPY package.json bun.lock ./

@@ -19,7 +19,7 @@ tar -czf "release/bedrock-mcp-bridge-$version.tar.gz" \
   package.json bun.lock tsconfig.json AGENTS.md .agents/skills Dockerfile.bridge .dockerignore .env.example .mcp.json .codex/config.example.toml \
   compose.quickstart.yml src dist docs \
   behavior-pack/manifest.json behavior-pack/permissions.json behavior-pack/scripts \
-  behavior-pack/src behavior-pack/package.json behavior-pack/package-lock.json behavior-pack/tsconfig.json behavior-pack/.npmrc \
+  behavior-pack/src behavior-pack/package.json behavior-pack/bun.lock behavior-pack/tsconfig.json \
   scripts tools/mcp-client.ts tests/bds/bds-permissions.json \
   tests/bds/world-template/mcpworld.mcworld tests/bds/world-template/README.md
 (cd release && shasum -a 256 "bedrock-mcp-pack-$version.mcpack" "bedrock-mcp-bridge-$version.tar.gz" > SHA256SUMS)

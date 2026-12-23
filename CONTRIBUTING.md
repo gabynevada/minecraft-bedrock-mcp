@@ -17,7 +17,7 @@ requests focused and explain the user-visible behavior and validation.
 
 Use a Git clone for development; release bundles are intended for deployment.
 
-Install Bun 1.4.4+, Node.js/npm, and Docker with Compose for real-game testing.
+Install Bun 1.5.0+ and Docker with Compose for real-game testing.
 
 ```sh
 bun install --frozen-lockfile
@@ -26,7 +26,7 @@ bun run typecheck
 bun run typecheck:tests
 bun run lint
 bun run format:check
-bun test
+bun run test
 bun run build
 ```
 
