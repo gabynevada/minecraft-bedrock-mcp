@@ -1,0 +1,99 @@
+/// Asks the game for one block ray per pixel and assembles the replies into a frame.
+namespace bridge
+
+/// The most rays one task may cast.
+const RAYS_PER_TASK: i64 = 4096
+
+/// What the camera asks of the pack.
+pub struct Camera {
+    pub eye: bridge.render.Vec3
+    pub yaw: f64
+    pub pitch: f64
+    pub tan_x: f64
+    pub tan_y: f64
+    pub width: i64
+    pub height: i64
+    pub max_distance: f64
+}
+
+/// Why a view could not be cast.
+pub struct ViewFailed { pub why: str }
+
+fn vec_json(v: bridge.render.Vec3) -> str { "{\"x\":${v.x},\"y\":${v.y},\"z\":${v.z}}" }
+
+/// The task that casts rows `from` up to `to`.
+fn Camera.task(c: Camera, basis: bridge.render.Basis, from: i64, to: i64) -> str {
+    let eye = vec_json(c.eye)
+    let forward = vec_json(basis.forward)
+    let right = vec_json(basis.right)
+    let up = vec_json(basis.up)
+    "\"type\":\"blockQueryOp\",\"op\":\"view\",\"compact\":true,\"eye\":$eye,\"forward\":$forward,\"right\":$right,\"up\":$up,\"tanX\":${c.tan_x},\"tanY\":${c.tan_y},\"width\":${c.width},\"height\":${c.height},\"rowStart\":$from,\"rowEnd\":$to,\"maxDistance\":${c.max_distance}"
+}
+
+/// Copies one reply into rows `from` up to `to` of `frame`. A negative number stands for that
+/// many empty pixels; anything else starts the six numbers of one ray.
+fn read_rows(mut frame: bridge.render.ViewFrame, reply: str, from: i64, to: i64) fails { ViewFailed, std.json.Bad } {
+    let root = std.json.Cursor.new(reply)
+    if root.field("statusCode")?.as_f64()? < 0.0 { fail ViewFailed { why: root.field("statusMessage")?.as_str()? } }
+    let data = root.field("data")?
+    let slots: Vec<i32> = []
+    let names = data.field("palette")?
+    while names.next_elem()? is .Some(name) {
+        let id = name.as_str()?
+        let slot = frame.palette.find_index({ known => known == id }) ?? frame.palette.len()
+        if slot == frame.palette.len() { frame.palette.push(move id) }
+        slots.push(slot.to_i32() + 1)
+    }
+    let stride = bridge.render.VIEW_STRIDE
+    let at = (from * frame.width).to_u64() * stride
+    let end = (to * frame.width).to_u64() * stride
+    let rays = data.field("rays")?
+    while rays.next_elem()? is .Some(first) {
+        let index = first.as_i64()?
+        if index < 0 {
+            let skip = (0 - index).to_u64() * stride
+            if skip > end - at { fail ViewFailed { why: "Invalid view sky run" } }
+            at += skip
+            continue
+        }
+        if index.to_u64() > slots.len() { fail ViewFailed { why: "Invalid view palette index" } }
+        if at >= end { fail ViewFailed { why: "Invalid view ray count" } }
+        frame.rays[at] = if index > 0 { slots[index.to_u64() - 1] } else { 0 }
+        for k in 1..stride {
+            let next = rays.next_elem()? ?? fail ViewFailed { why: "Invalid view ray count" }
+            frame.rays[at + k] = next.as_i64()?.to_i32()
+        }
+        at += stride
+    }
+    if at != end { fail ViewFailed { why: "Incomplete view ray batch" } }
+}
+
+/// Casts the whole frame. Every task is queued before the first reply is awaited, so the game
+/// can start on the next one at once.
+pub fn cast_view(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.ViewFrame
+    needs { std.sys.Clock }
+    fails { ViewFailed, NotConnected, Busy, NoAnswer, std.json.Bad }
+{
+    let basis = bridge.render.camera_basis(camera.yaw, camera.pitch)
+    let rows = std.num.max(1, RAYS_PER_TASK / camera.width)
+    let size = (camera.width * camera.height).to_u64() * bridge.render.VIEW_STRIDE
+    let frame = bridge.render.ViewFrame { width: camera.width, height: camera.height, palette: [], rays: Vec.filled<i32>(size, 0) }
+    let ids: Vec<str> = []
+    let from: i64 = 0
+    // Whatever goes wrong, no queued task may outlive this call.
+    errdefer forget_all(hub, ids)
+    while from < camera.height {
+        ids.push(start_task(hub, camera.task(basis, from, std.num.min(from + rows, camera.height)))?)
+        from += rows
+    }
+    for i in 0..ids.len() {
+        let start = i.to_i64() * rows
+        let reply = wait_task(hub, ids[i])?
+        read_rows(mut frame, reply, start, std.num.min(start + rows, camera.height))?
+    }
+    frame
+}
+
+fn forget_all(hub: Shared<Mutex<State>>, ids: Vec<str>) {
+    Shared.with_mutex(hub, { mut s => for id in ids { s.forget(id) } })
+}
