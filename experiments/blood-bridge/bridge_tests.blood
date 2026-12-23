@@ -60,7 +60,7 @@ test "results arrive as an array or inside a generation" {
 
 test "registration reads the world and its players" {
     let s = State.new("secret", "run")
-    s.register(read_registration(HELLO)?, 5)
+    s.register(read_registration(HELLO)?, 5, std.time.Timestamp { ns: 0 })
     assert s.world == "Test" && s.players.len() == 1 && s.players[0].name == "Ada" && s.alive(5) && s.generation is .None
 }
 
@@ -74,7 +74,7 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
         let tools = listed.field("result")?.field("tools")?
         let names: Vec<str> = []
         while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
-        assert names == ["execute_command", "world", "block_query"]
+        assert names == ["execute_command", "world", "effects", "sounds", "blocks", "block_query"]
         assert answer(hub, rpc("nope", "")).status == 404
         assert answer(hub, "{").status == 400
         assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).status == 400
@@ -89,9 +89,9 @@ test "tools check their arguments and report a missing pack" {
         let wrong = answer(hub, rpc("tools/call", r#""name":"execute_command","arguments":{"command":5},"#))
         assert wrong.body.contains("command: Invalid input: expected string") && wrong.body.contains(r#""isError":true"#)
         let high = answer(hub, rpc("tools/call", r#""name":"block_query","arguments":{"op":"get","x":0,"y":320,"z":0},"#))
-        assert high.body.contains("y: must be from -64 to 319")
+        assert high.body.contains("y: Too big: expected number to be <=319")
         let absent = answer(hub, rpc("tools/call", r#""name":"world","arguments":{"action":"get_time"},"#))
-        assert absent.body.contains("not connected")
+        assert absent.body.contains("World not available")
     }
 }
 
@@ -158,7 +158,7 @@ test "revision 2 needs matching limits, and old player lists are ignored" {
     assert read_registration(hello)?.generation == .Some("g")
     assert read_registration(hello.replace("8388608", "1"))?.generation is .None
     let s = modern()
-    s.register(read_registration(hello)?, 0)
+    s.register(read_registration(hello)?, 0, std.time.Timestamp { ns: 0 })
     apply_event(mut s, r#"{"type":"playerJoin","playerName":"Ada","rosterRevision":5}"#)?
     apply_event(mut s, r#"{"type":"playerLeave","playerName":"Ada","rosterRevision":5}"#)?
     apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#)?

@@ -31,7 +31,11 @@ fn read_player(p: std.json.Cursor) -> Player fails { std.json.Bad } {
         .Some(given) => if given.kind()? is .Str { given.as_str()? } else { "" },
         .None => "",
     }
-    Player { name: p.field("name")?.as_str()?, id }
+    let is_local = match member(p, "isLocalPlayer") {
+        .Some(flag) => flag.as_bool() ?? false,
+        .None => false,
+    }
+    Player { name: p.field("name")?.as_str()?, id, is_local }
 }
 
 fn read_players(given: std.json.Cursor) -> Vec<Player> fails { std.json.Bad } {
@@ -50,7 +54,12 @@ fn roster_of(body: std.json.Cursor) -> i64 {
 
 fn read_registration(body: [u8]) -> Registration fails { std.json.Bad } {
     let hello = std.json.Cursor.new(body)
+    let local = match member(hello, "localPlayer") {
+        .Some(p) => if p.kind()? is .Object { read_player(p)?.name.clone() } else { "" },
+        .None => "",
+    }
     Registration {
+        local
         world: hello.field("worldName")?.as_str()?
         players: read_players(hello.field("players")?)?
         roster: roster_of(hello)
@@ -78,11 +87,11 @@ fn apply_event(mut s: State, body: [u8]) fails { std.json.Bad } {
     let kind = event.field("type")?.as_str()?
     if kind != "playerJoin" && kind != "playerLeave" && kind != "playerUpdate" { return }
     let name = event.field("playerName")?.as_str()?
-    let id = match member(event, "player") {
-        .Some(p) => read_player(p)?.id.clone(),
-        .None => "",
+    let player = match member(event, "player") {
+        .Some(p) => read_player(p)?,
+        .None => Player { name, id: "" },
     }
-    s.player_changed(name, id, kind != "playerLeave", roster_of(event))
+    s.player_changed(move player, kind != "playerLeave", roster_of(event))
 }
 
 /// Metrics carry the full player list, which repairs any missed event.
@@ -208,8 +217,9 @@ layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
                 let extra: str = if r.generation is .Some(_) {
                     ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true}"
                 } else { "" }
+                let wall = std.sys.Clock.wall()
                 let token = Shared.with_mutex(hub, { mut s =>
-                    s.register(r.clone(), now)
+                    s.register(r.clone(), now, wall)
                     s.token.clone()
                 })
                 reply_json(200, "{\"ok\":true,\"agentEventToken\":\"$token\"$extra}")

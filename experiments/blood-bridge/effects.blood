@@ -1,0 +1,94 @@
+/// The `effects` tool: status effects on a named player, as in `src/tools/core/effects.ts`.
+namespace bridge
+
+const EFFECTS_DESCRIPTION: str = "Apply/query/remove Minecraft status effects on a named player. Ops: add(effect,duration seconds,amplifier 0-255,particles), list(active effects: type/duration/amplifier), remove(one effect type), clear(all effects). Effect names are validated; an invalid name returns the valid list."
+const EFFECTS_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"op":{"type":"string","const":"add"},"duration":{"type":"number","minimum":0,"description":"Effect duration in seconds (add only, default 30)"},"amplifier":{"type":"number","minimum":0,"maximum":255,"description":"Effect level (add only, 0-255, default 0)"},"particles":{"type":"boolean","description":"Show effect particles (add only, default true)"},"player":{"type":"string","description":"Target player name","minLength":1},"effect":{"type":"string","description":"Effect id (e.g. speed, regeneration, night_vision) — required for add/remove","minLength":1}},"required":["op","player","effect"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"remove"},"player":{"type":"string","description":"Target player name","minLength":1},"effect":{"type":"string","description":"Effect id (e.g. speed, regeneration, night_vision) — required for add/remove","minLength":1}},"required":["op","player","effect"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"list"},"player":{"type":"string","description":"Target player name","minLength":1}},"required":["op","player"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"clear"},"player":{"type":"string","description":"Target player name","minLength":1}},"required":["op","player"],"additionalProperties":false}]}"#
+
+const KNOWN_EFFECTS: str = "speed, slowness, haste, mining_fatigue, strength, instant_health, instant_damage, jump_boost, nausea, regeneration, resistance, fire_resistance, water_breathing, invisibility, blindness, night_vision, hunger, weakness, poison, wither, health_boost, absorption, saturation, levitation, fatal_poison, conduit_power, slow_falling, bad_omen, village_hero, darkness"
+const EFFECTS_ERROR: str = "Effects error: "
+
+/// A checked call.
+struct EffectCall {
+    op: str
+    player: str
+    /// As the caller wrote it, empty for `list` and `clear`.
+    effect: str = ""
+    duration: Option<f64> = .None
+    amplifier: Option<f64> = .None
+    particles: Option<bool> = .None
+}
+
+fn EffectCall.read(args: Fields) -> EffectCall fails { BadArgs } {
+    let op = need(args.word("op", ["add", "list", "remove", "clear"])?, "op")?
+    if op == "list" || op == "clear" {
+        args.only(["op", "player"])?
+        return EffectCall { op, player: args.filled("player")? }
+    }
+    if op == "remove" {
+        args.only(["op", "player", "effect"])?
+    } else {
+        args.only(["op", "player", "effect", "duration", "amplifier", "particles"])?
+    }
+    EffectCall {
+        op
+        player: args.filled("player")?
+        effect: args.filled("effect")?
+        duration: args.number("duration", 0.0, std.f64.MAX)?
+        amplifier: args.number("amplifier", 0.0, 255.0)?
+        particles: args.flag("particles")?
+    }
+}
+
+/// The effect's ID without its namespace.
+fn EffectCall.short_effect(c: EffectCall) -> str {
+    if c.effect.starts_with("minecraft:") { c.effect["minecraft:".len()..].clone() } else { c.effect.clone() }
+}
+
+fn EffectCall.task(c: EffectCall) -> str {
+    let task = Fields {}
+    task.set_str("type", "effectOp")
+    task.set_str("op", c.op)
+    task.set_str("playerName", c.player)
+    if c.effect.len() > 0 { task.set_str("effect", c.short_effect()) }
+    if c.duration is .Some(seconds) { task.set("duration", js_number(seconds)) }
+    if c.amplifier is .Some(level) { task.set("amplifier", js_number(level)) }
+    if c.particles is .Some(shown) { task.set("showParticles", "$shown") }
+    task_fields(task)
+}
+
+/// Turns the pack's reply into the tool's result.
+fn EffectCall.outcome(c: EffectCall, got: Answer, now: i64) -> Outcome fails { std.json.Bad } {
+    if got.failed { return failed(if got.message.len() > 0 { got.message.clone() } else { "Effect operation failed" }) }
+    let found = got.fields()?
+    let data = Fields {}
+    data.set_str("op", c.op)
+    data.set_str("player", c.player)
+    data.merge(found.json())?
+    data.set("timestamp", "$now")
+    let message = match c.op {
+        "add" => "Applied ${c.effect} to ${c.player}",
+        "list" => {
+            let count: u64 = 0
+            let active = std.json.Cursor.new(found.raw("effects") ?? "[]")
+            while active.next_elem()? is .Some(_) { count += 1 }
+            "${c.player} has $count active effect(s)"
+        },
+        "remove" => {
+            if found.raw("removed") == .Some("true") { "Removed ${c.effect} from ${c.player}" } else { "${c.player} did not have ${c.effect}" }
+        },
+        _ => "Cleared ${js_number(number_in(got.data, "cleared") ?? 0.0)} effect(s) from ${c.player}",
+    }
+    done(message, data)
+}
+
+fn effects(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    let c = EffectCall.read(args)?
+    need_world(hub, .None)?
+    if c.effect.len() > 0 && !KNOWN_EFFECTS.split(", ").contains(c.short_effect()) {
+        return failed("Unknown effect '${c.effect}'. Valid: $KNOWN_EFFECTS")
+    }
+    let got = ask(hub, EFFECTS_ERROR, c.task())?
+    c.outcome(got, wall_ms()) catch { std.json.Bad { .. } => failed("$EFFECTS_ERROR$BAD_RESULT") }
+}

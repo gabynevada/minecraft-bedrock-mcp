@@ -15,11 +15,14 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 
 ## What it does
 
-| Tool              | Supported         |
-| ----------------- | ----------------- |
-| `execute_command` | All commands      |
-| `world`           | `get_time`        |
-| `block_query`     | `get` (one block) |
+| Tool              | Supported                                       | Missing                                    |
+| ----------------- | ----------------------------------------------- | ------------------------------------------ |
+| `execute_command` | All commands                                    |                                            |
+| `world`           | Every action except `sequence`                  | Player names, connection time (see limits) |
+| `effects`         | `add`, `list`, `remove`, `clear`                |                                            |
+| `sounds`          | `play_player`, `play_world`                     |                                            |
+| `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`                                 |
+| `block_query`     | `get`, `get_many`, `find`                       | `read`                                     |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
 shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
@@ -28,7 +31,21 @@ agents and per-player access, none of which exist here.
 - `hub.blood`: the queue between tool calls and the pack.
 - `pack.blood`: the HTTP API that the pack polls.
 - `mcp.blood`: the MCP endpoint.
-- `tools.blood`: the three tools.
+- `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
+- `world.blood`, `effects.blood`, `sounds.blood`, `blocks.blood`: one tool each.
+- `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
+- `hints.blood`: the advice added to failure messages.
+
+## Parity with the TypeScript bridge
+
+```sh
+bun install --frozen-lockfile # at the repo root
+blood build -o bridge && bun parity/tools.ts
+```
+
+The script sends the same calls to both bridges, each with its own simulated pack. It
+compares the tasks, the results and the advertised schemas, and takes under 30 seconds.
+Accepted differences are listed in the script with their reasons.
 
 ## Measurements
 
@@ -57,3 +74,7 @@ parity/real.sh parity/reads.ts blood=/tmp/blood-bridge ts=../../dist/bedrock-mcp
 
 - At most 32 tool calls wait for the game at once. Another 256 may queue.
 - Jobs, agent events and bulk writes are not implemented.
+- `blocks` always probes whether chunks are loaded and always sends placement modes,
+  without checking that an older pack supports them.
+- A ticking area whose removal fails stays in the world. TypeScript retries on shutdown.
+- Results over 32 KB are sent inline, because there are no resources to hold them.

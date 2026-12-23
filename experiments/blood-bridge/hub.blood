@@ -44,12 +44,19 @@ struct Offer {
 }
 
 @derive(std.Eq)
-pub struct Player { pub name: str, pub id: str }
+pub struct Player {
+    pub name: str
+    pub id: str
+    /// The pack's own flag, which a dedicated server never sets.
+    pub is_local: bool = false
+}
 
 /// What the pack said about itself when it registered.
 pub struct Registration {
     pub world: str
     pub players: Vec<Player>
+    /// The player that tools use when no name is given.
+    pub local: str = ""
     pub roster: i64 = -1
     /// Set when both sides speak revision 2, which adds result receipts and offers.
     pub generation: Option<str> = .None
@@ -62,6 +69,10 @@ pub struct State {
     run: str
     pub world: str = "Unknown"
     pub players: Vec<Player> = []
+    /// The player that tools use when no name is given, or empty.
+    pub local: str = ""
+    /// When the current connection began.
+    pub connected_at: Option<std.time.Timestamp> = .None
     roster: i64 = -1
     pub generation: Option<str> = .None
     pub connected: bool = false
@@ -82,7 +93,8 @@ pub fn State.queued(s: State) -> u64 { s.queue.len() }
 pub fn State.waiting(s: State) -> u64 { s.pending.len() }
 
 /// Accepts a registration. Tasks already handed to an earlier world can no longer be answered.
-pub fn State.register(mut s: State, move r: Registration, now: u64) {
+pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.time.Timestamp) {
+    if !s.connected { s.connected_at = .Some(wall) }
     if s.connected && s.generation != r.generation {
         s.queue = []
         s.offer = .None
@@ -91,6 +103,7 @@ pub fn State.register(mut s: State, move r: Registration, now: u64) {
     s.last_poll_ns = now
     s.world = r.world.clone()
     s.players = r.players.clone()
+    s.local = r.local.clone()
     s.roster = r.roster
     s.generation = r.generation.clone()
 }
@@ -108,16 +121,24 @@ pub fn State.see_players(mut s: State, move players: Vec<Player>, roster: i64) {
     if roster < s.roster { return }
     s.roster = roster
     s.players = move players
+    s.keep_local()
+}
+
+/// Falls back to the first player when the usual one has left.
+fn State.keep_local(mut s: State) {
+    if s.players.any({ p => p.name == s.local }) { return }
+    s.local = if s.players.len() > 0 { s.players[0].name.clone() } else { "" }
 }
 
 /// Applies one join or leave. An event older than the current list is ignored.
-pub fn State.player_changed(mut s: State, name: str, id: str, present: bool, roster: i64) {
+pub fn State.player_changed(mut s: State, move player: Player, present: bool, roster: i64) {
     if roster >= 0 {
         if roster <= s.roster { return }
         s.roster = roster
     }
-    s.players.retain({ p => p.name != name })
-    if present { s.players.push(Player { name: name.clone(), id: id.clone() }) }
+    s.players.retain({ p => p.name != player.name })
+    if present { s.players.push(move player) }
+    s.keep_local()
 }
 
 /// Queues `{"id":ID,FIELDS}` and returns the new ID.

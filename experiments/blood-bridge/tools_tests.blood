@@ -1,0 +1,163 @@
+/// Unit tests: argument checks and result shaping of the tools, without a pack.
+/// `parity/tools.ts` compares the whole tools with the TypeScript bridge.
+namespace bridge
+
+priv fn args(text: str) -> Fields { read_args(text, "arguments") catch { BadArgs { .. } => Fields {} } }
+
+priv fn reply(data: str) -> Answer { Answer { failed: false, message: "", data: data.clone(), raw: "{}" } }
+
+/// Why a tool refuses these arguments, or "" when it gets past them. No pack is connected, so
+/// valid calls stop right after their checks.
+priv fn refusal(tool: str, text: str) -> str {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        defer Shared.release_mutex(move hub)
+        try { let _ = call_tool(hub, tool, std.json.Cursor.new(text))?; "" } catch { BadArgs { why } => why }
+    }
+}
+
+test "numbers print as in JavaScript" {
+    let shown = [js_number(0.0), js_number(-0.0), js_number(1.0), js_number(-12.25), js_number(6000.0), js_number(0.1)]
+    assert shown == ["0", "0", "1", "-12.25", "6000", "0.1"]
+    let small = [js_number(0.000001), js_number(1.5e-7), js_number(1.0e-7)]
+    assert small == ["0.000001", "1.5e-7", "1e-7"]
+    let large = [js_number(1.0e20), js_number(123456789012345680000.0), js_number(1.0e21), js_number(1.5e300)]
+    assert large == ["100000000000000000000", "123456789012345680000", "1e+21", "1.5e+300"]
+}
+
+test "a repeated member keeps its place and takes the last value" {
+    assert args(r#"{"a":1,"b":2,"a":3}"#).json() == r#"{"a":3,"b":2}"#
+    assert args(r#"{"b":2,"a":3}"#).sorted().json() == r#"{"a":3,"b":2}"#
+}
+
+test "whole numbers may be written with a point or an exponent" {
+    assert args(r#"{"n":1.0}"#).whole("n", 0, 200)? == .Some(1)
+    assert args(r#"{"n":1e2}"#).whole("n", 0, 200)? == .Some(100)
+    assert args("{}").whole("n", 0, 200)? is .None
+    for bad in [r#"{"n":1.5}"#, r#"{"n":201}"#, r#"{"n":-1}"#, r#"{"n":null}"#, r#"{"n":"1"}"#] {
+        let refused = try { let _ = args(bad).whole("n", 0, 200)?; false } catch { BadArgs { .. } => true }
+        assert refused
+    }
+}
+
+test "block IDs follow the pattern of the schema" {
+    for good in ["stone", "minecraft:stone", "my-pack.v2:a/b_c"] { assert is_block_id(good, false) }
+    for bad in ["", "Stone", ":stone", "minecraft:", "a:b:c", "a/b:c", "stone\n", "stone[a=1]"] { assert !is_block_id(bad, false) }
+    assert is_block_id("a:b", true) && !is_block_id("stone", true)
+}
+
+test "world checks the members of each action" {
+    assert refusal("world", r#"{"action":"set_time","time":6000}"#) == ""
+    assert refusal("world", "{}") == "action: Required"
+    assert refusal("world", "[]") == "arguments: Invalid input: expected object"
+    assert refusal("world", r#"{"action":"get_time","time":5}"#) == "Unrecognized key: \"time\""
+    assert refusal("world", r#"{"action":"set_time"}"#) == "time: Required"
+    assert refusal("world", r#"{"action":"set_time","time":24001}"#).contains("<=24000")
+    assert refusal("world", r#"{"action":"set_weather","weather":"snow"}"#).contains("clear|rain|thunder")
+    assert refusal("world", r#"{"action":"send_message","message":""}"#).contains("message: Too small")
+    assert refusal("world", r#"{"action":"sequence","steps":[]}"#).starts_with("action: Invalid option")
+}
+
+test "effects and sounds check the members of each op" {
+    assert refusal("effects", r#"{"op":"add","player":"Ada","effect":"speed","amplifier":255}"#) == ""
+    assert refusal("effects", r#"{"op":"add","player":"Ada","effect":"speed","amplifier":256}"#).contains("<=255")
+    assert refusal("effects", r#"{"op":"add","player":"Ada","effect":"speed","particles":1}"#).contains("expected boolean")
+    assert refusal("effects", r#"{"op":"list","player":"Ada","effect":"speed"}"#) == "Unrecognized key: \"effect\""
+    assert refusal("sounds", r#"{"op":"play_world","sound":"a","x":1,"y":2.5,"z":3}"#) == ""
+    assert refusal("sounds", r#"{"op":"play_world","sound":"a","x":1,"y":2}"#) == "z: Required"
+    assert refusal("sounds", r#"{"op":"play_player","sound":"a"}"#) == "player: Required"
+}
+
+test "blocks checks coordinates, states, modes and volume" {
+    assert refusal("blocks", r#"{"action":"set_block","x":1,"y":2,"z":3,"block_id":"stone","states":{"a":1}}"#) == ""
+    assert refusal("blocks", r#"{"action":"set_block","x":1,"y":2,"z":3,"block_id":"stone","mode":"hollow"}"#).starts_with("mode:")
+    assert refusal("blocks", r#"{"action":"set_block","x":1,"y":2,"z":3,"block_id":"stone","states":{"":1}}"#).contains("Invalid key")
+    assert refusal("blocks", r#"{"action":"set_block","x":1,"y":2,"z":3,"block_id":"stone","states":{"a":null}}"#).starts_with("states.a:")
+    let huge = r#"{"action":"fill_area","x":-9007199254740991,"y":-64,"z":-9007199254740991,"x2":9007199254740991,"y2":319,"z2":9007199254740991,"block_id":"stone"}"#
+    assert refusal("blocks", huge).starts_with("Area too large")
+    assert refusal("blocks", r#"{"action":"get_top_solid_block"}"#) == ""
+    assert refusal("blocks", r#"{"action":"get_top_solid_block","x":1}"#).starts_with("Provide both x and z")
+}
+
+test "block_query checks places and volume" {
+    assert refusal("block_query", r#"{"op":"get_many","locations":[{"x":1,"y":2,"z":3}]}"#) == ""
+    assert refusal("block_query", r#"{"op":"get_many","locations":[]}"#).contains(">=1 items")
+    assert refusal("block_query", r#"{"op":"get_many","locations":[{"x":30000001,"y":2,"z":3}]}"#).starts_with("x: Too big")
+    assert refusal("block_query", r#"{"op":"find","from":{"x":0,"y":0,"z":0},"to":{"x":15,"y":15,"z":15},"blockType":"a"}"#) == ""
+    assert refusal("block_query", r#"{"op":"find","from":{"x":0,"y":0,"z":0},"to":{"x":16,"y":15,"z":15},"blockType":"a"}"#).contains("exceeds 4096")
+}
+
+test "the clock becomes a day and a time of day" {
+    let told = time_outcome(r#"{"absoluteTime":54321,"day":9}"#, 5)
+    assert told.message == "Current time: 6321 ticks (Noon) on day 2"
+    assert told.data == r#"{"action":"get_time","result":{"timeOfDay":6321,"day":2,"totalTicks":54321,"description":"Noon"},"timestamp":5}"#
+    assert !time_outcome("{}", 5).success
+    assert part_of_day(999.0) == "Dawn" && part_of_day(1000.0) == "Morning" && part_of_day(19000.0) == "Late Night"
+}
+
+test "effect tasks drop the namespace, and results keep the caller's spelling" {
+    let c = EffectCall.read(args(r#"{"op":"add","player":"Ada","effect":"minecraft:speed","duration":2.5,"particles":false}"#))?
+    assert c.task() == r#""type":"effectOp","op":"add","playerName":"Ada","effect":"speed","duration":2.5,"showParticles":false"#
+    assert c.outcome(reply("null"), 5)?.message == "Applied minecraft:speed to Ada"
+    let listed = EffectCall { op: "list", player: "Ada" }.outcome(reply(r#"{"effects":[{},{}]}"#), 5)?
+    assert listed.message == "Ada has 2 active effect(s)"
+    assert listed.data == r#"{"op":"list","player":"Ada","effects":[{},{}],"timestamp":5}"#
+}
+
+test "sound tasks carry a place or a player" {
+    let world_sound = SoundCall.read(args(r#"{"op":"play_world","sound":"a","x":1,"y":2.50,"z":-0,"pitch":1.0}"#))?
+    assert world_sound.task == r#""type":"soundOp","op":"play_world","sound":"a","pitch":1,"location":{"x":1,"y":2.5,"z":0}"#
+    assert world_sound.message == "Played 'a' at 1,2.5,0"
+    let own = SoundCall.read(args(r#"{"op":"play_player","sound":"a","player":"Ada"}"#))?
+    assert own.task.ends_with(r#""playerName":"Ada""#)
+}
+
+test "a fill orders its corners and reports the cells it placed" {
+    let e = Edit.read(args(r#"{"action":"fill_area","x":4,"y":1,"z":2,"x2":3,"y2":5,"z2":2,"block_id":"stone"}"#), true)?
+    assert e.task() == r#""type":"blockWriteOp","op":"fill","blockId":"minecraft:stone","from":{"x":3,"y":1,"z":2},"to":{"x":4,"y":5,"z":2}"#
+    let filled = e.outcome(10.0, 5)
+    assert filled.message == "Filled 10 cells with mode replace"
+    assert filled.data.starts_with(r#"{"action":"fill_area","result":10,"volume":10,"from":{"x":3"#)
+}
+
+test "every ticking area gets its own name" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        defer Shared.release_mutex(move hub)
+        assert area_name(hub) != area_name(hub)
+    }
+    assert base36(0) == "0" && base36(35) == "z" && base36(1296) == "100"
+}
+
+test "places the pack describes twice, badly or not at all are unknown" {
+    let a = Cell { x: 1, y: 2, z: 3 }
+    let b = Cell { x: 4, y: 5, z: 6 }
+    let c = Cell { x: 7, y: 8, z: 9 }
+    let blocks = r#"{"blocks":[{"x":1,"y":2,"z":3,"block":"a:b","states":{"q":1,"p":2}},{"x":1,"y":2,"z":3,"block":"a:b","states":{"p":2.0,"q":1}},{"x":4,"y":5,"z":6,"block":"a:b","states":{}},{"x":4,"y":5,"z":6,"block":"a:c","states":{}}]}"#
+    let read = locations_outcome([a, b, a, c], [a, b, c], blocks)?
+    assert !read.success && read.message == "Read 2/4 locations. 2 unknown."
+    assert read.data.contains(r#"{"x":1,"y":2,"z":3,"block":"a:b","states":{"p":2,"q":1},"loaded":true}"#)
+    assert read.data.contains(r#"{"x":4,"y":5,"z":6,"block":null,"states":{},"loaded":false}"#)
+}
+
+test "an unloaded block is a failure, and an incomplete search says so" {
+    let at = Cell { x: 1, y: 2, z: 3 }
+    let gone = get_outcome(reply("null"), at, 5)?
+    assert !gone.success && gone.data == r#"{"op":"get","block":null,"loaded":false,"timestamp":5}"#
+    let partial = find_outcome(reply(r#"{"matches":[],"count":0,"unknown":7}"#), "stone", 5)?
+    assert !partial.success && partial.message.contains("7 unloaded blocks are unknown")
+}
+
+test "a command that changed nothing is a failure" {
+    let none = Answer { failed: false, message: "", data: r#"{"successCount":0}"#, raw: r#"{"id":"t","statusCode":0,"statusMessage":"","data":{"successCount":0}}"# }
+    let told = command_outcome(none, "say hi")?
+    assert !told.success && told.message == "Command failed (status 0, successCount 0): unknown error"
+    assert told.data.ends_with(r#""command":"say hi","successCount":0}"#)
+}
+
+test "failures carry the matching advice" {
+    assert with_hint("Unknown block: x").contains("valid block IDs")
+    assert with_hint("player Ada is not connected").contains("list_all_players")
+    assert with_hint("player Ada\nis not connected") == "player Ada\nis not connected"
+    assert with_hint("No luck") == "No luck"
+}
