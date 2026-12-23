@@ -157,6 +157,7 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
         "execute_command" => .Some(execute_command(hub, args)?),
         "world" => .Some(world(hub, args)?),
         "block_query" => .Some(block_query(hub, args)?),
+        "scan" => .Some(scan(hub, args)?),
         _ => .None,
     }
 }

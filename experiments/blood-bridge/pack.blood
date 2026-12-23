@@ -26,6 +26,26 @@ fn speaks_revision(hello: std.json.Cursor) -> bool {
     } catch { std.json.Bad { .. } => false }
 }
 
+fn flag(capabilities: Option<std.json.Cursor>, key: str) -> bool {
+    let all = capabilities ?? return false
+    let given = member(all, key) ?? return false
+    given.as_bool() ?? false
+}
+
+/// What the pack says it can read. A feature without the one it builds on does not count.
+fn read_features(hello: std.json.Cursor) -> Features {
+    let c = member(hello, "capabilities")
+    let regions = flag(c, "regionReads")
+    let uniform = regions && flag(c, "uniformRegions")
+    Features {
+        regions
+        uniform
+        ranges: regions && flag(c, "regionRanges")
+        sparse: uniform && flag(c, "sparseRegions")
+        readiness: flag(c, "regionReadiness")
+    }
+}
+
 fn read_player(p: std.json.Cursor) -> Player fails { std.json.Bad } {
     let id = match member(p, "uniqueId") {
         .Some(given) => if given.kind()? is .Str { given.as_str()? } else { "" },
@@ -55,6 +75,7 @@ fn read_registration(body: [u8]) -> Registration fails { std.json.Bad } {
         players: read_players(hello.field("players")?)?
         roster: roster_of(hello)
         generation: if speaks_revision(hello) { .Some(hello.field("generation")?.as_str()?) } else { .None }
+        features: read_features(hello)
     }
 }
 
@@ -205,8 +226,9 @@ layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
                 let r = read_registration(req.body_bytes()) catch {
                     std.json.Bad { .. } => return reply_json(400, "{\"error\":\"unsupported registration\"}"),
                 }
+                let f = r.features
                 let extra: str = if r.generation is .Some(_) {
-                    ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true}"
+                    ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true,\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness}}"
                 } else { "" }
                 let token = Shared.with_mutex(hub, { mut s =>
                     s.register(r.clone(), now)
@@ -229,7 +251,9 @@ layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
                 reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()}}")
             }),
             5 => {
-                Shared.with_mutex(hub, { mut s => s.connected = false })
+                // A world that already has a successor must not disconnect it.
+                if !from_pack(hub, req) { return stale_reply() }
+                Shared.with_mutex(hub, { mut s => s.disconnect() })
                 reply_json(200, "{\"ok\":true}")
             },
             6 | 7 => {
@@ -237,6 +261,7 @@ layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
                 let metrics = req.route_id == 7
                 try {
                     Shared.with_mutex(hub, { mut s =>
+                        if metrics { s.last_poll_ns = now }
                         if metrics { apply_metrics(mut s, req.body_bytes())? } else { apply_event(mut s, req.body_bytes())? }
                     })
                 } catch {

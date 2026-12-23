@@ -1,0 +1,593 @@
+/// Reads a box of blocks through the pack, the way `src/scan/reader.ts` does.
+///
+/// A box is read in slices of consecutive cells, a few at a time. Whatever is still unknown after
+/// that is read once more with its chunks loaded by a temporary ticking area.
+namespace bridge
+
+pub const MAX_VOLUME_CELLS: u64 = 32_768
+/// Cells in one slice.
+const SLICE: u64 = 2048
+/// Cells in one read of single locations.
+const CELL_BATCH: u64 = 512
+/// The most reads one scan has in flight, and the most cells, in units of [[CELL_BATCH]].
+const WINDOW: u64 = 4
+const PERMITS: u64 = 8
+/// How much of [[POLL_BUDGET]] a unit of [[CELL_BATCH]] cells takes.
+const COST_PER_BATCH: u64 = 10
+/// The smallest box, and the most chunks, that the pack checks as a whole.
+const MIN_UNIFORM_CELLS: u64 = 8192
+const MAX_UNIFORM_CHUNKS: i64 = 64
+const MAX_EXCEPTIONS: u64 = 64
+/// How long new chunks get to load when the pack cannot confirm that they have.
+const SETTLE_NS: u64 = 800_000_000
+const MIXED_NS: u64 = 60_000_000_000
+const MIXED_USES: u64 = 8
+const MAX_MIXED: u64 = 128
+
+/// The connection was lost during a read, so its parts may come from two worlds.
+@derive(Copy)
+pub struct WorldChanged {}
+
+/// A box of cells, both corners included, with `min` the lower one on every axis.
+@derive(Copy, std.Eq)
+pub struct Bounds { pub min: render.Cell, pub max: render.Cell }
+
+pub fn Bounds.of(a: render.Cell, b: render.Cell) -> Bounds {
+    Bounds {
+        min: render.Cell { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+        max: render.Cell { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+    }
+}
+
+pub fn Bounds.size(b: Bounds) -> render.Cell {
+    render.Cell { x: b.max.x - b.min.x + 1, y: b.max.y - b.min.y + 1, z: b.max.z - b.min.z + 1 }
+}
+
+pub fn Bounds.cells(b: Bounds) -> u64 {
+    let s = b.size()
+    (s.x * s.y * s.z).to_u64()
+}
+
+pub fn cell_json(c: render.Cell) -> str { "{\"x\":${c.x},\"y\":${c.y},\"z\":${c.z}}" }
+
+pub fn Bounds.json(b: Bounds) -> str { "{\"min\":${cell_json(b.min)},\"max\":${cell_json(b.max)}}" }
+
+fn chunk(n: i64) -> i64 { n >> 4 }
+
+/// Whether the pack would try to answer for the whole box at once.
+fn Bounds.may_be_uniform(b: Bounds) -> bool {
+    let chunks = (chunk(b.max.x) - chunk(b.min.x) + 1) * (chunk(b.max.z) - chunk(b.min.z) + 1)
+    b.cells() >= MIN_UNIFORM_CELLS && chunks <= MAX_UNIFORM_CHUNKS
+}
+
+/// What a read of a box found.
+pub struct Observation {
+    pub bounds: Bounds
+    pub volume: render.Volume
+    pub observed: u64
+    pub read_calls: u64
+    pub started_ms: i64
+    pub done_ms: i64
+}
+
+/// A box that held several materials when it was last read.
+struct MixedBox { bounds: Bounds, writes: u64, until: u64, uses: u64 }
+
+/// Whether to skip the question if the whole box is one block, because it was not a moment ago.
+/// That only saves a round trip: every cell is still read.
+fn State.expects_mixed(mut s: State, b: Bounds, now: u64) -> bool {
+    let writes = s.writes
+    s.mixed.retain({ m => m.writes == writes && m.until > now && m.uses > 0 })
+    let i = s.mixed.find_index({ m => m.bounds == b }) ?? return false
+    s.mixed[i].uses -= 1
+    true
+}
+
+fn State.saw_mixed(mut s: State, b: Bounds, mixed: bool, writes: u64, now: u64) {
+    if !mixed || writes != s.writes {
+        s.mixed.retain({ m => m.bounds != b })
+        return
+    }
+    if s.mixed.any({ m => m.bounds == b }) { return }
+    if s.mixed.len() >= MAX_MIXED { s.mixed.drop_front(1) }
+    s.mixed.push(MixedBox { bounds: b, writes, until: now + MIXED_NS, uses: MIXED_USES })
+}
+
+/// One request to the pack.
+enum Read {
+    /// Consecutive cells from `offset`. `wanted` lists the ones to read, counted from `offset`;
+    /// empty means all of them.
+    Slice { offset: u64, count: u64, wanted: Vec<u64> },
+    /// Single cells, by their place in the volume, in increasing order.
+    Cells { places: Vec<u64> },
+}
+
+/// How many units of [[CELL_BATCH]] a read counts for. A partial slice counts in full.
+fn Read.permits(r: Read) -> u64 {
+    match r {
+        .Slice { count, .. } => (count + CELL_BATCH - 1) / CELL_BATCH,
+        .Cells { .. } => 1,
+    }
+}
+
+struct Plan {
+    slices: Vec<Read>
+    cells: Vec<Read>
+    /// Whether the first slice may ask about the whole box.
+    whole: bool
+}
+
+struct Scan {
+    bounds: Bounds
+    size: render.Cell
+    features: Features
+    epoch: u64
+    /// Offsets of slices that are unloaded as a whole or were never answered.
+    untouched: Vec<u64> = []
+    volume: render.Volume
+    /// The place in `volume.palette` of a block and its states, plus one.
+    slots: Map<str, u16>
+    read_calls: u64 = 0
+    /// How the current sweep reads its slices.
+    first: bool = true
+    ask_whole: bool = false
+    slices: u64 = 0
+}
+
+fn Scan.complete(s: Scan) -> bool { !s.volume.indices.contains(0u16) }
+
+fn Scan.slot(mut s: Scan, kind: render.BlockKind) -> u16 {
+    let key = "${kind.id}${kind.states}"
+    if s.slots.lookup(key) is .Some(found) { return found }
+    s.volume.palette.push(kind.clone())
+    let slot = s.volume.palette.len().to_u16()
+    s.slots.insert(move key, slot)
+    slot
+}
+
+fn Scan.cell_at(s: Scan, place: u64) -> render.Cell {
+    let i = place.to_i64()
+    let layer = s.size.x * s.size.z
+    render.Cell {
+        x: s.bounds.min.x + i % s.size.x
+        y: s.bounds.min.y + i / layer
+        z: s.bounds.min.z + i / s.size.x % s.size.z
+    }
+}
+
+/// Chooses the reads of one sweep. After the first, only untouched slices are read in full;
+/// many gaps in one slice are read as runs, and few as single cells.
+fn Scan.plan(s: Scan) -> Plan {
+    let total = s.volume.indices.len()
+    let slices: Vec<Read> = []
+    let places: Vec<u64> = []
+    let offset: u64 = 0
+    while offset < total {
+        let count = std.num.min(SLICE, total - offset)
+        if s.features.regions && (s.first || s.untouched.contains(offset)) {
+            slices.push(Read.Slice { offset, count, wanted: [] })
+        } else {
+            let wanted = [i for i in 0..count if s.volume.indices[offset + i] == 0]
+            if s.features.ranges && wanted.len() > CELL_BATCH && wanted.len() < count {
+                slices.push(Read.Slice { offset, count, wanted: move wanted })
+            } else {
+                for i in wanted { places.push(offset + i) }
+            }
+        }
+        offset += count
+    }
+    let untouched = s.first || (s.untouched.len() == slices.len() && s.volume.indices.all({ i => i == 0 }))
+    let whole = s.features.uniform && places.len() == 0 && untouched && s.bounds.may_be_uniform()
+    let cells: Vec<Read> = []
+    let from: u64 = 0
+    while from < places.len() {
+        let to = std.num.min(from + CELL_BATCH, places.len())
+        cells.push(Read.Cells { places: places.slice(from, to) })
+        from = to
+    }
+    Plan { slices: move slices, cells: move cells, whole }
+}
+
+/// `[[start,length],..]` for sorted cell numbers.
+fn runs_json(wanted: Vec<u64>) -> str {
+    let out: str = "["
+    let i: u64 = 0
+    while i < wanted.len() {
+        let end = i + 1
+        while end < wanted.len() && wanted[end] == wanted[end - 1] + 1 { end += 1 }
+        if i > 0 { out.push(",") }
+        out.push("[${wanted[i]},${end - i}]")
+        i = end
+    }
+    out.push("]")
+    out
+}
+
+fn Scan.asks_whole(s: Scan, r: Read) -> bool { if r is .Slice { offset, .. } { s.ask_whole && offset == 0 } else { false } }
+
+/// The task that asks the pack for `r`.
+fn Scan.task(s: Scan, r: Read) -> str {
+    match r {
+        .Slice { offset, count, wanted } => {
+            let out: str = "\"type\":\"blockQueryOp\",\"op\":\"scan_region\""
+            if s.asks_whole(r) {
+                out.push(",\"probeUniform\":true")
+                if s.features.sparse { out.push(",\"probeSparse\":true") }
+            }
+            if wanted.len() > 0 { out.push(",\"ranges\":${runs_json(wanted)}") }
+            out.push(",\"from\":${cell_json(s.bounds.min)},\"to\":${cell_json(s.bounds.max)},\"offset\":$offset,\"count\":$count")
+            out
+        },
+        .Cells { places } => {
+            let out: str = "\"type\":\"blockQueryOp\",\"op\":\"scan\",\"locations\":["
+            for i in 0..places.len() {
+                if i > 0 { out.push(",") }
+                out.push(cell_json(s.cell_at(places[i])))
+            }
+            out.push("]")
+            out
+        },
+    }
+}
+
+/// Whether `id` looks like `namespace:name`.
+fn is_block_id(id: str) -> bool {
+    let colon: u64 = 0
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if c == ':' {
+            if colon > 0 || i == 0 { return false }
+            colon = i
+            continue
+        }
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !plain && !(c == '/' && colon > 0) { return false }
+    }
+    colon > 0 && colon + 1 < id.len()
+}
+
+/// A block as the pack describes it, with its states in a fixed order, or `None` when the entry
+/// is not valid. Air may come without states.
+fn read_kind(entry: std.json.DocNode, bare_air: bool) -> Option<render.BlockKind> {
+    let id = entry.get("block")?.as_str()?
+    if !is_block_id(id) { return .None }
+    let given = entry.get("states")
+    if given is .None && bare_air && render.is_air(id) { return .Some(render.BlockKind { id: move id }) }
+    let states = given?
+    if !states.is_object() { return .None }
+    let parts: Vec<str> = []
+    let top_half = false
+    let fields = states.fields()
+    while fields.next(states) is .Some(f) {
+        let value = f.value
+        match value.kind() {
+            .Str | .Bool => {},
+            .Number => if !std.f64.is_finite(value.as_f64()?) { return .None },
+            _ => return .None,
+        }
+        top_half = top_half
+            || (f.key_eq("minecraft:vertical_half") && value.as_str() == .Some("top"))
+            || (f.key_eq("top_slot_bit") && value.as_bool() == .Some(true))
+        parts.push("${std.json.encode(f.key_str())}:${std.text.from_utf8_lossy(value.raw_bytes())}")
+    }
+    parts.sort()
+    .Some(render.BlockKind { id: move id, top_half, states: "{${std.text.join(parts, ",")}}" })
+}
+
+fn int_field(n: std.json.DocNode, key: str) -> Option<i64> { n.get(key)?.as_i64() }
+
+/// Whether `n` is the pack's claim about the whole box: from offset 0, over every cell.
+fn Scan.covers_box(s: Scan, n: std.json.DocNode, members: u64) -> bool {
+    int_field(n, "offset") == .Some(0) && int_field(n, "count") == .Some(s.volume.indices.len().to_i64()) && n.len() == members
+}
+
+/// Fills the box from a `uniform` answer. Returns nothing, and changes nothing, if it is invalid.
+fn Scan.take_uniform(mut s: Scan, data: std.json.DocNode) -> Option<()> {
+    let entry = data.get("uniform")?
+    if !s.covers_box(data, 3) || entry.len() != 2 { return .None }
+    let kind = read_kind(entry, false)?
+    let slot = s.slot(kind)
+    s.volume.indices = Vec.filled(s.volume.indices.len(), slot)
+    s.untouched.clear()
+    .Some(())
+}
+
+/// Fills the box from a `base` with `exceptions`, all of which must be valid.
+fn Scan.take_sparse(mut s: Scan, data: std.json.DocNode) -> Option<()> {
+    let base = data.get("base")?
+    let listed = data.get("exceptions")?
+    if !s.covers_box(data, 4) || base.len() != 2 || !listed.is_array() { return .None }
+    if listed.len() < 1 || listed.len() > MAX_EXCEPTIONS { return .None }
+    let ground = read_kind(base, false)?
+    let changes: Vec<(u64, render.BlockKind)> = []
+    let previous: i64 = -1
+    let pairs = listed.elems()
+    while pairs.next(listed) is .Some(pair) {
+        if !pair.is_array() || pair.len() != 2 { return .None }
+        let at = pair.at(0)?.as_i64()?
+        let entry = pair.at(1)?
+        if at <= previous || at >= s.volume.indices.len().to_i64() || entry.len() != 2 { return .None }
+        changes.push((at.to_u64(), read_kind(entry, false)?))
+        previous = at
+    }
+    let slot = s.slot(ground)
+    s.volume.indices = Vec.filled(s.volume.indices.len(), slot)
+    for change in changes { s.volume.indices[change.0] = s.slot(change.1) }
+    s.untouched.clear()
+    .Some(())
+}
+
+/// Stores the cells of one slice. Returns whether to send more reads.
+fn Scan.take_slice(mut s: Scan, offset: u64, count: u64, wanted: Vec<u64>, asked_whole: bool, data: std.json.DocNode) -> bool {
+    if data.get("base") is .Some(_) || data.get("exceptions") is .Some(_) {
+        if asked_whole && s.features.sparse { let _ = s.take_sparse(data) }
+        return false
+    }
+    if data.get("uniform") is .Some(_) {
+        if asked_whole { let _ = s.take_uniform(data) }
+        return false
+    }
+    s.untouched.retain({ o => o != offset })
+    let expected = if wanted.len() > 0 { wanted.len() } else { count }
+    let palette = data.get("palette") ?? return false
+    let indices = data.get("indices") ?? return false
+    // A slice of the wrong shape could put blocks in the wrong place.
+    if int_field(data, "offset") != .Some(offset.to_i64()) || int_field(data, "count") != .Some(count.to_i64()) { return false }
+    if !palette.is_array() || palette.len() > expected || !indices.is_array() || indices.len() != expected { return false }
+    let ranges = if data.get("ranges") is .Some(r) { std.text.from_utf8_lossy(r.raw_bytes()) } else { "" }
+    if ranges != (if wanted.len() > 0 { runs_json(wanted) } else { "" }) { return false }
+
+    let kinds: Vec<Option<render.BlockKind>> = []
+    let entries = palette.elems()
+    while entries.next(palette) is .Some(entry) { kinds.push(read_kind(entry, false)) }
+    let slots: Vec<u16> = Vec.filled(kinds.len(), 0u16)
+    let unloaded = kinds.len() == 0
+    let i: u64 = 0
+    let cells = indices.elems()
+    while cells.next(indices) is .Some(cell) {
+        let at = cell.as_i64() ?? -2
+        if at != -1 { unloaded = false }
+        if at >= 0 && at < kinds.len().to_i64() {
+            let k = at.to_u64()
+            if slots[k] == 0 {
+                if kinds[k] is .Some(kind) { slots[k] = s.slot(kind) }
+            }
+            let place = offset + if wanted.len() > 0 { wanted[i] } else { i }
+            if slots[k] > 0 { s.volume.indices[place] = slots[k] }
+        }
+        i += 1
+    }
+    if !unloaded { return true }
+    if wanted.len() == 0 { s.untouched.push(offset) }
+    // When a large box starts unloaded, load it before asking for the rest.
+    !(s.first && offset == 0 && s.slices > 4)
+}
+
+/// Stores single cells. A cell that the pack describes twice, differently, stays unknown.
+fn Scan.take_cells(mut s: Scan, places: Vec<u64>, data: std.json.DocNode) {
+    let list = data.get("blocks") ?? return
+    if !list.is_array() { return }
+    let found: Vec<Option<render.BlockKind>> = Vec.filled(places.len(), Option<render.BlockKind>.None)
+    let conflict: Vec<bool> = Vec.filled(places.len(), false)
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let i = s.place_of(places, item) ?? continue
+        let loaded = item.get("loaded")
+        let unloaded = item.get("unloaded")
+        let readable = (loaded is .None || (loaded ?? item).as_bool() == .Some(true))
+            && (unloaded is .None || (unloaded ?? item).as_bool() == .Some(false))
+        let kind = if readable { read_kind(item, true) } else { Option<render.BlockKind>.None }
+        if kind is .None || (found[i] is .Some(_) && found[i] != kind) { conflict[i] = true }
+        found[i] = move kind
+    }
+    for i in 0..places.len() {
+        if conflict[i] { continue }
+        if found[i] is .Some(kind) { s.volume.indices[places[i]] = s.slot(kind) }
+    }
+}
+
+/// Which of `places` an answer is about, if any.
+fn Scan.place_of(s: Scan, places: Vec<u64>, item: std.json.DocNode) -> Option<u64> {
+    let x = int_field(item, "x")?
+    let y = int_field(item, "y")?
+    let z = int_field(item, "z")?
+    let b = s.bounds
+    if x < b.min.x || x > b.max.x || y < b.min.y || y > b.max.y || z < b.min.z || z > b.max.z { return .None }
+    let place = s.volume.slot(x - b.min.x, y - b.min.y, z - b.min.z)
+    .Some(places.binary_search(place) ?? return .None)
+}
+
+/// Applies the pack's answer to `r`. Returns whether to send more reads.
+fn Scan.take(mut s: Scan, r: Read, answer: str) -> bool {
+    let doc = std.json.Doc.parse(answer) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let status = int_field(root, "statusCode") ?? -1
+    let lost = if root.get("detailUnavailable") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+    if status < 0 || lost { return false }
+    let data = root.get("data")
+    match r {
+        .Slice { offset, count, wanted } => {
+            if data is .Some(d) { return s.take_slice(offset, count, wanted, s.asks_whole(r), d) }
+            s.untouched.retain({ o => o != offset })
+            false
+        },
+        .Cells { places } => {
+            if data is .Some(d) { s.take_cells(places, d) }
+            true
+        },
+    }
+}
+
+/// A read that the pack has not answered yet.
+struct Flight { read: u64, id: str, started: u64, permits: u64 }
+
+/// Sends `reads`, a few at a time, and stores each answer. An answer that says to stop ends the
+/// sending, but reads in flight are still awaited, so none outlives the ticking area it relies on.
+/// With `rolling`, a new read leaves whenever one is done; otherwise a whole window at a time.
+/// Returns whether every answer allowed more reads.
+fn Scan.send(mut s: Scan, hub: Shared<Mutex<State>>, reads: [Read], rolling: bool) -> bool
+    needs { std.sys.Clock } fails { WorldChanged }
+{
+    let next: u64 = 0
+    let more = true
+    let flights: Vec<Flight> = []
+    loop {
+        let used = flights.fold(0u64, { sum, f => sum + f.permits })
+        if more && (rolling || flights.len() == 0) {
+            while next < reads.len() && flights.len() < WINDOW && used + reads[next].permits() <= PERMITS {
+                let permits = reads[next].permits()
+                let task = s.task(reads[next])
+                let now = std.sys.Clock.now()
+                s.read_calls += 1
+                let id = Shared.with_mutex(hub, { mut h =>
+                    if h.epoch != s.epoch { fail WorldChanged {} }
+                    try { Option<str>.Some(h.enqueue_sized(task, permits * COST_PER_BATCH, now)?) } catch {
+                        NotConnected {} => fail WorldChanged {},
+                        Busy {} => .None,
+                    }
+                })
+                let .Some(sent) = id else {
+                    more = false
+                    break
+                }
+                flights.push(Flight { read: next, id: sent.clone(), started: now, permits })
+                used += permits
+                next += 1
+            }
+        }
+        if flights.len() == 0 { return more }
+        let now = std.sys.Clock.now()
+        // Look at all of them under one lock: answers that arrived together count together.
+        let answers = Shared.with_mutex(hub, { mut h =>
+            h.expire(now)
+            if h.epoch != s.epoch { fail WorldChanged {} }
+            flights.map({ f => h.check(f.id) })
+        })
+        let waiting: Vec<Flight> = []
+        let arrived = false
+        for i in 0..flights.len() {
+            match answers[i] {
+                .Ready(text) => {
+                    arrived = true
+                    if !s.take(reads[flights[i].read], text) { more = false }
+                },
+                .Lost => more = false,
+                .Waiting => {
+                    if now - flights[i].started < TASK_TIMEOUT_NS {
+                        waiting.push(flights[i].clone())
+                    } else {
+                        Shared.with_mutex(hub, { mut h => h.forget(flights[i].id) })
+                        more = false
+                    }
+                },
+            }
+        }
+        flights = move waiting
+        if !arrived { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+/// Reads what is still unknown, once.
+fn Scan.sweep(mut s: Scan, hub: Shared<Mutex<State>>, expect_mixed: bool) needs { std.sys.Clock } fails { WorldChanged } {
+    let plan = s.plan()
+    s.untouched.clear()
+    s.slices = plan.slices.len()
+    s.ask_whole = plan.whole && !expect_mixed
+    if s.first {
+        for r in plan.slices { if r is .Slice { offset, .. } { s.untouched.push(offset) } }
+    }
+    let slices = plan.slices.view_of()
+    if s.ask_whole {
+        // The answer may cover the whole box, so the rest has to wait for it.
+        if s.send(hub, slices[0..1], true)? { let _ = s.send(hub, slices[1..], true)? }
+    } else {
+        let _ = s.send(hub, slices, true)?
+    }
+    let _ = s.send(hub, plan.cells.view_of(), false)?
+}
+
+/// Runs a command for the scan. `None` means that the pack did not say what happened.
+fn Scan.command(s: Scan, hub: Shared<Mutex<State>>, command: str) -> Option<bool>
+    needs { std.sys.Clock } fails { WorldChanged }
+{
+    let answer = try { Option<str>.Some(run_task(hub, "\"type\":\"cmd\",\"cmd\":\"$command\"")?) } catch {
+        NotConnected {} | Busy {} | NoAnswer {} => .None,
+    }
+    s.same_world(hub)?
+    if answer is .Some(text) { .Some(succeeded(text)) } else { .None }
+}
+
+fn Scan.same_world(s: Scan, hub: Shared<Mutex<State>>) fails { WorldChanged } {
+    if Shared.with_mutex(hub, { h => h.epoch }) != s.epoch { fail WorldChanged {} }
+}
+
+/// Waits until the box's chunks are loaded, or long enough that they should be.
+fn Scan.settle(s: Scan, hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { WorldChanged } {
+    let until = std.sys.Clock.now() + SETTLE_NS
+    let ready = false
+    if s.features.readiness {
+        let task = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${cell_json(s.bounds.min)},\"to\":${cell_json(s.bounds.max)}"
+        ready = try {
+            std.json.Cursor.new(run_task(hub, task)?).field("data")?.field("loaded")?.as_bool()?
+        } catch {
+            NotConnected {} | Busy {} | NoAnswer {} => false,
+            std.json.Bad { .. } => false,
+        }
+    }
+    let now = std.sys.Clock.now()
+    if !ready && now < until { std.sys.Clock.sleep(std.time.nanos(until - now)) }
+    s.same_world(hub)?
+}
+
+/// Reads the rest with the box kept loaded, then lets go of it. After a lost connection the area
+/// stays listed in [[State]], which removes it when the same world comes back.
+fn Scan.load_and_retry(mut s: Scan, hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { WorldChanged } {
+    let now_ms = wall_ms()
+    let area = Shared.with_mutex(hub, { mut h => h.claim_area(now_ms) })
+    let b = s.bounds
+    let added = s.command(hub, "tickingarea add ${b.min.x} ${b.min.y} ${b.min.z} ${b.max.x} ${b.max.y} ${b.max.z} $area")?
+    if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(area) }) }
+    // Even without the area, another try can make up for a read that failed.
+    for _ in 0..(if added == .Some(true) { 2u64 } else { 1u64 }) {
+        if added == .Some(true) { s.settle(hub)? }
+        s.sweep(hub, false)?
+        if s.complete() { break }
+    }
+    // A command without an answer may still have run.
+    if added != .Some(false) {
+        if s.command(hub, "tickingarea remove $area")? == .Some(true) { Shared.with_mutex(hub, { mut h => h.forget_area(area) }) }
+    }
+}
+
+/// Reads every block in `bounds`, which must hold at most [[MAX_VOLUME_CELLS]].
+pub fn read_volume(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation
+    needs { std.sys.Clock } fails { NotConnected, WorldChanged }
+{
+    let started_ms = wall_ms()
+    let now = std.sys.Clock.now()
+    let (features, epoch, writes) = Shared.with_mutex(hub, { mut h =>
+        h.expire(now)
+        if !h.connected { fail NotConnected {} }
+        (h.features, h.epoch, h.writes)
+    })
+    let size = bounds.size()
+    let s = Scan {
+        bounds, size, features, epoch
+        volume: render.Volume { origin: bounds.min, size, indices: Vec.filled(bounds.cells(), 0u16), palette: [] }
+        slots: Map.new<str, u16>()
+    }
+    let asks = features.regions && features.uniform && bounds.may_be_uniform()
+    let expect_mixed = asks && Shared.with_mutex(hub, { mut h => h.expects_mixed(bounds, now) })
+    s.sweep(hub, expect_mixed)?
+    if s.complete() {
+        let mixed = s.read_calls > 1 && s.volume.palette.len() > 1
+        if asks { Shared.with_mutex(hub, { mut h => h.saw_mixed(bounds, mixed, writes, now) }) }
+    } else {
+        s.first = false
+        s.load_and_retry(hub)?
+    }
+    s.same_world(hub)?
+    let observed = s.volume.indices.fold(0u64, { n, i => if i > 0 { n + 1 } else { n } })
+    let read_calls = s.read_calls
+    Observation { bounds, volume: move s.volume, observed, read_calls, started_ms, done_ms: wall_ms() }
+}

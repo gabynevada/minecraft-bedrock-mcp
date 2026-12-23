@@ -10,6 +10,8 @@ const MCP_WORKERS: u64 = 32
 /// How many more may queue before new ones get `503`.
 const MCP_QUEUE: u64 = 256
 const TICK_MS: u64 = 200
+/// How long a shutdown waits for the pack to remove ticking areas.
+const LEFTOVERS_NS: u64 = 2_000_000_000
 
 fn port_arg(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
     for arg in std.os.args() {
@@ -62,6 +64,13 @@ fn serve_pack(hub: Shared<Mutex<State>>, listener: std.os.Fd, stop: Atomic<bool>
     }
 }
 
+/// Removes ticking areas whose first removal failed. The pack must still be served.
+fn remove_leftovers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + LEFTOVERS_NS
+    Shared.with_mutex(hub, { mut s => s.remove_areas() })
+    while std.sys.Clock.now() < until && Shared.with_mutex(hub, { s => s.cleaning() }) { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
 /// Serves until SIGINT or SIGTERM. Returns why serving stopped early, or nothing.
 fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded } {
     let pack_port = port_arg("--port=", 8059)
@@ -85,6 +94,7 @@ fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
         let packs = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
         for _ in 0..PACK_THREADS { packs.push_linear(fork { serve_pack(hub, listener, stop) }) }
         let fault = serve_mcp(hub, move srv, pool, signals, Access { token: token.clone(), port: mcp_port })
+        remove_leftovers(hub)
         stop.store(true, .Release)
         packs.drain_with { move task =>
             let said = std.tasks.Task.join_ok(move task)

@@ -19,7 +19,7 @@ fn tool_list() -> str {
     let command = tool_entry("execute_command", "Execute one Minecraft command.", COMMAND_SCHEMA, false)
     let clock = tool_entry("world", "Read the world's time.", WORLD_SCHEMA, true)
     let block = tool_entry("block_query", "Read one block.", BLOCK_SCHEMA, true)
-    "[$command,$clock,$block]"
+    "[$command,$clock,$block,${entry_for_scan()}]"
 }
 
 fn rpc_error(status: u16, id: str, code: i64, message: str) -> Reply {
