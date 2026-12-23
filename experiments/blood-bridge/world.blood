@@ -1,0 +1,139 @@
+/// The `world` tool: time, weather, chat and connection details. It has every action of
+/// `src/tools/core/world.ts` except `sequence`.
+namespace bridge
+
+const WORLD_DESCRIPTION: str = "World time/weather, online players and connection information. Actions: set_time, get_time, get_day, set_weather, get_weather, get_players, get_world_info, get_connection_info, send_message (all players, or target). For raw commands use execute_command."
+const WORLD_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"action":{"type":"string","const":"get_time"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_day"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_weather"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_players"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_world_info"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_connection_info"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"set_time"},"time":{"type":"number","minimum":0,"maximum":24000,"description":"Time in ticks (0-24000, where 0=dawn, 6000=noon, 12000=dusk, 18000=midnight)"}},"required":["action","time"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"set_weather"},"duration":{"type":"number","minimum":0,"description":"Weather duration in ticks (optional)"},"weather":{"type":"string","enum":["clear","rain","thunder"],"description":"Weather type to set"}},"required":["action","weather"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"send_message"},"target":{"type":"string","description":"Target player for message (optional, defaults to all players)"},"message":{"type":"string","minLength":1,"description":"Message to send to all players"}},"required":["action","message"],"additionalProperties":false}]}"#
+
+const WORLD_ERROR: str = "World management error: "
+const TICKS_PER_DAY: i64 = 24000
+
+fn part_of_day(ticks: f64) -> str {
+    if ticks < 1000.0 { "Dawn" }
+    else if ticks < 5000.0 { "Morning" }
+    else if ticks < 7000.0 { "Noon" }
+    else if ticks < 11000.0 { "Afternoon" }
+    else if ticks < 13000.0 { "Dusk" }
+    else if ticks < 17000.0 { "Night" }
+    else if ticks < 19000.0 { "Midnight" }
+    else { "Late Night" }
+}
+
+/// PLACEHOLDER: `hub.blood` counts the players that the pack registers but does not keep their
+/// names, so this answers "no players". Return `{"name":..,"isLocal":..}` for each once it does.
+fn known_players(_hub: Shared<Mutex<State>>) -> Vec<str> { [] }
+
+/// PLACEHOLDER: `hub.blood` does not record when the pack connected, so this answers `null`.
+/// Return an ISO 8601 string once it does.
+fn connected_at(_hub: Shared<Mutex<State>>) -> str { "null" }
+
+/// The result of an action: `{"action":..,"result":..,"timestamp":..}`. `result` may be empty.
+fn world_done(action: str, message: str, result: str, now: i64) -> Outcome {
+    let data = Fields {}
+    data.set_str("action", action)
+    if result.len() > 0 { data.set("result", result) }
+    data.set("timestamp", "$now")
+    done(message, data)
+}
+
+fn world(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    let actions = ["set_time", "get_time", "get_day", "set_weather", "get_weather", "get_players", "get_world_info", "send_message", "get_connection_info"]
+    let action = need(args.word("action", actions)?, "action")?
+    match action {
+        "set_time" => set_time(hub, args)?,
+        "set_weather" => set_weather(hub, args)?,
+        "send_message" => send_message(hub, args)?,
+        _ => {
+            args.only(["action"])?
+            if action == "get_connection_info" && !is_online(hub) {
+                return Outcome {
+                    success: false
+                    message: "Not connected to Minecraft."
+                    data: "{\"isValid\":false,\"connected\":false}"
+                    code: "TOOL_ERROR"
+                }
+            }
+            need_world(hub, .None)?
+            read_world(hub, action)?
+        },
+    }
+}
+
+/// The actions that take no arguments.
+fn read_world(hub: Shared<Mutex<State>>, action: str) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+    match action {
+        "get_time" => time_outcome(world_clock(hub)?, wall_ms()),
+        "get_day" => {
+            let day = js_number(number_in(world_clock(hub)?, "day") ?? fail failed("$WORLD_ERROR$BAD_RESULT"))
+            world_done(action, "Current day: $day", day, wall_ms())
+        },
+        // Bedrock has no weather query, so the TypeScript bridge gives this answer too.
+        "get_weather" => world_done(action, "Current weather: unknown", "\"unknown\"", wall_ms()),
+        "get_players" => {
+            let players = known_players(hub)
+            world_done(action, "Found ${players.len()} players online", "[${std.text.join(players, ",")}]", wall_ms())
+        },
+        _ => {
+            let name = Shared.with_mutex(hub, { s => s.world.clone() })
+            let info = Fields {}
+            if action == "get_world_info" { info.set_str("name", name) }
+            info.set("connectedAt", connected_at(hub))
+            info.set("averagePing", "null")
+            info.set("maxPlayers", "null")
+            info.set("isValid", "true")
+            let message = if action == "get_world_info" { "World info retrieved: $name" } else { "Connection info retrieved" }
+            world_done(action, message, info.json(), wall_ms())
+        },
+    }
+}
+
+/// The world's clock as the pack reports it: `absoluteTime`, `timeOfDay` and `day`.
+fn world_clock(hub: Shared<Mutex<State>>) -> str needs { std.sys.Clock } fails { Outcome } {
+    need_data(ask_ok(hub, WORLD_ERROR, "\"type\":\"worldOp\",\"op\":\"getTime\"")?, WORLD_ERROR)?
+}
+
+/// Works out the day and the time of day from the world's total ticks.
+fn time_outcome(clock: str, now: i64) -> Outcome {
+    let ticks = number_in(clock, "absoluteTime") ?? return failed("$WORLD_ERROR$BAD_RESULT")
+    if ticks < 0.0 || ticks > SAFE_INT.to_f64() { return failed("$WORLD_ERROR$BAD_RESULT") }
+    let total = ticks.to_i64()
+    let time = total % TICKS_PER_DAY
+    let day = total / TICKS_PER_DAY
+    let label = part_of_day(time.to_f64())
+    world_done("get_time", "Current time: $time ticks ($label) on day $day", "{\"timeOfDay\":$time,\"day\":$day,\"totalTicks\":$total,\"description\":\"$label\"}", now)
+}
+
+fn set_time(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["action", "time"])?
+    let time = need(args.number("time", 0.0, TICKS_PER_DAY.to_f64())?, "time")?
+    need_world(hub, .None)?
+    let ticks = js_number(time)
+    let _ = ask_ok(hub, WORLD_ERROR, command_task("time set $ticks"))?
+    world_done("set_time", "Time set to $ticks ticks (${part_of_day(time)})", "", wall_ms())
+}
+
+fn set_weather(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["action", "weather", "duration"])?
+    let weather = need(args.word("weather", ["clear", "rain", "thunder"])?, "weather")?
+    let duration = args.number("duration", 0.0, std.f64.MAX)?
+    need_world(hub, .None)?
+    let command: str = "weather $weather"
+    let message: str = "Weather set to $weather"
+    if duration is .Some(ticks) {
+        command.push(" ${js_number(ticks)}")
+        if ticks > 0.0 { message.push(" for ${js_number(ticks)} ticks") }
+    }
+    let _ = ask_ok(hub, WORLD_ERROR, command_task(command))?
+    world_done("set_weather", message, "", wall_ms())
+}
+
+fn send_message(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["action", "message", "target"])?
+    let message = args.filled("message")?
+    let target = args.text("target")? ?? ""
+    need_world(hub, .None)?
+    let name: str = std.json.encode(target)
+    run_command(hub, if target.len() > 0 { "tell $name $message" } else { "say $message" })
+}

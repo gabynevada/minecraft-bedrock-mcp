@@ -3,23 +3,27 @@ namespace bridge
 
 const PROTOCOL: str = "2026-07-28"
 const SERVER_INFO: str = r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"minecraft-bedrock-blood","version":"0.1.0"}}"#
-const OUTPUT_SCHEMA: str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"success":{"type":"boolean"},"message":{"type":"string"},"data":{},"code":{"type":"string"}},"required":["success"],"additionalProperties":false}"#
+const OUTPUT_SCHEMA: str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"success":{"type":"boolean"},"message":{"type":"string"},"data":{},"code":{"type":"string"},"outcome":{"type":"string","enum":["completed","not_started","partial","unknown","cancelled"]},"retryable":{"type":"boolean"}},"required":["success"],"additionalProperties":false}"#
 const COMMAND_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"command":{"type":"string","description":"Minecraft command to execute"}},"required":["command"]}"#
-const WORLD_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"action":{"type":"string","enum":["get_time"]}},"required":["action"],"additionalProperties":false}"#
-const BLOCK_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"op":{"type":"string","enum":["get"]},"x":{"type":"integer"},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer"}},"required":["op","x","y","z"],"additionalProperties":false}"#
 
 /// An HTTP status with a JSON body.
 pub struct Reply { pub status: u16, pub body: str }
 
 fn tool_entry(name: str, description: str, schema: str, read_only: bool) -> str {
-    "{\"name\":\"$name\",\"title\":\"$name\",\"description\":\"$description\",\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"idempotentHint\":$read_only,\"openWorldHint\":false},\"outputSchema\":$OUTPUT_SCHEMA}"
+    let about: str = std.json.encode(description)
+    "{\"name\":\"$name\",\"title\":\"$name\",\"description\":$about,\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"idempotentHint\":$read_only,\"openWorldHint\":false},\"outputSchema\":$OUTPUT_SCHEMA}"
 }
 
 fn tool_list() -> str {
-    let command = tool_entry("execute_command", "Execute one Minecraft command.", COMMAND_SCHEMA, false)
-    let clock = tool_entry("world", "Read the world's time.", WORLD_SCHEMA, true)
-    let block = tool_entry("block_query", "Read one block.", BLOCK_SCHEMA, true)
-    "[$command,$clock,$block]"
+    let tools: Vec<str> = [
+        tool_entry("execute_command", "Execute one Minecraft command. Use world.send_message for chat.", COMMAND_SCHEMA, false),
+        tool_entry("world", WORLD_DESCRIPTION, WORLD_SCHEMA, false),
+        tool_entry("effects", EFFECTS_DESCRIPTION, EFFECTS_SCHEMA, false),
+        tool_entry("sounds", SOUNDS_DESCRIPTION, SOUNDS_SCHEMA, false),
+        tool_entry("blocks", BLOCKS_DESCRIPTION, BLOCKS_SCHEMA, false),
+        tool_entry("block_query", BLOCK_QUERY_DESCRIPTION, BLOCK_QUERY_SCHEMA, true),
+    ]
+    "[${std.text.join(tools, ",")}]"
 }
 
 fn rpc_error(status: u16, id: str, code: i64, message: str) -> Reply {

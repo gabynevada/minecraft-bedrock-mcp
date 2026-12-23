@@ -1,0 +1,70 @@
+/// Advice added to failure messages, matching `src/utils/error-hints.ts`.
+namespace bridge
+
+/// True when `first` and, later on the same line, `second` appear in `text`.
+fn in_order(text: str, first: str, second: str) -> bool {
+    for line in text.lines() {
+        let at = line.find(first) catch { NotFound => continue }
+        let rest: view str = line[at + first.len()..]
+        if rest.contains(second) { return true }
+    }
+    false
+}
+
+fn any_of(text: str, needles: [str]) -> bool {
+    for needle in needles { if text.contains(needle) { return true } }
+    false
+}
+
+/// The advice for a failure, or nothing. The first match wins, as in the TypeScript table.
+fn hint_for(message: str) -> str {
+    let text = std.text.ascii_lower_str(message)
+    if any_of(text, ["unknown block", "invalid block", "block not found", "block type not found", "block id not found"]) {
+        return "💡 Use the minecraft_wiki tool to search for valid block IDs and their properties."
+    }
+    if text.contains("cannot find block") {
+        return "💡 Tip: Search minecraft_wiki tool with \"blocks\" to see available block types."
+    }
+    if any_of(text, ["unknown item", "invalid item", "item not found", "item type not found", "item id not found"]) {
+        return "💡 Use the minecraft_wiki tool to search for valid item IDs. Format: minecraft:item_name"
+    }
+    if text.contains("invalid typeid") {
+        return "💡 Check item/block format. Use minecraft_wiki tool to find correct IDs (e.g., minecraft:diamond)"
+    }
+    if any_of(text, ["entity not found", "unknown entity", "invalid entity"]) {
+        return "💡 Use minecraft_wiki tool to search for entity IDs and spawn information."
+    }
+    if any_of(text, ["player not found", "no player"]) || in_order(text, "player", "not connected") {
+        return "💡 Use player tool with action=list_all_players to see currently online players."
+    }
+    if in_order(text, "target selector", "failed") || text.contains("no targets matched") {
+        return "💡 Check selector syntax. Use @a (all), @p (nearest), @s (self). Verify players are online."
+    }
+    if any_of(text, ["out of bounds", "out of world bounds", "invalid coordinates", "invalid position"]) {
+        return "💡 Coordinates must be within world bounds. Use player tool action=get_location to get current position."
+    }
+    if any_of(text, ["dimension not found", "unknown dimension"]) {
+        return "💡 Valid dimensions: overworld, nether, the_end. Use minecraft_wiki to learn about dimensions."
+    }
+    if any_of(text, ["syntax error", "invalid syntax", "parse error"]) {
+        return "💡 Check command syntax. Use minecraft_wiki to search for command usage examples."
+    }
+    if in_order(text, "unexpected", "argument") || any_of(text, ["too many arguments", "too few arguments"]) {
+        return "💡 Verify command parameters. Search minecraft_wiki for correct command format."
+    }
+    if any_of(text, ["permission denied", "not allowed", "insufficient permissions", "insufficient privileges"]) {
+        return "💡 This operation requires operator permissions. Check player gamemode and abilities."
+    }
+    for mode in ["survival", "adventure", "spectator"] {
+        if in_order(text, "cannot", "in $mode mode") {
+            return "💡 Use player tool with action=set_gamemode to change game mode (creative, survival, adventure, spectator)."
+        }
+    }
+    ""
+}
+
+/// The message with its advice, if there is any.
+pub fn with_hint(message: str) -> str {
+    let hint = hint_for(message)
+    if hint.len() == 0 { message.clone() } else { "$message\n\n$hint" }
+}

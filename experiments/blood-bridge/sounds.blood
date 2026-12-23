@@ -1,0 +1,56 @@
+/// The `sounds` tool: plays a sound to one player or at a place, as in `src/tools/core/sounds.ts`.
+namespace bridge
+
+const SOUNDS_DESCRIPTION: str = "Play a Minecraft sound. Ops: play_player(sound for one named player only, client-side), play_world(sound at a world location, heard by nearby players). Params: sound id (e.g. random.levelup, mob.ghast.scream), volume (0-1+, default 1), pitch (0.5-2, default 1), location (required for play_world). Unknown sound ids silently no-op."
+const SOUNDS_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"op":{"type":"string","const":"play_player"},"volume":{"type":"number","minimum":0,"description":"Volume (default 1.0; >1 increases audible range)"},"pitch":{"type":"number","minimum":0,"description":"Pitch (0.5-2.0, default 1.0)"},"sound":{"type":"string","description":"Minecraft sound id, e.g. random.levelup","minLength":1},"player":{"type":"string","minLength":1,"description":"Target player name (required for play_player)"}},"required":["op","sound","player"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"play_world"},"volume":{"type":"number","minimum":0,"description":"Volume (default 1.0; >1 increases audible range)"},"pitch":{"type":"number","minimum":0,"description":"Pitch (0.5-2.0, default 1.0)"},"sound":{"type":"string","description":"Minecraft sound id, e.g. random.levelup","minLength":1},"x":{"type":"number","description":"Sound X (required for play_world)"},"y":{"type":"number","description":"Sound Y (required for play_world)"},"z":{"type":"number","description":"Sound Z (required for play_world)"}},"required":["op","sound","x","y","z"],"additionalProperties":false}]}"#
+
+const SOUNDS_ERROR: str = "Sounds error: "
+
+/// A checked call: the task to send and what to say once it worked.
+struct SoundCall { op: str, sound: str, task: str, message: str }
+
+fn SoundCall.read(args: Fields) -> SoundCall fails { BadArgs } {
+    let op = need(args.word("op", ["play_player", "play_world"])?, "op")?
+    let to_player = op == "play_player"
+    if to_player {
+        args.only(["op", "sound", "player", "volume", "pitch"])?
+    } else {
+        args.only(["op", "sound", "x", "y", "z", "volume", "pitch"])?
+    }
+    let sound = args.filled("sound")?
+    let task = Fields {}
+    task.set_str("type", "soundOp")
+    task.set_str("op", op)
+    task.set_str("sound", sound)
+    for name in ["volume", "pitch"] {
+        if args.number(name, 0.0, std.f64.MAX)? is .Some(level) { task.set(name, js_number(level)) }
+    }
+    if to_player {
+        let player = args.filled("player")?
+        task.set_str("playerName", player)
+        return SoundCall { op, sound: sound.clone(), task: task_fields(task), message: "Played '$sound' for $player" }
+    }
+    let place: Vec<str> = []
+    for axis in ["x", "y", "z"] {
+        place.push(js_number(need(args.number(axis, std.f64.MIN, std.f64.MAX)?, axis)?))
+    }
+    task.set("location", "{\"x\":${place[0]},\"y\":${place[1]},\"z\":${place[2]}}")
+    SoundCall { op, sound: sound.clone(), task: task_fields(task), message: "Played '$sound' at ${place[0]},${place[1]},${place[2]}" }
+}
+
+fn SoundCall.outcome(c: SoundCall, got: Answer, now: i64) -> Outcome {
+    if got.failed { return failed(if got.message.len() > 0 { got.message.clone() } else { "Sound operation failed" }) }
+    let data = Fields {}
+    data.set_str("op", c.op)
+    data.set_str("sound", c.sound)
+    data.set("timestamp", "$now")
+    done(c.message, data)
+}
+
+fn sounds(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    let c = SoundCall.read(args)?
+    need_world(hub, .None)?
+    c.outcome(ask(hub, SOUNDS_ERROR, c.task)?, wall_ms())
+}
