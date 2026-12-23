@@ -15,18 +15,18 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 
 ## What it does
 
-| Tool              | Supported                                       | Missing                  |
-| ----------------- | ----------------------------------------------- | ------------------------ |
-| `execute_command` | All commands                                    |                          |
-| `world`           | Every action except `sequence`                  | `sequence`               |
-| `effects`         | `add`, `list`, `remove`, `clear`                |                          |
-| `sounds`          | `play_player`, `play_world`                     |                          |
-| `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`               |
-| `block_query`     | `get`, `get_many`, `find`                       | `read`                   |
-| `look`            | Any player's eyes or a free camera              | Managed-player selectors |
+| Tool              | Supported                                       | Missing                                       |
+| ----------------- | ----------------------------------------------- | --------------------------------------------- |
+| `execute_command` | All commands                                    |                                               |
+| `world`           | Every action except `sequence`                  | `sequence`                                    |
+| `effects`         | `add`, `list`, `remove`, `clear`                |                                               |
+| `sounds`          | `play_player`, `play_world`                     |                                               |
+| `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`                                    |
+| `block_query`     | `get`, `get_many`, `find`                       | `read`                                        |
+| `look`            | Any player's eyes or a free camera              | Managed-player selectors                      |
 | `scan`            | `inspect` with `bounds`                         | `survey`, `validate_site`, snapshots, `plans` |
-| `entities`        | Every op; a spawn must set `owned:true`         | Other spawns (pack jobs) |
-| `biome`           | `list`, `get`, `locate`                         |                          |
+| `entities`        | Every op; a spawn must set `owned:true`         | Other spawns (pack jobs)                      |
+| `biome`           | `list`, `get`, `locate`                         |                                               |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
 shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
@@ -97,8 +97,8 @@ pictures of a real world. There, casting the rays in the game takes most of the 
 
 The isometric, elevation, plan and terrain pictures are pixel-exact too, with one rare
 exception: a few entities at odd angles, because JavaScript's sine is sometimes one bit
-off and Blood's port rounds correctly. `parity/views.ts` checks both facts. No tool uses
-these pictures yet.
+off and Blood's port rounds correctly. `parity/views.ts` checks both facts. `scan` returns
+these pictures, one task per view; `parity/look-real.ts` compares some of a real house.
 
 Medians in milliseconds from `parity/render-speed.ts`, one thread, on a busy M1 Max:
 
