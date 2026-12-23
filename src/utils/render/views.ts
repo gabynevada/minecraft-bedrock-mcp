@@ -536,13 +536,13 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
   const x1 = cr ? toI(cr.x1, origin.x, sx, "ceil") : sx - 1;
   const y0 = cr ? toI(cr.y0, origin.y, sy, "floor") : 0;
   let y1 = cr ? toI(cr.y1, origin.y, sy, "ceil") : sy - 1;
-  if (input.cutY !== undefined) {
-    // A cut below the box leaves no layers, however far below it is.
-    y1 = Math.max(
-      y0 - 1,
-      Math.min(y1, Math.floor((input.cutY - origin.y) / SC))
-    );
-  }
+  const cut =
+    input.cutY === undefined
+      ? Infinity
+      : Math.floor((input.cutY - origin.y) / SC);
+  const cutsTop = cut < y1;
+  // A cut below the box leaves no layers, however far below it is.
+  if (cutsTop) y1 = Math.max(y0 - 1, cut);
   const wx = (i: number) => origin.x + i * SC;
   const wy = (i: number) => origin.y + i * SC;
   const wz = (i: number) => origin.z + i * SC;
@@ -555,11 +555,7 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
     inside(x, y, z) ? grid[idx(x, y, z)] : null;
   const unknownNote = hasUnknown ? "  UNKNOWN=MAGENTA" : "";
   let scene: ReturnType<typeof isoScene> | undefined;
-  const cutNote =
-    (input.cutY !== undefined &&
-    y1 < (cr ? toI(cr.y1, origin.y, sy, "ceil") : sy - 1)
-      ? `  CUT Y<=${wy(y1)}`
-      : "") + unknownNote;
+  const cutNote = (cutsTop ? `  CUT Y<=${wy(cut)}` : "") + unknownNote;
   const sample = (w: number, o: number) => (w - o) / SC;
   const out: RenderedImage[] = [];
 

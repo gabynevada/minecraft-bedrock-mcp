@@ -655,6 +655,7 @@ test("a cut below the shown box leaves an empty picture", () => {
     renderVoxelViews({ ...input, views, cutY })
   );
   for (const [i, image] of lowest!.entries()) {
+    expect(image.title).toContain("CUT Y<=40");
     expect([image.width, image.height]).toEqual([
       low![i]!.width,
       low![i]!.height,
