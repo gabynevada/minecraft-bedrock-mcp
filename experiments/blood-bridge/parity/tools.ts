@@ -1066,7 +1066,7 @@ const blocksCases: Case[] = [
   }),
   ok("blocks", { action: "get_top_solid_block" }),
   ok("blocks", { action: "get_top_solid_block", x: 3, z: 4 }),
-  ok("blocks", { action: "get_top_solid_block", x: 3, z: 4, y: 69 }),
+  fails("blocks", { action: "get_top_solid_block", x: 3, z: 4, y: 69 }),
   // The pack refuses the ticking area: one unguarded write and no removal.
   ok(
     "blocks",
@@ -1771,14 +1771,10 @@ const biomeCases: Case[] = [
       data: { blockName: "minecraft:air", location: at },
     }),
   }),
-  fails("biome", locate("mesa"), {
-    script: only("dimQuery", refuse("Unloaded")),
-  }),
-  fails("biome", locate("mesa"), { script: only("dimQuery", { data: null }) }),
-  fails("biome", locate("mesa"), {
-    script: only("dimQuery", { data: { blockName: "a:b" } }),
-    known: "engineError",
-  }),
+  // The surface height is optional, whatever is wrong with its lookup.
+  ...[refuse("Unloaded"), { data: null }, { data: { blockName: "a:b" } }].map(
+    (reply) => ok("biome", locate("mesa"), { script: only("dimQuery", reply) })
+  ),
   fails("biome", locate("mesa"), locateReply(refuse(""))),
   fails("biome", locate("mesa"), locateReply(refuse("Unknown block here"))),
   // The wide search works, and a tile of the closer look fails.
@@ -1849,18 +1845,16 @@ const biomeCases: Case[] = [
 const freshBiomeCases: Case[] = [
   fails("biome", { op: "list" }, biomeReply(refuse(""))),
   fails("biome", locate("mesa"), biomeReply(refuse("Unknown biomeOp"))),
-  fails(
-    "biome",
-    { op: "list" },
-    { ...biomeReply({ data: null }), known: "engineError" }
+  fails("biome", { op: "list" }, biomeReply({})),
+  ...[null, {}, { biomes: null }, { biomes: 5 }, { biomes: [] }].map((data) =>
+    fails("biome", { op: "list" }, biomeReply({ data }))
   ),
-  fails("biome", { op: "list" }, { ...biomeReply({}), known: "engineError" }),
   // Neither bridge keeps a failure, so this asks again. Then a locate can use the list.
   ok("biome", locate("mesa")),
   ok("biome", { op: "list", filter: "mesa" }),
 ];
-/** TypeScript also keeps a list that it cannot use, so nothing may follow these. */
-const badBiomeLists: Case[] = [{}, { biomes: [{ tags: [] }] }].map((data) =>
+/** TypeScript keeps a list with a broken entry, so nothing may follow these. */
+const badBiomeLists: Case[] = [{ biomes: [{ tags: [] }] }].map((data) =>
   fails(
     "biome",
     { op: "list" },
@@ -3021,28 +3015,43 @@ process.on("exit", () => {
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   process.on(signal, () => process.exit(1));
 
-async function startBlood(executable: string, setup: Setup) {
+/** Starts the bridge, or returns nothing when another process just took one of its ports. */
+async function tryStartBlood(executable: string, token: string) {
   const [packPort, mcpPort] = await freePorts();
-  const token = "parity-token";
   const server = Bun.spawn(
     [executable, `--port=${packPort}`, `--mcp-port=${mcpPort}`],
     {
       env: { ...process.env, MCP_BRIDGE_TOKEN: token },
       stdout: "ignore",
-      stderr: "inherit",
+      stderr: "pipe",
     }
   );
   servers.add(server);
-  const baseUrl = `http://127.0.0.1:${packPort}`;
-  for (let i = 0; ; i++) {
-    const ready = await fetch(`${baseUrl}/api/status`).then(
-      (r) => r.ok,
-      () => false
-    );
-    if (ready) break;
-    assert(i < 200 && server.exitCode === null, "Blood did not start");
+  let said = "";
+  void (async () => {
+    const decoder = new TextDecoder();
+    for await (const part of server.stderr) {
+      process.stderr.write(part);
+      said += decoder.decode(part, { stream: true });
+    }
+  })();
+  for (let i = 0; i < 200; i++) {
+    if (said.includes("pack API on")) return { server, packPort, mcpPort };
+    if (said.includes("Address already in use")) return undefined;
+    assert(server.exitCode === null, `Blood did not start: ${said}`);
     await Bun.sleep(25);
   }
+  throw new Error("Blood did not start in time");
+}
+
+async function startBlood(executable: string, setup: Setup) {
+  const token = "parity-token";
+  let started: Awaited<ReturnType<typeof tryStartBlood>>;
+  for (let i = 0; i < 5 && !started; i++)
+    started = await tryStartBlood(executable, token);
+  assert(started, "Blood found no free ports");
+  const { server, packPort, mcpPort } = started;
+  const baseUrl = `http://127.0.0.1:${packPort}`;
   const world = newWorld(setup);
   const pack = new FakePack({ baseUrl, world });
   await pack.start();

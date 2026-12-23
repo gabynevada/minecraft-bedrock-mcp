@@ -110,4 +110,6 @@ test "a cross-section takes the plane that shows most, from the top down" {
     assert cross_section(v, 2) == "CROSS-SECTION at z=8  (Y↑, +X→E)\ny   10 ! \ny    9 G "
     assert cross_section(v, 1) == "CROSS-SECTION at z=8  (Y↑, +X→E)\ny    9 G "
     assert iso_time(1_798_064_673_005) == "2026-12-23T22:24:33.005Z"
+    assert iso_time(1_798_064_673_390) == "2026-12-23T22:24:33.390Z"
+    assert iso_time(1_798_064_673_000) == "2026-12-23T22:24:33.000Z"
 }

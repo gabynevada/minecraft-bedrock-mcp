@@ -526,10 +526,6 @@ function randomVoxels(): PackedScene {
     const [y0, y1] = range(origin.y, sy);
     const [z0, z1] = range(origin.z, sz);
     scene.crop = { x0, y0, z0, x1, y1, z1 };
-    // A cut further below the crop gives TypeScript a negative number of rows,
-    // which it draws as a broken frame or throws on. Blood draws none.
-    const lowest = Math.max(origin.y, Math.min(y0, origin.y + sy - 1)) - 1;
-    if (scene.cutY !== undefined) scene.cutY = Math.max(scene.cutY, lowest);
   }
   if (chance(0.5)) scene.player = randomPlayer(spot);
   if (chance(0.6))
@@ -737,6 +733,7 @@ function fixedCases(): void {
     );
     voxels("sizes", `mixed ${what}`, scene);
     for (const cut of [
+      -30,
       -1,
       0,
       Math.floor(size[1] / 2),

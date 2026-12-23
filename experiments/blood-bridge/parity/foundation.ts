@@ -630,6 +630,12 @@ async function styleCases(): Promise<Record<string, number>> {
     "\u{1f600}",
     "a\u{10ffff}b",
     "\uffff",
+    // Names that every JavaScript object has.
+    "constructor",
+    "constructor_slab",
+    "toString",
+    "__proto__",
+    "hasOwnProperty",
   ])
     made.add(odd);
 

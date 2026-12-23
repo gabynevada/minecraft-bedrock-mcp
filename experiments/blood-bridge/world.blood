@@ -34,10 +34,7 @@ fn known_players(hub: Shared<Mutex<State>>) -> Vec<str> {
 /// When the pack connected, as JSON: an ISO 8601 string in milliseconds, or `null`.
 fn connected_at(hub: Shared<Mutex<State>>) -> str {
     match Shared.with_mutex(hub, { s => s.connected_at }) {
-        .Some(t) => {
-            let ms = std.time.Timestamp { ns: t.ns / 1_000_000 * 1_000_000 }
-            std.json.encode(std.time.format_rfc3339(ms))
-        },
+        .Some(t) => std.json.encode(iso_time(t.ns / 1_000_000)),
         .None => "null",
     }
 }

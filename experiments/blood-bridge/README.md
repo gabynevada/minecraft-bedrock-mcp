@@ -58,6 +58,8 @@ blood build -o bridge && bun parity/tools.ts
 The script sends the same calls to both bridges, each with its own simulated pack. It
 compares the tasks, the results and the advertised schemas, and takes under 30 seconds.
 Accepted differences are listed in the script with their reasons.
+Run one copy at a time: each leaves thousands of closed connections behind, and several
+copies can use up the outgoing ports of a Mac. Calls then fail with `EADDRNOTAVAIL`.
 
 ## Measurements
 

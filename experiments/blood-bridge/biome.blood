@@ -78,6 +78,12 @@ fn read_biomes(list: str) -> Vec<Biome> fails { std.json.Bad } {
     out
 }
 
+/// The array of biomes in the pack's reply. Anything else there counts as an empty one.
+fn biome_list_text(data: str) -> str fails { std.json.Bad } {
+    let list = std.text.from_utf8_lossy(std.json.Cursor.new(data).field("biomes")?.raw()?)
+    if list.starts_with("[") { list } else { "[]" }
+}
+
 /// Every biome. The pack is asked once per connection, because the answer is long and fixed.
 fn known_biomes(hub: Shared<Mutex<State>>) -> Vec<Biome> needs { std.sys.Clock } fails { Outcome } {
     try {
@@ -87,8 +93,9 @@ fn known_biomes(hub: Shared<Mutex<State>>) -> Vec<Biome> needs { std.sys.Clock }
             let why = if got.message.len() > 0 { got.message.clone() } else { "list failed" }
             fail failed("$BIOME_ERROR$why")
         }
-        let list = std.text.from_utf8_lossy(std.json.Cursor.new(got.data).field("biomes")?.raw()?)
+        let list = biome_list_text(got.data) catch { std.json.Bad { .. } => "[]" }
         let found = read_biomes(list)?
+        if found.len() == 0 { fail failed("${BIOME_ERROR}the pack returned no usable biome list") }
         keep_biomes(hub, list)
         found
     } catch {
@@ -469,8 +476,18 @@ fn compass_name(degrees: i64) -> str {
     names[(bridge.render.js_round(degrees.to_f64() / 45.0).to_u64()) % 8].clone()
 }
 
-fn found_biome(hub: Shared<Mutex<State>>, target: Biome, seen: Located, at: Flat, cost: SearchCost) -> Outcome
+/// The height to stand at in a column, or `null` when it is all air.
+fn surface_above(hub: Shared<Mutex<State>>, x: str, z: str) -> str
     needs { std.sys.Clock } fails { std.json.Bad, Outcome }
+{
+    let probe = "\"type\":\"dimQuery\",\"query\":\"getTopSolidBlock\",\"x\":$x,\"z\":$z,\"yMax\":320"
+    let top = std.json.Cursor.new(need_data(ask_ok(hub, BIOME_ERROR, probe)?, BIOME_ERROR)?)
+    if top.field("blockName")?.as_str()? == "minecraft:air" { return "null" }
+    js_number(top.field("location")?.field("y")?.as_f64()? + 1.0)
+}
+
+fn found_biome(hub: Shared<Mutex<State>>, target: Biome, seen: Located, at: Flat, cost: SearchCost) -> Outcome
+    needs { std.sys.Clock } fails { std.json.Bad }
 {
     let distance = biome_distance(seen.origin, at)
     let degrees = biome_bearing(seen.origin, at)
@@ -479,11 +496,9 @@ fn found_biome(hub: Shared<Mutex<State>>, target: Biome, seen: Located, at: Flat
     let z = js_number(at.z)
     let surface: str = "null"
     if seen.dimension == "overworld" {
-        let probe = "\"type\":\"dimQuery\",\"query\":\"getTopSolidBlock\",\"x\":$x,\"z\":$z,\"yMax\":320"
-        let top = std.json.Cursor.new(need_data(ask_ok(hub, BIOME_ERROR, probe)?, BIOME_ERROR)?)
-        if top.field("blockName")?.as_str()? != "minecraft:air" {
-            surface = js_number(top.field("location")?.field("y")?.as_f64()? + 1.0)
-        }
+        // The match usually lies in a chunk that is not loaded, where the pack reports no surface.
+        // The height is optional; the match still stands.
+        surface = surface_above(hub, x, z) catch { std.json.Bad { .. } => "null", Outcome { .. } => "null" }
     }
     let way: str = if distance == 0.0 { "at the origin" } else { "${js_number(distance)} blocks $compass" }
     let origin = place_text(std.json.Cursor.new(seen.origin_json))?
