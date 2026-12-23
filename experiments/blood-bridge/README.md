@@ -24,6 +24,8 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`               |
 | `block_query`     | `get`, `get_many`, `find`                       | `read`                   |
 | `look`            | Any player's eyes or a free camera              | Managed-player selectors |
+| `entities`        | Every op; a spawn must set `owned:true`         | Other spawns (pack jobs) |
+| `biome`           | `list`, `get`, `locate`                         |                          |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
 shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
@@ -34,6 +36,8 @@ agents and per-player access, none of which exist here.
 - `mcp.blood`: the MCP endpoint.
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
 - `world.blood`, `effects.blood`, `sounds.blood`, `blocks.blood`: one tool each.
+- `entities.blood`, `biome.blood`: one tool each. `biome` keeps the biome list and the queue of
+  searches in the hub.
 - `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
@@ -102,6 +106,7 @@ and is no faster than zlib.
 - At most 32 tool calls wait for the game at once. Another 256 may queue.
 - Jobs, agent events and bulk writes are not implemented.
 - `blocks` always probes whether chunks are loaded and always sends placement modes,
-  without checking that an older pack supports them.
+  without checking that an older pack supports them. `entities` groups and `biome` do not check
+  either, and a pack from before `biome` never answers, so those calls time out.
 - A ticking area whose removal fails stays in the world. TypeScript retries on shutdown.
 - Results over 32 KB are sent inline, because there are no resources to hold them.
