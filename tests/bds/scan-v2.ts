@@ -119,11 +119,23 @@ async function check(name: string, fn: () => Promise<void>): Promise<void> {
   }
 }
 function exactSchematic(result: Data): Data {
-  return Object.fromEntries(
-    ["origin", "palette", "paletteStates", "size", "voxels", "air_mode"].map(
-      (key) => [key, result[key]]
-    )
+  // The scene's villager can open the house door at any time.
+  const paletteStates = (result["paletteStates"] as (Data | null)[]).map(
+    (states) => {
+      if (!states || !("open_bit" in states)) return states;
+      const { open_bit: _open, ...fixed } = states;
+      return fixed;
+    }
   );
+  return {
+    ...Object.fromEntries(
+      ["origin", "palette", "size", "voxels", "air_mode"].map((key) => [
+        key,
+        result[key],
+      ])
+    ),
+    paletteStates,
+  };
 }
 function covers(candidate: StructureCandidate, x: number, z: number): boolean {
   return (

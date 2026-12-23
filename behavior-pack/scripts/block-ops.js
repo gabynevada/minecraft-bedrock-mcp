@@ -182,12 +182,17 @@ async function castView(task) {
             let found = false;
             for (let pass = 0; pass <= VIEW_SEE_THROUGH; pass++) {
                 let hit;
+                let typeId = "";
                 try {
                     hit = dim.getBlockFromRay(origin, dir, {
                         includeLiquidBlocks: true,
                         includePassableBlocks: true,
                         maxDistance: Math.ceil((maxDistance - travelled) * crossings) + 2,
                     });
+                    // A ray can hit a block in a chunk that is present but not ticking.
+                    // Its location is readable, but reading its type throws.
+                    if (hit)
+                        typeId = hit.block.typeId;
                 }
                 catch {
                     hit = undefined; // unloaded chunk
@@ -203,7 +208,6 @@ async function castView(task) {
                 const seg = Math.hypot(hp.x - origin.x, hp.y - origin.y, hp.z - origin.z);
                 if (travelled + seg > maxDistance)
                     break;
-                const typeId = hit.block.typeId;
                 if (pass < VIEW_SEE_THROUGH &&
                     SEE_THROUGH_VIEW.test(typeId) &&
                     !typeId.includes("tinted")) {

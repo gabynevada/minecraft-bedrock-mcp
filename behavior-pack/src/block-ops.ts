@@ -229,12 +229,16 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
       let found = false;
       for (let pass = 0; pass <= VIEW_SEE_THROUGH; pass++) {
         let hit: BlockRaycastHit | undefined;
+        let typeId = "";
         try {
           hit = dim.getBlockFromRay(origin, dir, {
             includeLiquidBlocks: true,
             includePassableBlocks: true,
             maxDistance: Math.ceil((maxDistance - travelled) * crossings) + 2,
           });
+          // A ray can hit a block in a chunk that is present but not ticking.
+          // Its location is readable, but reading its type throws.
+          if (hit) typeId = hit.block.typeId;
         } catch {
           hit = undefined; // unloaded chunk
         }
@@ -251,7 +255,6 @@ async function castView(task: TaskBlockQueryOp): Promise<TaskResult> {
           hp.z - origin.z
         );
         if (travelled + seg > maxDistance) break;
-        const typeId = hit.block.typeId;
         if (
           pass < VIEW_SEE_THROUGH &&
           SEE_THROUGH_VIEW.test(typeId) &&
