@@ -61,6 +61,12 @@ pub struct Features {
     pub sparse: bool = false
     /// `loaded`, which says whether a box can be read.
     pub readiness: bool = false
+    /// `blockWriteBatchOp`, which writes several boxes in one task.
+    pub bulk_writes: bool = false
+    /// Such a task may hold more boxes when all of them are small.
+    pub small_batches: bool = false
+    /// Such a task may first check that its boxes are loaded.
+    pub guarded_writes: bool = false
 }
 
 /// The removal of a ticking area that no caller waits for.

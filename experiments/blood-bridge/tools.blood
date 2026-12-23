@@ -441,6 +441,7 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
             "scan" => scan(hub, args)?,
             "entities" => entities(hub, given)?,
             "biome" => biome(hub, given)?,
+            "build_shape" => build_shape(hub, given)?,
             _ => return .None,
         }
     } catch {

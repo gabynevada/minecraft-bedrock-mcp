@@ -268,7 +268,7 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
 }
 
 /**
- * Builds a package from the renderer and some files of `parity/` outside the
+ * Builds a package from the renderer, the geometry and some files of `parity/` outside the
  * checkout, and gives its executable to `use`. `entry` is the function to run.
  * Blood 0.0.20 only builds the entry point that the manifest names.
  */
@@ -284,7 +284,7 @@ export async function withDriver<T>(
     );
     for (const file of sources) {
       const text = await Bun.file(join(PROJECT, file)).text();
-      if (text.includes("\nnamespace bridge.render\n"))
+      if (/^namespace bridge\.(?:render|geometry)$/m.test(text))
         await copyFile(join(PROJECT, file), join(dir, file));
     }
     for (const file of drivers)

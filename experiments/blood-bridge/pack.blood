@@ -37,12 +37,16 @@ fn read_features(hello: std.json.Cursor) -> Features {
     let c = member(hello, "capabilities")
     let regions = flag(c, "regionReads")
     let uniform = regions && flag(c, "uniformRegions")
+    let bulk_writes = flag(c, "bulkBlockWrites")
     Features {
         regions
         uniform
         ranges: regions && flag(c, "regionRanges")
         sparse: uniform && flag(c, "sparseRegions")
         readiness: flag(c, "regionReadiness")
+        bulk_writes
+        small_batches: bulk_writes && flag(c, "smallWriteBatches")
+        guarded_writes: bulk_writes && flag(c, "guardedWrites")
     }
 }
 

@@ -26,6 +26,7 @@ fn tool_list() -> str {
         entry_for_scan(),
         tool_entry("entities", ENTITIES_DESCRIPTION, entities_schema(), false),
         tool_entry("biome", BIOME_DESCRIPTION, BIOME_SCHEMA, true),
+        tool_entry("build_shape", BUILD_DESCRIPTION, build_schema(), false),
     ]
     "[${std.text.join(tools, ",")}]"
 }

@@ -15,18 +15,19 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 
 ## What it does
 
-| Tool              | Supported                                       | Missing                  |
-| ----------------- | ----------------------------------------------- | ------------------------ |
-| `execute_command` | All commands                                    |                          |
-| `world`           | Every action except `sequence`                  | `sequence`               |
-| `effects`         | `add`, `list`, `remove`, `clear`                |                          |
-| `sounds`          | `play_player`, `play_world`                     |                          |
-| `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`               |
-| `block_query`     | `get`, `get_many`, `find`                       | `read`                   |
-| `look`            | Any player's eyes or a free camera              | Managed-player selectors |
+| Tool              | Supported                                       | Missing                                       |
+| ----------------- | ----------------------------------------------- | --------------------------------------------- |
+| `execute_command` | All commands                                    |                                               |
+| `world`           | Every action except `sequence`                  | `sequence`                                    |
+| `effects`         | `add`, `list`, `remove`, `clear`                |                                               |
+| `sounds`          | `play_player`, `play_world`                     |                                               |
+| `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`                                    |
+| `block_query`     | `get`, `get_many`, `find`                       | `read`                                        |
+| `look`            | Any player's eyes or a free camera              | Managed-player selectors                      |
 | `scan`            | `inspect` with `bounds`                         | `survey`, `validate_site`, snapshots, `plans` |
-| `entities`        | Every op; a spawn must set `owned:true`         | Other spawns (pack jobs) |
-| `biome`           | `list`, `get`, `locate`                         |                          |
+| `entities`        | Every op; a spawn must set `owned:true`         | Other spawns (pack jobs)                      |
+| `biome`           | `list`, `get`, `locate`                         |                                               |
+| `build_shape`     | Every shape, `build` and `describe`             |                                               |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
 shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
@@ -40,6 +41,8 @@ agents and per-player access, none of which exist here.
 - `reader.blood`: reads a box of blocks, in slices, with its chunks loaded if necessary.
 - `scan.blood`: the `scan` tool.
 - `entities.blood`, `biome.blood`: one tool each. `biome` keeps the biome list and the queue of
+- `geometry.blood`, `optimizer.blood`: the blocks of each shape, and merging them into fills.
+- `build.blood`, `build_schema.blood`: `build_shape` and its bulk writes.
 - `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
@@ -116,7 +119,7 @@ and is no faster than zlib.
 - At most 32 tool calls wait for the game at once. Another 256 may queue.
 - Scans share the pack in the order they ask. The TypeScript bridge also shares fairly between
   callers, limits how many scans run at once and stops when the caller hangs up.
-- Jobs, agent events and bulk writes are not implemented.
+- Jobs and agent events are not implemented. Only `build_shape` writes in bulk.
 - `blocks` always probes whether chunks are loaded and always sends placement modes,
   without checking that an older pack supports them. `entities` groups and `biome` do not check
   either, and a pack from before `biome` never answers, so those calls time out.

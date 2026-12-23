@@ -1,0 +1,439 @@
+/// The blocks that make up each shape, as in `src/utils/geometry/`, and rotations, as in
+/// `src/utils/math/rotation-algorithms.ts` and `src/utils/integration/rotation-transformer.ts`.
+///
+/// Positions and their order match TypeScript bit for bit. Coordinates are `f64`, because a shape
+/// with a fractional radius or an odd height has fractional ones there too.
+namespace bridge.geometry
+
+@derive(Copy, std.Eq) pub struct Point { pub x: f64, pub y: f64, pub z: f64 }
+
+@derive(Copy, std.Eq) pub enum Axis { X, Y, Z }
+
+/// The coordinates are so large that adding one does not change them. TypeScript never returns.
+@derive(Copy) pub struct Endless {}
+
+/// `from`, `from + 1` and so on, up to `to`.
+fn steps(from: f64, to: f64) -> Vec<f64> fails { Endless } {
+    let out: Vec<f64> = []
+    let at = from
+    while at <= to {
+        out.push(at)
+        let next = at + 1.0
+        if next == at { fail Endless {} }
+        at = next
+    }
+    out
+}
+
+/// Every block between two corners, or only those on the six faces.
+pub fn cube(a: Point, b: Point, hollow: bool) -> Vec<Point> fails { Endless } {
+    let low = Point { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y), z: std.f64.min(a.z, b.z) }
+    let high = Point { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y), z: std.f64.max(a.z, b.z) }
+    let xs = steps(low.x, high.x)?
+    let ys = steps(low.y, high.y)?
+    let zs = steps(low.z, high.z)?
+    let out: Vec<Point> = []
+    for x in xs {
+        for y in ys {
+            let face = !hollow || x == low.x || x == high.x || y == low.y || y == high.y
+            for z in zs { if face || z == low.z || z == high.z { out.push(Point { x, y, z }) } }
+        }
+    }
+    out
+}
+
+/// A line of blocks between two whole positions.
+pub fn line(a: Point, b: Point) -> Vec<Point> fails { Endless } {
+    let dx = (b.x - a.x).abs()
+    let dy = (b.y - a.y).abs()
+    let dz = (b.z - a.z).abs()
+    let step = Point {
+        x: if a.x < b.x { 1.0 } else { -1.0 }
+        y: if a.y < b.y { 1.0 } else { -1.0 }
+        z: if a.z < b.z { 1.0 } else { -1.0 }
+    }
+    let xy = dx - dy
+    let xz = dx - dz
+    let yz = dy - dz
+    // Every step moves along at least one side.
+    let most = dx + dy + dz + 1.0
+    let at = a
+    let out: Vec<Point> = []
+    loop {
+        out.push(at)
+        if at == b { return out }
+        if out.len().to_f64() >= most { fail Endless {} }
+        let xy2 = 2.0 * xy
+        let xz2 = 2.0 * xz
+        let yz2 = 2.0 * yz
+        if xy2 > -dy && xz2 > -dz {
+            xy -= dy
+            xz -= dz
+            at.x += step.x
+        }
+        if xy2 < dx && yz2 > -dz {
+            xy += dx
+            yz -= dz
+            at.y += step.y
+        }
+        if xz2 < dx && yz2 < dy {
+            xz += dx
+            yz += dy
+            at.z += step.z
+        }
+    }
+}
+
+/// The coordinates along one axis and their squared distances from the centre.
+struct Ruler { at: Vec<f64>, square: Vec<f64> }
+
+/// Reaches `reach` to both sides. Distances are measured in units of `unit`.
+fn Ruler.around(center: f64, reach: f64, unit: f64) -> Ruler fails { Endless } {
+    let at = steps(center - reach, center + reach)?
+    let square = at.map({ v =>
+        let d = (v - center) / unit
+        d * d
+    })
+    Ruler { at: move at, square: move square }
+}
+
+/// The blocks whose distance from the centre lies between `inner` and `outer`.
+fn ball(xs: Ruler, ys: Ruler, zs: Ruler, inner: f64, outer: f64) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for i in 0..xs.at.len() {
+        for j in 0..ys.at.len() {
+            let flat = xs.square[i] + ys.square[j]
+            for k in 0..zs.at.len() {
+                let d = (flat + zs.square[k]).sqrt()
+                if d <= outer && d >= inner { out.push(Point { x: xs.at[i], y: ys.at[j], z: zs.at[k] }) }
+            }
+        }
+    }
+    out
+}
+
+/// The radius may be fractional, which makes the coordinates fractional.
+pub fn sphere(center: Point, radius: f64, hollow: bool) -> Vec<Point> fails { Endless } {
+    let xs = Ruler.around(center.x, radius, 1.0)?
+    let ys = Ruler.around(center.y, radius, 1.0)?
+    let zs = Ruler.around(center.z, radius, 1.0)?
+    ball(xs, ys, zs, if hollow { radius - 1.0 } else { 0.0 }, radius)
+}
+
+pub fn ellipsoid(center: Point, radius: Point, hollow: bool) -> Vec<Point> fails { Endless } {
+    let reach = std.f64.max(radius.x, std.f64.max(radius.y, radius.z))
+    let xs = Ruler.around(center.x, reach, radius.x)?
+    let ys = Ruler.around(center.y, reach, radius.y)?
+    let zs = Ruler.around(center.z, reach, radius.z)?
+    ball(xs, ys, zs, if hollow { 0.8 } else { 0.0 }, 1.0)
+}
+
+/// Adds a disc, or a ring, that lies across `axis` and `offset` blocks along it.
+fn add_circle(mut out: Vec<Point>, center: Point, radius: f64, axis: Axis, offset: f64, hollow: bool) {
+    let reach = radius.floor()
+    let inner = if hollow { radius - 1.0 } else { 0.0 }
+    // At a radius below one, JavaScript counts from -0, which a centre at -0 lets through.
+    let a = -reach
+    while a <= reach {
+        let b = -reach
+        while b <= reach {
+            let d = (a * a + b * b).sqrt()
+            if d <= radius && d >= inner {
+                out.push(match axis {
+                    .Y => Point { x: center.x + a, y: center.y + offset, z: center.z + b },
+                    .X => Point { x: center.x + offset, y: center.y + a, z: center.z + b },
+                    .Z => Point { x: center.x + a, y: center.y + b, z: center.z + offset },
+                })
+            }
+            b += 1.0
+        }
+        a += 1.0
+    }
+}
+
+pub fn cylinder(center: Point, radius: f64, height: f64, axis: Axis, hollow: bool) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let level = 0.0
+    while level < height {
+        add_circle(mut out, center, radius, axis, level, hollow)
+        level += 1.0
+    }
+    out
+}
+
+/// The side to which a bowl opens.
+@derive(Copy, std.Eq) pub enum Opening { Up, Down }
+
+/// A bowl. The level of its tip is empty, so a height of one gives nothing.
+pub fn paraboloid(center: Point, radius: f64, height: f64, opening: Opening, hollow: bool) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let level = 0.0
+    while level < height {
+        let y = if opening == .Up { level } else { height - 1.0 - level }
+        let reach = radius * (level / (height - 1.0)).sqrt()
+        if reach > 0.0 {
+            add_circle(mut out, Point { x: center.x, y: center.y + y, z: center.z }, reach, .Y, 0.0, hollow)
+        }
+        level += 1.0
+    }
+    out
+}
+
+/// A cooling tower around `center`. An odd height puts its levels half a block off.
+pub fn hyperboloid(center: Point, radius: f64, height: f64, waist: f64, hollow: bool) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let level = 0.0
+    while level < height {
+        let y = level - height / 2.0
+        let along = y / (height / 2.0)
+        let reach = radius * (waist * waist + along * along).sqrt()
+        add_circle(mut out, Point { x: center.x, y: center.y + y, z: center.z }, reach, .Y, 0.0, hollow)
+        level += 1.0
+    }
+    out
+}
+
+/// The sines and cosines of `count` angles spread evenly over a full turn.
+fn turn_table(count: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let i = 0.0
+    while i < count {
+        out.push(bridge.render.sin_cos(std.f64.TAU * i / count))
+        i += 1.0
+    }
+    out
+}
+
+/// Points sampled on the surface of a ring. Several may fall on one block.
+pub fn torus(center: Point, major: f64, minor: f64, hollow: bool) -> Vec<Point> {
+    let around = turn_table(std.f64.max(16.0, bridge.render.js_round(major * 6.0)))
+    let across = turn_table(std.f64.max(8.0, bridge.render.js_round(minor * 8.0)))
+    let out: Vec<Point> = []
+    for u in around {
+        for v in across {
+            if hollow && !(v.1.abs() > 0.6) { continue }
+            let ring = major + minor * v.1
+            out.push(Point {
+                x: bridge.render.js_round(center.x + ring * u.1)
+                y: bridge.render.js_round(center.y + minor * v.0)
+                z: bridge.render.js_round(center.z + ring * u.0)
+            })
+        }
+    }
+    out
+}
+
+/// Remembers which positions it has seen. `-0` counts as `0`.
+struct Seen { slots: Vec<u32>, points: Vec<Point> }
+
+fn Seen.sized(most: u64) -> Seen {
+    let size: u64 = 16
+    while size < most * 2 { size *= 2 }
+    Seen { slots: Vec.filled(size, 0u32), points: [] }
+}
+
+@overflow(wrap)
+fn hash_point(p: Point) -> u64 {
+    let h = (p.x + 0.0).to_bits() * 0x9e37_79b9_7f4a_7c15
+    h = (h ^ (h >> 32) ^ (p.y + 0.0).to_bits()) * 0x9e37_79b9_7f4a_7c15
+    h = (h ^ (h >> 32) ^ (p.z + 0.0).to_bits()) * 0x9e37_79b9_7f4a_7c15
+    h ^ (h >> 32)
+}
+
+/// Keeps `p` if it is new. There must be room for it.
+fn Seen.add(mut s: Seen, p: Point) {
+    let mask = s.slots.len() - 1
+    let i = hash_point(p) & mask
+    while s.slots[i] > 0 {
+        if s.points[s.slots[i].to_u64() - 1] == p { return }
+        i = (i + 1) & mask
+    }
+    s.points.push(p)
+    s.slots[i] = s.points.len().to_u32()
+}
+
+/// A spiral that starts beside `start` and climbs `height` blocks along `axis`.
+pub fn helix(start: Point, height: f64, radius: f64, turns: f64, axis: Axis) -> Vec<Point> {
+    let along = std.f64.TAU * radius * turns
+    let count = std.f64.max(height * 2.0, bridge.render.js_round((along * along + height * height).sqrt()))
+    let seen = Seen.sized(count.to_u64() + 1)
+    let i = 0.0
+    while i <= count {
+        let progress = i / count
+        let (sin, cos) = bridge.render.sin_cos(turns * 2.0 * std.f64.PI * progress)
+        let a = cos * radius
+        let b = sin * radius
+        let rise = height * progress
+        let p = match axis {
+            .Y => Point { x: start.x + a, y: start.y + rise, z: start.z + b },
+            .X => Point { x: start.x + rise, y: start.y + a, z: start.z + b },
+            .Z => Point { x: start.x + a, y: start.y + b, z: start.z + rise },
+        }
+        seen.add(Point { x: bridge.render.js_round(p.x), y: bridge.render.js_round(p.y), z: bridge.render.js_round(p.z) })
+        i += 1.0
+    }
+    let Seen { points, .. } = move seen
+    points
+}
+
+// ── Bezier curves ──────────────────────────────────────────────────────────
+
+fn factorial(n: u64) -> f64 {
+    let out = 1.0
+    for i in 2..=n { out *= i.to_f64() }
+    out
+}
+
+/// `Math.pow` of JavaScriptCore for a small whole exponent, whose last bit depends on the order of
+/// the multiplications.
+fn power(base: f64, exponent: u64) -> f64 {
+    let out = 1.0
+    let square = base
+    let left = exponent
+    while left > 0 {
+        if left & 1 == 1 { out *= square }
+        square *= square
+        left >>= 1
+    }
+    out
+}
+
+/// A curve from the first of `points` to the last, drawn towards those in between.
+struct Curve { points: Vec<Point>, weights: Vec<f64> }
+
+fn Curve.of(start: Point, end: Point, controls: [Point]) -> Curve {
+    let points: Vec<Point> = [start]
+    for c in controls { points.push(c) }
+    points.push(end)
+    let n = points.len() - 1
+    let weights: Vec<f64> = []
+    for i in 0..=n { weights.push(factorial(n) / (factorial(i) * factorial(n - i))) }
+    Curve { points: move points, weights: move weights }
+}
+
+/// The place at `t`, from 0 to 1.
+fn Curve.at(c: Curve, t: f64) -> Point {
+    let n = c.points.len() - 1
+    let sum = Point { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 0..=n {
+        let basis = c.weights[i] * power(t, i) * power(1.0 - t, n - i)
+        let p = c.points[i]
+        sum = Point { x: sum.x + p.x * basis, y: sum.y + p.y * basis, z: sum.z + p.z * basis }
+    }
+    sum
+}
+
+/// How many segments a curve gets when the caller does not say.
+pub fn bezier_segments(start: Point, end: Point, controls: [Point]) -> f64 {
+    let curve = Curve.of(start, end, controls)
+    let length = 0.0
+    let last = curve.at(0.0)
+    for i in 1..=100u64 {
+        let p = curve.at(i.to_f64() / 100.0)
+        let dx = p.x - last.x
+        let dy = p.y - last.y
+        let dz = p.z - last.z
+        length += (dx * dx + dy * dy + dz * dz).sqrt()
+        last = p
+    }
+    std.f64.max(50.0, std.f64.min(1000.0, length.ceil()))
+}
+
+fn floored(p: Point) -> Point { Point { x: p.x.floor(), y: p.y.floor(), z: p.z.floor() } }
+
+/// The curve in `segments` steps, which may be fractional. Only repeats in a row are left out.
+pub fn bezier(start: Point, end: Point, controls: [Point], segments: f64) -> Vec<Point> {
+    if controls.len() == 0 { return straight(start, end, segments) }
+    let curve = Curve.of(start, end, controls)
+    let out: Vec<Point> = []
+    let i = 0.0
+    while i <= segments {
+        let p = floored(curve.at(i / segments))
+        if out.len() == 0 || out[out.len() - 1] != p { out.push(p) }
+        i += 1.0
+    }
+    out
+}
+
+fn straight(a: Point, b: Point, segments: f64) -> Vec<Point> {
+    let seen = Seen.sized(segments.to_u64() + 1)
+    let i = 0.0
+    while i <= segments {
+        let t = i / segments
+        seen.add(floored(Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }))
+        i += 1.0
+    }
+    let Seen { points, .. } = move seen
+    points
+}
+
+// ── Rotations ──────────────────────────────────────────────────────────────
+
+/// A turn by `degrees` around a line through `origin` along `axis`.
+@derive(Copy) pub struct Turn { pub axis: Axis, pub degrees: f64, pub origin: Point }
+
+/// `Math.round`, but never `-0`.
+fn whole(x: f64) -> f64 { bridge.render.js_round(x) + 0.0 }
+
+/// Turns every point and rounds it to a block.
+pub fn rotate(mut points: Vec<Point>, turn: Turn) {
+    let nx = if turn.axis == .X { 1.0 } else { 0.0 }
+    let ny = if turn.axis == .Y { 1.0 } else { 0.0 }
+    let nz = if turn.axis == .Z { 1.0 } else { 0.0 }
+    let (sin, cos) = bridge.render.sin_cos(turn.degrees * (std.f64.PI / 180.0))
+    let c = 1.0 - cos
+    let r00 = c * (nx * nx) + cos
+    let r01 = c * (nx * ny) - nz * sin
+    let r02 = c * (nx * nz) + ny * sin
+    let r10 = c * (nx * ny) + nz * sin
+    let r11 = c * (ny * ny) + cos
+    let r12 = c * (ny * nz) - nx * sin
+    let r20 = c * (nx * nz) - ny * sin
+    let r21 = c * (ny * nz) + nx * sin
+    let r22 = c * (nz * nz) + cos
+    let o = turn.origin
+    for p in mut points {
+        let x = p.x - o.x
+        let y = p.y - o.y
+        let z = p.z - o.z
+        p = Point {
+            x: whole(o.x + (r00 * x + r01 * y + r02 * z))
+            y: whole(o.y + (r10 * x + r11 * y + r12 * z))
+            z: whole(o.z + (r20 * x + r21 * y + r22 * z))
+        }
+    }
+}
+
+/// The middle of some points, rounded to a block.
+pub fn centroid(points: Vec<Point>) -> Point {
+    if points.len() == 0 { return Point { x: 0.0, y: 0.0, z: 0.0 } }
+    let sum = Point { x: 0.0, y: 0.0, z: 0.0 }
+    for p in points { sum = Point { x: sum.x + p.x, y: sum.y + p.y, z: sum.z + p.z } }
+    let n = points.len().to_f64()
+    Point {
+        x: bridge.render.js_round(sum.x / n)
+        y: bridge.render.js_round(sum.y / n)
+        z: bridge.render.js_round(sum.z / n)
+    }
+}
+
+/// Turns a shape that points up towards `direction`, or by `turns` when it is empty or `custom`.
+/// Returns what was done, as the result message says it, or nothing.
+pub fn orient(mut points: Vec<Point>, direction: str, turns: Option<Vec<Turn>>) -> str {
+    if points.len() == 0 { return "" }
+    let preset = direction != "" && direction != "+y"
+    if turns is .Some(given) && (!preset || direction == "custom") {
+        for turn in given { rotate(mut points, turn) }
+        return if given.len() > 0 { " (custom rotations (${given.len()} steps))" } else { "" }
+    }
+    let (axis, degrees): (Axis, f64) = match direction {
+        "+x" => (.Z, -90.0),
+        "-x" => (.Z, 90.0),
+        "-y" => (.Z, 180.0),
+        "+z" => (.X, 90.0),
+        "-z" => (.X, -90.0),
+        _ => return "",
+    }
+    rotate(mut points, Turn { axis, degrees, origin: centroid(points) })
+    " (oriented to $direction)"
+}
