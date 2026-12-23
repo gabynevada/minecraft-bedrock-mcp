@@ -5,7 +5,7 @@
     "": {
       "name": "minecraft-mcp-bridge-pack",
       "devDependencies": {
-        "@minecraft/server": "2.13.0-beta.1.26.71-stable",
+        "@minecraft/server": "2.13.0-rc.1.27.0-preview.22",
         "@minecraft/server-gametest": "1.0.0-beta.1.26.71-stable",
         "@minecraft/server-net": "1.0.0-beta.1.26.71-stable",
         "typescript": "^7.1.2",
@@ -15,7 +15,7 @@
   "packages": {
     "@minecraft/common": ["@minecraft/common@1.3.0", "", {}, "sha512-GLT8USFhvEyeTTFHZAgszbrnoT007hmXmK+aO4l+2A1up9/zwZ+4e8R8F0KcKrCWDjLEqkOJtPow0hQCcNJ++Q=="],
 
-    "@minecraft/server": ["@minecraft/server@2.13.0-beta.1.26.71-stable", "", { "peerDependencies": { "@minecraft/common": "^1.2.0", "@minecraft/vanilla-data": ">=1.20.70" } }, "sha512-j7infev0MH+bSjId0iwJcs9HN0T3x3AF1s7UAd9jTNpyePM86tzTPKdrBnClkzlhWuGeA560KrRo8zKMu2XWog=="],
+    "@minecraft/server": ["@minecraft/server@2.13.0-rc.1.27.0-preview.22", "", { "peerDependencies": { "@minecraft/common": "^1.2.0", "@minecraft/vanilla-data": ">=1.20.70 || 1.27.0-preview.22" } }, "sha512-3Y82tZeQsKaYhe7OhVowTLBfMTAd+h/uIg4IEjB/Oomiuc9xUSNRFtz37WQ+FVuHNIqyJ2lyHIP6jKUExyqAdw=="],
 
     "@minecraft/server-admin": ["@minecraft/server-admin@1.0.0-beta.release.1.19.50", "", {}, "sha512-RVHU4LLs0gZeTntbfcUEc+WM9DEWXbl1kK+vh02kCta8KSWWmW2aGX+vNdrJjrlyAVy3+uZgzLAb3O67g24xig=="],
 

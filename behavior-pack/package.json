@@ -10,7 +10,7 @@
     "dev": "bun run sync && tsc --watch"
   },
   "devDependencies": {
-    "@minecraft/server": "2.13.0-beta.1.26.71-stable",
+    "@minecraft/server": "2.13.0-rc.1.27.0-preview.22",
     "@minecraft/server-gametest": "1.0.0-beta.1.26.71-stable",
     "@minecraft/server-net": "1.0.0-beta.1.26.71-stable",
     "typescript": "^7.1.2"
