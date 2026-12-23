@@ -443,6 +443,7 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
             "biome" => biome(hub, given)?,
             "player" => player(hub, given)?,
             "persistent_data" => persistent_data(hub, given)?,
+            "build_shape" => build_shape(hub, given)?,
             _ => return .None,
         }
     } catch {

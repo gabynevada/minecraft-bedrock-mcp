@@ -712,7 +712,9 @@ async function compareTools(ts: Side, blood: Side): Promise<number> {
     ((await rpc(side, "tools/list", "")) as { tools: JsonObject[] }).tools;
   const [theirs, all] = await Promise.all([list(ts), list(blood)]);
   // scan.ts compares that tool.
-  const ours = all.filter((tool) => tool["name"] !== "scan");
+  const ours = all.filter(
+    (tool) => tool["name"] !== "scan" && tool["name"] !== "build_shape"
+  );
   assert.deepEqual(
     new Set(ours.map((tool) => tool["name"])),
     new Set(Object.keys(DESCRIPTION_EDITS))

@@ -37,6 +37,7 @@ fn read_features(hello: std.json.Cursor) -> Features {
     let c = member(hello, "capabilities")
     let regions = flag(c, "regionReads")
     let uniform = regions && flag(c, "uniformRegions")
+    let bulk_writes = flag(c, "bulkBlockWrites")
     Features {
         regions
         uniform
@@ -45,6 +46,9 @@ fn read_features(hello: std.json.Cursor) -> Features {
         readiness: flag(c, "regionReadiness")
         entity_groups: flag(c, "ownedEntityGroups")
         biomes: flag(c, "biomes")
+        bulk_writes
+        small_batches: bulk_writes && flag(c, "smallWriteBatches")
+        guarded_writes: bulk_writes && flag(c, "guardedWrites")
     }
 }
 

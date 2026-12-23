@@ -28,6 +28,7 @@ fn tool_list() -> str {
         tool_entry("biome", BIOME_DESCRIPTION, BIOME_SCHEMA, true),
         tool_entry("player", PLAYER_DESCRIPTION, PLAYER_SCHEMA, false),
         tool_entry("persistent_data", PERSIST_DESCRIPTION, PERSIST_SCHEMA, false),
+        tool_entry("build_shape", BUILD_DESCRIPTION, build_schema(), false),
     ]
     "[${std.text.join(tools, ",")}]"
 }

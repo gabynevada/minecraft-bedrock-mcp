@@ -64,6 +64,12 @@ pub struct Features {
     /// Entities that are spawned, found and removed as a group.
     pub entity_groups: bool = false
     pub biomes: bool = false
+    /// `blockWriteBatchOp`, which writes several boxes in one task.
+    pub bulk_writes: bool = false
+    /// Such a task may hold more boxes when all of them are small.
+    pub small_batches: bool = false
+    /// Such a task may first check that its boxes are loaded.
+    pub guarded_writes: bool = false
 }
 
 /// The removal of a ticking area that no caller waits for.

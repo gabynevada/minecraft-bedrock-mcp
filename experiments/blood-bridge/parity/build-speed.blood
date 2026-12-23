@@ -1,0 +1,46 @@
+/// Times the shapes that `build-speed.ts` sends. Not part of the bridge.
+namespace bridge.parity.build_speed
+
+/// Runs `work` for `warmup` rounds, then writes how long each of `rounds` more took, in ns.
+fn sample(mut out: std.bytes.Bytes, warmup: u64, rounds: u64, work: () -> u64) {
+    out.push_u64_le(rounds)
+    for i in 0..warmup + rounds {
+        let start = std.perf.now_ns()
+        let _ = work().black_box()
+        let took = std.perf.now_ns() - start
+        if i >= warmup { out.push_u64_le(took) }
+    }
+}
+
+fn points_of(o: bridge.parity.build.Order) -> Vec<bridge.geometry.Point> {
+    o.points() catch { bridge.geometry.Endless {} => [] }
+}
+
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let i = bridge.parity.Input { data }
+    let out = std.bytes.Bytes.new()
+    while i.at < i.data.len() {
+        let warmup = i.word()
+        let rounds = i.word()
+        let order = bridge.parity.build.Order.read(mut i)
+        let points = points_of(order)
+        out.push_u64_le(points.len())
+        bridge.parity.build.put_plan(mut out, bridge.geometry.optimize(points))
+        sample(mut out, warmup, rounds) { points_of(order).len() }
+        sample(mut out, warmup, rounds) { bridge.geometry.optimize(points).fills.len() }
+        sample(mut out, warmup, rounds) { bridge.geometry.optimize(points_of(order)).fills.len() }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("speed: $kind $path")
+            return 1
+        },
+    }
+    0
+}
