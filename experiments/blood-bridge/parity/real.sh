@@ -4,7 +4,7 @@
 #   parity/real.sh SCRIPT.ts NAME=EXECUTABLE [NAME=EXECUTABLE ...]
 #
 # Each bridge serves the same world in turn. SCRIPT gets the MCP URL, the token and the
-# bridge's name. Port 8059 must be free: the behavior pack always calls bridge:8059.
+# bridge's name, and PARITY_DIR, a folder that all of its runs share. Port 8059 must be free: the behavior pack always calls bridge:8059.
 set -euo pipefail
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 script="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -27,7 +27,8 @@ cleanup() {
 }
 trap cleanup EXIT
 printf 'services:\n  minecraft-bedrock:\n    extra_hosts: ["bridge:host-gateway"]\n' >"$work/host.yml"
-mkdir -p "$work/.bds-e2e" "$work/tests/bds"
+mkdir -p "$work/.bds-e2e" "$work/tests/bds" "$work/shared"
+export PARITY_DIR="$work/shared"
 cp "$root/tests/bds/bds-permissions.json" "$work/tests/bds/"
 bash "$root/scripts/assemble-world-pack.sh" "$work/.bds-e2e/mcp-pack.zip" >/dev/null
 "${compose[@]}" up -d minecraft-bedrock >"$work/up.log" 2>&1 || { cat "$work/up.log" >&2; exit 1; }
