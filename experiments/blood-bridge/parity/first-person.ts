@@ -16,6 +16,7 @@ import {
   type FirstPersonInput,
   type Vec3,
 } from "../../../src/utils/render/first-person.js";
+import type { SceneEntity } from "../../../src/utils/render/views.js";
 
 const PROJECT = join(import.meta.dir, "..");
 const option = (name: string, fallback: number) => {
@@ -91,6 +92,61 @@ function cast(salt: number, eye: Vec3, dir: Vec3, range: number) {
   }
 }
 
+const TYPES =
+  "player zombie skeleton creeper cow sheep pig chicken villager_v2 iron_golem spider horse item arrow bat boat wolf enderman slime made_up".split(
+    " "
+  );
+const GEAR = [
+  "minecraft:diamond_helmet",
+  "minecraft:iron_chestplate",
+  "minecraft:golden_leggings",
+  "minecraft:leather_boots",
+  "minecraft:diamond_sword",
+  "minecraft:shield",
+  "minecraft:stone",
+];
+/** Up to a dozen entities around the camera, some of them behind it. */
+function crowd(eye: Vec3): SceneEntity[] {
+  const count = random() < 0.25 ? 0 : Math.ceil(random() * 12);
+  return Array.from({ length: count }, (_, i) => {
+    const reach = pick([1, 4, 12, 40]);
+    const slot = () => (random() < 0.4 ? pick(GEAR) : undefined);
+    return JSON.parse(
+      JSON.stringify({
+        id: `e${i}`,
+        typeId: `${random() < 0.95 ? "minecraft" : "other"}:${pick(TYPES)}`,
+        x: eye.x + between(-reach, reach),
+        y: eye.y + between(-3, 1),
+        z: eye.z + between(-reach, reach),
+        name: random() < 0.3 ? pick(["Ann Lee", "Zed", "Ünï"]) : undefined,
+        visual:
+          random() < 0.8
+            ? {
+                yaw: random() < 0.8 ? between(-360, 360) : undefined,
+                width: random() < 0.5 ? between(0.2, 3) : undefined,
+                height: random() < 0.5 ? between(0.2, 4) : undefined,
+                baby: random() < 0.2 ? true : undefined,
+                color: random() < 0.4 ? Math.floor(random() * 17) : undefined,
+                variant: random() < 0.3 ? Math.floor(random() * 6) : undefined,
+                sheared: random() < 0.2 ? true : undefined,
+                equipment:
+                  random() < 0.5
+                    ? {
+                        head: slot(),
+                        chest: slot(),
+                        legs: slot(),
+                        feet: slot(),
+                        mainhand: slot(),
+                        offhand: slot(),
+                      }
+                    : undefined,
+              }
+            : undefined,
+      })
+    ) as SceneEntity;
+  });
+}
+
 function scene(width: number, height: number, maxW: number): FirstPersonInput {
   const salt = Math.floor(random() * 1e6);
   const far = random() < 0.2 ? Math.floor(between(-2e7, 2e7)) : 0;
@@ -135,8 +191,10 @@ function scene(width: number, height: number, maxW: number): FirstPersonInput {
         Math.round(hit.distance * 10)
       );
     }
+  const place = { x: eye.x + far, y: eye.y, z: eye.z - far };
   return {
-    eye: { x: eye.x + far, y: eye.y, z: eye.z - far },
+    eye: place,
+    entities: crowd(place),
     yaw,
     pitch,
     tanX,
@@ -196,6 +254,9 @@ try {
     "canvas",
     "png",
     "style",
+    "entity",
+    "trig",
+    "scene",
     "first_person",
     "parity/first-person",
   ])
@@ -223,6 +284,13 @@ try {
         relative: s.relative,
         title: s.title,
         ...s.frame,
+        entities: JSON.stringify(
+          (s.entities ?? []).map(({ x, y, z, name, ...rest }) => ({
+            ...rest,
+            nameTag: name,
+            location: { x, y, z },
+          }))
+        ),
         repeat: i < SPEED.length ? REPEATS : 0,
       })
     )
@@ -242,6 +310,7 @@ const median = (list: number[]) =>
 let wrong = 0;
 let compared = 0;
 let differing = 0;
+let entitiesSeen = 0;
 inputs.forEach((input, index) => {
   const got = JSON.parse(lines[index]!) as {
     width: number;
@@ -253,6 +322,8 @@ inputs.forEach((input, index) => {
     nearest: number | null;
     png: string;
     times: number[];
+    visible: number[];
+    hidden: number[];
   };
   const want = renderFirstPerson(input);
   const c = want.center;
@@ -273,7 +344,11 @@ inputs.forEach((input, index) => {
     want.blocks.map((b) => b.pct),
     want.skyPct,
     want.nearest,
+    ...[want.visible, want.hidden].map((list) =>
+      list.flatMap((s) => [input.entities!.indexOf(s.entity), s.distance])
+    ),
   ]);
+  for (const list of [want.visible, want.hidden]) entitiesSeen += list.length;
   const gotFacts = facts([
     got.width,
     got.height,
@@ -282,6 +357,8 @@ inputs.forEach((input, index) => {
     got.percents,
     got.sky,
     got.nearest,
+    got.visible,
+    got.hidden,
   ]);
   const a = pixels(want.image.png);
   const b = pixels(Buffer.from(got.png, "base64"));
@@ -309,6 +386,6 @@ inputs.forEach((input, index) => {
   }
 });
 console.log(
-  `${inputs.length} views, ${compared} pixels: ${wrong} views differ (${differing} bytes)`
+  `${inputs.length} views, ${compared} pixels, ${entitiesSeen} entities: ${wrong} views differ (${differing} bytes)`
 );
 process.exit(wrong ? 1 : 0);

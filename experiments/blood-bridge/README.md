@@ -15,14 +15,15 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 
 ## What it does
 
-| Tool              | Supported                                       | Missing                                    |
-| ----------------- | ----------------------------------------------- | ------------------------------------------ |
-| `execute_command` | All commands                                    |                                            |
-| `world`           | Every action except `sequence`                  | Player names, connection time (see limits) |
-| `effects`         | `add`, `list`, `remove`, `clear`                |                                            |
-| `sounds`          | `play_player`, `play_world`                     |                                            |
-| `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`                                 |
-| `block_query`     | `get`, `get_many`, `find`                       | `read`                                     |
+| Tool              | Supported                                       | Missing                  |
+| ----------------- | ----------------------------------------------- | ------------------------ |
+| `execute_command` | All commands                                    |                          |
+| `world`           | Every action except `sequence`                  | `sequence`               |
+| `effects`         | `add`, `list`, `remove`, `clear`                |                          |
+| `sounds`          | `play_player`, `play_world`                     |                          |
+| `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`               |
+| `block_query`     | `get`, `get_many`, `find`                       | `read`                   |
+| `look`            | Any player's eyes or a free camera              | Managed-player selectors |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
 shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
@@ -33,6 +34,7 @@ agents and per-player access, none of which exist here.
 - `mcp.blood`: the MCP endpoint.
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
 - `world.blood`, `effects.blood`, `sounds.blood`, `blocks.blood`: one tool each.
+- `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
 
@@ -72,14 +74,13 @@ parity/real.sh parity/reads.ts blood=/tmp/blood-bridge ts=../../dist/bedrock-mcp
 
 ## The first-person view
 
-`look` casts the same rays as the TypeScript bridge and draws them pixel for pixel the
-same, except that it does not draw mobs or players yet. Drawing and encoding take
-3.6–5.7 ms, against 8.6–13.6 ms for the TypeScript code under Bun
-(`parity/first-person.ts`). `parity/look-real.ts` compares pictures of a real world.
+`look` casts the same rays as the TypeScript bridge and draws the same pictures, mobs
+included, pixel for pixel. Drawing and encoding take 3.5–4.8 ms, against 7.6–11.0 ms for
+the TypeScript code under Bun (`parity/first-person.ts`). `parity/look-real.ts` compares
+pictures of a real world. There, casting the rays in the game takes most of the time.
 
 ## Known limits
 
-- `look` does not draw mobs or players, and has no managed-player selectors.
 - At most 32 tool calls wait for the game at once. Another 256 may queue.
 - Jobs, agent events and bulk writes are not implemented.
 - `blocks` always probes whether chunks are loaded and always sends placement modes,

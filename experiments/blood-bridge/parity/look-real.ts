@@ -57,6 +57,12 @@ if (first) {
     'fill 19 -53 -1 21 -53 1 oak_leaves ["persistent_bit"=true]',
     "fill 5 -60 2 7 -60 2 red_flower",
     "fill 9 -61 -8 9 -61 3 grass_path",
+    // Entities that stay where they are.
+    'summon armor_stand "Guard" 7.5 -60 1.5',
+    "summon armor_stand 11.5 -60 1.5",
+    "summon armor_stand 12.5 -60 9.5",
+    "summon boat -11.5 -60 6.5",
+    "summon minecart 2.5 -60 -4.5",
   ])
     await command(step);
 }
@@ -137,11 +143,7 @@ for (const [shot, args] of Object.entries(shots)) {
   assert(image?.data);
   const png = Buffer.from(image.data, "base64");
   writeFileSync(join(dir, `${shot}-${name}.png`), png);
-  // Only the TypeScript bridge describes mobs.
-  const facts = JSON.stringify([
-    body.message.split("\n").filter((line) => !/mobs|entities/i.test(line)),
-    body.data["crosshair"] ?? null,
-  ]);
+  const facts = JSON.stringify([body.message, body.data]);
   const file = join(dir, `${shot}.json`);
   const speed = `${times.map((t) => t.toFixed(0)).join(", ")} ms`;
   if (first) {

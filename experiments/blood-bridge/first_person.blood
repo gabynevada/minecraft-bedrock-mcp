@@ -2,9 +2,6 @@
 /// would see it. Ported from `src/utils/render/first-person.ts`.
 namespace bridge.render
 
-@derive(Copy)
-pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
-
 pub struct Basis { pub forward: Vec3, pub right: Vec3, pub up: Vec3 }
 
 /// Integers per ray: palette slot plus one (`0` is a miss), face, x, y, z, distance times ten.
@@ -27,6 +24,7 @@ pub struct ViewInput {
     pub tan_y: f64
     pub max_distance: f64
     pub frame: ViewFrame
+    pub entities: Vec<SceneEntity> = []
     pub title: str
     /// Leaves out the compass.
     pub relative: bool = false
@@ -44,6 +42,10 @@ pub struct RayHit {
     pub through_glass: bool
 }
 
+/// An entity in the frame, by its place in `ViewInput.entities`.
+@derive(Copy)
+pub struct SeenEntity { pub index: u64, pub distance: f64 }
+
 pub struct BlockShare { pub block: str, pub percent: i64 }
 
 pub struct ViewOutput {
@@ -56,6 +58,9 @@ pub struct ViewOutput {
     pub blocks: Vec<BlockShare>
     pub sky_percent: i64
     pub nearest: Option<f64>
+    pub visible: Vec<SeenEntity>
+    /// Entities in the frame with a block in front of every part.
+    pub hidden: Vec<SeenEntity>
 }
 
 const INK: Rgb = Rgb { r: 236, g: 236, b: 236 }
@@ -86,7 +91,9 @@ pub fn camera_basis(yaw: f64, pitch: f64) -> Basis {
     let y = yaw * std.f64.PI / 180.0
     let tilt = if pitch < -89.0 { -89.0 } else if pitch > 89.0 { 89.0 } else { pitch }
     let p = tilt * std.f64.PI / 180.0
-    let f = Vec3 { x: -y.sin() * p.cos(), y: -p.sin(), z: y.cos() * p.cos() }
+    let (sin_y, cos_y) = sin_cos(y)
+    let (sin_p, cos_p) = sin_cos(p)
+    let f = Vec3 { x: -sin_y * cos_p, y: -sin_p, z: cos_y * cos_p }
     let flat = hypot2(f.z, f.x)
     let length = if flat == 0.0 { 1.0 } else { flat }
     let r = Vec3 { x: -f.z / length, y: 0.0, z: f.x / length }
@@ -269,6 +276,150 @@ fn draw_terrain(input: ViewInput, basis: Basis) -> Terrain {
     Terrain { scene: Scene { canvas, scale, band, depth }, counts, hits, sky, nearest }
 }
 
+/// The pixels of the entity grid that one part may cover.
+@derive(Copy)
+struct Extent { low_x: i64, high_x: i64, low_y: i64, high_y: i64 }
+
+fn dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// Projects the corners of a part. Answers `None` when all of it is behind the camera.
+fn part_extent(part: ModelPart, e: SceneEntity, c: f64, s: f64, input: ViewInput, basis: Basis, w: f64, h: f64) -> Option<Extent> {
+    let low_x = w
+    let low_y = h
+    let high_x = -1.0
+    let high_y = -1.0
+    let clipped = false
+    let front = false
+    for x in [part.x0, part.x1] {
+        for y in [part.y0, part.y1] {
+            for z in [part.z0, part.z1] {
+                let v = Vec3 {
+                    x: e.x + x * c - z * s - input.eye.x
+                    y: e.y + y - input.eye.y
+                    z: e.z + x * s + z * c - input.eye.z
+                }
+                let depth = dot(v, basis.forward)
+                if depth <= 0.02 {
+                    clipped = true
+                    continue
+                }
+                front = true
+                let px = (dot(v, basis.right) / (depth * input.tan_x) + 1.0) * w / 2.0
+                let py = (1.0 - dot(v, basis.up) / (depth * input.tan_y)) * h / 2.0
+                low_x = std.f64.min(low_x, px)
+                high_x = std.f64.max(high_x, px)
+                low_y = std.f64.min(low_y, py)
+                high_y = std.f64.max(high_y, py)
+            }
+        }
+    }
+    if !front { return .None }
+    // A part that reaches behind the camera has no useful outline, so the whole frame is tried.
+    if clipped { return .Some(Extent { low_x: 0, high_x: w.to_i64() - 1, low_y: 0, high_y: h.to_i64() - 1 }) }
+    .Some(Extent {
+        low_x: std.num.max(0, low_x.floor().to_i64())
+        high_x: std.num.min(w.to_i64() - 1, high_x.ceil().to_i64())
+        low_y: std.num.max(0, low_y.floor().to_i64())
+        high_y: std.num.min(h.to_i64() - 1, high_y.ceil().to_i64())
+    })
+}
+
+/// Where an entity shows, in pixels of the entity grid.
+@derive(Copy)
+struct Shown { low_x: i64, high_x: i64, low_y: i64 }
+
+/// Draws entities and their names. They are sampled at twice the resolution of the rays, and each
+/// sample uses the block ray behind it to decide what a block hides. Returns the entities that
+/// show, then those that blocks hide.
+fn draw_entities(mut scene: Scene, input: ViewInput, basis: Basis) -> (Vec<SeenEntity>, Vec<SeenEntity>) {
+    let factor: i64 = std.num.min(scene.scale, 2)
+    let columns = input.frame.width * factor
+    let rows = input.frame.height * factor
+    let w = columns.to_f64()
+    let h = rows.to_f64()
+    let pixel = scene.scale.to_f64() / factor.to_f64()
+    let band = scene.band.to_f64()
+    let visible: Vec<SeenEntity> = []
+    let hidden: Vec<SeenEntity> = []
+    if input.entities.len() == 0 { return (visible, hidden) }
+    let depth = Vec.filled<f32>((columns * rows).to_u64(), std.f32.INFINITY)
+    let owners = Vec.filled<u32>((columns * rows).to_u64(), 0)
+    let distances: Vec<f64> = []
+    let projected: Vec<bool> = []
+    for n in 0..input.entities.len() {
+        let e = input.entities[n]
+        let model = entity_model(e)
+        let (s, c) = sin_cos(model.yaw)
+        let dx = input.eye.x - e.x
+        let dz = input.eye.z - e.z
+        let origin = Vec3 { x: dx * c + dz * s, y: input.eye.y - e.y, z: -dx * s + dz * c }
+        distances.push(js_round(hypot3(dx, input.eye.y - e.y - model.height / 2.0, dz) * 10.0) / 10.0)
+        let hit_any = false
+        for part in model.parts {
+            let extent = part_extent(part, e, c, s, input, basis, w, h) ?? continue
+            for j in extent.low_y..extent.high_y + 1 {
+                let sy = (1.0 - 2.0 * (j.to_f64() + 0.5) / h) * input.tan_y
+                for i in extent.low_x..extent.high_x + 1 {
+                    let sx = (2.0 * (i.to_f64() + 0.5) / w - 1.0) * input.tan_x
+                    let vx = basis.forward.x + sx * basis.right.x + sy * basis.up.x
+                    let vy = basis.forward.y + sx * basis.right.y + sy * basis.up.y
+                    let vz = basis.forward.z + sx * basis.right.z + sy * basis.up.z
+                    let length = hypot3(vx, vy, vz)
+                    let ray = Vec3 { x: (vx * c + vz * s) / length, y: vy / length, z: (-vx * s + vz * c) / length }
+                    let hit = hit_part(part, origin, ray) ?? continue
+                    if hit.distance > input.max_distance { continue }
+                    hit_any = true
+                    let at = (j * columns + i).to_u64()
+                    let block = (j / factor * input.frame.width + i / factor).to_u64()
+                    if hit.distance >= scene.depth[block].to_f64() - 0.06 || hit.distance >= depth[at].to_f64() { continue }
+                    depth[at] = hit.distance.to_f32()
+                    owners[at] = n.to_u32() + 1
+                    let fog = clamp01((hit.distance - 0.55 * input.max_distance) / (0.45 * input.max_distance))
+                    let color = mix(shade(part.color, hit.light), HORIZON, fog * 0.75)
+                    scene.canvas.fill_rect(i.to_f64() * pixel, band + j.to_f64() * pixel, pixel, pixel, color, 1.0)
+                }
+            }
+        }
+        projected.push(hit_any)
+    }
+    let shown = Vec.filled<Option<Shown>>(input.entities.len(), .None)
+    for j in 0i64..rows {
+        for i in 0i64..columns {
+            let owner = owners[(j * columns + i).to_u64()].to_u64()
+            if owner == 0 { continue }
+            shown[owner - 1] = .Some(match shown[owner - 1] {
+                .Some(b) => Shown { low_x: std.num.min(b.low_x, i), high_x: std.num.max(b.high_x, i), low_y: b.low_y },
+                .None => Shown { low_x: i, high_x: i, low_y: j },
+            })
+        }
+    }
+    for n in 0..input.entities.len() {
+        if !projected[n] { continue }
+        let seen = SeenEntity { index: n, distance: distances[n] }
+        let place = shown[n] ?? {
+            hidden.push(seen)
+            continue
+        }
+        visible.push(seen)
+        let name = entity_label(input.entities[n])
+        let size = if seen.distance < 14.0 { 2.0 } else { 1.0 }
+        let wide = text_width(name, size)
+        let middle = (place.low_x + place.high_x).to_f64() * pixel / 2.0 - wide / 2.0
+        let left = std.f64.max(2.0, std.f64.min(scene.canvas.width.to_f64() - wide - 2.0, middle))
+        let top = std.f64.max(band + 2.0, band + place.low_y.to_f64() * pixel - 6.0 - text_height(size))
+        scene.canvas.label(js_round(left), js_round(top), name, INK, size, BLACK, 0.55)
+    }
+    (visible, hidden)
+}
+
+/// An entity's own name, or its type in words.
+fn entity_label(e: SceneEntity) -> str {
+    if e.name is .Some(name) { return name.clone() }
+    let short: str = if e.type_id.starts_with("minecraft:") { e.type_id[10..].clone() } else { e.type_id.clone() }
+    let plain: str = if short.ends_with("_v2") { short[..short.len() - 3].clone() } else { short }
+    plain.replace("_", " ")
+}
+
 /// Draws the compass, the crosshair and the title.
 fn draw_overlay(mut scene: Scene, input: ViewInput) {
     let wide = (input.frame.width * scene.scale).to_f64()
@@ -300,6 +451,7 @@ pub fn render_first_person(input: ViewInput) -> ViewOutput {
     let frame = input.frame
     let basis = camera_basis(input.yaw, input.pitch)
     let done = draw_terrain(input, basis)
+    let (visible, hidden) = draw_entities(mut done.scene, input, basis)
     draw_overlay(mut done.scene, input)
     // A stable sort keeps blocks with equal shares in the order they appeared.
     done.counts.sort_by { a, b => b.rays.cmp(a.rays) }
@@ -319,5 +471,7 @@ pub fn render_first_person(input: ViewInput) -> ViewOutput {
         blocks
         sky_percent: js_round(done.sky.to_f64() / (frame.width * frame.height).to_f64() * 100.0).to_i64()
         nearest: if done.nearest.is_finite() { .Some(js_round(done.nearest * 10.0) / 10.0) } else { .None }
+        visible
+        hidden
     }
 }

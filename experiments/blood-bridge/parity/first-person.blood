@@ -17,6 +17,8 @@ struct Scene {
     title: str
     palette: Vec<str>
     rays: Vec<i32>
+    /// A JSON array of entities as the pack sends them.
+    entities: str
     repeat: u64
 }
 
@@ -33,9 +35,24 @@ struct Result {
     png: str
     /// Milliseconds per view, for each repeat.
     times: Vec<f64>
+    /// Index and distance of each entity that shows, then of each hidden one.
+    visible: Vec<f64>
+    hidden: Vec<f64>
 }
 
-fn draw(move s: Scene) -> Result needs { std.sys.Clock } {
+fn flat(seen: Vec<bridge.render.SeenEntity>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for s in seen {
+        out.push(s.index.to_f64())
+        out.push(s.distance)
+    }
+    out
+}
+
+fn draw(move s: Scene) -> Result needs { std.sys.Clock } fails { std.json.Bad } {
+    let entities: Vec<bridge.render.SceneEntity> = []
+    let list = std.json.Cursor.new(s.entities)
+    while list.next_elem()? is .Some(e) { entities.push(bridge.render.read_entity(e)?) }
     let input = bridge.render.ViewInput {
         eye: bridge.render.Vec3 { x: s.eye[0], y: s.eye[1], z: s.eye[2] }
         yaw: s.yaw
@@ -44,6 +61,7 @@ fn draw(move s: Scene) -> Result needs { std.sys.Clock } {
         tan_y: s.tan_y
         max_distance: s.max_distance
         frame: bridge.render.ViewFrame { width: s.width, height: s.height, palette: s.palette.clone(), rays: s.rays.clone() }
+        entities
         title: s.title.clone()
         relative: s.relative
         max_width: s.max_width
@@ -65,13 +83,13 @@ fn draw(move s: Scene) -> Result needs { std.sys.Clock } {
         blocks.push(b.block.clone())
         percents.push(b.percent)
     }
-    Result { width: out.width, height: out.height, center, blocks, percents, sky: out.sky_percent, nearest: out.nearest, png: bridge.render.to_base64(out.png), times }
+    Result { width: out.width, height: out.height, center, blocks, percents, sky: out.sky_percent, nearest: out.nearest, png: bridge.render.to_base64(out.png), times, visible: flat(out.visible), hidden: flat(out.hidden) }
 }
 
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let input = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut input)? > 0 {}
     for line in input.to_str()?.lines() {
-        if line.len() > 0 { std.sys.Stdio.write_out("${std.json.encode(draw(std.json.decode<Scene>(line)?))}\n")? }
+        if line.len() > 0 { std.sys.Stdio.write_out("${std.json.encode(draw(std.json.decode<Scene>(line)?)?)}\n")? }
     }
 }

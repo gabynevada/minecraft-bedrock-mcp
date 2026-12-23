@@ -1,7 +1,7 @@
 /// The `look` tool: what a player standing at the camera would see.
 namespace bridge
 
-const LOOK_DESCRIPTION: str = "See the world FIRST-PERSON, as a player standing there would: returns an image from the camera's eye (real block shapes, edges outlined, distant blocks fogged, rays see through glass so you can look into rooms through windows) plus what's under the crosshair and which blocks fill the view. Camera defaults to a player's eyes and facing; or pass x,y,z (EYE position) and aim with yaw/pitch or look_at_x/y/z. Mobs and players are not drawn."
+const LOOK_DESCRIPTION: str = "See the world FIRST-PERSON, as a player standing there would: returns an image from the camera's eye (real block shapes, edges outlined, distant blocks fogged, rays see through glass so you can look into rooms through windows) plus what's under the crosshair, which blocks fill the view, and which mobs are visible or hidden behind blocks. Camera defaults to a player's eyes and facing; or pass x,y,z (EYE position) and aim with yaw/pitch or look_at_x/y/z."
 const LOOK_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"player_name":{"type":"string","description":"Look through this player's eyes (default: the first player)"},"x":{"type":"number","description":"Camera EYE X (overrides the player's position)"},"y":{"type":"number","description":"Camera EYE Y — standing on a floor at Y=f, eyes are at f+2.62 (feet f+1 plus 1.62)"},"z":{"type":"number","description":"Camera EYE Z"},"yaw":{"type":"number","description":"Facing in degrees, Minecraft convention: 0=south(+Z), 90=west, 180=north, -90=east"},"pitch":{"type":"number","minimum":-89,"maximum":89,"description":"Degrees; positive looks down, negative up (-89..89)"},"look_at_x":{"type":"number","description":"Aim at this point instead of yaw/pitch (X)"},"look_at_y":{"type":"number","description":"Aim point Y"},"look_at_z":{"type":"number","description":"Aim point Z"},"fov":{"type":"number","minimum":30,"maximum":120,"description":"Horizontal field of view in degrees (default 80)"},"distance":{"type":"number","minimum":8,"maximum":128,"description":"How far rays travel, in blocks (default 64)"},"quality":{"type":"string","enum":["low","medium","high"],"description":"Ray grid: low 96×54 (fastest), medium 160×90 (default), high 240×135"}},"dependentRequired":{"x":["y","z"],"y":["x","z"],"z":["x","y"],"look_at_x":["look_at_y","look_at_z"],"look_at_y":["look_at_x","look_at_z"],"look_at_z":["look_at_x","look_at_y"]},"additionalProperties":false}"#
 
 const LOOK_ERROR: str = "Look error: "
@@ -122,14 +122,6 @@ fn cast_anywhere(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.Vie
     }
 }
 
-const WINDS: [str; 8] = ["S", "SW", "W", "NW", "N", "NE", "E", "SE"]
-
-/// The compass name nearest to a yaw.
-fn facing(yaw: f64) -> str {
-    let turn = bridge.render.js_round((yaw % 360.0 + 360.0) % 360.0 / 45.0).to_u64() % 8
-    WINDS[turn].clone()
-}
-
 /// A number with at most one decimal, as JavaScript prints it.
 fn tenth(x: f64) -> str { js_number(bridge.render.js_round(x * 10.0) / 10.0) }
 
@@ -156,10 +148,11 @@ fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Cloc
         max_distance: asked.distance
     }
     let frame = if pose.player.len() > 0 { cast_or_fail(hub, camera)? } else { cast_anywhere(hub, camera)? }
-    let heading = facing(yaw)
+    let heading = bridge.render.facing_name(yaw)
     let lean = bridge.render.js_round(pitch)
     let title = "FIRST-PERSON  FACING $heading"
     if lean != 0.0 { title.push(if lean > 0.0 { "  LOOKING DOWN ${js_number(lean)}" } else { "  LOOKING UP ${js_number(-lean)}" }) }
+    let crowd = nearby(hub, pose, asked.distance)
     let input = bridge.render.ViewInput {
         eye: pose.eye
         yaw
@@ -168,16 +161,20 @@ fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Cloc
         tan_y: camera.tan_y
         max_distance: asked.distance
         frame
+        entities: move crowd.entities
         title: title.clone()
     }
     let view = bridge.render.render_first_person(input)
     let text = look_message(asked, pose, input, view, heading)
     let data = Fields {}
-    data.set("camera", "{\"eye\":{\"x\":${tenth(pose.eye.x)},\"y\":${tenth(pose.eye.y)},\"z\":${tenth(pose.eye.z)}},\"yaw\":${tenth(yaw)},\"pitch\":${tenth(pitch)},\"fov\":${js_number(asked.fov)},\"maxDistance\":${js_number(asked.distance)}}")
+    data.set("camera", "{\"eye\":{\"x\":${tenth(pose.eye.x)},\"y\":${tenth(pose.eye.y)},\"z\":${tenth(pose.eye.z)}},\"yaw\":${tenth(yaw)},\"pitch\":${tenth(pitch)},\"fov\":${js_number(asked.fov)},\"maxDistance\":${js_number(asked.distance)},\"splitBatches\":0}")
     if view.center is .Some(c) {
         let block: str = std.json.encode(input.frame.palette[c.slot])
         data.set("crosshair", "{\"block\":$block,\"x\":${c.x},\"y\":${c.y},\"z\":${c.z},\"face\":\"${bridge.render.face_name(c.face)}\",\"distance\":${js_number(c.distance)}}")
     }
+    let shown: Vec<str> = []
+    for e in view.visible { shown.push(seen_json(input.entities[e.index], crowd.visuals[e.index], e.distance)) }
+    data.set("visible", "[${std.text.join(shown, ",")}]")
     Outcome { success: true, message: text, data: data.json(), images: [bridge.render.to_base64(view.png)] }
 }
 
@@ -200,7 +197,56 @@ fn look_message(asked: LookArgs, pose: Pose, input: bridge.render.ViewInput, vie
     let seen: str = if shares.len() > 0 { std.text.join(shares, ", ") } else { "no blocks" }
     out.push("In view: $seen · sky ${view.sky_percent}%")
     if view.nearest is .Some(n) { out.push(" · nearest block ${js_number(n)}m") }
+    out.push("\nVisible mobs: ${if view.visible.len() > 0 { seen_list(input, view.visible) } else { "none" }}")
+    if view.hidden.len() > 0 { out.push("\nBehind blocks (not drawn): ${seen_list(input, view.hidden)}") }
     out.push("\nImage (attached below): ${input.title} (${view.width}×${view.height}) — crosshair = screen centre; compass letters mark headings; darker faces point east/west, brightest are tops; outlines = block edges; faded = far; blue-tinted = seen through glass")
-    out.push("\nMobs and players are not drawn.")
+    out.push("\nEntities: schematic models with observed size, facing and equipment; player skins and unsupported variants are generic, not verified appearance.")
     out
+}
+
+/// The first dozen entities, each with its distance.
+fn seen_list(input: bridge.render.ViewInput, seen: Vec<bridge.render.SeenEntity>) -> str {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(12u64, seen.len()) {
+        let e = input.entities[seen[i].index]
+        let name = e.name.clone() ?? short_id(e.type_id)
+        out.push("$name ${js_number(seen[i].distance)}m")
+    }
+    std.text.join(out, ", ")
+}
+
+fn seen_json(e: bridge.render.SceneEntity, visual: str, distance: f64) -> str {
+    let out = Fields {}
+    if e.id is .Some(id) { out.set_str("entity_id", id) }
+    out.set_str("type", short_id(e.type_id))
+    if e.name is .Some(name) { out.set_str("name", name) }
+    out.set("distance", js_number(distance))
+    // The pack's own description follows the marker that this is only a sketch.
+    let inside = visual[1..visual.len() - 1]
+    out.set("appearance", if inside.len() > 0 { "{\"fidelity\":\"schematic\",$inside}" } else { "{\"fidelity\":\"schematic\"}" })
+    out.json()
+}
+
+/// Entities around the camera, and each one's appearance as the pack sent it.
+struct Crowd { entities: Vec<bridge.render.SceneEntity>, visuals: Vec<str> }
+
+/// Finds entities within range, except the player whose eyes are used. A picture without
+/// entities is better than none, so a failure here only leaves them out.
+fn nearby(hub: Shared<Mutex<State>>, pose: Pose, distance: f64) -> Crowd needs { std.sys.Clock } {
+    let task = "\"type\":\"entityOp\",\"op\":\"query\",\"location\":${vec_json(pose.eye)},\"maxDistance\":${js_number(distance.ceil())}"
+    let found = Crowd { entities: [], visuals: [] }
+    try {
+        let got = ask_ok(hub, "", task)?
+        let list = std.json.Cursor.new(got.data).field("entities")?
+        while list.next_elem()? is .Some(item) {
+            let e = bridge.render.read_entity(item)?
+            let flat = ((e.x - pose.eye.x) * (e.x - pose.eye.x) + (e.z - pose.eye.z) * (e.z - pose.eye.z)).sqrt()
+            let own = pose.player.len() > 0 && e.type_id == "minecraft:player" && flat < 0.5
+                && (e.y + EYE_HEIGHT - pose.eye.y).abs() < 0.5
+            if own { continue }
+            found.visuals.push(if member(item, "visual") is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "{}" })
+            found.entities.push(move e)
+        }
+        found
+    } catch { Outcome { .. } => Crowd { entities: [], visuals: [] }, std.json.Bad { .. } => Crowd { entities: [], visuals: [] } }
 }
