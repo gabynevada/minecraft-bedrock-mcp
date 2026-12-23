@@ -463,6 +463,71 @@ test("client retries temporary pack-disconnected tool errors with the same ident
   expect(job.summary.next_sequence).toBe(1);
 });
 
+test("mutations outlast a slow pack reconnect only when nothing was delivered", async () => {
+  for (const undelivered of [true, false]) {
+    const f = fixture();
+    f.call({ action: "create", kind: "commands" });
+    let appends = 0;
+    const client = new JobsClient(
+      {
+        callTool: async (args) => {
+          const input = args.arguments as unknown as JobInput;
+          // The bridge can restart again while the pack is still reconnecting.
+          if (undelivered && input.action === "append" && appends === 15) {
+            appends++;
+            throw new Error("ECONNREFUSED");
+          }
+          if (input.action === "append" && ++appends <= 20)
+            return {
+              content: [],
+              structuredContent: {
+                success: false,
+                message: "JOB_TRANSPORT_UNAVAILABLE: test",
+                ...(undelivered
+                  ? { code: "PACK_NOT_CONNECTED", outcome: "not_started" }
+                  : { outcome: "unknown" }),
+              },
+            };
+          return { content: [], structuredContent: { ...f.call(input) } };
+        },
+      },
+      async <T>(_ms?: number, value?: T) => value as T
+    );
+    const job = await client.resume(f.key);
+    const append = job.append([command("once")]);
+    if (undelivered) await append;
+    else await expect(append).rejects.toThrow("JOB_TRANSPORT_UNAVAILABLE");
+    f.engine.tick();
+    expect(appends).toBe(undelivered ? 21 : 5);
+    expect(f.ran).toEqual(undelivered ? ["once"] : []);
+  }
+});
+
+test("starting a job without a pack still fails after five attempts", async () => {
+  let calls = 0;
+  const client = new JobsClient(
+    {
+      callTool: async () => {
+        calls++;
+        return {
+          content: [],
+          structuredContent: {
+            success: false,
+            message: "JOB_TRANSPORT_UNAVAILABLE: Pack not connected",
+            code: "PACK_NOT_CONNECTED",
+            outcome: "not_started",
+          },
+        };
+      },
+    },
+    async <T>(_ms?: number, value?: T) => value as T
+  );
+  await expect(client.create({ kind: "commands" })).rejects.toThrow(
+    "Pack not connected"
+  );
+  expect(calls).toBe(5);
+});
+
 test("loaded-region cleanup runs after request cancellation", async () => {
   const { agentContext } = await import("../src/agent/context.js");
   const { withLoadedRegion } =
