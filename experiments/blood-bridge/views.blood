@@ -1,0 +1,99 @@
+/// The named views of a box of blocks and of terrain, ported from `src/utils/render/views.ts`:
+/// - `top`: a map or, with a cut, a floor plan.
+/// - `iso*`: a 3D picture; a cut takes everything above it away.
+/// - `north` to `west`: the face on that side, seen from outside. Recessed cells are darker, and
+///   glass shows what is behind it.
+namespace bridge.render
+
+@derive(Copy, Eq)
+pub enum ViewName { Top, Iso, IsoSe, IsoSw, IsoNe, IsoNw, North, South, East, West }
+
+/// Reads the names that the tools take, such as `iso_se`.
+pub fn ViewName.parse(name: str) -> Option<ViewName> {
+    match name {
+        "top" => .Some(.Top),
+        "iso" => .Some(.Iso),
+        "iso_se" => .Some(.IsoSe),
+        "iso_sw" => .Some(.IsoSw),
+        "iso_ne" => .Some(.IsoNe),
+        "iso_nw" => .Some(.IsoNw),
+        "north" => .Some(.North),
+        "south" => .Some(.South),
+        "east" => .Some(.East),
+        "west" => .Some(.West),
+        _ => .None,
+    }
+}
+
+/// `iso` alone looks from the south-east, and so does a name without a camera.
+fn ViewName.camera(v: ViewName) -> IsoCamera {
+    match v {
+        .IsoSw => .Sw,
+        .IsoNe => .Ne,
+        .IsoNw => .Nw,
+        .Top | .Iso | .IsoSe | .North | .South | .East | .West => .Se,
+    }
+}
+
+fn IsoCamera.name(c: IsoCamera) -> str {
+    match c {
+        .Se => "SE",
+        .Sw => "SW",
+        .Ne => "NE",
+        .Nw => "NW",
+    }
+}
+
+fn IsoCamera.opposite(c: IsoCamera) -> IsoCamera {
+    match c {
+        .Se => .Nw,
+        .Sw => .Ne,
+        .Ne => .Sw,
+        .Nw => .Se,
+    }
+}
+
+@derive(Copy, Eq) pub enum ViewSource { Terrain, Voxel }
+
+/// One-line reading guide for a rendered view. `cut` says that a height cuts the top off.
+pub fn view_caption(view: ViewName, source: ViewSource, cut: bool) -> str {
+    match view {
+        .Top => if source == .Terrain {
+            "N up, +X→E right, +Z→S down; brighter = higher / sun-facing slope; water darker = deeper; hatched = unloaded/no data"
+        } else if cut {
+            "floor plan: N up, +X right, +Z down; everything above the cut removed, lower surfaces darker"
+        } else {
+            "roof view: N up, +X right, +Z down; lower surfaces darker"
+        },
+        .North | .South | .East | .West => {
+            "orthographic elevation; axis labels give world coords; darker = set further back; sky blue = open; glass tinted over what's behind it"
+        },
+        .Iso | .IsoSe | .IsoSw | .IsoNe | .IsoNw => {
+            let cam = view.camera()
+            let what = if source == .Terrain { "columns = surface height" }
+                else if cut { "glass/water translucent; blocks above the cut removed" }
+                else { "glass/water translucent" }
+            "3D, camera ${cam.name()} looking ${cam.opposite().name()}; compass shows N/E; entities use schematic models (generic player skins); $what"
+        },
+    }
+}
+
+/// Encodes drawings one after another.
+fn encode_all(drawings: [Drawing]) -> Vec<RenderedImage> {
+    let out: Vec<RenderedImage> = Vec.with_capacity(drawings.len())
+    for d in drawings { out.push(d.encode()) }
+    out
+}
+
+fn player_marker(p: ScenePlayer, col: f64, row: f64) -> GridMarker {
+    let heading: Option<(f64, f64)> = if p.yaw is .Some(yaw) { .Some(heading_of(yaw)) } else { .None }
+    GridMarker { col, row, kind: .You, heading }
+}
+
+fn player_boxes(p: ScenePlayer, origin: Vec3) -> Vec<IsoBox> {
+    let visual = EntityVisual { yaw: .Some(p.yaw ?? 0.0) }
+    entity_iso_boxes(SceneEntity { type_id: "minecraft:player", x: p.x, y: p.y, z: p.z, visual }, 1.0, origin)
+}
+
+/// The top of the box that marks `You`.
+const YOU_RED: Rgb = Rgb { r: 235, g: 35, b: 35 }

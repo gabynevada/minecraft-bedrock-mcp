@@ -1,0 +1,275 @@
+/// Labelled 2D grid image: one coloured square per cell, world-coordinate tick labels on the top
+/// and left margins with faint grid lines, and entity and player markers on top. Ported from
+/// `src/utils/render/grid-image.ts`.
+///
+/// The caller supplies shaded colours; this file only does layout, labels and markers.
+namespace bridge.render
+
+/// A drawn view before it becomes a file.
+pub struct Drawing { pub title: str, pub canvas: Canvas }
+
+pub struct RenderedImage {
+    pub title: str
+    pub png: Vec<u8>
+    pub width: i64
+    pub height: i64
+}
+
+pub fn Drawing.encode(d: Drawing) -> RenderedImage {
+    RenderedImage { title: d.title.clone(), png: d.canvas.to_png(), width: d.canvas.width, height: d.canvas.height }
+}
+
+/// A screen axis: its name, the world coordinate of cell 0, and whether it counts down.
+struct GridAxis { name: str, origin: i64, down: bool = false }
+
+fn GridAxis.at(a: GridAxis, i: i64) -> i64 { if a.down { a.origin - i } else { a.origin + i } }
+
+/// `col` and `row` are the marker's centre; cell `i` spans `i..i + 1`.
+@derive(Copy)
+struct GridMarker {
+    col: f64
+    row: f64
+    kind: MarkerKind
+    /// Where `You` looks on the screen (right, down).
+    heading: Option<(f64, f64)> = .None
+}
+
+/// An outlined rectangle of whole cells, both ends included.
+struct GridRegion { col: i64, row: i64, col2: i64, row2: i64, label: str, color: Option<Rgb> }
+
+struct GridImage {
+    cols: i64
+    rows: i64
+    /// Row by row. A cell without a colour has no data and is hatched.
+    cells: Vec<Option<Rgb>>
+    title: str
+    x_axis: GridAxis
+    y_axis: GridAxis
+    markers: Vec<GridMarker>
+    regions: Vec<GridRegion> = []
+    /// Draw a north arrow, for maps.
+    north_up: bool = false
+}
+
+const BLACK_INK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+const INK: Rgb = Rgb { r: 232, g: 232, b: 232 }
+const GRID_BACKGROUND: Rgb = Rgb { r: 24, g: 24, b: 28 }
+const FONT_SCALE: f64 = 2.0
+/// Height of a line of text at `FONT_SCALE`.
+const TEXT_H: i64 = 14
+/// Where the grid starts, below the title and the column labels.
+const GRID_TOP: i64 = 54
+/// Longest edge of the cell area, in pixels.
+const MAX_GRID_PX: i64 = 800
+const TICK_STEPS: [i64; 15] = [1, 2, 4, 5, 8, 10, 16, 20, 32, 50, 64, 100, 128, 256, 512]
+
+fn label_width(text: str) -> i64 { text_width(text, FONT_SCALE).to_i64() }
+
+/// Cells that get a tick label: the first at or past each multiple of `every` in the axis's
+/// direction of travel, so that a falling axis shows 72, 70, 68.
+fn tick_cells(axis: GridAxis, n: i64, every: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let last = 0.0
+    for i in 0i64..n {
+        let w = axis.at(i)
+        let ratio = w.to_f64() / every.to_f64()
+        let bucket = if axis.down { ratio.ceil() } else { ratio.floor() }
+        if (if i == 0 { w % every == 0 } else { bucket != last }) { out.push(i) }
+        last = bucket
+    }
+    out
+}
+
+/// The smallest step whose labels are at least `min_px` apart.
+fn tick_step(cell_px: i64, min_px: i64) -> i64 {
+    for every in TICK_STEPS { if every * cell_px >= min_px { return every } }
+    TICK_STEPS[TICK_STEPS.len() - 1]
+}
+
+fn Canvas.box_at(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, color: Rgb, alpha: f64) {
+    c.fill_rect(x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64(), color, alpha)
+}
+
+fn Canvas.words(mut c: Canvas, x: i64, y: i64, text: str, color: Rgb) {
+    c.text(x.to_f64(), y.to_f64(), text, color, FONT_SCALE)
+}
+
+/// Where the cells sit on the canvas.
+@derive(Copy)
+struct GridLayout { left: i64, cell_px: i64, cols: i64, rows: i64 }
+
+fn GridLayout.width(g: GridLayout) -> i64 { g.cols * g.cell_px }
+
+fn GridLayout.height(g: GridLayout) -> i64 { g.rows * g.cell_px }
+
+fn draw_grid(input: GridImage) -> Drawing {
+    let cols = input.cols
+    let rows = input.rows
+    let longest = std.num.max(std.num.max(cols, rows), 1)
+    let cell_px = std.num.clamp(MAX_GRID_PX / longest, 1, 28)
+    let corner = "${input.x_axis.name}/${input.y_axis.name}"
+    let label_w = label_width(corner) - 6
+    for r in 0i64..rows { label_w = std.num.max(label_w, label_width("${input.y_axis.at(r)}")) }
+    let g = GridLayout { left: label_w + 14, cell_px, cols, rows }
+    let title_w = label_width(input.title) + 16
+    let width = std.num.max(std.num.max(g.left + g.width() + 10, title_w), 160)
+    let cv = Canvas.new(width, GRID_TOP + g.height() + 10, GRID_BACKGROUND)
+
+    cv.grid_cells(input.cells, g)
+    cv.column_ticks(input.x_axis, g)
+    cv.row_ticks(input.y_axis, g)
+    cv.words(8, 8, input.title, INK)
+    // "X/Z": the columns are labelled in X, the rows in Z.
+    cv.words(4, GRID_TOP - TEXT_H - 6, corner, shade(INK, 0.6))
+    if input.north_up { cv.north_arrow() }
+    cv.box_at(g.left - 1, GRID_TOP - 1, g.width() + 2, 1, BLACK_INK, 1.0)
+    cv.box_at(g.left - 1, GRID_TOP + g.height(), g.width() + 2, 1, BLACK_INK, 1.0)
+    cv.box_at(g.left - 1, GRID_TOP - 1, 1, g.height() + 2, BLACK_INK, 1.0)
+    cv.box_at(g.left + g.width(), GRID_TOP - 1, 1, g.height() + 2, BLACK_INK, 1.0)
+    for r in input.regions { cv.region(r, g) }
+    // Markers last, over the grid lines; the more important ones over the others.
+    let order: [MarkerKind; 5] = [.Item, .Passive, .Hostile, .Player, .You]
+    for kind in order {
+        for m in input.markers {
+            if m.kind != kind { continue }
+            if m.col < 0.0 || m.row < 0.0 || m.col > cols.to_f64() || m.row > rows.to_f64() { continue }
+            cv.marker(m, g)
+        }
+    }
+    Drawing { title: input.title.clone(), canvas: move cv }
+}
+
+fn Canvas.grid_cells(mut cv: Canvas, cells: [Option<Rgb>], g: GridLayout) {
+    let i: u64 = 0
+    for r in 0i64..g.rows {
+        let y = GRID_TOP + r * g.cell_px
+        for c in 0i64..g.cols {
+            let x = g.left + c * g.cell_px
+            if cells[i] is .Some(color) { cv.fill_box(x, x + g.cell_px, y, y + g.cell_px, color, 1.0) } else {
+                cv.hatch(x, y, g.cell_px)
+            }
+            i += 1
+        }
+    }
+}
+
+fn Canvas.hatch(mut cv: Canvas, x: i64, y: i64, size: i64) {
+    for py in y..y + size {
+        for px in x..x + size {
+            cv.pixel(px, py, if (px + py) % 6 < 3 { rgb(52, 52, 58) } else { rgb(38, 38, 44) }, 1.0)
+        }
+    }
+}
+
+fn Canvas.column_ticks(mut cv: Canvas, axis: GridAxis, g: GridLayout) {
+    let last_end = std.f64.NEG_INFINITY
+    let left = g.left.to_f64()
+    for c in tick_cells(axis, g.cols, tick_step(g.cell_px, 64)) {
+        let x = g.left + c * g.cell_px
+        if c > 0 { cv.box_at(x, GRID_TOP, 1, g.height(), BLACK_INK, 0.28) }
+        cv.box_at(x, GRID_TOP - 4, 1, 4, INK, 1.0)
+        let text = "${axis.at(c)}"
+        let w = text_width(text, FONT_SCALE)
+        let centred = x.to_f64() + g.cell_px.to_f64() / 2.0 - w / 2.0
+        let tx = std.f64.min(cv.width.to_f64() - w - 2.0, std.f64.max(left, centred))
+        if tx > last_end + 6.0 {
+            cv.words(js_round(tx).to_i64(), GRID_TOP - TEXT_H - 6, text, INK)
+            last_end = tx + w
+        }
+    }
+}
+
+fn Canvas.row_ticks(mut cv: Canvas, axis: GridAxis, g: GridLayout) {
+    // Far enough up that the first label always fits.
+    let last_bottom: i64 = -1000000
+    for r in tick_cells(axis, g.rows, tick_step(g.cell_px, TEXT_H + 12)) {
+        let y = GRID_TOP + r * g.cell_px
+        if r > 0 { cv.box_at(g.left, y, g.width(), 1, BLACK_INK, 0.28) }
+        cv.box_at(g.left - 4, y, 4, 1, INK, 1.0)
+        let ty = js_round(y.to_f64() + g.cell_px.to_f64() / 2.0 - TEXT_H.to_f64() / 2.0).to_i64()
+        if ty > last_bottom + 4 {
+            let text = "${axis.at(r)}"
+            cv.words(g.left - 8 - label_width(text), std.num.max(GRID_TOP, ty), text, INK)
+            last_bottom = ty + TEXT_H
+        }
+    }
+}
+
+fn Canvas.north_arrow(mut cv: Canvas) {
+    let x = (cv.width - 40).to_f64()
+    cv.fill_polygon([Pt { x: x + 7.0, y: 8.0 }, Pt { x: x + 14.0, y: 20.0 }, Pt { x, y: 20.0 }], INK, 1.0)
+    cv.text(x + 16.0, 10.0, "N", INK, FONT_SCALE)
+}
+
+/// Regions are annotations, clipped to the map.
+fn Canvas.region(mut cv: Canvas, r: GridRegion, g: GridLayout) {
+    let c0 = std.num.max(0, r.col)
+    let r0 = std.num.max(0, r.row)
+    let c1 = std.num.min(g.cols, r.col2 + 1)
+    let r1 = std.num.min(g.rows, r.row2 + 1)
+    if c0 >= c1 || r0 >= r1 { return }
+    let x = g.left + c0 * g.cell_px
+    let y = GRID_TOP + r0 * g.cell_px
+    let w = (c1 - c0) * g.cell_px
+    let h = (r1 - r0) * g.cell_px
+    let color = r.color ?? rgb(255, 220, 80)
+    cv.box_at(x, y, w, 2, color, 1.0)
+    cv.box_at(x, y + h - 2, w, 2, color, 1.0)
+    cv.box_at(x, y, 2, h, color, 1.0)
+    cv.box_at(x + w - 2, y, 2, h, color, 1.0)
+    let label = first_units(r.label, if w > 6 { ((w - 6) / 6).to_u64() } else { 0 })
+    cv.box_at(x + 2, y + 2, text_width(label, 1.0).to_i64() + 4, 11, GRID_BACKGROUND, 1.0)
+    cv.text((x + 4).to_f64(), (y + 4).to_f64(), label, color, 1.0)
+}
+
+/// The first `n` UTF-16 units, as `slice` cuts a JavaScript string. Half a character draws as a
+/// gap, and so does the `_` that stands for it here.
+fn first_units(text: str, n: u64) -> str {
+    let out = ""
+    let units: u64 = 0
+    let at: u64 = 0
+    for ch in text.chars() {
+        if units >= n { break }
+        let size: u64 = if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+        units += if ch > 0xffff { 2 } else { 1 }
+        if units > n { out.push("_") } else { out.push(text[at..at + size]) }
+        at += size
+    }
+    out
+}
+
+fn Canvas.marker(mut cv: Canvas, m: GridMarker, g: GridLayout) {
+    let cell = g.cell_px.to_f64()
+    let cx = g.left.to_f64() + m.col * cell
+    let cy = GRID_TOP.to_f64() + m.row * cell
+    let color = marker_color(m.kind)
+    if m.kind == .You {
+        let r = std.f64.max(4.0, cell * 0.7)
+        if m.heading is .Some(h) {
+            cv.arrow_head(cx, cy, r, h, 1.25, BLACK_INK)
+            cv.arrow_head(cx, cy, r, h, 1.0, color)
+        }
+        cv.fill_circle(cx, cy, r + 1.5, BLACK_INK, 1.0)
+        cv.fill_circle(cx, cy, r, color, 1.0)
+        cv.fill_circle(cx, cy, std.f64.max(1.5, r * 0.35), rgb(235, 35, 35), 1.0)
+        return
+    }
+    let base = std.f64.max(3.0, cell * 0.45)
+    let r = if m.kind == .Item { std.f64.max(2.0, base * 0.7) } else { base }
+    cv.fill_circle(cx, cy, r + 1.2, if m.kind == .Player { rgb(255, 255, 255) } else { BLACK_INK }, 1.0)
+    cv.fill_circle(cx, cy, r, color, 1.0)
+}
+
+/// The triangle that points from a marker of radius `r` to where `heading` looks.
+fn Canvas.arrow_head(mut cv: Canvas, cx: f64, cy: f64, r: f64, heading: (f64, f64), size: f64, color: Rgb) {
+    let (hx, hy) = heading
+    let length = distance(hx, hy)
+    if length == 0.0 { length = 1.0 }
+    let dx = hx / length
+    let dy = hy / length
+    cv.fill_polygon([
+        Pt { x: cx + dx * r * 2.4 * size, y: cy + dy * r * 2.4 * size },
+        Pt { x: cx - dy * r * size, y: cy + dx * r * size },
+        Pt { x: cx + dy * r * size, y: cy - dx * r * size },
+    ], color, 1.0)
+}

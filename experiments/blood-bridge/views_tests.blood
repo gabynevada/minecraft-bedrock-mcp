@@ -1,0 +1,93 @@
+/// Unit tests for the pictures of blocks and terrain. `parity/views.ts` compares them with the
+/// TypeScript originals in full.
+namespace bridge.render
+
+/// A box of blocks at the origin. `cells` are palette numbers, x first, then z, then y.
+priv fn blocks(x: i64, y: i64, z: i64, ids: [str], cells: [u16]) -> Volume {
+    let palette: Vec<BlockKind> = []
+    for id in ids { palette.push(BlockKind { id: id.clone() }) }
+    Volume { origin: Cell { x: 0, y: 0, z: 0 }, size: Cell { x, y, z }, indices: cells.to_vec(), palette }
+}
+
+/// The colour in the middle of a 28-pixel cell of a grid whose labels are one digit wide.
+priv fn cell_color(d: Drawing, col: i64, row: i64) -> Rgb {
+    let left = label_width("X/Z") - 6 + 14
+    d.canvas.get(left + col * 28 + 14, GRID_TOP + row * 28 + 14)
+}
+
+test "view names parse and read back in captions" {
+    assert ViewName.parse("iso_nw") == .Some(.IsoNw) && ViewName.parse("up") is .None
+    assert view_caption(.IsoNw, .Voxel, true).starts_with("3D, camera NW looking SE;")
+    assert view_caption(.IsoNw, .Voxel, true).ends_with("blocks above the cut removed")
+    assert view_caption(.Top, .Voxel, true).starts_with("floor plan")
+}
+
+test "a plan shows the highest block, tinted by glass, and a cut exposes the floor" {
+    let ids = ["minecraft:stone", "minecraft:sand", "minecraft:glass", "minecraft:air"]
+    let volume = blocks(2, 2, 1, ids, [1, 1, 2, 3])
+    let top = draw_voxel_views(VoxelViewInput { volume, views: [.Top] })
+    assert top[0].title == "TOP-DOWN"
+    // Sand is the highest; the stone beside it is one lower and lies east of it.
+    assert cell_color(top[0], 0, 0) == block_color("sand")
+    let glazed = mix(block_color("stone"), block_color("glass"), 0.55)
+    assert cell_color(top[0], 1, 0) == shade(glazed, 0.92 * 0.55)
+    let plan = draw_voxel_views(VoxelViewInput { volume: blocks(2, 2, 1, ids, [1, 1, 2, 3]), views: [.Top], cut_y: .Some(0) })
+    assert plan[0].title == "PLAN  CUT Y<=0"
+    assert cell_color(plan[0], 0, 0) == cell_color(plan[0], 1, 0)
+}
+
+test "a face shows the nearest wall and the sky" {
+    let volume = blocks(2, 1, 2, ["minecraft:stone", "minecraft:air"], [2, 2, 1, 2])
+    let views = draw_voxel_views(VoxelViewInput { volume, views: [.North, .South] })
+    assert views[0].title == "NORTH FACE (FROM N, LOOKING S)"
+    // From the north, west is on the right.
+    assert cell_color(views[0], 0, 0) == SKY && cell_color(views[0], 1, 0) == block_color("stone")
+    assert cell_color(views[1], 0, 0) == block_color("stone") && cell_color(views[1], 1, 0) == SKY
+}
+
+test "unread cells are magenta and noted in the title" {
+    let views = draw_voxel_views(VoxelViewInput { volume: blocks(1, 1, 1, [], [7]), views: [.Top, .IsoSw] })
+    assert views[0].title == "TOP-DOWN  UNKNOWN=MAGENTA" && views[1].title == "ISO FROM SW  UNKNOWN=MAGENTA"
+    assert cell_color(views[0], 0, 0) == shade(block_color("mcp:unknown"), 0.55)
+}
+
+test "hidden blocks have no box and glass joins only its own kind" {
+    let stone: Vec<u16> = Vec.filled(27, 1)
+    let solid = VoxelViewInput { volume: blocks(3, 3, 3, ["minecraft:stone"], stone), views: [] }
+    // The centre, and the block below it: undersides never show.
+    assert VoxelScene.new(solid).iso(solid).boxes.len() == 25
+    let pair = VoxelViewInput { volume: blocks(2, 1, 1, ["minecraft:glass", "minecraft:red_stained_glass"], [1, 2]), views: [] }
+    let boxes = VoxelScene.new(pair).iso(pair).boxes
+    assert boxes[0].faces.px && boxes[0].alpha == 0.45
+}
+
+test "empty volumes and terrain still draw a frame" {
+    let none = render_voxel_views(VoxelViewInput { volume: blocks(0, 0, 0, [], []), views: [.Top, .Iso, .East] })
+    assert none.len() == 3 && none[1].width == 220 && none[1].height == 120
+    let bounds = TerrainBounds { x: 1, z: 1, x2: 0, z2: 0 }
+    let bare = render_terrain_views(TerrainViewInput { bounds, columns: [], views: [.Top, .Iso] })
+    assert bare[0].title == "TOP-DOWN  Y ?" && bare[1].title == "TERRAIN ISO FROM SE"
+}
+
+test "terrain shades slopes, darkens deep water and hatches gaps" {
+    let columns: Vec<TerrainColumn> = [
+        TerrainColumn { x: 0, z: 0, y: .Some(5), block: .Some("minecraft:stone") },
+        TerrainColumn {
+            x: 1, z: 0, y: .Some(5), block: .Some("minecraft:water"),
+            ground_y: .Some(1), ground_block: .Some("minecraft:sand"),
+        },
+        TerrainColumn { x: 0, z: 1, y: .None, block: .None },
+    ]
+    let input = TerrainViewInput { bounds: TerrainBounds { x: 0, z: 0, x2: 1, z2: 1 }, columns, views: [.Top] }
+    let d = draw_terrain_views(input)
+    assert d[0].title == "TOP-DOWN  Y 5-5"
+    assert cell_color(d[0], 0, 0) == shade(block_color("stone"), 0.9)
+    assert cell_color(d[0], 1, 0) == shade(block_color("water"), 1.12 - 0.1 * 4.0)
+    let gap = cell_color(d[0], 0, 1)
+    assert gap == rgb(52, 52, 58) || gap == rgb(38, 38, 44)
+}
+
+test "labels are cut by UTF-16 units" {
+    assert first_units("site", 9) == "site" && first_units("site", 2) == "si"
+    assert first_units("a\u{1f600}b", 2) == "a_" && first_units("a\u{1f600}b", 3) == "a\u{1f600}"
+}

@@ -71,6 +71,86 @@ fn kind_code(kind: bridge.render.MarkerKind) -> u8 {
     }
 }
 
+fn read_player(mut i: bridge.parity.Input) -> Option<bridge.render.ScenePlayer> {
+    if !read_flag(mut i) { return .None }
+    let at = read_vec3(mut i)
+    .Some(bridge.render.ScenePlayer { x: at.x, y: at.y, z: at.z, yaw: read_num(mut i) })
+}
+
+fn read_int(mut i: bridge.parity.Input) -> Option<i64> { if read_flag(mut i) { .Some(i.int()) } else { .None } }
+
+fn read_cell(mut i: bridge.parity.Input) -> bridge.render.Cell {
+    bridge.render.Cell { x: i.int(), y: i.int(), z: i.int() }
+}
+
+fn read_entities(mut i: bridge.parity.Input) -> Vec<bridge.render.SceneEntity> {
+    let out: Vec<bridge.render.SceneEntity> = []
+    for _ in 0..i.word() { out.push(read_entity(mut i)) }
+    out
+}
+
+fn read_views(mut i: bridge.parity.Input) -> Vec<bridge.render.ViewName> {
+    let out: Vec<bridge.render.ViewName> = []
+    for _ in 0..i.word() { out.push(read_view(mut i)) }
+    out
+}
+
+fn read_view(mut i: bridge.parity.Input) -> bridge.render.ViewName {
+    let view = bridge.render.ViewName.parse(i.text())
+    assert view.is_some()
+    view ?? .Top
+}
+
+pub fn read_voxels(mut i: bridge.parity.Input) -> bridge.render.VoxelViewInput {
+    let origin = read_cell(mut i)
+    let size = read_cell(mut i)
+    let indices: Vec<u16> = []
+    for _ in 0..i.word() {
+        let low = i.byte().to_u16()
+        indices.push(low | (i.byte().to_u16() << 8))
+    }
+    let palette: Vec<bridge.render.BlockKind> = []
+    for _ in 0..i.word() { palette.push(bridge.render.BlockKind { id: i.text(), top_half: read_flag(mut i) }) }
+    let views = read_views(mut i)
+    let crop: Option<bridge.render.Crop> = .None
+    if read_flag(mut i) { crop = .Some(bridge.render.Crop { min: read_cell(mut i), max: read_cell(mut i) }) }
+    bridge.render.VoxelViewInput {
+        volume: bridge.render.Volume { origin, size, indices, palette },
+        views, crop, cut_y: read_int(mut i), player: read_player(mut i), entities: read_entities(mut i),
+    }
+}
+
+fn read_terrain(mut i: bridge.parity.Input) -> bridge.render.TerrainViewInput {
+    let bounds = bridge.render.TerrainBounds { x: i.int(), z: i.int(), x2: i.int(), z2: i.int() }
+    let columns: Vec<bridge.render.TerrainColumn> = []
+    for _ in 0..i.word() {
+        columns.push(bridge.render.TerrainColumn {
+            x: i.int(), z: i.int(), y: read_int(mut i), block: read_text(mut i),
+            ground_y: read_int(mut i), ground_block: read_text(mut i),
+        })
+    }
+    let views = read_views(mut i)
+    let player = read_player(mut i)
+    let entities = read_entities(mut i)
+    let regions: Vec<bridge.render.TerrainRegion> = []
+    for _ in 0..i.word() {
+        regions.push(bridge.render.TerrainRegion {
+            label: i.text(), x0: i.int(), z0: i.int(), x1: i.int(), z1: i.int(),
+            color: if read_flag(mut i) { .Some(i.color()) } else { .None },
+        })
+    }
+    bridge.render.TerrainViewInput { bounds, columns, views, player, entities, regions }
+}
+
+fn put_images(mut out: std.bytes.Bytes, images: [bridge.render.RenderedImage]) {
+    out.push_u64_le(images.len())
+    for image in images {
+        bridge.parity.put_blob(mut out, image.title)
+        put_nums(mut out, [image.width.to_f64(), image.height.to_f64()])
+        bridge.parity.put_blob(mut out, image.png)
+    }
+}
+
 fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) {
     while i.at < i.data.len() {
         match i.byte() {
@@ -99,6 +179,13 @@ fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) {
                 let kinds: Vec<bridge.render.MarkerKind> = []
                 for _ in 0..i.word() { kinds.push(read_kind(mut i)) }
                 bridge.parity.put_blob(mut out, bridge.render.marker_legend(kinds))
+            },
+            'V' => put_images(mut out, bridge.render.render_voxel_views(read_voxels(mut i))),
+            'T' => put_images(mut out, bridge.render.render_terrain_views(read_terrain(mut i))),
+            'c' => {
+                let view = read_view(mut i)
+                let source: bridge.render.ViewSource = if read_flag(mut i) { .Terrain } else { .Voxel }
+                bridge.parity.put_blob(mut out, bridge.render.view_caption(view, source, read_flag(mut i)))
             },
             _ => assert false,
         }
