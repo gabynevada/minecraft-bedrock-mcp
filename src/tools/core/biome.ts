@@ -175,7 +175,11 @@ export class BiomeTool extends BaseTool {
     if (this.biomeCache?.key === key) return this.biomeCache.biomes;
     const r = await this.world!.biomeOp({ op: "list" });
     if (r.statusCode < 0) throw new Error(r.statusMessage || "list failed");
-    const biomes = (r.data as { biomes: BiomeInfo[] }).biomes;
+    const biomes = (r.data as { biomes?: BiomeInfo[] } | null | undefined)
+      ?.biomes;
+    // Keep only a good list: it is reused until the pack reconnects.
+    if (!Array.isArray(biomes) || !biomes.length)
+      throw new Error("the pack returned no usable biome list");
     this.biomeCache = { key, biomes };
     return biomes;
   }
@@ -365,12 +369,17 @@ export class BiomeTool extends BaseTool {
     const b = bearing(d.origin, at);
     let surfaceY: number | null = null;
     if (d.dimension === "overworld") {
-      const top = await this.world!.getTopSolidBlock({
-        x: at.x,
-        y: 320,
-        z: at.z,
-      });
-      if (top.blockName !== "minecraft:air") surfaceY = top.location.y + 1;
+      try {
+        const top = await this.world!.getTopSolidBlock({
+          x: at.x,
+          y: 320,
+          z: at.z,
+        });
+        if (top.blockName !== "minecraft:air") surfaceY = top.location.y + 1;
+      } catch {
+        // The match usually lies in a chunk that is not loaded, where the pack
+        // reports no surface. The height is optional; the match still stands.
+      }
     }
     const height =
       surfaceY !== null

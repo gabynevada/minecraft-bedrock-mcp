@@ -8,7 +8,9 @@ import {
 } from "bun:test";
 import { startHarness, type Harness } from "./helpers/harness.js";
 import { makePlayer } from "./helpers/fake-world.js";
+import { BiomeTool } from "../src/tools/core/biome.js";
 import { PackBridge } from "../src/transport/pack-bridge.js";
+import type { World } from "../src/types/minecraft.js";
 import {
   bearing,
   normalizeBiomeQuery,
@@ -147,6 +149,35 @@ describe("biome tool", () => {
     });
   });
 
+  test("a match in an unloaded chunk is reported without a surface height", async () => {
+    // Nothing is built at the match, so the pack cannot tell the height there.
+    h.world.biomeSites.push({
+      biome: "minecraft:cherry_grove",
+      dimension: "overworld",
+      location: { x: 600, y: 90, z: -100 },
+    });
+    const r = await call({ op: "locate", biome: "cherry_grove" });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("Surface height unknown until that chunk loads");
+    expect(r.data).toMatchObject({
+      found: true,
+      location: { x: 600, z: -100 },
+      surfaceY: null,
+    });
+  });
+
+  test("a match in a loaded chunk includes its surface height", async () => {
+    h.world.setBlockDirect(600, 71, -100, "minecraft:grass_block");
+    h.world.biomeSites.push({
+      biome: "minecraft:cherry_grove",
+      dimension: "overworld",
+      location: { x: 600, y: 90, z: -100 },
+    });
+    const r = await call({ op: "locate", biome: "cherry_grove" });
+    expect(r.data).toMatchObject({ surfaceY: 72 });
+    h.world.setBlockDirect(600, 71, -100, "minecraft:air");
+  });
+
   test("not found within the radius is an answer, not an error", async () => {
     const r = await call({
       op: "locate",
@@ -220,6 +251,29 @@ describe("biome tool", () => {
       { id: "minecraft:hell", tags: ["nether", "nether_wastes"] },
     ]);
   });
+});
+
+test("an unusable biome list is refused and asked for again", async () => {
+  const replies: unknown[] = [null, {}, { biomes: [] }, { biomes: BIOMES }];
+  let asked = 0;
+  const tool = new BiomeTool();
+  tool.setWorld({
+    connectedAt: "2026-12-23T00:00:00.000Z",
+    biomeOp: async () => ({
+      statusCode: 0,
+      statusMessage: "",
+      data: replies[asked++],
+    }),
+  } as unknown as World);
+  for (let i = 0; i < 3; i++) {
+    const r = await tool.execute({ op: "list" });
+    expect(r.success).toBe(false);
+    expect(r.message).toContain("no usable biome list");
+  }
+  expect((await tool.execute({ op: "list" })).success).toBe(true);
+  // A good list is kept.
+  expect((await tool.execute({ op: "list" })).success).toBe(true);
+  expect(asked).toBe(4);
 });
 
 test("an old pack without the biomes capability gets a clear error", async () => {

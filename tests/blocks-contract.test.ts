@@ -103,6 +103,8 @@ describe("blocks canonical contract over MCP", () => {
     });
   });
   test("top-block queries preserve an explicit zero ceiling", async () => {
+    h.world.setBlockDirect(99, -1, 0, "minecraft:stone");
+    h.world.setBlockDirect(99, 5, 0, "minecraft:stone");
     expect(
       (
         await h.client.callTool("blocks", {

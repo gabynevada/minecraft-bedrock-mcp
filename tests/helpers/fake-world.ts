@@ -666,10 +666,11 @@ export class FakeWorld {
         location: { x: task.x, y: top.y, z: task.z },
       });
     }
-    return ok(task.id, {
-      blockName: "minecraft:air",
-      location: { x: task.x, y: 0, z: task.z },
-    });
+    // The pack fails here too: it never makes up a surface.
+    return fail(
+      task.id,
+      "SURFACE_NOT_FOUND: no loaded surface was observed at these coordinates"
+    );
   }
 
   private topmost(
