@@ -79,9 +79,9 @@ pub fn view_caption(view: ViewName, source: ViewSource, cut: bool) -> str {
 }
 
 /// Encodes drawings one after another.
-fn encode_all(drawings: [Drawing]) -> Vec<RenderedImage> {
+fn encode_all(drawings: [Drawing], level: u8) -> Vec<RenderedImage> {
     let out: Vec<RenderedImage> = Vec.with_capacity(drawings.len())
-    for d in drawings { out.push(d.encode()) }
+    for d in drawings { out.push(d.encode(level)) }
     out
 }
 

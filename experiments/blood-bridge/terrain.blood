@@ -34,6 +34,8 @@ pub struct TerrainViewInput {
     pub player: Option<ScenePlayer> = .None
     pub entities: Vec<SceneEntity> = []
     pub regions: Vec<TerrainRegion> = []
+    /// Deflate level of the files. Level 3 takes a third of the time or less, for larger files: a tenth in 3D, up to half for maps.
+    pub png_level: u8 = PNG_LEVEL
 }
 
 /// How a distinct block looks on terrain.
@@ -221,24 +223,34 @@ fn IsoScene.add_turned(mut s: IsoScene, move boxes: Vec<IsoBox>, feet: f64) {
     }
 }
 
+/// `iso` is what `Terrain.scene` makes; the map does not need it.
+fn Terrain.draw(t: Terrain, input: TerrainViewInput, iso: IsoScene, view: ViewName) -> Drawing {
+    if view == .Top { return t.map(input) }
+    let cam = view.camera()
+    draw_iso(iso, cam, "TERRAIN ISO FROM ${cam.name()}")
+}
+
+/// The boxes that the isometric views share; none when no view needs them.
+fn Terrain.scene_for(t: Terrain, input: TerrainViewInput) -> IsoScene {
+    for view in input.views { if view != .Top { return t.scene(input) } }
+    IsoScene { boxes: [], pins: [] }
+}
+
 /// Draws each view without encoding it.
 pub fn draw_terrain_views(input: TerrainViewInput) -> Vec<Drawing> {
     let t = Terrain.new(input)
-    let out: Vec<Drawing> = []
-    let scene: Option<IsoScene> = .None
-    for view in input.views {
-        if view == .Top {
-            out.push(t.map(input))
-            continue
-        }
-        if scene is .None { scene = .Some(t.scene(input)) }
-        if scene is .Some(s) {
-            let cam = view.camera()
-            out.push(draw_iso(s, cam, "TERRAIN ISO FROM ${cam.name()}"))
-        }
-    }
+    let iso = t.scene_for(input)
+    let out: Vec<Drawing> = Vec.with_capacity(input.views.len())
+    for view in input.views { out.push(t.draw(input, iso, view)) }
     out
 }
 
 /// One picture per view, in the order of `views`.
-pub fn render_terrain_views(input: TerrainViewInput) -> Vec<RenderedImage> { encode_all(draw_terrain_views(input)) }
+pub fn render_terrain_views(input: TerrainViewInput) -> Vec<RenderedImage> { encode_all(draw_terrain_views(input), input.png_level) }
+
+/// The same pictures, with one task per view.
+pub fn render_terrain_views_parallel(input: TerrainViewInput) -> Vec<RenderedImage> needs { std.tasks.Tasks } {
+    let t = Terrain.new(input)
+    let iso = t.scene_for(input)
+    std.tasks.par_map_dynamic(input.views, 1) { view => t.draw(input, iso, view).encode(input.png_level) }
+}

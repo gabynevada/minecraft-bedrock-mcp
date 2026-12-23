@@ -1,0 +1,245 @@
+// Kernel: IsoPainter fills four-sided faces edge by edge with SIMD runs and darkens their outlines by table.
+// Reference: canvas.blood#Canvas.fill_polygon
+// Test: views_tests.blood#the face painter matches the general shapes
+/// The hot part of the isometric renderer: thousands of small four-sided faces with faint outlines.
+/// It paints exactly what `Canvas.fill_polygon` and `Canvas.line` do, for faces inside the canvas;
+/// others go through those.
+namespace bridge.render
+
+/// Added before a cut to whole numbers, this rounds halves up. See `blend_channel`.
+const BELOW_HALF: f64 = 0.49999999999999994
+/// How strongly an outline darkens what is below it.
+const OUTLINE_ALPHA: f64 = 0.12
+
+/// Every blend at one strength, worked out for a new colour when it first comes up.
+struct BlendTable {
+    alpha: f64
+    /// `mixed[new * 256 + old]`, valid where `known[new]`.
+    mixed: Vec<u8>
+    known: Vec<bool>
+}
+
+fn BlendTable.new(alpha: f64) -> BlendTable {
+    BlendTable { alpha, mixed: Vec.filled<u8>(65536, 0), known: Vec.filled<bool>(256, false) }
+}
+
+fn BlendTable.learn(mut t: BlendTable, channel: u8) {
+    let at = channel.to_u64()
+    if t.known[at] { return }
+    t.known[at] = true
+    let row = t.mixed.slice_mut(at * 256, at * 256 + 256)
+    for old in 0u64..256 { row[old] = blend_channel(old.to_u8(), channel.to_f64(), t.alpha) }
+}
+
+fn BlendTable.row(t: BlendTable, channel: u8) -> [u8] {
+    let at = channel.to_u64() * 256
+    t.mixed.view_of()[at..at + 256]
+}
+
+/// The pixels of a row that a face covers.
+@derive(Copy) struct RowSpan { from: i32, end: i32 }
+
+const NO_SPAN: RowSpan = RowSpan { from: 2147483647, end: -1 }
+
+struct IsoPainter {
+    canvas: Canvas
+    /// One per row, valid only while a face is being filled.
+    spans: Vec<RowSpan>
+    /// What the outline makes of each channel value.
+    darker: Vec<u8>
+    blends: Vec<BlendTable> = []
+}
+
+fn IsoPainter.new(move canvas: Canvas) -> IsoPainter {
+    let darker: Vec<u8> = Vec.filled<u8>(256, 0)
+    for old in 0u64..256 { darker[old] = blend_channel(old.to_u8(), 0.0, OUTLINE_ALPHA) }
+    let spans: Vec<RowSpan> = Vec.filled(canvas.height.to_u64(), NO_SPAN)
+    IsoPainter { canvas: move canvas, spans, darker }
+}
+
+/// The first pixel whose centre is at or past `x`, for `x` inside the canvas.
+@inline(always)
+fn pixel_from(x: f64) -> i32 { (x - 0.5).ceil().to_i32() }
+
+/// Whether `pts` lie inside the canvas and go down and up again only once, so that no row
+/// crosses more than two edges.
+fn IsoPainter.is_plain(p: IsoPainter, pts: [Pt; 4]) -> bool {
+    let w = p.canvas.width.to_f64()
+    let h = p.canvas.height.to_f64()
+    for q in pts { if !(q.x >= 0.0 && q.x < w - 1.0 && q.y >= 0.0 && q.y < h - 1.0) { return false } }
+    let zigzag = (pts[0].y < pts[1].y) == (pts[2].y < pts[3].y) && (pts[1].y < pts[2].y) == (pts[3].y < pts[0].y)
+        && (pts[0].y < pts[1].y) != (pts[1].y < pts[2].y)
+    !zigzag
+}
+
+fn IsoPainter.face(mut p: IsoPainter, pts: [Pt; 4], color: Rgb, alpha: f64, outline: bool) {
+    if !p.is_plain(pts) {
+        p.canvas.fill_polygon(pts, color, alpha)
+        if outline {
+            for i in 0u64..4 {
+                let a = pts[i]
+                let b = pts[(i + 1) % 4]
+                p.canvas.line(a.x, a.y, b.x, b.y, BLACK_INK, OUTLINE_ALPHA)
+            }
+        }
+        return
+    }
+    let (first, end) = p.trace(pts)
+    if alpha >= 1.0 { p.fill(first, end, color) } else { p.blend(first, end, color, alpha) }
+    if outline {
+        p.edge(pts[0], pts[1])
+        p.edge(pts[1], pts[2])
+        p.edge(pts[2], pts[3])
+        p.edge(pts[3], pts[0])
+    }
+}
+
+/// Sets `spans` for the rows of a plain face and returns those rows.
+fn IsoPainter.trace(mut p: IsoPainter, pts: [Pt; 4]) -> (u64, u64) {
+    let top = pts[0].y
+    let bottom = pts[0].y
+    for q in pts {
+        if q.y < top { top = q.y }
+        if q.y > bottom { bottom = q.y }
+    }
+    let first = pixel_from(top).to_u64()
+    let end = pixel_from(bottom).to_u64()
+    if first >= end { return (0, 0) }
+    let rows = p.spans.slice_mut(first, end)
+    rows.fill(NO_SPAN)
+    let a = pts[3]
+    for b in pts {
+        trace_edge(mut rows, first, a, b)
+        a = b
+    }
+    (first, end)
+}
+
+/// Widens the span of each row whose centre the edge from `a` to `b` crosses.
+@inline
+fn trace_edge(mut rows: [RowSpan], first: u64, a: Pt, b: Pt) {
+    let (upper, lower) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
+    let from = pixel_from(upper).to_u64()
+    let end = pixel_from(lower).to_u64()
+    if from >= end { return }
+    let dx = b.x - a.x
+    if dx == 0.0 {
+        let x = pixel_from(a.x)
+        for row in from..end { widen(mut rows[row - first], x) }
+        return
+    }
+    let dy = b.y - a.y
+    for row in from..end {
+        let centre = row.to_f64() + 0.5
+        widen(mut rows[row - first], pixel_from(a.x + (centre - a.y) / dy * dx))
+    }
+}
+
+@inline(always)
+fn widen(mut s: RowSpan, x: i32) {
+    if x < s.from { s.from = x }
+    if x > s.end { s.end = x }
+}
+
+/// The bytes of row `y` that its span covers.
+@inline(always)
+fn IsoPainter.covered(p: IsoPainter, y: u64) -> (u64, u64) {
+    let s = p.spans[y]
+    let row = y * p.canvas.width.to_u64()
+    ((row + s.from.to_u64()) * 3, (row + s.end.to_u64()) * 3)
+}
+
+fn IsoPainter.fill(mut p: IsoPainter, first: u64, end: u64, color: Rgb) {
+    let r = color.r
+    let g = color.g
+    let b = color.b
+    // Sixteen bytes of colour, starting with each of the three channels.
+    let on_r = std.simd.u8x16.from_array([r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r])
+    let on_g = std.simd.u8x16.from_array([g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g])
+    let on_b = std.simd.u8x16.from_array([b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b])
+    for y in first..end {
+        let (from, to) = p.covered(y)
+        if from >= to { continue }
+        let run = p.canvas.data.slice_mut(from, to)
+        let n = run.len()
+        if n < 16 {
+            paint_run(mut run, color)
+            continue
+        }
+        let i: u64 = 0
+        while i + 48 <= n {
+            on_r.store_slice(mut run, i)
+            on_g.store_slice(mut run, i + 16)
+            on_b.store_slice(mut run, i + 32)
+            i += 48
+        }
+        if i + 16 <= n { on_r.store_slice(mut run, i) }
+        if i + 32 <= n { on_g.store_slice(mut run, i + 16) }
+        // Whole pixels end the run, so its last sixteen bytes always start with blue.
+        on_b.store_slice(mut run, n - 16)
+    }
+}
+
+fn IsoPainter.blend(mut p: IsoPainter, first: u64, end: u64, color: Rgb, alpha: f64) {
+    let at = p.blend_table(alpha)
+    p.blends[at].learn(color.r)
+    p.blends[at].learn(color.g)
+    p.blends[at].learn(color.b)
+    let table: view BlendTable = p.blends[at]
+    let reds = table.row(color.r)
+    let greens = table.row(color.g)
+    let blues = table.row(color.b)
+    for y in first..end {
+        let (from, to) = p.covered(y)
+        if from >= to { continue }
+        let run = p.canvas.data.slice_mut(from, to)
+        let i: u64 = 0
+        while i + 3 <= run.len() {
+            run[i] = reds[run[i].to_u64()]
+            run[i + 1] = greens[run[i + 1].to_u64()]
+            run[i + 2] = blues[run[i + 2].to_u64()]
+            i += 3
+        }
+    }
+}
+
+fn IsoPainter.blend_table(mut p: IsoPainter, alpha: f64) -> u64 {
+    for i in 0..p.blends.len() { if p.blends[i].alpha == alpha { return i } }
+    p.blends.push(BlendTable.new(alpha))
+    p.blends.len() - 1
+}
+
+/// Darkens the pixels of a line, as `Canvas.line` does with black at `OUTLINE_ALPHA`.
+@overflow(wrap)
+fn IsoPainter.edge(mut p: IsoPainter, a: Pt, b: Pt) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let longest = if dx.abs() > dy.abs() { dx.abs() } else { dy.abs() }
+    let steps = if longest > 1.0 { longest.ceil() } else { 1.0 }
+    let width = p.canvas.width.to_u64()
+    let darker: [u8] = p.darker[..256]
+    let data = p.canvas.data.view_of_mut()
+    if dx == 0.0 {
+        let column = (a.x + BELOW_HALF).to_u64() * 3
+        let step = 0.0
+        while step <= steps {
+            darken(mut data, (a.y + step / steps * dy + BELOW_HALF).to_u64() * width * 3 + column, darker)
+            step += 1.0
+        }
+        return
+    }
+    let step = 0.0
+    while step <= steps {
+        let t = step / steps
+        let row = (a.y + t * dy + BELOW_HALF).to_u64() * width
+        darken(mut data, (row + (a.x + t * dx + BELOW_HALF).to_u64()) * 3, darker)
+        step += 1.0
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn darken(mut data: [u8], at: u64, darker: [u8]) {
+    data[at + 2] = darker[data[at + 2].to_u64()]
+    data[at + 1] = darker[data[at + 1].to_u64()]
+    data[at] = darker[data[at].to_u64()]
+}

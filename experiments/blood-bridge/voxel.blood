@@ -13,6 +13,8 @@ pub struct VoxelViewInput {
     pub cut_y: Option<i64> = .None
     pub player: Option<ScenePlayer> = .None
     pub entities: Vec<SceneEntity> = []
+    /// Deflate level of the files. Level 3 takes a third of the time or less, for larger files: a tenth in 3D, up to half for maps.
+    pub png_level: u8 = PNG_LEVEL
 }
 
 /// How a distinct block looks.
@@ -341,29 +343,49 @@ fn VoxelScene.elevation(s: VoxelScene, input: VoxelViewInput, side: Side) -> Dra
     })
 }
 
+fn ViewName.is_iso(v: ViewName) -> bool {
+    match v {
+        .Iso | .IsoSe | .IsoSw | .IsoNe | .IsoNw => true,
+        .Top | .North | .South | .East | .West => false,
+    }
+}
+
+/// `iso` is what `VoxelScene.iso` makes; views from above and from a side do not need it.
+fn VoxelScene.draw(s: VoxelScene, input: VoxelViewInput, iso: IsoScene, view: ViewName) -> Drawing {
+    match view {
+        .Top => s.plan(input),
+        .North => s.elevation(input, .North),
+        .South => s.elevation(input, .South),
+        .East => s.elevation(input, .East),
+        .West => s.elevation(input, .West),
+        .Iso | .IsoSe | .IsoSw | .IsoNe | .IsoNw => {
+            let cam = view.camera()
+            draw_iso(iso, cam, "ISO FROM ${cam.name()}${s.cut_note}")
+        },
+    }
+}
+
+/// The boxes that the isometric views share; none when no view needs them.
+fn VoxelScene.iso_for(s: VoxelScene, input: VoxelViewInput) -> IsoScene {
+    for view in input.views { if view.is_iso() { return s.iso(input) } }
+    IsoScene { boxes: [], pins: [] }
+}
+
 /// Draws each view without encoding it.
 pub fn draw_voxel_views(input: VoxelViewInput) -> Vec<Drawing> {
     let s = VoxelScene.new(input)
-    let out: Vec<Drawing> = []
-    let scene: Option<IsoScene> = .None
-    for view in input.views {
-        match view {
-            .Top => out.push(s.plan(input)),
-            .North => out.push(s.elevation(input, .North)),
-            .South => out.push(s.elevation(input, .South)),
-            .East => out.push(s.elevation(input, .East)),
-            .West => out.push(s.elevation(input, .West)),
-            .Iso | .IsoSe | .IsoSw | .IsoNe | .IsoNw => {
-                if scene is .None { scene = .Some(s.iso(input)) }
-                if scene is .Some(iso) {
-                    let cam = view.camera()
-                    out.push(draw_iso(iso, cam, "ISO FROM ${cam.name()}${s.cut_note}"))
-                }
-            },
-        }
-    }
+    let iso = s.iso_for(input)
+    let out: Vec<Drawing> = Vec.with_capacity(input.views.len())
+    for view in input.views { out.push(s.draw(input, iso, view)) }
     out
 }
 
 /// One picture per view, in the order of `views`.
-pub fn render_voxel_views(input: VoxelViewInput) -> Vec<RenderedImage> { encode_all(draw_voxel_views(input)) }
+pub fn render_voxel_views(input: VoxelViewInput) -> Vec<RenderedImage> { encode_all(draw_voxel_views(input), input.png_level) }
+
+/// The same pictures, with one task per view.
+pub fn render_voxel_views_parallel(input: VoxelViewInput) -> Vec<RenderedImage> needs { std.tasks.Tasks } {
+    let s = VoxelScene.new(input)
+    let iso = s.iso_for(input)
+    std.tasks.par_map_dynamic(input.views, 1) { view => s.draw(input, iso, view).encode(input.png_level) }
+}

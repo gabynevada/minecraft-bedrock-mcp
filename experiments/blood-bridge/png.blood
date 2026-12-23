@@ -5,6 +5,9 @@ const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
 /// Bit depth 8, truecolour, deflate, standard filters, no interlace.
 const PNG_FORMAT: [u8; 5] = [8, 2, 0, 0, 0]
 
+/// The deflate level of the TypeScript encoder.
+pub const PNG_LEVEL: u8 = 6
+
 /// Starts a chunk and returns where it begins. `close_chunk` fills in its length.
 fn open_chunk(mut out: Vec<u8>, kind: [u8]) -> u64 {
     let at = out.len()
@@ -24,6 +27,13 @@ fn close_chunk(mut out: Vec<u8>, at: u64) {
 pub fn encode_png(width: i64, height: i64, rgb: [u8]) -> Vec<u8>
     requires width >= 0 && height >= 0
 {
+    encode_png_at(width, height, rgb, PNG_LEVEL)
+}
+
+/// The same pixels with another deflate level, 1 (fast) to 9 (small).
+pub fn encode_png_at(width: i64, height: i64, rgb: [u8], level: u8) -> Vec<u8>
+    requires width >= 0 && height >= 0
+{
     assert rgb.len() == (width * height * 3).to_u64()
     let stride = (width * 3).to_u64()
     let rows = height.to_u64()
@@ -41,7 +51,7 @@ pub fn encode_png(width: i64, height: i64, rgb: [u8]) -> Vec<u8>
     out.push_bytes(PNG_FORMAT)
     close_chunk(mut out, header)
     let body = open_chunk(mut out, "IDAT")
-    let _ = std.compress.deflate.deflate_zlib_level_into(raw, 6, mut out)
+    let _ = std.compress.deflate.deflate_zlib_level_into(raw, level, mut out)
     close_chunk(mut out, body)
     let tail = open_chunk(mut out, "IEND")
     close_chunk(mut out, tail)

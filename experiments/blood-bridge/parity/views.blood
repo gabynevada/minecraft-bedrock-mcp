@@ -151,7 +151,9 @@ fn put_images(mut out: std.bytes.Bytes, images: [bridge.render.RenderedImage]) {
     }
 }
 
-fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) {
+fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } {
+    let blocks_by_task = false
+    let land_by_task = false
     while i.at < i.data.len() {
         match i.byte() {
             'M' => put_model(mut out, bridge.render.entity_model(read_entity(mut i))),
@@ -180,8 +182,21 @@ fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) {
                 for _ in 0..i.word() { kinds.push(read_kind(mut i)) }
                 bridge.parity.put_blob(mut out, bridge.render.marker_legend(kinds))
             },
-            'V' => put_images(mut out, bridge.render.render_voxel_views(read_voxels(mut i))),
-            'T' => put_images(mut out, bridge.render.render_terrain_views(read_terrain(mut i))),
+            // Every other scene goes through tasks, so that both ways are compared.
+            'V' => {
+                let scene = read_voxels(mut i)
+                blocks_by_task = !blocks_by_task
+                put_images(mut out, if blocks_by_task { bridge.render.render_voxel_views_parallel(scene) } else {
+                    bridge.render.render_voxel_views(scene)
+                })
+            },
+            'T' => {
+                let scene = read_terrain(mut i)
+                land_by_task = !land_by_task
+                put_images(mut out, if land_by_task { bridge.render.render_terrain_views_parallel(scene) } else {
+                    bridge.render.render_terrain_views(scene)
+                })
+            },
             'c' => {
                 let view = read_view(mut i)
                 let source: bridge.render.ViewSource = if read_flag(mut i) { .Terrain } else { .Voxel }
@@ -192,7 +207,7 @@ fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) {
     }
 }
 
-fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn run() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let data = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut data)? > 0 {}
     let i = bridge.parity.Input { data }
@@ -201,7 +216,7 @@ fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(out)?
 }
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     try { run()? } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("parity: $kind $path")

@@ -269,8 +269,8 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
 
 /**
  * Builds a package from the renderer and some files of `parity/` outside the
- * checkout, and gives its executable to `use`. Blood 0.0.20 only builds the
- * entry point that the manifest names.
+ * checkout, and gives its executable to `use`. `entry` is the function to run.
+ * Blood 0.0.20 only builds the entry point that the manifest names.
  */
 export async function withDriver<T>(
   entry: string,
@@ -292,9 +292,14 @@ export async function withDriver<T>(
         join(PROJECT, "parity", `${file}.blood`),
         join(dir, `parity_${file}.blood`)
       );
+    // Only the entry point may bring in threads.
+    writeFileSync(
+      join(dir, "root.blood"),
+      `namespace bridge.root\n\npub fn main() -> u8 needs { std.sys.Host } {\n    provide { std.tasks.PoolTasks } { ${entry}() }\n}\n`
+    );
     writeFileSync(
       join(dir, "package.blood"),
-      `Package {\n    name: "bridge"\n    entry: "${entry}"\n    toolchain: "0.0.20"\n}\n`
+      'Package {\n    name: "bridge"\n    entry: "bridge.root.main"\n    toolchain: "0.0.20"\n}\n'
     );
     await run(["blood", "build", "-o", join(dir, "driver")], dir);
     return await use((input) => run([join(dir, "driver")], dir, input));

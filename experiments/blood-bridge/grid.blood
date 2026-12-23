@@ -15,8 +15,10 @@ pub struct RenderedImage {
     pub height: i64
 }
 
-pub fn Drawing.encode(d: Drawing) -> RenderedImage {
-    RenderedImage { title: d.title.clone(), png: d.canvas.to_png(), width: d.canvas.width, height: d.canvas.height }
+pub fn Drawing.encode(d: Drawing, level: u8) -> RenderedImage {
+    let c: view Canvas = d.canvas
+    let png = encode_png_at(c.width, c.height, c.data, level)
+    RenderedImage { title: d.title.clone(), png, width: c.width, height: c.height }
 }
 
 /// A screen axis: its name, the world coordinate of cell 0, and whether it counts down.
