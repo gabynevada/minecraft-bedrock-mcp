@@ -1,0 +1,125 @@
+/// Renders the scenes that `views.ts` sends and writes the pictures back, for it to compare with
+/// the TypeScript renderer. Not part of the bridge. The wire format is that of `foundation.blood`.
+namespace bridge.parity.views
+
+pub fn read_flag(mut i: bridge.parity.Input) -> bool { i.byte() == 1 }
+
+pub fn read_num(mut i: bridge.parity.Input) -> Option<f64> { if read_flag(mut i) { .Some(i.num()) } else { .None } }
+
+fn read_text(mut i: bridge.parity.Input) -> Option<str> { if read_flag(mut i) { .Some(i.text()) } else { .None } }
+
+pub fn read_vec3(mut i: bridge.parity.Input) -> bridge.render.Vec3 {
+    bridge.render.Vec3 { x: i.num(), y: i.num(), z: i.num() }
+}
+
+pub fn read_entity(mut i: bridge.parity.Input) -> bridge.render.SceneEntity {
+    let type_id = i.text()
+    let at = read_vec3(mut i)
+    let yaw = read_num(mut i)
+    let width = read_num(mut i)
+    let height = read_num(mut i)
+    let baby = read_flag(mut i)
+    let color: Option<i64> = if read_flag(mut i) { .Some(i.int()) } else { .None }
+    let sheared = read_flag(mut i)
+    let equipment = bridge.render.Equipment {
+        head: read_text(mut i), chest: read_text(mut i), legs: read_text(mut i),
+        feet: read_text(mut i), mainhand: read_text(mut i), offhand: read_text(mut i),
+    }
+    let visual = bridge.render.EntityVisual { yaw, width, height, baby, color, sheared, equipment }
+    bridge.render.SceneEntity { type_id, x: at.x, y: at.y, z: at.z, visual }
+}
+
+fn put_nums(mut out: std.bytes.Bytes, values: [f64]) {
+    for v in values { out.push_u64_le(v.to_bits()) }
+}
+
+fn put_model(mut out: std.bytes.Bytes, m: bridge.render.EntityModel) {
+    out.push_u64_le(m.parts.len())
+    for p in m.parts {
+        put_nums(mut out, [p.x0, p.x1, p.y0, p.y1, p.z0, p.z1])
+        bridge.parity.put_color(mut out, p.color)
+    }
+    put_nums(mut out, [m.yaw, m.height])
+    out.push_byte(if m.generic { 1 } else { 0 })
+}
+
+fn put_boxes(mut out: std.bytes.Bytes, boxes: [bridge.render.IsoBox]) {
+    out.push_u64_le(boxes.len())
+    for b in boxes {
+        put_nums(mut out, [b.cx, b.cy, b.cz, b.x0, b.x1, b.y0, b.y1, b.z0, b.z1, b.yaw ?? -1.0])
+        bridge.parity.put_color(mut out, b.color)
+    }
+}
+
+fn read_kind(mut i: bridge.parity.Input) -> bridge.render.MarkerKind {
+    match i.byte() {
+        0 => .You,
+        1 => .Player,
+        2 => .Hostile,
+        3 => .Passive,
+        _ => .Item,
+    }
+}
+
+fn kind_code(kind: bridge.render.MarkerKind) -> u8 {
+    match kind {
+        .You => 0,
+        .Player => 1,
+        .Hostile => 2,
+        .Passive => 3,
+        .Item => 4,
+    }
+}
+
+fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) {
+    while i.at < i.data.len() {
+        match i.byte() {
+            'M' => put_model(mut out, bridge.render.entity_model(read_entity(mut i))),
+            'B' => {
+                let e = read_entity(mut i)
+                put_boxes(mut out, bridge.render.entity_iso_boxes(e, i.num(), read_vec3(mut i)))
+            },
+            'H' => {
+                let box = [i.num(), i.num(), i.num(), i.num(), i.num(), i.num()]
+                let part = bridge.render.ModelPart {
+                    x0: box[0], x1: box[1], y0: box[2], y1: box[3], z0: box[4], z1: box[5],
+                    color: bridge.render.rgb(0, 0, 0),
+                }
+                let hit = bridge.render.hit_part(part, read_vec3(mut i), read_vec3(mut i))
+                if hit is .Some(h) { put_nums(mut out, [h.distance, h.light]) } else { put_nums(mut out, [-1.0, -1.0]) }
+            },
+            'S' => {
+                let (sin, cos) = bridge.render.sin_cos(i.num())
+                put_nums(mut out, [sin, cos])
+            },
+            'D' => put_nums(mut out, [bridge.render.distance(i.num(), i.num())]),
+            'K' => out.push_byte(kind_code(bridge.render.entity_kind(i.text()))),
+            'F' => bridge.parity.put_blob(mut out, bridge.render.facing_name(i.num())),
+            'L' => {
+                let kinds: Vec<bridge.render.MarkerKind> = []
+                for _ in 0..i.word() { kinds.push(read_kind(mut i)) }
+                bridge.parity.put_blob(mut out, bridge.render.marker_legend(kinds))
+            },
+            _ => assert false,
+        }
+    }
+}
+
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let i = bridge.parity.Input { data }
+    let out = std.bytes.Bytes.new()
+    replay(mut i, mut out)
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("parity: $kind $path")
+            return 1
+        },
+    }
+    0
+}

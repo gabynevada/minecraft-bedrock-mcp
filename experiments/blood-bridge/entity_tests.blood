@@ -1,0 +1,60 @@
+/// Unit tests for the entity models and marker helpers. `parity/views.ts` compares them with the
+/// TypeScript originals in full.
+namespace bridge.render
+
+priv fn mob(type_id: str, visual: EntityVisual) -> SceneEntity {
+    SceneEntity { type_id: type_id.clone(), x: 10.0, y: 64.0, z: -3.0, visual: visual.clone() }
+}
+
+test "sines are exact where a side is seen edge-on" {
+    let (s, c) = sin_cos(std.f64.PI / 4.0)
+    assert s == 0.7071067811865475 && c == 0.7071067811865476
+    let (s2, c2) = sin_cos(-std.f64.PI)
+    assert s2 == -1.2246467991473532e-16 && c2 == -1.0
+    assert distance(3.0, 4.0) == 5.0 && distance(0.0, 0.0) == 0.0
+}
+
+test "entities fall into marker kinds" {
+    assert entity_kind("minecraft:player") == .Player && entity_kind("husk") == .Hostile
+    assert entity_kind("minecraft:xp_orb") == .Item && entity_kind("minecraft:cow") == .Passive
+    assert marker_legend([.Item, .You, .Item]) == "white disc+arrow=you (arrow=facing), cyan=item/projectile/vehicle"
+    assert marker_legend([]) == ""
+}
+
+test "yaw turns into a compass name" {
+    assert facing_name(0.0) == "S" && facing_name(180.0) == "N" && facing_name(-90.0) == "E"
+    assert facing_name(90.0) == "W" && facing_name(359.0) == "S"
+}
+
+test "models follow the size, wool and gear that the pack saw" {
+    let plain = entity_model(mob("minecraft:sheep", EntityVisual {}))
+    let baby = entity_model(mob("minecraft:sheep", EntityVisual { baby: true }))
+    let red = entity_model(mob("minecraft:sheep", EntityVisual { color: .Some(14), height: .Some(0.65) }))
+    assert baby.height == plain.height / 2.0 && red.height == 0.65
+    assert red.parts[0].color == rgb(176, 46, 38) && !plain.generic
+    let gear = Equipment { head: .Some("minecraft:diamond_helmet"), mainhand: .Some("minecraft:iron_sword"), offhand: .Some("") }
+    let bare = entity_model(mob("minecraft:player", EntityVisual {}))
+    let armed = entity_model(mob("minecraft:player", EntityVisual { equipment: gear }))
+    assert bare.generic && bare.parts.len() == 8 && armed.parts.len() == 14
+    assert entity_model(mob("mod:thing", EntityVisual {})).generic
+}
+
+test "boxes are placed and turned about the entity" {
+    let boxes = entity_iso_boxes(mob("minecraft:slime", EntityVisual { yaw: .Some(90.0) }), 2.0, Vec3 { x: 0.0, y: 60.0, z: -5.0 })
+    assert boxes.len() == 3
+    assert boxes[0].cx == 5.0 && boxes[0].cy == 2.25 && boxes[0].cz == 1.0
+    assert boxes[0].x0 == 4.75 && boxes[0].y1 == 2.5
+    // The eyes look west.
+    assert boxes[1].cx < 4.75
+}
+
+test "a ray meets the nearest face of a part" {
+    let part = ModelPart { x0: -1.0, x1: 1.0, y0: 0.0, y1: 2.0, z0: -1.0, z1: 1.0, color: DARK }
+    let ahead = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let .Some(hit) = hit_part(part, Vec3 { x: 0.0, y: 1.0, z: -4.0 }, ahead) else { assert false; return }
+    assert hit.distance == 3.0 && hit.light == 0.88
+    assert hit_part(part, Vec3 { x: 0.0, y: 3.0, z: -4.0 }, ahead) is .None
+    assert hit_part(part, Vec3 { x: 0.0, y: 1.0, z: 4.0 }, ahead) is .None
+    let .Some(inner) = hit_part(part, Vec3 { x: 0.0, y: 1.0, z: 0.0 }, ahead) else { assert false; return }
+    assert inner.distance == 0.02
+}

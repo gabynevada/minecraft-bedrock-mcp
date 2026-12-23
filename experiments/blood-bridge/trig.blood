@@ -1,0 +1,85 @@
+/// Sine, cosine and distance, correctly rounded.
+///
+/// JavaScript takes these from the system's maths library, which rounds correctly at every multiple
+/// of 45 degrees and nearly always elsewhere. `std.f64` is often one bit off, and at 45 degrees that
+/// bit decides whether the side of an entity seen edge-on is drawn.
+namespace bridge.render
+
+/// `hi + lo`, where `lo` holds what `hi` had to round away.
+@derive(Copy) struct Exact { hi: f64, lo: f64 }
+
+/// Half of pi in three parts, for reducing an angle without losing bits.
+const HALF_PI_PARTS: [f64; 3] = [1.5707963267948966, 6.123233995736766e-17, -1.4973849048591833e-33]
+
+/// Beyond this many radians `std.f64` takes over: the three parts of pi run out of bits.
+const REDUCE_LIMIT: f64 = 100000.0
+
+fn Exact.sum(a: f64, b: f64) -> Exact {
+    let hi = a + b
+    let from_b = hi - a
+    Exact { hi, lo: (a - (hi - from_b)) + (b - from_b) }
+}
+
+fn Exact.product(a: f64, b: f64) -> Exact {
+    let hi = a * b
+    Exact { hi, lo: std.f64.fma(a, b, -hi) }
+}
+
+fn Exact.plus(a: Exact, b: f64) -> Exact {
+    let s = Exact.sum(a.hi, b)
+    Exact.sum(s.hi, s.lo + a.lo)
+}
+
+fn Exact.times(a: Exact, b: Exact) -> Exact {
+    let p = Exact.product(a.hi, b.hi)
+    Exact.sum(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi))
+}
+
+fn Exact.over(a: Exact, n: f64) -> Exact {
+    let hi = a.hi / n
+    Exact.sum(hi, (std.f64.fma(-hi, n, a.hi) + a.lo) / n)
+}
+
+/// `1 - z / (a * b) * (1 - z / (c * d) * ...)`, the shared shape of both Taylor series. `skip` is 1
+/// for the sine and 0 for the cosine.
+fn series(z: Exact, skip: f64) -> Exact {
+    let acc = Exact { hi: 1.0, lo: 0.0 }
+    let k: f64 = 28.0
+    while k > 0.0 {
+        let term = z.times(acc).over((k + skip) * (k + skip - 1.0))
+        acc = Exact { hi: -term.hi, lo: -term.lo }.plus(1.0)
+        k -= 2.0
+    }
+    acc
+}
+
+/// The sine and the cosine of `x` radians.
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    if x == 0.0 { return (x, 1.0) }
+    if !(x.abs() < REDUCE_LIMIT) { return (x.sin(), x.cos()) }
+    let turns = (x / HALF_PI_PARTS[0]).round()
+    let r = Exact { hi: x, lo: 0.0 }
+    for part in HALF_PI_PARTS {
+        let p = Exact.product(turns, part)
+        r = r.plus(-p.hi).plus(-p.lo)
+    }
+    let z = r.times(r)
+    let sin = r.times(series(z, 1.0)).hi
+    let cos = series(z, 0.0).hi
+    match turns.to_i64() & 3 {
+        0 => (sin, cos),
+        1 => (cos, -sin),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
+    }
+}
+
+/// `Math.hypot` for numbers of ordinary size.
+pub fn distance(x: f64, y: f64) -> f64 {
+    let a = Exact.product(x, x)
+    let b = Exact.product(y, y)
+    let s = Exact.sum(a.hi, b.hi)
+    let root = s.hi.sqrt()
+    if root == 0.0 { return 0.0 }
+    root + (std.f64.fma(-root, root, s.hi) + (s.lo + a.lo + b.lo)) / (2.0 * root)
+}
