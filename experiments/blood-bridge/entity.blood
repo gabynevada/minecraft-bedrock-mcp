@@ -1,0 +1,499 @@
+/// Entities as the renderers draw them: small schematic models, not Minecraft skins or
+/// resource-pack geometry. Ported from `src/utils/render/entity-model.ts`, with the scene types and
+/// marker helpers of `views.ts`.
+namespace bridge.render
+
+@derive(Copy) pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
+
+/// Item ids. An empty id counts as nothing worn or held.
+pub struct Equipment {
+    pub head: Option<str> = .None
+    pub chest: Option<str> = .None
+    pub legs: Option<str> = .None
+    pub feet: Option<str> = .None
+    pub mainhand: Option<str> = .None
+    pub offhand: Option<str> = .None
+}
+
+/// What the pack could read of an entity's looks.
+pub struct EntityVisual {
+    /// Minecraft yaw in degrees (0 = +Z/south, 90 = -X/west).
+    pub yaw: Option<f64> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub baby: bool = false
+    /// The dye of a sheep's wool, 0 to 15.
+    pub color: Option<i64> = .None
+    pub variant: Option<i64> = .None
+    pub sheared: bool = false
+    pub equipment: Equipment = Equipment {}
+}
+
+pub struct SceneEntity {
+    pub id: Option<str> = .None
+    pub type_id: str
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub name: Option<str> = .None
+    pub visual: EntityVisual = EntityVisual {}
+}
+
+@derive(Copy)
+pub struct ScenePlayer {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// Minecraft yaw in degrees (0 = +Z/south, 90 = -X/west).
+    pub yaw: Option<f64> = .None
+}
+
+/// How a creature shows on a map. `You` is the player that the picture is for.
+@derive(Copy, Eq) pub enum MarkerKind { You, Player, Hostile, Passive, Item }
+
+fn entity_name(type_id: str) -> view str {
+    if type_id.starts_with("minecraft:") { type_id[10..] } else { type_id[..] }
+}
+
+fn is_hostile(name: str) -> bool {
+    match name {
+        "zombie" | "husk" | "drowned" | "skeleton" | "stray" | "bogged" | "creeper" | "spider" | "cave_spider" => true,
+        "enderman" | "witch" | "slime" | "magma_cube" | "phantom" | "blaze" | "ghast" | "wither_skeleton" => true,
+        "piglin_brute" | "hoglin" | "zoglin" | "zombie_pigman" | "zombified_piglin" | "pillager" | "vindicator" => true,
+        "evocation_illager" | "evoker" | "ravager" | "vex" | "guardian" | "elder_guardian" | "shulker" => true,
+        "silverfish" | "endermite" | "warden" | "breeze" | "creaking" | "wither" | "ender_dragon" => true,
+        "zombie_villager" | "zombie_villager_v2" => true,
+        _ => false,
+    }
+}
+
+fn is_object(name: str) -> bool {
+    match name {
+        "item" | "xp_orb" | "arrow" | "thrown_trident" | "snowball" | "egg" | "ender_pearl" | "fireball" => true,
+        "small_fireball" | "dragon_fireball" | "wither_skull" | "wither_skull_dangerous" | "splash_potion" => true,
+        "lingering_potion" | "fishing_hook" | "falling_block" | "tnt" | "tnt_minecart" | "minecart" => true,
+        "chest_minecart" | "hopper_minecart" | "command_block_minecart" | "boat" | "chest_boat" | "armor_stand" => true,
+        "painting" | "leash_knot" | "xp_bottle" | "wind_charge_projectile" | "breeze_wind_charge_projectile" => true,
+        "area_effect_cloud" | "lightning_bolt" | "ender_crystal" | "eye_of_ender_signal" | "fireworks_rocket" => true,
+        "shulker_bullet" | "llama_spit" | "evocation_fang" => true,
+        _ => false,
+    }
+}
+
+/// Marker class for an entity type id. The `minecraft:` prefix is optional.
+pub fn entity_kind(type_id: str) -> MarkerKind {
+    let name: view str = entity_name(type_id)
+    if name == "player" { return .Player }
+    if is_hostile(name) { return .Hostile }
+    if is_object(name) { .Item } else { .Passive }
+}
+
+pub fn marker_color(kind: MarkerKind) -> Rgb {
+    match kind {
+        .You => rgb(255, 255, 255),
+        .Player => rgb(70, 140, 255),
+        .Hostile => rgb(235, 35, 35),
+        .Passive => rgb(255, 214, 0),
+        .Item => rgb(0, 225, 255),
+    }
+}
+
+/// Legend line for whatever marker kinds actually appear.
+pub fn marker_legend(kinds: Vec<MarkerKind>) -> str {
+    let all: [MarkerKind; 5] = [.You, .Player, .Hostile, .Passive, .Item]
+    let names: Vec<str> = []
+    for kind in all {
+        if kinds.contains(kind) {
+            names.push(match kind {
+                .You => "white disc+arrow=you (arrow=facing)",
+                .Player => "blue=other player",
+                .Hostile => "red=hostile mob",
+                .Passive => "yellow=passive/neutral mob",
+                .Item => "cyan=item/projectile/vehicle",
+            })
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+fn radians(degrees: f64) -> f64 { degrees * std.f64.PI / 180.0 }
+
+/// The horizontal direction (x, z) that a Minecraft yaw looks in.
+pub fn heading_of(yaw: f64) -> (f64, f64) {
+    let (sin, cos) = sin_cos(radians(yaw))
+    (-sin, cos)
+}
+
+/// Compass name for a Minecraft yaw.
+pub fn facing_name(yaw: f64) -> str {
+    let eighth = js_round((yaw % 360.0 + 360.0) % 360.0 / 45.0) % 8.0
+    match eighth.to_i64() {
+        0 => "S",
+        1 => "SW",
+        2 => "W",
+        3 => "NW",
+        4 => "N",
+        5 => "NE",
+        6 => "E",
+        _ => "SE",
+    }
+}
+
+/// A coloured cuboid of a model, in blocks from the entity's feet, before it turns to its yaw.
+@derive(Copy)
+pub struct ModelPart {
+    pub x0: f64
+    pub x1: f64
+    pub y0: f64
+    pub y1: f64
+    pub z0: f64
+    pub z1: f64
+    pub color: Rgb
+}
+
+pub struct EntityModel {
+    pub parts: Vec<ModelPart>
+    /// In radians.
+    pub yaw: f64
+    pub height: f64
+    /// A stand-in that does not show what the entity really looks like.
+    pub generic: bool
+}
+
+const DARK: Rgb = Rgb { r: 35, g: 35, b: 39 }
+const PALE: Rgb = Rgb { r: 205, g: 201, b: 181 }
+
+fn wool(color: i64) -> Rgb {
+    match color {
+        0 => rgb(240, 240, 240),
+        1 => rgb(249, 128, 29),
+        2 => rgb(199, 78, 189),
+        3 => rgb(58, 179, 218),
+        4 => rgb(254, 216, 61),
+        5 => rgb(128, 199, 31),
+        6 => rgb(243, 139, 170),
+        7 => rgb(71, 79, 82),
+        8 => rgb(157, 157, 151),
+        9 => rgb(22, 156, 156),
+        10 => rgb(137, 50, 184),
+        11 => rgb(60, 68, 170),
+        12 => rgb(131, 84, 50),
+        13 => rgb(94, 124, 22),
+        14 => rgb(176, 46, 38),
+        15 => rgb(29, 29, 33),
+        _ => PALE,
+    }
+}
+
+/// The id of the item in a slot, or `""`.
+fn worn(slot: Option<str>) -> view str {
+    if slot is .Some(id) { id[..] } else { "" }
+}
+
+fn material(slot: Option<str>, fallback: Rgb) -> Rgb {
+    let id: view str = worn(slot)
+    if id.contains("diamond") { return rgb(68, 218, 211) }
+    if id.contains("netherite") { return rgb(73, 62, 68) }
+    if id.contains("gold") { return rgb(244, 199, 61) }
+    if id.contains("iron") || id.contains("chainmail") { return rgb(190, 197, 205) }
+    if id.contains("leather") || id.contains("wood") { return rgb(130, 82, 47) }
+    if id.contains("stone") { return rgb(134, 139, 142) }
+    if id.contains("turtle") { return rgb(61, 135, 69) }
+    fallback
+}
+
+/// Adds a cuboid that stands on `y`, centred on `x` and `z`.
+fn add(mut parts: Vec<ModelPart>, x: f64, y: f64, z: f64, w: f64, h: f64, d: f64, color: Rgb) {
+    parts.push(ModelPart {
+        x0: x - w / 2.0, x1: x + w / 2.0,
+        y0: y, y1: y + h,
+        z0: z - d / 2.0, z1: z + d / 2.0,
+        color,
+    })
+}
+
+fn add_eyes(mut parts: Vec<ModelPart>, y: f64, z: f64, apart: f64, color: Rgb) {
+    add(mut parts, -apart, y, z, 0.07, 0.075, 0.025, color)
+    add(mut parts, apart, y, z, 0.07, 0.075, 0.025, color)
+}
+
+fn is_humanoid(name: str) -> bool {
+    match name {
+        "player" | "zombie" | "husk" | "drowned" | "skeleton" | "stray" | "wither_skeleton" | "villager" => true,
+        "villager_v2" | "zombie_villager" | "zombie_villager_v2" | "pillager" | "witch" | "enderman" => true,
+        _ => false,
+    }
+}
+
+// Each builder below adds the parts of one body plan and returns its height in blocks.
+
+fn build_humanoid(mut parts: Vec<ModelPart>, name: str, worn_items: Equipment) -> f64 {
+    let skeleton = name.contains("skeleton") || name == "stray"
+    let villager = name.contains("villager") || name == "witch"
+    let ender = name == "enderman"
+    let player = name == "player"
+    let height = if ender { 2.9 } else { 1.8 }
+    let skin = if ender { rgb(30, 27, 35) }
+        else if skeleton { PALE }
+        else if player { rgb(155, 161, 174) }
+        else if villager { rgb(163, 120, 87) }
+        else { rgb(88, 145, 73) }
+    let shirt = if ender || skeleton { skin }
+        else if villager { rgb(124, 83, 57) }
+        else if player { rgb(101, 118, 149) }
+        else { rgb(48, 139, 139) }
+    let trousers = if ender || skeleton { skin } else { rgb(71, 73, 109) }
+    let thin = skeleton || ender
+    let leg_h = if ender { 1.35 } else { 0.7 }
+    let body_h = if ender { 1.0 } else { 0.6 }
+    let chest_w = if skeleton { 0.34 } else { 0.5 }
+    add(mut parts, 0.0, leg_h, 0.0, chest_w, body_h, 0.25, material(worn_items.chest, shirt))
+    let barefoot = worn(worn_items.feet).is_empty()
+    for x in [-0.14f64, 0.14] {
+        let leg_w = if thin { 0.1 } else { 0.22 }
+        add(mut parts, x, 0.0, 0.0, leg_w, leg_h, 0.23, material(worn_items.legs, trousers))
+        if !barefoot { add(mut parts, x, 0.0, 0.025, 0.24, 0.22, 0.29, material(worn_items.feet, DARK)) }
+    }
+    for x in [-0.36f64, 0.36] {
+        let y = if ender { 0.85 } else { 0.65 }
+        let arm_w = if thin { 0.1 } else { 0.19 }
+        let arm_h = if ender { 1.5 } else { 0.65 }
+        add(mut parts, x, y, 0.0, arm_w, arm_h, 0.23, material(worn_items.chest, skin))
+    }
+    add(mut parts, 0.0, leg_h + body_h, 0.0, 0.5, height - leg_h - body_h, 0.5, skin)
+    add_eyes(mut parts, height - 0.23, 0.258, 0.13, if ender { rgb(191, 97, 226) } else { DARK })
+    if villager { add(mut parts, 0.0, height - 0.36, 0.31, 0.13, 0.24, 0.2, skin) }
+    if !worn(worn_items.head).is_empty() {
+        let helmet = material(worn_items.head, DARK)
+        add(mut parts, 0.0, height - 0.1, 0.0, 0.55, 0.12, 0.55, helmet)
+        add(mut parts, 0.0, height - 0.48, -0.25, 0.55, 0.4, 0.06, helmet)
+        for x in [-0.25f64, 0.25] { add(mut parts, x, height - 0.48, 0.0, 0.06, 0.4, 0.55, helmet) }
+    }
+    add_held(mut parts, -0.4, worn_items.mainhand)
+    add_held(mut parts, 0.4, worn_items.offhand)
+    height
+}
+
+fn add_held(mut parts: Vec<ModelPart>, x: f64, slot: Option<str>) {
+    let item: view str = worn(slot)
+    if item.is_empty() { return }
+    let c = material(slot, rgb(154, 125, 78))
+    if item.ends_with("_sword") {
+        add(mut parts, x, 0.55, 0.27, 0.065, 0.7, 0.065, c)
+        add(mut parts, x, 0.6, 0.27, 0.26, 0.07, 0.08, rgb(106, 81, 49))
+    } else if item.ends_with("_pickaxe") || item.ends_with("_axe") {
+        add(mut parts, x, 0.55, 0.27, 0.06, 0.6, 0.06, rgb(117, 84, 49))
+        add(mut parts, x, 1.08, 0.27, 0.36, 0.1, 0.1, c)
+    } else if item.ends_with("shield") {
+        add(mut parts, x, 0.52, 0.32, 0.43, 0.65, 0.08, rgb(134, 105, 65))
+    } else {
+        add(mut parts, x, 0.55, 0.3, 0.22, 0.28, 0.22, c)
+    }
+}
+
+fn build_creeper(mut parts: Vec<ModelPart>) -> f64 {
+    let green = rgb(83, 158, 58)
+    add(mut parts, 0.0, 0.35, 0.0, 0.45, 0.8, 0.32, green)
+    add(mut parts, 0.0, 1.15, 0.0, 0.58, 0.55, 0.55, green)
+    for x in [-0.2f64, 0.2] {
+        for z in [-0.2f64, 0.2] { add(mut parts, x, 0.0, z, 0.24, 0.35, 0.26, green) }
+    }
+    add_eyes(mut parts, 1.46, 0.283, 0.15, DARK)
+    add(mut parts, 0.0, 1.26, 0.286, 0.16, 0.18, 0.03, DARK)
+    1.7
+}
+
+fn build_spider(mut parts: Vec<ModelPart>, body: Rgb) -> f64 {
+    add(mut parts, 0.0, 0.3, -0.25, 0.75, 0.5, 0.8, body)
+    add(mut parts, 0.0, 0.32, 0.4, 0.5, 0.4, 0.5, body)
+    for x in [-0.58f64, 0.58] {
+        for z in [-0.55f64, -0.2, 0.15, 0.5] { add(mut parts, x, 0.15, z, 0.55, 0.12, 0.12, body) }
+    }
+    add_eyes(mut parts, 0.53, 0.66, 0.14, rgb(222, 42, 37))
+    0.85
+}
+
+fn build_slime(mut parts: Vec<ModelPart>, body: Rgb) -> f64 {
+    add(mut parts, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, body)
+    add_eyes(mut parts, 0.65, 0.51, 0.22, DARK)
+    1.0
+}
+
+fn build_chicken(mut parts: Vec<ModelPart>) -> f64 {
+    let yellow = rgb(226, 172, 41)
+    add(mut parts, 0.0, 0.15, 0.0, 0.4, 0.35, 0.5, PALE)
+    add(mut parts, 0.0, 0.46, 0.2, 0.24, 0.29, 0.25, PALE)
+    add(mut parts, 0.0, 0.51, 0.38, 0.18, 0.1, 0.18, yellow)
+    add(mut parts, 0.0, 0.42, 0.33, 0.12, 0.1, 0.1, rgb(186, 43, 35))
+    for x in [-0.12f64, 0.12] { add(mut parts, x, 0.0, 0.0, 0.06, 0.18, 0.06, yellow) }
+    add_eyes(mut parts, 0.65, 0.333, 0.065, DARK)
+    0.75
+}
+
+fn build_four_legged(mut parts: Vec<ModelPart>, name: str, look: EntityVisual) -> f64 {
+    let h = match name {
+        "cat" => 0.7,
+        "wolf" => 0.85,
+        "pig" => 0.9,
+        "horse" | "donkey" => 1.6,
+        _ => 1.3,
+    }
+    let color = match name {
+        "pig" => rgb(224, 145, 156),
+        "sheep" => if look.sheared { rgb(181, 158, 135) } else { wool(look.color ?? 0) },
+        "wolf" => rgb(175, 179, 178),
+        "mooshroom" => rgb(164, 44, 36),
+        _ => rgb(117, 80, 53),
+    }
+    add(mut parts, 0.0, 0.32 * h, -0.05, 0.65 * h, 0.5 * h, 0.85 * h, color)
+    let head = if name == "sheep" { rgb(161, 142, 120) } else { color }
+    add(mut parts, 0.0, 0.57 * h, 0.47 * h, 0.42 * h, 0.43 * h, 0.4 * h, head)
+    for x in [-0.23f64, 0.23] {
+        for z in [-0.33f64, 0.32] { add(mut parts, x * h, 0.0, z * h, 0.14 * h, 0.4 * h, 0.16 * h, color) }
+    }
+    add_eyes(mut parts, 0.81 * h, 0.68 * h, 0.1 * h, DARK)
+    if name == "cow" || name == "mooshroom" {
+        add(mut parts, -0.33 * h, 0.52 * h, -0.1 * h, 0.025, 0.22 * h, 0.4 * h, PALE)
+        for x in [-0.2f64, 0.2] {
+            add(mut parts, x * h, 0.92 * h, 0.43 * h, 0.09 * h, 0.15 * h, 0.09 * h, PALE)
+        }
+    }
+    if name == "pig" { add(mut parts, 0.0, 0.66 * h, 0.7 * h, 0.24 * h, 0.15 * h, 0.1 * h, rgb(190, 112, 123)) }
+    if name == "cat" || name == "wolf" {
+        for x in [-0.14f64, 0.14] {
+            add(mut parts, x * h, 0.94 * h, 0.44 * h, 0.13 * h, 0.16 * h, 0.12 * h, color)
+        }
+    }
+    h
+}
+
+/// The cuboids of an entity, scaled to its real height when the pack knows it.
+pub fn entity_model(e: SceneEntity) -> EntityModel {
+    let name: view str = entity_name(e.type_id)
+    let look: view EntityVisual = e.visual
+    let parts: Vec<ModelPart> = []
+    // A player is a neutral mannequin, so that it does not claim to show their skin.
+    let generic = name == "player"
+    let height = if is_humanoid(name) { build_humanoid(mut parts, name, look.equipment) } else {
+        match name {
+            "creeper" => build_creeper(mut parts),
+            "spider" => build_spider(mut parts, rgb(65, 48, 41)),
+            "cave_spider" => build_spider(mut parts, rgb(38, 82, 82)),
+            "slime" => build_slime(mut parts, rgb(107, 180, 76)),
+            "magma_cube" => build_slime(mut parts, rgb(104, 48, 31)),
+            "chicken" => build_chicken(mut parts),
+            "cow" | "mooshroom" | "sheep" | "pig" | "wolf" | "cat" | "horse" | "donkey" => {
+                build_four_legged(mut parts, name, look)
+            },
+            _ => {
+                // A plain block, paired with its real type label.
+                generic = true
+                let w = look.width ?? 0.6
+                let h = look.height ?? 0.7
+                add(mut parts, 0.0, 0.0, 0.0, w, h, w, rgb(146, 154, 172))
+                h
+            },
+        }
+    }
+    let scale = model_scale(look, height)
+    for p in mut parts {
+        p.x0 *= scale
+        p.x1 *= scale
+        p.y0 *= scale
+        p.y1 *= scale
+        p.z0 *= scale
+        p.z1 *= scale
+    }
+    EntityModel { parts, yaw: radians(look.yaw ?? 0.0), height: height * scale, generic }
+}
+
+/// The real height covers babies and sizes. Without it, a baby is half as tall as its model.
+fn model_scale(look: EntityVisual, height: f64) -> f64 {
+    if look.height is .Some(target) && target.is_finite() && target > 0.0 {
+        let scale = target / height
+        return if scale < 8.0 { scale } else { 8.0 }
+    }
+    if look.baby { 0.5 } else { 1.0 }
+}
+
+/// Which faces of a box can be seen. The bottom never shows.
+@derive(Copy, Eq)
+pub struct IsoFaces {
+    pub up: bool = true
+    pub px: bool = true
+    pub nx: bool = true
+    pub pz: bool = true
+    pub nz: bool = true
+}
+
+/// A box for the isometric renderer. `cx`, `cy` and `cz` only set the drawing order.
+pub struct IsoBox {
+    pub cx: f64
+    pub cy: f64
+    pub cz: f64
+    pub x0: f64
+    pub x1: f64
+    pub y0: f64
+    pub y1: f64
+    pub z0: f64
+    pub z1: f64
+    /// Colour of the sides.
+    pub color: Rgb
+    pub top: Rgb
+    /// Set for parts of an entity: the turn about the box's centre, in radians.
+    pub yaw: Option<f64> = .None
+    pub alpha: f64 = 1.0
+    pub faces: IsoFaces = IsoFaces {}
+}
+
+/// The parts of an entity as turned boxes, in units of `scale` blocks from `origin`.
+pub fn entity_iso_boxes(e: SceneEntity, scale: f64, origin: Vec3) -> Vec<IsoBox> {
+    let model = entity_model(e)
+    let (s, c) = sin_cos(model.yaw)
+    let boxes: Vec<IsoBox> = Vec.with_capacity(model.parts.len())
+    for p in model.parts {
+        let x = (p.x0 + p.x1) / 2.0
+        let z = (p.z0 + p.z1) / 2.0
+        let cx = (e.x + x * c - z * s - origin.x) / scale
+        let cz = (e.z + x * s + z * c - origin.z) / scale
+        boxes.push(IsoBox {
+            cx, cy: (e.y + (p.y0 + p.y1) / 2.0 - origin.y) / scale, cz,
+            x0: cx - (p.x1 - p.x0) / 2.0 / scale, x1: cx + (p.x1 - p.x0) / 2.0 / scale,
+            y0: (e.y + p.y0 - origin.y) / scale, y1: (e.y + p.y1 - origin.y) / scale,
+            z0: cz - (p.z1 - p.z0) / 2.0 / scale, z1: cz + (p.z1 - p.z0) / 2.0 / scale,
+            color: p.color, top: p.color, yaw: .Some(model.yaw),
+        })
+    }
+    boxes
+}
+
+/// Where a ray meets a part, and how brightly the face it meets is lit.
+@derive(Copy) pub struct PartHit { pub distance: f64, pub light: f64 }
+
+/// The stretch of a ray that lies inside a part so far.
+@derive(Copy) struct Inside { near: f64, far: f64, light: f64 }
+
+@inline
+fn Inside.narrow(i: Inside, lo: f64, hi: f64, origin: f64, direction: f64, light: f64) -> Option<Inside> {
+    if direction.abs() < 1.0e-9 { return if origin < lo || origin > hi { .None } else { .Some(i) } }
+    let a = (lo - origin) / direction
+    let b = (hi - origin) / direction
+    let (enter, leave) = if a < b { (a, b) } else { (b, a) }
+    let next = i
+    if enter > next.near {
+        next.near = enter
+        next.light = light
+    }
+    if leave < next.far { next.far = leave }
+    if next.far < next.near { .None } else { .Some(next) }
+}
+
+/// Follows a ray from `origin` along `direction`, both in the entity's own coordinates.
+pub fn hit_part(p: ModelPart, origin: Vec3, direction: Vec3) -> Option<PartHit> {
+    let all = Inside { near: std.f64.NEG_INFINITY, far: std.f64.INFINITY, light: 1.0 }
+    let .Some(x) = all.narrow(p.x0, p.x1, origin.x, direction.x, 0.72) else { return .None }
+    let .Some(y) = x.narrow(p.y0, p.y1, origin.y, direction.y, 1.0) else { return .None }
+    let .Some(z) = y.narrow(p.z0, p.z1, origin.z, direction.z, 0.88) else { return .None }
+    if z.far <= 0.02 { return .None }
+    .Some(PartHit { distance: if z.near > 0.02 { z.near } else { 0.02 }, light: z.light })
+}
