@@ -27,6 +27,8 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `scan`            | `inspect` with `bounds`                         | `survey`, `validate_site`, snapshots, `plans` |
 | `entities`        | Every op; a spawn must set `owned:true`         | Other spawns (pack jobs)                      |
 | `biome`           | `list`, `get`, `locate`                         |                                               |
+| `player`          | Every action except `sequence`                  | `sequence`, managed-player selectors          |
+| `persistent_data` | `get`, `set`, `delete`, `list_keys`             |                                               |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
 shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
@@ -40,6 +42,8 @@ agents and per-player access, none of which exist here.
 - `reader.blood`: reads a box of blocks, in slices, with its chunks loaded if necessary.
 - `scan.blood`: the `scan` tool.
 - `entities.blood`, `biome.blood`: one tool each. `biome` keeps the biome list and the queue of
+  `locate` calls in the hub.
+- `player.blood`, `persistent.blood`: the `player` and `persistent_data` tools.
 - `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
@@ -118,7 +122,6 @@ and is no faster than zlib.
   callers, limits how many scans run at once and stops when the caller hangs up.
 - Jobs, agent events and bulk writes are not implemented.
 - `blocks` always probes whether chunks are loaded and always sends placement modes,
-  without checking that an older pack supports them. `entities` groups and `biome` do not check
-  either, and a pack from before `biome` never answers, so those calls time out.
+  without checking that an older pack supports them.
 - A ticking area whose removal fails stays in the world. TypeScript retries on shutdown.
 - Results over 32 KB are sent inline, because there are no resources to hold them.

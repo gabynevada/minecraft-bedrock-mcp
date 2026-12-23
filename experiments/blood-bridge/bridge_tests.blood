@@ -78,7 +78,7 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
         let tools = listed.field("result")?.field("tools")?
         let names: Vec<str> = []
         while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
-        assert names == ["execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "scan", "entities", "biome"]
+        assert names == ["execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "scan", "entities", "biome", "player", "persistent_data"]
         assert answer(hub, rpc("nope", "")).status == 404
         assert answer(hub, "{").status == 400
         assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).status == 400
@@ -168,8 +168,37 @@ test "revision 2 needs matching limits, and old player lists are ignored" {
     apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#)?
     assert s.players.len() == 1
     apply_metrics(mut s, r#"{"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#)?
-    assert s.players == [Player { name: "Bo", id: "7" }]
+    assert s.players == [Player { name: "Bo", id: "7", is_valid: false, is_loaded: false }]
     assert !s.knows(.None) && s.knows(.Some("secret")) && !s.knows(.Some("other"))
+}
+
+test "a player keeps every detail that the pack sends" {
+    let full: str = r#"{"name":"Bo","rawName":"Boss","uniqueId":"7","uuid":"u","deviceId":"","xuid":null,"isValid":true,"isLoaded":true}"#
+    let bo = read_player(std.json.Cursor.new(full))?
+    assert bo == Player { name: "Bo", id: "7", raw_name: "Boss", uuid: .Some("u"), device_id: .Some("") }
+    assert player_facts(bo).json() == r#"{"name":"Bo","rawName":"Boss","uniqueId":"7","uuid":"u","deviceId":"","xuid":null,"isValid":true,"isLoaded":true,"isLocalPlayer":false}"#
+}
+
+test "the usual player stays until they leave, even outside the list" {
+    let s = connected()
+    s.local = .Some(Player { name: "Lone", id: "" })
+    s.player_changed(Player { name: "Ada", id: "" }, true, -1)
+    assert s.local_name() == "Lone"
+    s.player_changed(Player { name: "Lone", id: "" }, false, -1)
+    assert s.local_name() == "Ada"
+    s.player_changed(Player { name: "Ada", id: "" }, false, -1)
+    assert s.local is .None
+}
+
+test "an old pack is refused before it gets a task that it does not know" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(connected())
+        defer Shared.release_mutex(move hub)
+        let code = try { need_owned_groups(hub, "")?; "" } catch { Outcome { code, outcome, .. } => "$code $outcome" }
+        assert code == "ENTITY_GROUPS_UNSUPPORTED not_started"
+        assert (biome_ask(hub, "")?).failed
+        assert Shared.with_mutex(hub, { s => s.queued() }) == 0
+    }
 }
 
 test "images follow the text of a result" {

@@ -48,7 +48,7 @@ struct Offer {
     tasks: Vec<Task>
 }
 
-/// Which reads the pack understands. Older packs leave some of them out.
+/// What the pack understands. Older packs leave some of it out.
 @derive(Copy, std.Eq)
 pub struct Features {
     /// `scan_region`, which reads a slice of a box.
@@ -61,6 +61,9 @@ pub struct Features {
     pub sparse: bool = false
     /// `loaded`, which says whether a box can be read.
     pub readiness: bool = false
+    /// Entities that are spawned, found and removed as a group.
+    pub entity_groups: bool = false
+    pub biomes: bool = false
 }
 
 /// The removal of a ticking area that no caller waits for.
@@ -72,6 +75,13 @@ pub struct Player {
     pub id: str
     /// The pack's own flag, which a dedicated server never sets.
     pub is_local: bool = false
+    /// The name tag, or empty when the pack gave none.
+    pub raw_name: str = ""
+    pub uuid: Option<str> = .None
+    pub device_id: Option<str> = .None
+    pub xuid: Option<str> = .None
+    pub is_valid: bool = true
+    pub is_loaded: bool = true
 }
 
 /// What the pack said about itself when it registered.
@@ -79,7 +89,7 @@ pub struct Registration {
     pub world: str
     pub players: Vec<Player>
     /// The player that tools use when no name is given.
-    pub local: str = ""
+    pub local: Option<Player> = .None
     pub roster: i64 = -1
     /// Set when both sides speak revision 2, which adds result receipts and offers.
     pub generation: Option<str> = .None
@@ -93,8 +103,8 @@ pub struct State {
     run: str
     pub world: str = "Unknown"
     pub players: Vec<Player> = []
-    /// The player that tools use when no name is given, or empty.
-    pub local: str = ""
+    /// The player that tools use when no name is given. The pack may leave it out of `players`.
+    pub local: Option<Player> = .None
     /// When the current connection began.
     pub connected_at: Option<std.time.Timestamp> = .None
     roster: i64 = -1
@@ -139,6 +149,7 @@ pub fn State.disconnect(mut s: State) {
     s.cleanups = []
     s.mixed = []
     s.players = []
+    s.local = .None
 }
 
 /// Drops a pack that stopped polling.
@@ -176,24 +187,31 @@ pub fn State.see_players(mut s: State, move players: Vec<Player>, roster: i64) {
     if roster < s.roster { return }
     s.roster = roster
     s.players = move players
-    s.keep_local()
+    let usual = s.local_name()
+    let i = s.players.find_index({ p => p.name == usual }) ?? 0
+    s.local = s.players.get_cloned(i)
 }
 
-/// Falls back to the first player when the usual one has left.
-fn State.keep_local(mut s: State) {
-    if s.players.any({ p => p.name == s.local }) { return }
-    s.local = if s.players.len() > 0 { s.players[0].name.clone() } else { "" }
-}
+/// The name of the player that tools use when no name is given, or empty.
+pub fn State.local_name(s: State) -> str { if s.local is .Some(p) { p.name.clone() } else { "" } }
 
 /// Applies one join or leave. An event older than the current list is ignored.
 pub fn State.player_changed(mut s: State, move player: Player, present: bool, roster: i64) {
     if roster >= 0 {
         if roster <= s.roster { return }
         s.roster = roster
+    } else if s.generation is .Some(_) {
+        // Revision 2 numbers every change.
+        return
     }
+    let usual = s.local_name() == player.name
     s.players.retain({ p => p.name != player.name })
-    if present { s.players.push(move player) }
-    s.keep_local()
+    if present {
+        if usual || s.local is .None { s.local = .Some(player.clone()) }
+        s.players.push(move player)
+    } else if usual {
+        s.local = s.players.get_cloned(0)
+    }
 }
 
 /// Whether a task leaves the world as it is. Any type not listed may change it.

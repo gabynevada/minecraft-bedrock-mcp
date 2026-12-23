@@ -83,6 +83,12 @@ const calls: [string, Record<string, unknown>][] = [
   ],
   ["effects", { op: "list", player: "Nobody" }],
   ["sounds", { op: "play_world", sound: "random.levelup", x: 3, y: -57, z: 3 }],
+  ...storeCalls(),
+  // Nobody is online, so these show the answers for a missing player.
+  ["player", { action: "list_all_players" }],
+  ["player", { action: "get_info" }],
+  ["player", { action: "get_location", player_name: "Nobody" }],
+  ["player", { action: "send_message", message: "hi", player_name: "Nobody" }],
   ["entities", { ...stand, count: 6 }],
   ["entities", { op: "query", entityType: "armor_stand", ...nearby }],
   ["entities", { op: "group_query", group_id: "$GROUP" }],
@@ -125,17 +131,78 @@ const calls: [string, Record<string, unknown>][] = [
   ["biome", { op: "locate", biome: "ice", ...origin }],
 ];
 
-/** Hides what must differ between two runs. */
+/** Writes, reads and deletes values of every kind, so that nothing is left for the next bridge. */
+function storeCalls(): [string, Record<string, unknown>][] {
+  const values: unknown[] = [
+    "text",
+    "",
+    "5",
+    "1e999",
+    'é 😀 \u2028 " \\ \n \u0001',
+    0,
+    -1.5,
+    1e-7,
+    123456789012,
+    true,
+    false,
+    null,
+    [],
+    { b: 1, 10: 2, 9: { a: [1.5, null, "é"] } },
+    "x".repeat(8000),
+  ];
+  const world = (op: string, more: object = {}): [string, object] => [
+    "persistent_data",
+    { op, scope: "world", ...more },
+  ];
+  const nobody = { scope: "player", player: "Nobody" };
+  const calls = [
+    world("list_keys"),
+    ...values.flatMap((value, i) => [
+      world("set", { key: `parity ${i}`, value }),
+      world("get", { key: `parity ${i}` }),
+    ]),
+    // More than Bedrock keeps in one string, though within the bridge's own limit.
+    world("set", { key: "parity long", value: "x".repeat(32 * 1024) }),
+    world("set", { key: "parity 0", value: 'odd key " é' }),
+    world("set", { key: 'parity " \\ é 😀', value: 1 }),
+    world("get", { key: 'parity " \\ é 😀' }),
+    world("get", { key: "never set" }),
+    world("set", { key: "mcp_agents:parity", value: 1 }),
+    world("delete", { key: "mcp_agents:parity" }),
+    world("list_keys"),
+    ...[...values.keys(), "long", '" \\ é 😀', "never set"].map((name) =>
+      world("delete", { key: `parity ${name}` })
+    ),
+    world("get", { key: "parity 0" }),
+    world("list_keys"),
+    ...[
+      { op: "list_keys" },
+      { op: "get", key: "k" },
+      { op: "set", key: "k", value: 1 },
+      { op: "delete", key: "k" },
+    ].map((call): [string, object] => [
+      "persistent_data",
+      { ...call, ...nobody },
+    ]),
+  ];
+  return calls as [string, Record<string, unknown>][];
+}
+
+/**
+ * Hides what must differ between two runs. Bedrock lists stored keys in an order that depends on
+ * what the world held before: two runs of the TypeScript bridge differ too. So keys are sorted.
+ */
 function settle(value: unknown): unknown {
   const changing = ["id", "timestamp", "executionMs", "nativeMs"];
   return JSON.parse(
-    JSON.stringify(value, (key, v: unknown) =>
-      changing.includes(key)
-        ? undefined
-        : /^(?:entity|unavailable)_ids$/.test(key)
-          ? (v as unknown[]).length
-          : v
-    ).replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "UUID")
+    JSON.stringify(value, (key, v: unknown) => {
+      if (changing.includes(key)) return undefined;
+      if (!Array.isArray(v)) return v;
+      if (/^(?:entity|unavailable)_ids$/.test(key)) return v.length;
+      if (key === "keys")
+        return (v as string[]).toSorted((a, b) => (a < b ? -1 : 1));
+      return v as unknown[];
+    }).replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "UUID")
   );
 }
 
@@ -178,7 +245,11 @@ for (const [tool, args] of calls) {
   if (JSON.stringify(args).includes("tickingarea add")) await Bun.sleep(1500);
 }
 
-const file = join(tmpdir(), "blood-parity-tools.json");
+// real.sh gives the runs that it compares a folder of their own.
+const file = join(
+  process.env["PARITY_DIR"] ?? tmpdir(),
+  "blood-parity-tools.json"
+);
 if (process.env["PARITY_FIRST"] === name || !existsSync(file)) {
   writeFileSync(file, JSON.stringify(results));
   console.log(`${name}: recorded ${results.length} results`);

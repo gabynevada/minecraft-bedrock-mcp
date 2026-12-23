@@ -169,10 +169,17 @@ fn is_group_id(id: str) -> bool {
     true
 }
 
-/// HUB WORKAROUND: `State` does not keep the capabilities that the pack registered with, so a pack
-/// without owned groups gets the task and refuses it. The TypeScript bridge refuses it first, with
-/// the code `ENTITY_GROUPS_UNSUPPORTED`. Check `ownedEntityGroups` here once `State` has it.
-fn need_owned_groups(_hub: Shared<Mutex<State>>) {}
+/// Ends the call when the pack is too old to know owned groups. `label` starts the message.
+fn need_owned_groups(hub: Shared<Mutex<State>>, label: str) fails { Outcome } {
+    if Shared.with_mutex(hub, { s => s.features.entity_groups }) { return }
+    fail Outcome {
+        success: false
+        message: "${label}Connected behavior pack does not support owned entity groups; rebuild and redeploy it."
+        code: "ENTITY_GROUPS_UNSUPPORTED"
+        outcome: "not_started"
+        retryable: .Some(true)
+    }
+}
 
 fn entities_group(hub: Shared<Mutex<State>>, args: Fields, op: str) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
@@ -181,7 +188,7 @@ fn entities_group(hub: Shared<Mutex<State>>, args: Fields, op: str) -> Outcome
     let id = args.filled("group_id")?
     if !is_group_id(id) { fail BadArgs { why: "group_id: Invalid UUID" } }
     need_world(hub, .None)?
-    need_owned_groups(hub)
+    need_owned_groups(hub, ENTITIES_GROUP_ERROR)?
     let got = ask(hub, ENTITIES_GROUP_ERROR, "\"type\":\"entityOp\",\"op\":\"$op\",\"owner\":\"$ENTITIES_OWNER\",\"groupId\":\"$id\"")?
     group_outcome(got, op == "group_remove") catch { std.json.Bad { .. } => failed("$ENTITIES_GROUP_ERROR$BAD_RESULT") }
 }
@@ -377,8 +384,10 @@ fn spawn_owned(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.s
         Outcome { outcome, .. } => unsure = outcome == "unknown",
     }
     if held { ground.settle(hub) }
-    need_owned_groups(hub)
-    let result = try { s.outcome(ask(hub, ENTITIES_SPAWN_ERROR, task)?, group)? } catch {
+    let result = try {
+        need_owned_groups(hub, ENTITIES_SPAWN_ERROR)?
+        s.outcome(ask(hub, ENTITIES_SPAWN_ERROR, task)?, group)?
+    } catch {
         std.json.Bad { .. } => failed("$ENTITIES_SPAWN_ERROR$BAD_RESULT"),
         lost => lost,
     }
@@ -387,8 +396,10 @@ fn spawn_owned(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.s
     if result.data.len() == 0 {
         // Some entities may exist, so the caller needs the handle that cleans them up.
         result.data = "{\"group_id\":\"$group\"}"
-        result.outcome = "unknown"
-        result.retryable = .Some(false)
+        if result.outcome.len() == 0 {
+            result.outcome = "unknown"
+            result.retryable = .Some(false)
+        }
     }
     result
 }

@@ -1,0 +1,293 @@
+/// The `player` tool: details, movement, items and messages for one player. It has every action
+/// of `src/tools/core/player.ts` except `sequence`, and no selectors for managed players.
+namespace bridge
+
+const PLAYER_DESCRIPTION: str = "PLAYER management: info/location/movement/inventory/abilities/gamemode. Actions: get_info/location (player details), teleport (move to x,y,z), face (change look direction), get_inventory (list held items), send_message, give_item, set_gamemode, add_levels, get/set_ability, get/check_tag, get_ping, list_all_players."
+const PLAYER_SCHEMA: str = r##"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"action":{"type":"string","const":"get_info"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_location"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_inventory"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_abilities"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_tags"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_ping"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"list_all_players"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"teleport"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"y_rot":{"type":"number","description":"Minecraft yaw rotation for teleport or face: 0=south, -90=east, 90=west, ±180=north"},"x_rot":{"type":"number","description":"Minecraft pitch rotation for teleport or face: -90=look up, 0=level, 90=look down"},"x":{"type":"number","description":"X coordinate (for teleport)"},"y":{"type":"number","description":"Y coordinate (for teleport)"},"z":{"type":"number","description":"Z coordinate (for teleport)"}},"required":["action","x","y","z"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"face"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"x_rot":{"type":"number","description":"Minecraft pitch rotation for teleport or face: -90=look up, 0=level, 90=look down"},"face_direction":{"type":"string","enum":["north","south","east","west"],"description":"Cardinal direction to face (for face action). y_rot/x_rot take precedence if also provided."},"y_rot":{"type":"number","description":"Minecraft yaw rotation for teleport or face: 0=south, -90=east, 90=west, ±180=north"}},"required":["action","y_rot"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"face"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"x_rot":{"type":"number","description":"Minecraft pitch rotation for teleport or face: -90=look up, 0=level, 90=look down"},"y_rot":{"type":"number","description":"Minecraft yaw rotation for teleport or face: 0=south, -90=east, 90=west, ±180=north"},"face_direction":{"type":"string","enum":["north","south","east","west"],"description":"Cardinal direction to face (for face action). y_rot/x_rot take precedence if also provided."}},"required":["action","face_direction"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"send_message"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"message":{"type":"string","minLength":1,"description":"Message to send to player"}},"required":["action","message"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"give_item"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"amount":{"type":"number","minimum":1,"maximum":64,"description":"Item amount (1-64)"},"keep_on_death":{"type":"boolean","description":"Keep item on death (optional)"},"item_id":{"type":"string","minLength":1,"description":"Item ID to give (e.g., minecraft:diamond, minecraft:iron_sword)"},"can_destroy":{"type":"array","items":{"type":"string"}},"can_place_on":{"type":"array","items":{"type":"string"}}},"required":["action","item_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"set_gamemode"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"gamemode":{"type":"string","enum":["survival","creative","adventure","spectator"],"description":"Game mode to set"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"add_levels"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"levels":{"type":"number","minimum":1,"description":"Experience levels to add"}},"required":["action","levels"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"set_ability"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"ability":{"type":"string","enum":["mayfly","mute","worldbuilder"],"description":"Player ability to modify"},"ability_value":{"type":"boolean","description":"Enable or disable the ability"}},"required":["action","ability","ability_value"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"check_tag"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"tag":{"type":"string","minLength":1,"description":"Tag to check for"}},"required":["action","tag"],"additionalProperties":false}]}"##
+
+const PLAYER_ERROR: str = "Player operation error: "
+
+/// Text with the player's name between its two parts.
+struct PlayerText { before: str, after: str = "" }
+
+fn PlayerText.with(t: PlayerText, name: str) -> str { "${t.before}$name${t.after}" }
+
+/// What a checked call does once its player is known.
+enum PlayerWork {
+    List,
+    Info,
+    Location,
+    Ping,
+    /// Returns the data of one pack operation as it is.
+    Fetch { op: str, label: str },
+    CheckTag { tag: str },
+    Tell { message: str },
+    /// Runs a command and reports `result`, which may be empty.
+    Command { command: PlayerText, message: PlayerText, result: str },
+}
+
+fn player_any(args: Fields, name: str) -> Option<f64> fails { BadArgs } {
+    args.number(name, -std.f64.MAX, std.f64.MAX)?
+}
+
+fn player_work(action: str, args: Fields) -> PlayerWork fails { BadArgs } {
+    match action {
+        "teleport" => player_teleport(args)?,
+        "face" => player_face(args)?,
+        "give_item" => player_give(args)?,
+        "send_message" => {
+            args.only(["action", "player_name", "message"])?
+            PlayerWork.Tell { message: args.filled("message")? }
+        },
+        "set_gamemode" => {
+            args.only(["action", "player_name", "gamemode"])?
+            let mode = args.word("gamemode", ["survival", "creative", "adventure", "spectator"])?
+            PlayerWork.Command {
+                command: PlayerText { before: "gamemode ${mode ?? "survival"} " }
+                message: PlayerText { before: if mode is .Some(m) { "Game mode set to $m for " } else { "Game mode reset to default for " } }
+                result: ""
+            }
+        },
+        "add_levels" => {
+            args.only(["action", "player_name", "levels"])?
+            let levels = js_number(need(args.number("levels", 1.0, std.f64.MAX)?, "levels")?)
+            PlayerWork.Command {
+                command: PlayerText { before: "xp ${levels}L " }
+                message: PlayerText { before: "Added $levels levels to " }
+                result: ""
+            }
+        },
+        "set_ability" => {
+            args.only(["action", "player_name", "ability", "ability_value"])?
+            let ability = need(args.word("ability", ["mayfly", "mute", "worldbuilder"])?, "ability")?
+            let on = need(args.flag("ability_value")?, "ability_value")?
+            PlayerWork.Command {
+                command: PlayerText { before: "ability ", after: " $ability $on" }
+                message: PlayerText { before: "Ability $ability set to $on for " }
+                result: ""
+            }
+        },
+        "check_tag" => {
+            args.only(["action", "player_name", "tag"])?
+            PlayerWork.CheckTag { tag: args.filled("tag")? }
+        },
+        _ => {
+            args.only(["action", "player_name"])?
+            match action {
+                "list_all_players" => PlayerWork.List,
+                "get_info" => PlayerWork.Info,
+                "get_location" => PlayerWork.Location,
+                "get_ping" => PlayerWork.Ping,
+                "get_inventory" => PlayerWork.Fetch { op: "getInventory", label: "Inventory" },
+                "get_abilities" => PlayerWork.Fetch { op: "getAbilities", label: "Abilities" },
+                _ => PlayerWork.Fetch { op: "getTags", label: "Tags" },
+            }
+        },
+    }
+}
+
+fn player_teleport(args: Fields) -> PlayerWork fails { BadArgs } {
+    args.only(["action", "player_name", "x", "y", "z", "y_rot", "x_rot"])?
+    let x = js_number(need(player_any(args, "x")?, "x")?)
+    let y = js_number(need(player_any(args, "y")?, "y")?)
+    let z = js_number(need(player_any(args, "z")?, "z")?)
+    let yaw = player_any(args, "y_rot")?
+    let pitch = player_any(args, "x_rot")? ?? 0.0
+    // As in TypeScript, a pitch without a yaw has no effect.
+    let turn: str = if yaw is .Some(angle) { " ${js_number(angle)} ${js_number(pitch)}" } else { "" }
+    PlayerWork.Command {
+        command: PlayerText { before: "tp ", after: " $x $y $z$turn" }
+        message: PlayerText { before: "Teleported ", after: " to $x, $y, $z" }
+        result: "{\"x\":$x,\"y\":$y,\"z\":$z}"
+    }
+}
+
+fn player_face(args: Fields) -> PlayerWork fails { BadArgs } {
+    args.only(["action", "player_name", "y_rot", "x_rot", "face_direction"])?
+    let side = args.word("face_direction", ["north", "south", "east", "west"])?
+    let pitch = js_number(player_any(args, "x_rot")? ?? 0.0)
+    let yaw = js_number(player_any(args, "y_rot")? ?? match need(side, "face_direction or y_rot")? {
+        "south" => 0.0,
+        "west" => 90.0,
+        "north" => 180.0,
+        _ => -90.0,
+    })
+    PlayerWork.Command {
+        command: PlayerText { before: "tp ", after: " ~ ~ ~ $yaw $pitch" }
+        message: PlayerText { before: "", after: " now facing yRot=$yaw, xRot=$pitch" }
+        result: "{\"y_rot\":$yaw,\"x_rot\":$pitch}"
+    }
+}
+
+fn player_give(args: Fields) -> PlayerWork fails { BadArgs } {
+    args.only(["action", "player_name", "item_id", "amount", "keep_on_death", "can_destroy", "can_place_on"])?
+    let item = args.filled("item_id")?
+    let amount = js_number(args.number("amount", 1.0, 64.0)? ?? 1.0)
+    // The TypeScript bridge checks these three as well and then leaves them out of the command.
+    let _ = args.flag("keep_on_death")?
+    player_strings(args, "can_destroy")?
+    player_strings(args, "can_place_on")?
+    let id = if item.contains(":") { std.text.lower(item) } else { "minecraft:$item" }
+    PlayerWork.Command {
+        command: PlayerText { before: "give ", after: " $id $amount" }
+        message: PlayerText { before: "Gave $amount $item to " }
+        result: ""
+    }
+}
+
+/// Refuses a member that is there but is not a list of strings.
+fn player_strings(args: Fields, name: str) fails { BadArgs } {
+    let raw = args.raw(name) ?? return
+    let is_list = try {
+        let list = std.json.Cursor.new(raw)
+        let good = list.kind()? is .Array
+        while good {
+            let item = list.next_elem()? ?? break
+            good = item.kind()? is .Str
+        }
+        good
+    } catch { std.json.Bad { .. } => false }
+    if !is_list { fail BadArgs { why: "$name: Invalid input: expected array of strings" } }
+}
+
+/// The named player, or the usual one when the name is absent or empty.
+fn player_find(hub: Shared<Mutex<State>>, wanted: str) -> Player fails { Outcome } {
+    let found = Shared.with_mutex(hub, { s =>
+        if wanted.len() == 0 { return s.local.clone() }
+        for p in s.players { if p.name == wanted { return Option.Some(p.clone()) } }
+        Option<Player>.None
+    })
+    if found is .Some(p) { return p.clone() }
+    let why = if wanted.len() > 0 { "Player $wanted not found" } else { "No player available" }
+    fail Outcome { success: false, message: why, code: "TOOL_ERROR" }
+}
+
+fn player_text(value: Option<str>) -> str { if value is .Some(text) { std.json.encode(text) } else { "null" } }
+
+fn player_facts(p: Player) -> Fields {
+    let facts = Fields {}
+    facts.set_str("name", p.name)
+    facts.set_str("rawName", if p.raw_name.len() > 0 { p.raw_name.clone() } else { p.name.clone() })
+    facts.set("uniqueId", if p.id.len() > 0 { std.json.encode(p.id) } else { "null" })
+    facts.set("uuid", player_text(p.uuid))
+    facts.set("deviceId", player_text(p.device_id))
+    facts.set("xuid", player_text(p.xuid))
+    facts.set("isValid", "${p.is_valid}")
+    facts.set("isLoaded", "${p.is_loaded}")
+    facts.set("isLocalPlayer", "${p.is_local}")
+    facts
+}
+
+fn player_list(hub: Shared<Mutex<State>>, now: i64) -> Outcome {
+    let players = Shared.with_mutex(hub, { s => s.players.clone() })
+    let rows: Vec<str> = []
+    for p in players {
+        let facts = player_facts(p)
+        let row = Fields {}
+        for name in ["name", "isLocalPlayer", "isValid", "isLoaded"] { row.set(name, facts.raw(name) ?? "null") }
+        rows.push(row.json())
+    }
+    let data = Fields {}
+    data.set_str("action", "list_all_players")
+    data.set("result", "[${std.text.join(rows, ",")}]")
+    data.set("timestamp", "$now")
+    done("Found ${players.len()} players online", data)
+}
+
+/// Runs one read-only pack operation on a player.
+fn player_ask(hub: Shared<Mutex<State>>, name: str, op: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    let who: str = std.json.encode(name)
+    ask_ok(hub, PLAYER_ERROR, "\"type\":\"playerOp\",\"op\":\"$op\",\"playerName\":$who")?
+}
+
+/// Degrees clockwise from north, with two decimals, for a Minecraft yaw.
+fn player_compass(yaw: f64) -> f64 {
+    let turned = ((yaw + 180.0) % 360.0 + 360.0) % 360.0
+    bridge.render.js_round(turned * 100.0) / 100.0
+}
+
+fn player_location(feet: str, pose: str) -> str fails { std.json.Bad } {
+    let at = std.json.Cursor.new(feet)
+    let yaw = std.json.Cursor.new(pose).field("yRot")?.as_f64()?
+    let x = js_number(at.field("x")?.as_f64()?)
+    let y = js_number(at.field("y")?.as_f64()?.floor())
+    let z = js_number(at.field("z")?.as_f64()?)
+    "{\"x\":$x,\"y\":$y,\"z\":$z,\"rotation\":{\"minecraft_yaw\":${js_number(yaw)},\"compass_bearing\":${js_number(player_compass(yaw))}}}"
+}
+
+fn player_has_tag(tags: str, tag: str) -> bool fails { std.json.Bad } {
+    let list = std.json.Cursor.new(tags)
+    while list.next_elem()? is .Some(item) {
+        if item.kind()? is .Str && item.as_str()? == tag { return true }
+    }
+    false
+}
+
+/// A number of milliseconds, or `None`: Bedrock's scripting API does not report ping.
+fn player_ping(data: str) -> Option<str> {
+    let ms = std.json.Cursor.new(data).as_f64() catch { std.json.Bad { .. } => return .None }
+    .Some(js_number(ms))
+}
+
+fn player(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    let actions = [
+        "get_info", "get_location", "teleport", "face", "get_inventory", "send_message", "give_item", "set_gamemode"
+        "add_levels", "get_abilities", "set_ability", "get_tags", "check_tag", "get_ping", "list_all_players"
+    ]
+    let action = need(args.word("action", actions)?, "action")?
+    let work = player_work(action, args)?
+    let wanted = args.text("player_name")? ?? ""
+    if !is_online(hub) { fail Outcome { success: false, message: "World not available for player operations.", code: "TOOL_ERROR" } }
+    if work is .List { return player_list(hub, wall_ms()) }
+    let who = player_find(hub, wanted)?
+    let name = who.name.clone()
+    let quoted: str = std.json.encode(name)
+    let (message, result): (str, str) = match work {
+        .Tell { message } => return run_command(hub, "tell $quoted $message"),
+        .Command { command, message, result } => {
+            let _ = ask_ok(hub, PLAYER_ERROR, command_task(command.with(quoted)))?
+            (message.with(name), result.clone())
+        },
+        .Info | .List => ("Player info retrieved for $name", player_facts(who).json()),
+        .Location => {
+            let feet = need_data(player_ask(hub, name, "getLocation")?, PLAYER_ERROR)?
+            let pose = need_data(player_ask(hub, name, "query")?, PLAYER_ERROR)?
+            let place = player_location(feet, pose) catch { std.json.Bad { .. } => fail failed("$PLAYER_ERROR$BAD_RESULT") }
+            ("Location and rotation retrieved for $name (y = feet block)", place)
+        },
+        .Fetch { op, label } => ("$label retrieved for $name", need_data(player_ask(hub, name, op)?, PLAYER_ERROR)?),
+        .CheckTag { tag } => {
+            let tags = need_data(player_ask(hub, name, "getTags")?, PLAYER_ERROR)?
+            let has = player_has_tag(tags, tag) catch { std.json.Bad { .. } => fail failed("$PLAYER_ERROR$BAD_RESULT") }
+            ("Tag $tag ${if has { "found" } else { "not found" }} for $name", "$has")
+        },
+        .Ping => match player_ping(player_ask(hub, name, "getPing")?.data) {
+            .Some(ms) => ("Ping retrieved for $name: ${ms}ms", ms.clone()),
+            .None => ("Ping unavailable for $name: the Bedrock scripting API does not expose it.", "null"),
+        },
+    }
+    let data = Fields {}
+    data.set_str("action", action)
+    if result.len() > 0 { data.set("result", result) }
+    data.set_str("targetPlayer", name)
+    data.set("timestamp", "${wall_ms()}")
+    done(message, data)
+}
+
+test "a yaw becomes a compass bearing" {
+    let bearings = [player_compass(0.0), player_compass(-90.0), player_compass(90.0), player_compass(180.0), player_compass(-720.5)]
+    assert bearings == [180.0, 90.0, 270.0, 0.0, 179.5]
+}
+
+test "a location names the block that the feet are in" {
+    let place = player_location(r#"{"x":-0.5,"y":-0.5,"z":3}"#, r#"{"yRot":-90}"#) ?? "bad"
+    assert place == r#"{"x":-0.5,"y":-1,"z":3,"rotation":{"minecraft_yaw":-90,"compass_bearing":90}}"#
+    assert (player_location("{}", r#"{"yRot":0}"#) ?? "refused") == "refused"
+}
+
+test "only a text element matches a tag" {
+    let found = [player_has_tag(r#"[5,"vip"]"#, "vip") ?? false, player_has_tag(r#"[5,["5"]]"#, "5") ?? true]
+    assert found == [true, false]
+}

@@ -32,7 +32,7 @@ fn flag(capabilities: Option<std.json.Cursor>, key: str) -> bool {
     given.as_bool() ?? false
 }
 
-/// What the pack says it can read. A feature without the one it builds on does not count.
+/// What the pack says it can do. A feature without the one it builds on does not count.
 fn read_features(hello: std.json.Cursor) -> Features {
     let c = member(hello, "capabilities")
     let regions = flag(c, "regionReads")
@@ -43,19 +43,29 @@ fn read_features(hello: std.json.Cursor) -> Features {
         ranges: regions && flag(c, "regionRanges")
         sparse: uniform && flag(c, "sparseRegions")
         readiness: flag(c, "regionReadiness")
+        entity_groups: flag(c, "ownedEntityGroups")
+        biomes: flag(c, "biomes")
     }
 }
 
+/// A text member, or `None` when it is absent or `null`.
+fn text_member(c: std.json.Cursor, key: str) -> Option<str> {
+    let given = member(c, key) ?? return .None
+    try { Option.Some(given.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
 fn read_player(p: std.json.Cursor) -> Player fails { std.json.Bad } {
-    let id = match member(p, "uniqueId") {
-        .Some(given) => if given.kind()? is .Str { given.as_str()? } else { "" },
-        .None => "",
+    Player {
+        name: p.field("name")?.as_str()?
+        id: text_member(p, "uniqueId") ?? ""
+        is_local: flag(.Some(p), "isLocalPlayer")
+        raw_name: text_member(p, "rawName") ?? ""
+        uuid: text_member(p, "uuid")
+        device_id: text_member(p, "deviceId")
+        xuid: text_member(p, "xuid")
+        is_valid: flag(.Some(p), "isValid")
+        is_loaded: flag(.Some(p), "isLoaded")
     }
-    let is_local = match member(p, "isLocalPlayer") {
-        .Some(flag) => flag.as_bool() ?? false,
-        .None => false,
-    }
-    Player { name: p.field("name")?.as_str()?, id, is_local }
 }
 
 fn read_players(given: std.json.Cursor) -> Vec<Player> fails { std.json.Bad } {
@@ -75,8 +85,8 @@ fn roster_of(body: std.json.Cursor) -> i64 {
 fn read_registration(body: [u8]) -> Registration fails { std.json.Bad } {
     let hello = std.json.Cursor.new(body)
     let local = match member(hello, "localPlayer") {
-        .Some(p) => if p.kind()? is .Object { read_player(p)?.name.clone() } else { "" },
-        .None => "",
+        .Some(p) => if p.kind()? is .Object { Option.Some(read_player(p)?) } else { Option<Player>.None },
+        .None => Option<Player>.None,
     }
     Registration {
         local
@@ -115,9 +125,10 @@ fn apply_event(mut s: State, body: [u8]) fails { std.json.Bad } {
     s.player_changed(move player, kind != "playerLeave", roster_of(event))
 }
 
-/// Metrics carry the full player list, which repairs any missed event.
+/// On revision 2, metrics carry the full player list, which repairs any missed event.
 fn apply_metrics(mut s: State, body: [u8]) fails { std.json.Bad } {
     let metrics = std.json.Cursor.new(body)
+    if s.generation is .None { return }
     if member(metrics, "players") is .Some(list) { s.see_players(read_players(list)?, roster_of(metrics)) }
 }
 
@@ -237,7 +248,7 @@ layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
                 }
                 let f = r.features
                 let extra: str = if r.generation is .Some(_) {
-                    ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true,\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness}}"
+                    ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true,\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes}}"
                 } else { "" }
                 let wall = std.sys.Clock.wall()
                 let token = Shared.with_mutex(hub, { mut s =>

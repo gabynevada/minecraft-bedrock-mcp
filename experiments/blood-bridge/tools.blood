@@ -441,6 +441,8 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
             "scan" => scan(hub, args)?,
             "entities" => entities(hub, given)?,
             "biome" => biome(hub, given)?,
+            "player" => player(hub, given)?,
+            "persistent_data" => persistent_data(hub, given)?,
             _ => return .None,
         }
     } catch {

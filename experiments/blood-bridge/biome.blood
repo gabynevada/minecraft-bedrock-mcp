@@ -43,6 +43,19 @@ fn biome(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
     }
 }
 
+/// Runs a `biomeOp`. An older pack would never answer it, so such a pack is refused here.
+fn biome_ask(hub: Shared<Mutex<State>>, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    if Shared.with_mutex(hub, { s => s.connected && !s.features.biomes }) {
+        return Answer {
+            failed: true
+            message: "The connected behavior pack does not support biome queries; rebuild and redeploy it."
+            data: "null"
+            raw: "{}"
+        }
+    }
+    ask(hub, BIOME_ERROR, task)?
+}
+
 // ── The biome registry ─────────────────────────────────────────────────────
 
 /// One biome that the game knows.
@@ -69,7 +82,7 @@ fn read_biomes(list: str) -> Vec<Biome> fails { std.json.Bad } {
 fn known_biomes(hub: Shared<Mutex<State>>) -> Vec<Biome> needs { std.sys.Clock } fails { Outcome } {
     try {
         if kept_biomes(hub) is .Some(list) { return read_biomes(list)? }
-        let got = ask(hub, BIOME_ERROR, "\"type\":\"biomeOp\",\"op\":\"list\"")?
+        let got = biome_ask(hub, "\"type\":\"biomeOp\",\"op\":\"list\"")?
         if got.failed {
             let why = if got.message.len() > 0 { got.message.clone() } else { "list failed" }
             fail failed("$BIOME_ERROR$why")
@@ -242,7 +255,7 @@ fn place_text(at: std.json.Cursor) -> str fails { std.json.Bad } {
 // ── get ────────────────────────────────────────────────────────────────────
 
 fn get_biome(hub: Shared<Mutex<State>>, from: str) -> Outcome needs { std.sys.Clock } fails { Outcome } {
-    let got = ask(hub, BIOME_ERROR, "\"type\":\"biomeOp\",\"op\":\"get\",$from")?
+    let got = biome_ask(hub, "\"type\":\"biomeOp\",\"op\":\"get\",$from")?
     biome_outcome(got) catch { std.json.Bad { .. } => failed("$BIOME_ERROR$BAD_RESULT") }
 }
 
@@ -387,7 +400,7 @@ fn search_biome(hub: Shared<Mutex<State>>, target: Biome, dimension: str, start:
     let size = BIOME_FIRST_BOX
     loop {
         let last = size >= widest
-        let got = ask(hub, BIOME_ERROR, locate_task(target.id, if last { widest } else { size }, start))?
+        let got = biome_ask(hub, locate_task(target.id, if last { widest } else { size }, start))?
         let seen = read_located(got, mut cost)?
         if seen.found is .Some(at) {
             let best = refine_biome(hub, target.id, seen, at, mut cost)?
@@ -500,8 +513,7 @@ fn found_biome(hub: Shared<Mutex<State>>, target: Biome, seen: Located, at: Flat
 //
 // HUB WORKAROUND: this tool needs two things that outlive a call, and `State` has no field for
 // either. Until it has, they sit among the pending tasks under IDs that no task can have. That
-// only adds to `pendingCount` in the pack's status. Replace them with fields of `State`, and check
-// the pack's `biomes` capability there too: an older pack never answers a `biomeOp`.
+// only adds to `pendingCount` in the pack's status. Replace them with fields of `State`.
 
 const BIOME_LIST_KEY: str = "biome list "
 const BIOME_TURN_KEY: str = "biome turn "
