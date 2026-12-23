@@ -47,6 +47,12 @@ jobs:
       - name: Build
         run: bun run build
 
+      - name: Test native executable
+        run: bun run test:smoke
+
+      - name: Test ahead-of-time compiled code
+        run: bun run test:native
+
       - name: Check generated behavior pack sources and output are up to date
         run: git diff --exit-code -- behavior-pack/src behavior-pack/scripts
 

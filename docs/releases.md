@@ -13,13 +13,18 @@ bun install --frozen-lockfile
 bun run release:package
 ```
 
-This builds the pack and bridge and creates `release/` containing:
+This builds the pack and creates `release/` containing:
 
 - `bedrock-mcp-pack-VERSION.mcpack`: compiled add-on, manifest, and MIT notice.
-- `bedrock-mcp-bridge-VERSION.tar.gz`: source, compiled bridge, setup and deployment
+- `bedrock-mcp-bridge-VERSION.tar.gz`: source, setup and deployment
   files, world fixture, documentation, and runtime dependency notices. Extract
   it into an empty directory and follow the Docker-only quick start in the README.
-- `SHA256SUMS`: checksums for both artifacts.
+- `SHA256SUMS`: checksums for these artifacts and any native archives present.
+
+`bun run release:binary` compiles, smoke-tests and packages the bridge executable
+as `bedrock-mcp-native-VERSION-OS-ARCH.tar.gz` for the current platform. It needs
+no Bun installation at run time. Linux archives require glibc; the Docker image
+builds its own musl executable.
 
 No BDS executable, local `.env`, personal world, or installed dependency tree
 is bundled. BDS is downloaded separately after the operator accepts its EULA.
@@ -41,8 +46,9 @@ and included client read the same package version automatically.
 The release workflow:
 
 1. Detects a version change; ordinary commits with the same version are skipped.
-2. Builds the pack, bridge, archives, checksums, and dependency notices.
-3. Runs typechecks, lint, formatting, unit tests, generated-output checks, and
+2. Compiles native archives on Linux x64, Linux arm64 and macOS arm64 runners,
+   then builds the pack, source archive, checksums, and dependency notices.
+3. Runs typechecks, lint, formatting, unit tests (interpreted and compiled), generated-output checks, and
    the real-BDS core suites. Failure stops publication.
 4. Creates `vVERSION` at the tested commit, builds and pushes the versioned GHCR
    image, and attaches the release artifacts.

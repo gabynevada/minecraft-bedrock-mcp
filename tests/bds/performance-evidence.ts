@@ -56,9 +56,9 @@ async function memory(service: string) {
 export async function snapshot() {
   const raw = await run(
     "bridge",
-    "bun",
-    "-e",
-    'const r=await fetch("http://127.0.0.1:8059/api/status");if(!r.ok)throw Error(String(r.status));console.log(await r.text())'
+    "wget",
+    "-qO-",
+    "http://127.0.0.1:8059/api/status"
   );
   const { performance, ...state } = status.parse(JSON.parse(raw));
   return {

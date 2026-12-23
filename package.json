@@ -3,18 +3,19 @@
   "version": "0.1.0",
   "description": "In-world MCP automation for Minecraft Bedrock Dedicated Server through an HTTP-polling behavior pack",
   "type": "module",
-  "main": "dist/server-pack.js",
   "scripts": {
     "controller": "bun src/controller/cli.ts",
     "benchmark:embodied": "bun tests/bds/embodied-benchmark.ts",
     "agent:embodied": "bun src/controller/embodied/cli.ts",
     "player:jev": "bun src/controller/player/cli.ts",
-    "build": "tsc",
-    "start": "bun dist/server-pack.js",
+    "build": "bun compile src/cli.ts --outfile dist/bedrock-mcp",
+    "start": "dist/bedrock-mcp",
     "dev": "bun run src/server-pack.ts",
     "debug": "bun --inspect src/server-pack.ts",
     "pack:build": "cd behavior-pack && bun install --frozen-lockfile && bun run build",
     "test": "bun test --parallel=4",
+    "test:native": "bun test --aot --parallel=4",
+    "test:smoke": "bun tests/native-smoke.ts",
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage",
     "test:auto": "bun run tests/auto-test.ts",
@@ -28,7 +29,8 @@
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "setup": "bash scripts/setup.sh",
-    "release:package": "bash scripts/package-release.sh"
+    "release:package": "bash scripts/package-release.sh",
+    "release:binary": "bash scripts/package-binary.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "^2.6.0",
@@ -38,8 +40,7 @@
   "devDependencies": {
     "@types/bun": "^1.5.0",
     "bedrock-protocol": "^3.62.0",
-    "prismarine-nbt": "^2.8.0",
-    "typescript": "^7.1.2"
+    "prismarine-nbt": "^2.8.0"
   },
   "overrides": {
     "cmake-js": "9.0.0",

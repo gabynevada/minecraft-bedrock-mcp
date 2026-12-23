@@ -7,15 +7,28 @@ Use Bun **1.5.0 or newer**. CI and Docker images pin **1.5.0**.
 
 ```bash
 bun run dev      # run TypeScript source directly (no build step)
-bun run build    # type-check + emit ESM to dist/ via tsc
-bun start        # run the compiled dist/server-pack.js
+bun run build    # type-check + compile the native dist/bedrock-mcp executable
+bun start        # run the compiled executable
+bun run test:native  # run the test suite as ahead-of-time compiled code
 bun run test     # run the test suite in four parallel workers
 ```
 
 `bun run typecheck` and `bun run typecheck:tests` use
 [`bun check`](https://bun.com/docs/runtime/check) with the bridge and test
-TypeScript configurations. Keep TypeScript installed: `bun run build` and the
-behavior-pack build still use `tsc` to emit JavaScript and declaration files.
+TypeScript configurations. Only the behavior-pack build uses `tsc`, to emit
+the JavaScript modules that Bedrock loads.
+
+## Native executable
+
+`bun run build` uses [`bun compile`](https://bun.com/docs/compiler/executables),
+which Bun labels experimental. `src/cli.ts` is the entry point: it runs the bridge,
+or calls a running one with `bedrock-mcp call [tool '{"argument":"value"}']`.
+`Dockerfile.bridge` ships only this executable, without Bun or the sources.
+
+- It cannot cross-compile. Build on the platform and architecture you target.
+- It does not read `.env` or `bunfig.toml`. Set real environment variables.
+- Worker paths must stay constant so the compiler can embed them.
+- Breakpoints are not supported. Use `bun run debug` on the sources.
 
 `bun run format` and `bun run format:check` use
 [`bun fmt`](https://bun.com/docs/format), which reads the existing
@@ -23,10 +36,6 @@ behavior-pack build still use `tsc` to emit JavaScript and declaration files.
 `bun fmt --changed=origin/main` can format only changes from the main branch.
 `bun run lint` uses [`bun lint`](https://bun.com/docs/lint) with type-aware rules.
 It reads `.oxlintrc.json` without an `oxlint` dependency.
-
-After switching revisions that remove or rename source files, remove `dist/`
-before running `bun run build`. TypeScript emits current modules but does not
-delete obsolete output from earlier builds.
 
 ## Dependency updates
 

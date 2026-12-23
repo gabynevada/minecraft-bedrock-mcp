@@ -5,7 +5,8 @@ pack. The pack polls the bridge over HTTP; there is no `/connect` step.
 
 ## Project layout
 
-- `src/`: MCP server, tools, and bridge.
+- `src/`: MCP server, tools, and bridge. `src/cli.ts` is the entry point of the
+  native executable that `bun run build` compiles.
 - `behavior-pack/src/`: in-game code; `behavior-pack/scripts/` is committed
   compiler output. Rebuild the pack when changing its source.
 - `tests/`: Bun tests and real-Bedrock integration fixtures.

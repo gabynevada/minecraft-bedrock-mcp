@@ -43,7 +43,7 @@ server finishes starting, check a real round trip through the behavior pack:
 
 ```sh
 docker compose -f compose.quickstart.yml exec -T bridge \
-  bun tools/mcp-client.ts world '{"action":"get_time"}'
+  bedrock-mcp call world '{"action":"get_time"}'
 ```
 
 The container already has its token. Other MCP clients must receive `MCP_BRIDGE_TOKEN`
@@ -62,7 +62,7 @@ This bridge requires **MCP 2026-07-28**. Use a compatible host and the repositor
 using the included container client:
 
 ```sh
-docker compose -f compose.quickstart.yml exec -T bridge bun tools/mcp-client.ts
+docker compose -f compose.quickstart.yml exec -T bridge bedrock-mcp call
 ```
 
 The default URL is `http://localhost:8060/mcp`; set `MCP_URL` for another bridge.

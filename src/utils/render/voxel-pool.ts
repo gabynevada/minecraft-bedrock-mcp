@@ -121,10 +121,8 @@ export class VoxelPool {
   }
 
   private open(): Slot {
-    const path = import.meta.url.endsWith(".ts")
-      ? "./voxel-worker.ts"
-      : "./voxel-worker.js";
-    const worker = new Worker(new URL(path, import.meta.url));
+    // `bun compile` embeds the worker only while this path stays constant.
+    const worker = new Worker(new URL("./voxel-worker.ts", import.meta.url));
     const slot = { worker };
     this.slots.add(slot);
     worker.on("message", (response: { images?: ToolImage[]; error?: string }) =>

@@ -590,10 +590,8 @@ const splitEnvList = (name: string): string[] | undefined => {
   return parts.length > 0 ? parts : undefined;
 };
 
-// Only run the server when executed directly (`bun src/server-pack.ts` or the
-// built `dist/server-pack.js`). Importing this module (e.g. from the
-// integration-test harness) must not bind ports or install signal handlers.
-if (import.meta.main) {
+/** Start the bridge from process arguments and environment. */
+export function main(): void {
   const server = new MinecraftPackMCPServer();
 
   void server.start(
@@ -614,3 +612,7 @@ if (import.meta.main) {
   process.on("SIGINT", () => void server.shutdown("SIGINT"));
   process.on("SIGTERM", () => void server.shutdown("SIGTERM"));
 }
+
+// Importing this module (from the executable entry point or the integration-test
+// harness) must not bind ports or install signal handlers.
+if (import.meta.main) main();
