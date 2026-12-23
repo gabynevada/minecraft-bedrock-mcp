@@ -107,9 +107,9 @@ async function status(label: string): Promise<Data> {
       "exec",
       "-T",
       "bridge",
-      "bun",
-      "-e",
-      'const r = await fetch("http://127.0.0.1:8059/api/status"); if (!r.ok) throw new Error(String(r.status)); console.log(await r.text());',
+      "wget",
+      "-qO-",
+      "http://127.0.0.1:8059/api/status",
     ],
     { timeout: 15000, maxBuffer: 1024 * 1024 }
   );

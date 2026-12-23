@@ -103,9 +103,9 @@ async function measure(label: string): Promise<void> {
   const { stdout } = await exec("docker", [
     ...compose,
     "bridge",
-    "bun",
-    "-e",
-    'const r = await fetch("http://127.0.0.1:8059/api/status"); if (!r.ok) throw new Error(String(r.status)); console.log(await r.text());',
+    "wget",
+    "-qO-",
+    "http://127.0.0.1:8059/api/status",
   ]);
   const status = object(JSON.parse(stdout));
   assert.equal(status["connected"], true);

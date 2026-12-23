@@ -1020,5 +1020,5 @@ sample count. Run it separately from CPU benchmarks. Status telemetry can be
 read inside the disposable bridge container:
 
 ```sh
-docker compose -f docker-compose.bds-e2e.yml exec -T bridge bun -e 'console.log(await (await fetch("http://localhost:8059/api/status")).text())'
+docker compose -f docker-compose.bds-e2e.yml exec -T bridge wget -qO- http://127.0.0.1:8059/api/status
 ```

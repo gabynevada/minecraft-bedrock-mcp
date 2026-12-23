@@ -1,8 +1,4 @@
-import { readFileSync } from "node:fs";
+import metadata from "../package.json" with { type: "json" };
 
-/** Source and compiled entry points both resolve the root package metadata. */
-export const PROJECT_VERSION = (
-  JSON.parse(
-    readFileSync(new URL("../package.json", import.meta.url), "utf8")
-  ) as { version: string }
-).version;
+/** Imported rather than read at run time, so compiled executables embed it. */
+export const PROJECT_VERSION = metadata.version;

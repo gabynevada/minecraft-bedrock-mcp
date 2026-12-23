@@ -24,8 +24,8 @@ NAV_COURSE=unsafe NAV_OUTPUT=/tmp/guardian-unsafe.json bun tests/bds/guardian-na
 .agents/skills/local-test-world/scripts/bds.sh down
 ```
 
-The compose override supplies a placeholder provider key and a test-only fetch
-interceptor that rejects Jev calls. It does not alter production decision logic.
+The compose override supplies a placeholder provider key and points the provider
+hostname at a closed local port, so Jev calls cannot leave the container. It does not alter production decision logic.
 Restore the normal bridge or tear down the stack afterward. The fixture requires
 zero model calls, full guardian health, actual ward travel and completed ward
 movement. It checks native teleport counters and position discontinuities.

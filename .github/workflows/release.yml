@@ -33,8 +33,29 @@ jobs:
           export RELEASE_PUBLISHED=false
           if [ "$existing_draft" = false ]; then export RELEASE_PUBLISHED=true; fi
           bun scripts/release-plan.mjs
-  package:
+  # The compiler cannot cross-compile, so each platform builds its own archive.
+  binaries:
     needs: plan
+    if: needs.plan.outputs.release == 'true'
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      - run: bun install --frozen-lockfile
+      - run: bun run release:binary
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.runner }}
+          path: release/bedrock-mcp-native-*.tar.gz
+          if-no-files-found: error
+  package:
+    needs: [plan, binaries]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -52,8 +73,13 @@ jobs:
         with:
           bun-version: "1.5.0"
       - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: native-*
+          path: release
+          merge-multiple: true
       - run: bun run release:package
-      - run: bun run typecheck && bun run typecheck:tests && bun run lint && bun run format:check && bun run test
+      - run: bun run typecheck && bun run typecheck:tests && bun run lint && bun run format:check && bun run test && bun run test:native
       - name: Check generated output
         run: git diff --exit-code -- behavior-pack/src behavior-pack/scripts THIRD_PARTY_NOTICES.md
       - name: Verify real Bedrock behavior

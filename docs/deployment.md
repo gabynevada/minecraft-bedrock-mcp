@@ -33,7 +33,7 @@ After the server starts:
 
 ```sh
 docker compose -f compose.quickstart.yml exec -T bridge \
-  bun tools/mcp-client.ts world '{"action":"get_time"}'
+  bedrock-mcp call world '{"action":"get_time"}'
 ```
 
 The container reads `.env`; external MCP hosts need the same `MCP_BRIDGE_TOKEN` in their
