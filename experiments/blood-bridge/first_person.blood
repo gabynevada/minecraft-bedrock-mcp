@@ -1,0 +1,324 @@
+/// The first-person view: one block ray per pixel, drawn as a player standing at the camera
+/// would see it. Ported from `src/utils/render/first-person.ts`.
+namespace bridge.render
+
+@derive(Copy)
+pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
+
+@derive(Copy)
+pub struct Basis { pub forward: Vec3, pub right: Vec3, pub up: Vec3 }
+
+/// Integers per ray: palette slot plus one (`0` is a miss), face, x, y, z, distance times ten.
+/// Bit 3 of the face means the ray passed through glass.
+pub const VIEW_STRIDE: u64 = 6
+
+pub struct ViewFrame {
+    pub width: i64
+    pub height: i64
+    pub palette: Vec<str>
+    pub rays: Vec<i32>
+}
+
+pub struct ViewInput {
+    pub eye: Vec3
+    pub yaw: f64
+    pub pitch: f64
+    /// Tangent of half the field of view, across and down, as sent to the pack.
+    pub tan_x: f64
+    pub tan_y: f64
+    pub max_distance: f64
+    pub frame: ViewFrame
+    pub title: str
+    /// Leaves out the compass.
+    pub relative: bool = false
+    pub max_width: i64 = 960
+}
+
+@derive(Copy)
+pub struct RayHit {
+    pub slot: u64
+    pub face: u64
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    pub distance: f64
+    pub through_glass: bool
+}
+
+pub struct BlockShare { pub block: str, pub percent: i64 }
+
+pub struct ViewOutput {
+    pub png: Vec<u8>
+    pub width: i64
+    pub height: i64
+    /// What the crosshair is on.
+    pub center: Option<RayHit>
+    /// The blocks that fill the view, most first.
+    pub blocks: Vec<BlockShare>
+    pub sky_percent: i64
+    pub nearest: Option<f64>
+}
+
+const INK: Rgb = Rgb { r: 236, g: 236, b: 236 }
+const BAND: Rgb = Rgb { r: 24, g: 24, b: 28 }
+const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+const HORIZON: Rgb = Rgb { r: 190, g: 216, b: 240 }
+const ZENITH: Rgb = Rgb { r: 104, g: 154, b: 222 }
+/// What ground beyond the range of the rays fades to.
+const BELOW: Rgb = Rgb { r: 165, g: 184, b: 196 }
+const GLASS: Rgb = Rgb { r: 200, g: 225, b: 240 }
+/// Up, Down, North, South, East, West.
+const FACE_SHADE: [f64; 6] = [1.0, 0.55, 0.82, 0.82, 0.66, 0.66]
+const FACE_NAMES: [str; 6] = ["Up", "Down", "North", "South", "East", "West"]
+const HEADINGS: [str; 8] = ["S", "SW", "W", "NW", "N", "NE", "E", "SE"]
+/// The edge key of a pixel that shows sky.
+const NO_KEY: i64 = -1
+
+pub fn face_name(face: u64) -> str { if face < 6 { FACE_NAMES[face].clone() } else { "Up" } }
+
+fn clamp01(x: f64) -> f64 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+fn hypot2(a: f64, b: f64) -> f64 { (a * a + b * b).sqrt() }
+fn hypot3(a: f64, b: f64, c: f64) -> f64 { (a * a + b * b + c * c).sqrt() }
+
+/// Camera axes for a Minecraft yaw and pitch in degrees. Yaw 0 looks south and 90 looks west;
+/// a positive pitch looks down.
+pub fn camera_basis(yaw: f64, pitch: f64) -> Basis {
+    let y = yaw * std.f64.PI / 180.0
+    let tilt = if pitch < -89.0 { -89.0 } else if pitch > 89.0 { 89.0 } else { pitch }
+    let p = tilt * std.f64.PI / 180.0
+    let f = Vec3 { x: -y.sin() * p.cos(), y: -p.sin(), z: y.cos() * p.cos() }
+    let flat = hypot2(f.z, f.x)
+    let length = if flat == 0.0 { 1.0 } else { flat }
+    let r = Vec3 { x: -f.z / length, y: 0.0, z: f.x / length }
+    Basis {
+        forward: f
+        right: r
+        up: Vec3 {
+            x: r.y * f.z - r.z * f.y
+            y: r.z * f.x - r.x * f.z
+            z: r.x * f.y - r.y * f.x
+        }
+    }
+}
+
+/// The yaw and pitch that point `from` at `to`.
+pub fn look_angles(from: Vec3, to: Vec3) -> (f64, f64) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    ((-dx).atan2(dz) * 180.0 / std.f64.PI, -dy.atan2(hypot2(dx, dz)) * 180.0 / std.f64.PI)
+}
+
+fn wrap180(a: f64) -> f64 { ((a + 180.0) % 360.0 + 360.0) % 360.0 - 180.0 }
+
+/// JavaScript's `(x * 73856093) ^ (y * 19349663) ^ (z * 83492791)`, a 32-bit result.
+@inline
+fn cell_hash(x: i64, y: i64, z: i64) -> i32 {
+    (x * 73_856_093).to_i32() ^ (y * 19_349_663).to_i32() ^ (z * 83_492_791).to_i32()
+}
+
+/// A brightness between 0.95 and 1.05 that depends only on the block's place.
+@inline
+fn jitter(hash: i32) -> f64 {
+    let bits = hash.to_u32()
+    let mixed = (bits ^ (bits >> 13)).wrapping_mul(1_274_126_177)
+    0.95 + (mixed % 1000).to_f64() / 1000.0 * 0.1
+}
+
+/// Decodes one ray, or answers `None` for a miss.
+pub fn ray_at(frame: ViewFrame, i: i64, j: i64) -> Option<RayHit> {
+    let k = (j * frame.width + i).to_u64() * VIEW_STRIDE
+    let rays = frame.rays.view_of()
+    if rays[k] <= 0 { return .None }
+    let bits = rays[k + 1].to_u64()
+    .Some(RayHit {
+        slot: rays[k].to_u64() - 1
+        face: bits & 7
+        x: rays[k + 2].to_i64()
+        y: rays[k + 3].to_i64()
+        z: rays[k + 4].to_i64()
+        distance: rays[k + 5].to_f64() / 10.0
+        through_glass: bits & 8 != 0
+    })
+}
+
+/// How strongly to outline the border between two pixels.
+@inline
+fn edge_strength(a: i64, b: i64, da: f32, db: f32) -> f64 {
+    if a == b { return 0.0 }
+    if a == NO_KEY || b == NO_KEY { return 0.5 }
+    // The same block's other face is a crease; a different block is an edge.
+    if a >> 3 == b >> 3 { return 0.22 }
+    if (da.to_f64() - db.to_f64()).abs() > 1.5 { 0.55 } else { 0.32 }
+}
+
+@inline
+fn edge_alpha(strength: f64, da: f32, db: f32, max_distance: f64) -> f64 {
+    let near = if da < db { da } else { db }
+    let far = near.to_f64() / max_distance
+    let fade = 1.0 - if far > 1.0 { 1.0 } else { far }
+    strength * (0.35 + 0.65 * fade)
+}
+
+/// The drawing under way, shared by the terrain, entity and overlay passes.
+struct Scene {
+    canvas: Canvas
+    scale: i64
+    /// Height of the title band above the picture.
+    band: i64
+    /// Distance to the block behind each ray, in single precision like the original.
+    depth: Vec<f32>
+}
+
+struct Terrain {
+    scene: Scene
+    counts: Vec<BlockCount>
+    hits: u64
+    sky: u64
+    nearest: f64
+}
+
+@derive(Copy)
+struct BlockCount { slot: u64, rays: u64 }
+
+/// Draws blocks and sky, then outlines block edges.
+fn draw_terrain(input: ViewInput, basis: Basis) -> Terrain {
+    let frame = input.frame
+    let w = frame.width
+    let h = frame.height
+    let scale = std.num.max(2, input.max_width / w)
+    let band = 16 + text_height(2.0).to_i64()
+    let canvas = Canvas.new(w * scale, h * scale + band, BAND)
+    let size = (w * h).to_u64()
+    let depth = Vec.filled<f32>(size, std.f32.INFINITY)
+    let keys = Vec.filled<i64>(size, NO_KEY)
+    let tops: Vec<Rgb> = []
+    let sides: Vec<Rgb> = []
+    let seen: Vec<u64> = []
+    for id in frame.palette {
+        tops.push(block_color(id))
+        sides.push(block_side_color(id))
+        seen.push(0)
+    }
+    let counts: Vec<BlockCount> = []
+    let hits: u64 = 0
+    let sky: u64 = 0
+    let nearest = std.f64.INFINITY
+    let side = scale.to_f64()
+    for j in 0i64..h {
+        let sy = (1.0 - 2.0 * (j.to_f64() + 0.5) / h.to_f64()) * input.tan_y
+        for i in 0i64..w {
+            let at = (j * w + i).to_u64()
+            let color = match ray_at(frame, i, j) {
+                .None => {
+                    let sx = (2.0 * (i.to_f64() + 0.5) / w.to_f64() - 1.0) * input.tan_x
+                    let dy = basis.forward.y + sx * basis.right.y + sy * basis.up.y
+                    let length = hypot3(
+                        basis.forward.x + sx * basis.right.x + sy * basis.up.x,
+                        dy,
+                        basis.forward.z + sx * basis.right.z + sy * basis.up.z,
+                    )
+                    let up = dy / if length == 0.0 { 1.0 } else { length }
+                    let plain = if up < -0.02 { BELOW } else { mix(HORIZON, ZENITH, clamp01(up * 1.6)) }
+                    if up >= -0.02 { sky += 1 }
+                    if frame.rays[at * VIEW_STRIDE + 1] & 8 != 0 { mix(plain, GLASS, 0.35) } else { plain }
+                },
+                .Some(hit) => {
+                    hits += 1
+                    // `seen` holds one more than the block's place in `counts`, in order of appearance.
+                    if seen[hit.slot] == 0 {
+                        counts.push(BlockCount { slot: hit.slot, rays: 0 })
+                        seen[hit.slot] = counts.len()
+                    }
+                    counts[seen[hit.slot] - 1].rays += 1
+                    if hit.distance < nearest { nearest = hit.distance }
+                    let hash = cell_hash(hit.x, hit.y, hit.z)
+                    let base = if hit.face == 0 { tops[hit.slot] } else { sides[hit.slot] }
+                    let lit = shade(base, FACE_SHADE[hit.face] * jitter(hash))
+                    let tinted = if hit.through_glass { mix(lit, GLASS, 0.3) } else { lit }
+                    keys[at] = hash.to_i64() * 8 + hit.face.to_i64()
+                    depth[at] = hit.distance.to_f32()
+                    let fog = clamp01((hit.distance - 0.55 * input.max_distance) / (0.45 * input.max_distance))
+                    if fog > 0.0 { mix(tinted, HORIZON, fog * 0.75) } else { tinted }
+                },
+            }
+            canvas.fill_rect((i * scale).to_f64(), (band + j * scale).to_f64(), side, side, color, 1.0)
+        }
+    }
+    let edge = std.num.max(1.0, js_round(side / 5.0))
+    for j in 0i64..h {
+        for i in 0i64..w {
+            let at = (j * w + i).to_u64()
+            let x = (i * scale).to_f64()
+            let y = (band + j * scale).to_f64()
+            if i + 1 < w {
+                let s = edge_strength(keys[at], keys[at + 1], depth[at], depth[at + 1])
+                if s > 0.0 {
+                    canvas.fill_rect(x + side - edge, y, edge, side, BLACK, edge_alpha(s, depth[at], depth[at + 1], input.max_distance))
+                }
+            }
+            if j + 1 < h {
+                let below = at + w.to_u64()
+                let s = edge_strength(keys[at], keys[below], depth[at], depth[below])
+                if s > 0.0 {
+                    canvas.fill_rect(x, y + side - edge, side, edge, BLACK, edge_alpha(s, depth[at], depth[below], input.max_distance))
+                }
+            }
+        }
+    }
+    Terrain { scene: Scene { canvas, scale, band, depth }, counts, hits, sky, nearest }
+}
+
+/// Draws the compass, the crosshair and the title.
+fn draw_overlay(mut scene: Scene, input: ViewInput) {
+    let wide = (input.frame.width * scene.scale).to_f64()
+    let tall = (input.frame.height * scene.scale).to_f64()
+    let band = scene.band.to_f64()
+    if !input.relative {
+        for n in 0u64..8 {
+            let name = HEADINGS[n]
+            let d = wrap180(n.to_f64() * 45.0 - input.yaw)
+            if d.abs() >= 89.0 { continue }
+            let ndc = (d * std.f64.PI / 180.0).tan() / input.tan_x
+            if ndc.abs() > 0.97 { continue }
+            let x = (ndc + 1.0) / 2.0 * wide
+            scene.canvas.fill_rect(js_round(x), band, 1.0, 6.0, INK, 1.0)
+            scene.canvas.label(js_round(x - text_width(name, 2.0) / 2.0), band + 9.0, name, INK, 2.0, BLACK, 0.55)
+        }
+    }
+    let cx = js_round(wide / 2.0)
+    let cy = js_round(band + tall / 2.0)
+    scene.canvas.fill_rect(cx - 9.0, cy - 2.0, 19.0, 5.0, BLACK, 0.6)
+    scene.canvas.fill_rect(cx - 2.0, cy - 9.0, 5.0, 19.0, BLACK, 0.6)
+    scene.canvas.fill_rect(cx - 8.0, cy - 1.0, 17.0, 3.0, INK, 1.0)
+    scene.canvas.fill_rect(cx - 1.0, cy - 8.0, 3.0, 17.0, INK, 1.0)
+    scene.canvas.text(8.0, 8.0, input.title, INK, 2.0)
+}
+
+/// Draws the whole view.
+pub fn render_first_person(input: ViewInput) -> ViewOutput {
+    let frame = input.frame
+    let basis = camera_basis(input.yaw, input.pitch)
+    let done = draw_terrain(input, basis)
+    draw_overlay(mut done.scene, input)
+    // A stable sort keeps blocks with equal shares in the order they appeared.
+    done.counts.sort_by { a, b => b.rays.cmp(a.rays) }
+    let total = std.num.max(1, done.hits).to_f64()
+    let blocks: Vec<BlockShare> = []
+    for i in 0..std.num.min(6u64, done.counts.len()) {
+        let c = done.counts[i]
+        let id = frame.palette[c.slot]
+        let short = if id.starts_with("minecraft:") { id[10..].clone() } else { id.clone() }
+        blocks.push(BlockShare { block: short, percent: js_round(c.rays.to_f64() / total * 100.0).to_i64() })
+    }
+    ViewOutput {
+        png: done.scene.canvas.to_png()
+        width: done.scene.canvas.width
+        height: done.scene.canvas.height
+        center: ray_at(frame, frame.width / 2, frame.height / 2)
+        blocks
+        sky_percent: js_round(done.sky.to_f64() / (frame.width * frame.height).to_f64() * 100.0).to_i64()
+        nearest: if done.nearest.is_finite() { .Some(js_round(done.nearest * 10.0) / 10.0) } else { .None }
+    }
+}

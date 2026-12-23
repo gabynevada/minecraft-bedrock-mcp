@@ -55,3 +55,11 @@ fn filter_sub(row: [u8], mut out: [u8]) {
     for i in 0..first { out[i] = row[i] }
     for i in 3..row.len() { out[i] = row[i] - row[i - 3] }
 }
+
+/// Standard base64, the form MCP uses for images.
+pub fn to_base64(bytes: [u8]) -> str {
+    let out = Vec.filled<u8>(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
+    let room = out.slice_mut(0, out.len())
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut room)
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,77 @@
+/// Reads one JSON scene per line, draws it, and writes one JSON result per line for
+/// `first-person.ts`. Not part of the bridge.
+namespace bridge.parity.view
+
+@derive(std.Json)
+struct Scene {
+    eye: Vec<f64>
+    yaw: f64
+    pitch: f64
+    tan_x: f64
+    tan_y: f64
+    max_distance: f64
+    width: i64
+    height: i64
+    max_width: i64
+    relative: bool
+    title: str
+    palette: Vec<str>
+    rays: Vec<i32>
+    repeat: u64
+}
+
+@derive(std.Json)
+struct Result {
+    width: i64
+    height: i64
+    center: Vec<f64>
+    blocks: Vec<str>
+    percents: Vec<i64>
+    sky: i64
+    nearest: Option<f64>
+    /// The PNG in base64.
+    png: str
+    /// Milliseconds per view, for each repeat.
+    times: Vec<f64>
+}
+
+fn draw(move s: Scene) -> Result needs { std.sys.Clock } {
+    let input = bridge.render.ViewInput {
+        eye: bridge.render.Vec3 { x: s.eye[0], y: s.eye[1], z: s.eye[2] }
+        yaw: s.yaw
+        pitch: s.pitch
+        tan_x: s.tan_x
+        tan_y: s.tan_y
+        max_distance: s.max_distance
+        frame: bridge.render.ViewFrame { width: s.width, height: s.height, palette: s.palette.clone(), rays: s.rays.clone() }
+        title: s.title.clone()
+        relative: s.relative
+        max_width: s.max_width
+    }
+    let out = bridge.render.render_first_person(input)
+    let times: Vec<f64> = []
+    for _ in 0..s.repeat {
+        let from = std.sys.Clock.now()
+        out = bridge.render.render_first_person(input)
+        times.push((std.sys.Clock.now() - from).to_f64() / 1_000_000.0)
+    }
+    let center: Vec<f64> = match out.center {
+        .Some(c) => [c.slot.to_f64(), c.face.to_f64(), c.x.to_f64(), c.y.to_f64(), c.z.to_f64(), c.distance, if c.through_glass { 1.0 } else { 0.0 }],
+        .None => [],
+    }
+    let blocks: Vec<str> = []
+    let percents: Vec<i64> = []
+    for b in out.blocks {
+        blocks.push(b.block.clone())
+        percents.push(b.percent)
+    }
+    Result { width: out.width, height: out.height, center, blocks, percents, sky: out.sky_percent, nearest: out.nearest, png: bridge.render.to_base64(out.png), times }
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    for line in input.to_str()?.lines() {
+        if line.len() > 0 { std.sys.Stdio.write_out("${std.json.encode(draw(std.json.decode<Scene>(line)?))}\n")? }
+    }
+}
