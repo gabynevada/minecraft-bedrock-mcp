@@ -114,6 +114,8 @@ const calls: [string, Record<string, unknown>][] = [
   ["biome", { op: "locate", biome: "Cherry Grove", ...origin }],
   ["biome", { op: "locate", biome: "snowy plains", x: 3000, z: -2000 }],
   ["biome", { op: "locate", biome: "lush", max_radius: 4000, ...origin }],
+  ["biome", { op: "locate", biome: "plains", ...origin }],
+  ["biome", { op: "locate", biome: "plains", x: 90000, z: 0 }],
   ["biome", { op: "locate", biome: "crimson", ...origin }],
   ["biome", { op: "locate", biome: "end", ...origin }],
   [
