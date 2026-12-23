@@ -7,6 +7,8 @@ pub struct Outcome {
     pub message: str
     pub data: str = ""
     pub code: str = ""
+    /// PNG files in base64, sent beside the result.
+    pub images: Vec<str> = []
 }
 
 /// Arguments that break the tool's schema.

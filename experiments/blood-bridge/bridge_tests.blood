@@ -167,3 +167,11 @@ test "revision 2 needs matching limits, and old player lists are ignored" {
     assert s.players == [Player { name: "Bo", id: "7" }]
     assert !s.knows(.None) && s.knows(.Some("secret")) && !s.knows(.Some("other"))
 }
+
+test "images follow the text of a result" {
+    let done = Outcome { success: true, message: "ok", images: ["QUJD"] }
+    let content = std.json.Cursor.new(tool_reply("1", done).body.clone()).field("result")?.field("content")?
+    assert (content.next_elem()? ?? std.json.Cursor.new("{}")).field("type")?.as_str()? == "text"
+    let image = content.next_elem()? ?? std.json.Cursor.new("{}")
+    assert image.field("type")?.as_str()? == "image" && image.field("data")?.as_str()? == "QUJD"
+}

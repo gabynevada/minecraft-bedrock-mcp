@@ -35,7 +35,9 @@ fn rpc_result(id: str, fields: str) -> Reply {
 fn tool_reply(id: str, done: Outcome) -> Reply {
     let envelope = done.envelope()
     let text: str = std.json.encode(envelope)
-    rpc_result(id, "\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$envelope,\"isError\":${!done.success}")
+    let images: str = ""
+    for data in done.images { images.push(",{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"}") }
+    rpc_result(id, "\"content\":[{\"type\":\"text\",\"text\":$text}$images],\"structuredContent\":$envelope,\"isError\":${!done.success}")
 }
 
 fn call(hub: Shared<Mutex<State>>, id: str, root: std.json.Cursor) -> Reply
