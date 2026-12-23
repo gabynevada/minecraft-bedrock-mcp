@@ -644,6 +644,32 @@ test("terrain models are drawn above negative-Y ground columns", () => {
   ).toBeGreaterThan(10);
 });
 
+test("a cut below the shown box leaves an empty picture", () => {
+  const input = {
+    origin: { x: 0, y: 64, z: 0 },
+    size: [2, 2, 2] as [number, number, number],
+    cells: [{ x: 0, y: 64, z: 0, block: "minecraft:gold_block" }],
+  };
+  const views = ["iso", "top", "north"] as const;
+  const [low, lowest] = [63, 40].map((cutY) =>
+    renderVoxelViews({ ...input, views, cutY })
+  );
+  for (const [i, image] of lowest!.entries()) {
+    expect([image.width, image.height]).toEqual([
+      low![i]!.width,
+      low![i]!.height,
+    ]);
+    const gold = blockColor("gold_block");
+    expect(countPx(decodePng(image.png), (c) => near(c, gold))).toBe(0);
+  }
+});
+
+test("block names that JavaScript objects also have get ordinary colors", () => {
+  for (const id of ["constructor", "toString", "__proto__", "valueOf"])
+    for (const channel of blockColor(`minecraft:${id}`))
+      expect(Number.isInteger(channel)).toBe(true);
+});
+
 test("packed snapshots preserve cells, cutaways, entities and unknowns for each perspective", () => {
   const origin = { x: -4, y: 61, z: 20 };
   const palette = [

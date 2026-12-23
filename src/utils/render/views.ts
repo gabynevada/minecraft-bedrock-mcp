@@ -537,7 +537,11 @@ export function renderVoxelViews(input: VoxelViewInput): RenderedImage[] {
   const y0 = cr ? toI(cr.y0, origin.y, sy, "floor") : 0;
   let y1 = cr ? toI(cr.y1, origin.y, sy, "ceil") : sy - 1;
   if (input.cutY !== undefined) {
-    y1 = Math.min(y1, Math.floor((input.cutY - origin.y) / SC));
+    // A cut below the box leaves no layers, however far below it is.
+    y1 = Math.max(
+      y0 - 1,
+      Math.min(y1, Math.floor((input.cutY - origin.y) / SC))
+    );
   }
   const wx = (i: number) => origin.x + i * SC;
   const wy = (i: number) => origin.y + i * SC;
