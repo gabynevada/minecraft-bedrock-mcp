@@ -63,7 +63,7 @@ pub struct ViewOutput {
     pub hidden: Vec<SeenEntity>
 }
 
-const INK: Rgb = Rgb { r: 236, g: 236, b: 236 }
+const VIEW_INK: Rgb = Rgb { r: 236, g: 236, b: 236 }
 const BAND: Rgb = Rgb { r: 24, g: 24, b: 28 }
 const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
 const HORIZON: Rgb = Rgb { r: 190, g: 216, b: 240 }
@@ -126,7 +126,7 @@ fn cell_hash(x: i64, y: i64, z: i64) -> i32 {
 
 /// A brightness between 0.95 and 1.05 that depends only on the block's place.
 @inline
-fn jitter(hash: i32) -> f64 {
+fn ray_jitter(hash: i32) -> f64 {
     let bits = hash.to_u32()
     let mixed = (bits ^ (bits >> 13)).wrapping_mul(1_274_126_177)
     0.95 + (mixed % 1000).to_f64() / 1000.0 * 0.1
@@ -177,7 +177,7 @@ struct Scene {
     depth: Vec<f32>
 }
 
-struct Terrain {
+struct ViewTerrain {
     scene: Scene
     counts: Vec<BlockCount>
     hits: u64
@@ -189,7 +189,7 @@ struct Terrain {
 struct BlockCount { slot: u64, rays: u64 }
 
 /// Draws blocks and sky, then outlines block edges.
-fn draw_terrain(input: ViewInput, basis: Basis) -> Terrain {
+fn draw_terrain(input: ViewInput, basis: Basis) -> ViewTerrain {
     let frame = input.frame
     let w = frame.width
     let h = frame.height
@@ -241,7 +241,7 @@ fn draw_terrain(input: ViewInput, basis: Basis) -> Terrain {
                     if hit.distance < nearest { nearest = hit.distance }
                     let hash = cell_hash(hit.x, hit.y, hit.z)
                     let base = if hit.face == 0 { tops[hit.slot] } else { sides[hit.slot] }
-                    let lit = shade(base, FACE_SHADE[hit.face] * jitter(hash))
+                    let lit = shade(base, FACE_SHADE[hit.face] * ray_jitter(hash))
                     let tinted = if hit.through_glass { mix(lit, GLASS, 0.3) } else { lit }
                     keys[at] = hash.to_i64() * 8 + hit.face.to_i64()
                     depth[at] = hit.distance.to_f32()
@@ -273,17 +273,17 @@ fn draw_terrain(input: ViewInput, basis: Basis) -> Terrain {
             }
         }
     }
-    Terrain { scene: Scene { canvas, scale, band, depth }, counts, hits, sky, nearest }
+    ViewTerrain { scene: Scene { canvas, scale, band, depth }, counts, hits, sky, nearest }
 }
 
 /// The pixels of the entity grid that one part may cover.
 @derive(Copy)
-struct Extent { low_x: i64, high_x: i64, low_y: i64, high_y: i64 }
+struct PartExtent { low_x: i64, high_x: i64, low_y: i64, high_y: i64 }
 
 fn dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
 
 /// Projects the corners of a part. Answers `None` when all of it is behind the camera.
-fn part_extent(part: ModelPart, e: SceneEntity, c: f64, s: f64, input: ViewInput, basis: Basis, w: f64, h: f64) -> Option<Extent> {
+fn part_extent(part: ModelPart, e: SceneEntity, c: f64, s: f64, input: ViewInput, basis: Basis, w: f64, h: f64) -> Option<PartExtent> {
     let low_x = w
     let low_y = h
     let high_x = -1.0
@@ -315,8 +315,8 @@ fn part_extent(part: ModelPart, e: SceneEntity, c: f64, s: f64, input: ViewInput
     }
     if !front { return .None }
     // A part that reaches behind the camera has no useful outline, so the whole frame is tried.
-    if clipped { return .Some(Extent { low_x: 0, high_x: w.to_i64() - 1, low_y: 0, high_y: h.to_i64() - 1 }) }
-    .Some(Extent {
+    if clipped { return .Some(PartExtent { low_x: 0, high_x: w.to_i64() - 1, low_y: 0, high_y: h.to_i64() - 1 }) }
+    .Some(PartExtent {
         low_x: std.num.max(0, low_x.floor().to_i64())
         high_x: std.num.min(w.to_i64() - 1, high_x.ceil().to_i64())
         low_y: std.num.max(0, low_y.floor().to_i64())
@@ -407,7 +407,7 @@ fn draw_entities(mut scene: Scene, input: ViewInput, basis: Basis) -> (Vec<SeenE
         let middle = (place.low_x + place.high_x).to_f64() * pixel / 2.0 - wide / 2.0
         let left = std.f64.max(2.0, std.f64.min(scene.canvas.width.to_f64() - wide - 2.0, middle))
         let top = std.f64.max(band + 2.0, band + place.low_y.to_f64() * pixel - 6.0 - text_height(size))
-        scene.canvas.label(js_round(left), js_round(top), name, INK, size, BLACK, 0.55)
+        scene.canvas.label(js_round(left), js_round(top), name, VIEW_INK, size, BLACK, 0.55)
     }
     (visible, hidden)
 }
@@ -433,17 +433,17 @@ fn draw_overlay(mut scene: Scene, input: ViewInput) {
             let ndc = (d * std.f64.PI / 180.0).tan() / input.tan_x
             if ndc.abs() > 0.97 { continue }
             let x = (ndc + 1.0) / 2.0 * wide
-            scene.canvas.fill_rect(js_round(x), band, 1.0, 6.0, INK, 1.0)
-            scene.canvas.label(js_round(x - text_width(name, 2.0) / 2.0), band + 9.0, name, INK, 2.0, BLACK, 0.55)
+            scene.canvas.fill_rect(js_round(x), band, 1.0, 6.0, VIEW_INK, 1.0)
+            scene.canvas.label(js_round(x - text_width(name, 2.0) / 2.0), band + 9.0, name, VIEW_INK, 2.0, BLACK, 0.55)
         }
     }
     let cx = js_round(wide / 2.0)
     let cy = js_round(band + tall / 2.0)
     scene.canvas.fill_rect(cx - 9.0, cy - 2.0, 19.0, 5.0, BLACK, 0.6)
     scene.canvas.fill_rect(cx - 2.0, cy - 9.0, 5.0, 19.0, BLACK, 0.6)
-    scene.canvas.fill_rect(cx - 8.0, cy - 1.0, 17.0, 3.0, INK, 1.0)
-    scene.canvas.fill_rect(cx - 1.0, cy - 8.0, 3.0, 17.0, INK, 1.0)
-    scene.canvas.text(8.0, 8.0, input.title, INK, 2.0)
+    scene.canvas.fill_rect(cx - 8.0, cy - 1.0, 17.0, 3.0, VIEW_INK, 1.0)
+    scene.canvas.fill_rect(cx - 1.0, cy - 8.0, 3.0, 17.0, VIEW_INK, 1.0)
+    scene.canvas.text(8.0, 8.0, input.title, VIEW_INK, 2.0)
 }
 
 /// Draws the whole view.

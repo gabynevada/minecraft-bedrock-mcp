@@ -79,6 +79,24 @@ included, pixel for pixel. Drawing and encoding take 3.5–4.8 ms, against 7.6�
 the TypeScript code under Bun (`parity/first-person.ts`). `parity/look-real.ts` compares
 pictures of a real world. There, casting the rays in the game takes most of the time.
 
+## The 3D and terrain views
+
+The isometric, elevation, plan and terrain pictures are pixel-exact too, with one rare
+exception: a few entities at odd angles, because JavaScript's sine is sometimes one bit
+off and Blood's port rounds correctly. `parity/views.ts` checks both facts. No tool uses
+these pictures yet.
+
+Medians in milliseconds from `parity/render-speed.ts`, one thread, on a busy M1 Max:
+
+| Scene                   | Draw, TS → Blood | Draw and encode, TS → Blood |
+| ----------------------- | ---------------- | --------------------------- |
+| Solid 32³, 4 views      | 63 → 5.3         | 120 → 33                    |
+| Mixed 64×32×64, 1 view  | 60 → 4.1         | 50 → 16                     |
+| Mixed 64×32×64, 4 views | 166 → 14         | 221 → 54                    |
+
+Four views on four tasks take 14 and 23 ms. PNG compression now takes most of the time,
+and is no faster than zlib.
+
 ## Known limits
 
 - At most 32 tool calls wait for the game at once. Another 256 may queue.
