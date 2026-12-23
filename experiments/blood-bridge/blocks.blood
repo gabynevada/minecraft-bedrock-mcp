@@ -98,14 +98,19 @@ fn Edit.write(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock }
     number_in(need_data(got, BLOCKS_ERROR)?, "placed") ?? fail failed("$BLOCKS_ERROR$BAD_RESULT")
 }
 
-/// Waits until the area's chunks are loaded, or for the settling time when the pack cannot tell.
-fn Edit.settle(e: Edit, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    let probe = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${e.from.json()},\"to\":${e.to.json()}"
-    let ready = try {
+/// Whether every chunk of a box is loaded. A pack that cannot tell counts as no.
+fn is_loaded(hub: Shared<Mutex<State>>, from: Cell, to: Cell) -> bool needs { std.sys.Clock } {
+    let probe = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${from.json()},\"to\":${to.json()}"
+    try {
         let got = ask_ok(hub, "", probe)?
         std.json.Cursor.new(got.data).field("loaded")?.as_bool()?
     } catch { Outcome { .. } => false, std.json.Bad { .. } => false }
+}
+
+/// Waits until a box is loaded, or for the settling time when the pack cannot tell.
+fn settle(hub: Shared<Mutex<State>>, from: Cell, to: Cell) needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let ready = is_loaded(hub, from, to)
     let spent = std.sys.Clock.now() - started
     if !ready && spent < SETTLE_NS { std.sys.Clock.sleep(std.time.nanos(SETTLE_NS - spent)) }
 }
@@ -113,7 +118,7 @@ fn Edit.settle(e: Edit, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
 /// Writes while the area is held loaded. New chunks can take seconds to come up, so a write that
 /// the pack refused is tried again. One with an unknown effect never is.
 fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } fails { Outcome } {
-    e.settle(hub)
+    settle(hub, e.from, e.to)
     let last = failed("")
     for wait_ms in [0i64, 800, 1500, 2500, 4000] {
         if wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(wait_ms)) }

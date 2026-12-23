@@ -1,0 +1,206 @@
+/// The `look` tool: what a player standing at the camera would see.
+namespace bridge
+
+const LOOK_DESCRIPTION: str = "See the world FIRST-PERSON, as a player standing there would: returns an image from the camera's eye (real block shapes, edges outlined, distant blocks fogged, rays see through glass so you can look into rooms through windows) plus what's under the crosshair and which blocks fill the view. Camera defaults to a player's eyes and facing; or pass x,y,z (EYE position) and aim with yaw/pitch or look_at_x/y/z. Mobs and players are not drawn."
+const LOOK_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"player_name":{"type":"string","description":"Look through this player's eyes (default: the first player)"},"x":{"type":"number","description":"Camera EYE X (overrides the player's position)"},"y":{"type":"number","description":"Camera EYE Y — standing on a floor at Y=f, eyes are at f+2.62 (feet f+1 plus 1.62)"},"z":{"type":"number","description":"Camera EYE Z"},"yaw":{"type":"number","description":"Facing in degrees, Minecraft convention: 0=south(+Z), 90=west, 180=north, -90=east"},"pitch":{"type":"number","minimum":-89,"maximum":89,"description":"Degrees; positive looks down, negative up (-89..89)"},"look_at_x":{"type":"number","description":"Aim at this point instead of yaw/pitch (X)"},"look_at_y":{"type":"number","description":"Aim point Y"},"look_at_z":{"type":"number","description":"Aim point Z"},"fov":{"type":"number","minimum":30,"maximum":120,"description":"Horizontal field of view in degrees (default 80)"},"distance":{"type":"number","minimum":8,"maximum":128,"description":"How far rays travel, in blocks (default 64)"},"quality":{"type":"string","enum":["low","medium","high"],"description":"Ray grid: low 96×54 (fastest), medium 160×90 (default), high 240×135"}},"dependentRequired":{"x":["y","z"],"y":["x","z"],"z":["x","y"],"look_at_x":["look_at_y","look_at_z"],"look_at_y":["look_at_x","look_at_z"],"look_at_z":["look_at_x","look_at_y"]},"additionalProperties":false}"#
+
+const LOOK_ERROR: str = "Look error: "
+/// How far a player's eyes are above their feet.
+const EYE_HEIGHT: f64 = 1.62
+/// How far around a free camera chunks are kept loaded.
+const LOAD_RADIUS: f64 = 48.0
+
+/// A checked `look` call.
+struct LookArgs {
+    player: Option<str>
+    eye: Option<bridge.render.Vec3>
+    target: Option<bridge.render.Vec3>
+    yaw: Option<f64>
+    pitch: Option<f64>
+    fov: f64
+    distance: f64
+    width: i64
+    height: i64
+}
+
+/// Reads three members that must come together or not at all.
+fn read_point(args: Fields, x: str, y: str, z: str) -> Option<bridge.render.Vec3> fails { BadArgs } {
+    let a = args.number(x, -std.f64.MAX, std.f64.MAX)?
+    let b = args.number(y, -std.f64.MAX, std.f64.MAX)?
+    let c = args.number(z, -std.f64.MAX, std.f64.MAX)?
+    if a.is_none() && b.is_none() && c.is_none() { return .None }
+    .Some(bridge.render.Vec3 { x: need(a, x)?, y: need(b, y)?, z: need(c, z)? })
+}
+
+fn LookArgs.read(args: Fields) -> LookArgs fails { BadArgs } {
+    args.only(["player_name", "x", "y", "z", "yaw", "pitch", "look_at_x", "look_at_y", "look_at_z", "fov", "distance", "quality"])?
+    let quality = args.word("quality", ["low", "medium", "high"])? ?? "medium"
+    let (width, height): (i64, i64) = match quality {
+        "low" => (96, 54),
+        "high" => (240, 135),
+        _ => (160, 90),
+    }
+    LookArgs {
+        player: args.text("player_name")?
+        eye: read_point(args, "x", "y", "z")?
+        target: read_point(args, "look_at_x", "look_at_y", "look_at_z")?
+        yaw: args.number("yaw", -std.f64.MAX, std.f64.MAX)?
+        pitch: args.number("pitch", -89.0, 89.0)?
+        fov: args.number("fov", 30.0, 120.0)? ?? 80.0
+        distance: args.number("distance", 8.0, 128.0)? ?? 64.0
+        width
+        height
+    }
+}
+
+/// Where a camera stands and faces, and whose eyes it uses.
+struct Pose { eye: bridge.render.Vec3, yaw: f64 = 0.0, pitch: f64 = 0.0, player: str = "" }
+
+fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { std.sys.Clock } fails { Outcome } {
+    let found = Shared.with_mutex(hub, { s =>
+        match wanted {
+            .Some(name) => if s.players.any({ p => p.name == name }) { name.clone() } else { "" },
+            .None => s.local.clone(),
+        }
+    })
+    if found.len() == 0 {
+        if wanted is .Some(name) { fail Outcome { success: false, message: "Player $name not found", code: "TOOL_ERROR", retryable: .Some(false) } }
+        fail failed("No player online to look through. Pass x, y, z (the camera's eye position) and aim with yaw/pitch or look_at_x/y/z.")
+    }
+    let name: str = std.json.encode(found)
+    let data = need_data(ask_ok(hub, LOOK_ERROR, "\"type\":\"playerOp\",\"op\":\"query\",\"playerName\":$name")?, LOOK_ERROR)?
+    try {
+        let pose = std.json.Cursor.new(data)
+        let feet = pose.field("location")?
+        Pose {
+            eye: bridge.render.Vec3 {
+                x: feet.field("x")?.as_f64()?
+                y: feet.field("y")?.as_f64()? + EYE_HEIGHT
+                z: feet.field("z")?.as_f64()?
+            }
+            yaw: number_in(data, "yRot") ?? 0.0
+            pitch: number_in(data, "xRot") ?? 0.0
+            player: found
+        }
+    } catch { std.json.Bad { .. } => fail failed("$LOOK_ERROR$BAD_RESULT") }
+}
+
+/// Casts the rays, and says plainly what went wrong if that fails.
+fn cast_or_fail(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.ViewFrame needs { std.sys.Clock } fails { Outcome } {
+    cast_view(hub, camera) catch {
+        ViewFailed { why } => fail failed("$LOOK_ERROR$why"),
+        NotConnected {} => fail Outcome { success: false, message: "$LOOK_ERROR$NO_WORLD", code: "TOOL_ERROR" },
+        Busy {} => fail failed("${LOOK_ERROR}Too many tasks are waiting for the pack. Retry later."),
+        NoAnswer {} => fail failed("${LOOK_ERROR}The pack did not answer in time."),
+        std.json.Bad { .. } => fail failed("$LOOK_ERROR$BAD_RESULT"),
+    }
+}
+
+/// Casts from a free camera, loading the chunks around it for as long as that takes.
+fn cast_anywhere(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.ViewFrame needs { std.sys.Clock } fails { Outcome } {
+    let reach = std.f64.min(camera.max_distance, LOAD_RADIUS)
+    let eye = camera.eye
+    let low = Cell {
+        x: (eye.x - reach).floor().to_i64()
+        y: std.num.max(MIN_Y, (eye.y - 32.0).floor().to_i64())
+        z: (eye.z - reach).floor().to_i64()
+    }
+    let high = Cell {
+        x: (eye.x + reach).floor().to_i64()
+        y: std.num.min(MAX_Y, (eye.y + 32.0).floor().to_i64())
+        z: (eye.z + reach).floor().to_i64()
+    }
+    if is_loaded(hub, low, high) { return cast_or_fail(hub, camera)? }
+    let name = area_name(hub)
+    let _ = ask(hub, LOOK_ERROR, command_task("tickingarea add ${low.x} ${low.y} ${low.z} ${high.x} ${high.y} ${high.z} $name"))?
+    settle(hub, low, high)
+    let cast = try { Result<bridge.render.ViewFrame, Outcome>.Ok(cast_or_fail(hub, camera)?) } catch { why => .Err(why) }
+    let _ = remove_area(hub, name)
+    match move cast {
+        .Ok(frame) => frame,
+        .Err(why) => fail why,
+    }
+}
+
+const WINDS: [str; 8] = ["S", "SW", "W", "NW", "N", "NE", "E", "SE"]
+
+/// The compass name nearest to a yaw.
+fn facing(yaw: f64) -> str {
+    let turn = bridge.render.js_round((yaw % 360.0 + 360.0) % 360.0 / 45.0).to_u64() % 8
+    WINDS[turn].clone()
+}
+
+/// A number with at most one decimal, as JavaScript prints it.
+fn tenth(x: f64) -> str { js_number(bridge.render.js_round(x * 10.0) / 10.0) }
+
+fn short_id(id: str) -> str { if id.starts_with("minecraft:") { id[10..].clone() } else { id.clone() } }
+
+fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    let asked = LookArgs.read(args)?
+    need_world(hub, .None)?
+    // A position wins over a player.
+    let pose = if asked.eye is .Some(eye) { Pose { eye } } else { player_pose(hub, asked.player)? }
+    let (yaw, tilt): (f64, f64) = if asked.target is .Some(at) { bridge.render.look_angles(pose.eye, at) } else {
+        (asked.yaw ?? pose.yaw, asked.pitch ?? pose.pitch)
+    }
+    let pitch = std.f64.max(-89.0, std.f64.min(89.0, tilt))
+    let tan_x = (asked.fov / 2.0 * std.f64.PI / 180.0).tan()
+    let camera = Camera {
+        eye: pose.eye
+        yaw
+        pitch
+        tan_x
+        tan_y: tan_x * asked.height.to_f64() / asked.width.to_f64()
+        width: asked.width
+        height: asked.height
+        max_distance: asked.distance
+    }
+    let frame = if pose.player.len() > 0 { cast_or_fail(hub, camera)? } else { cast_anywhere(hub, camera)? }
+    let heading = facing(yaw)
+    let lean = bridge.render.js_round(pitch)
+    let title = "FIRST-PERSON  FACING $heading"
+    if lean != 0.0 { title.push(if lean > 0.0 { "  LOOKING DOWN ${js_number(lean)}" } else { "  LOOKING UP ${js_number(-lean)}" }) }
+    let input = bridge.render.ViewInput {
+        eye: pose.eye
+        yaw
+        pitch
+        tan_x
+        tan_y: camera.tan_y
+        max_distance: asked.distance
+        frame
+        title: title.clone()
+    }
+    let view = bridge.render.render_first_person(input)
+    let text = look_message(asked, pose, input, view, heading)
+    let data = Fields {}
+    data.set("camera", "{\"eye\":{\"x\":${tenth(pose.eye.x)},\"y\":${tenth(pose.eye.y)},\"z\":${tenth(pose.eye.z)}},\"yaw\":${tenth(yaw)},\"pitch\":${tenth(pitch)},\"fov\":${js_number(asked.fov)},\"maxDistance\":${js_number(asked.distance)}}")
+    if view.center is .Some(c) {
+        let block: str = std.json.encode(input.frame.palette[c.slot])
+        data.set("crosshair", "{\"block\":$block,\"x\":${c.x},\"y\":${c.y},\"z\":${c.z},\"face\":\"${bridge.render.face_name(c.face)}\",\"distance\":${js_number(c.distance)}}")
+    }
+    Outcome { success: true, message: text, data: data.json(), images: [bridge.render.to_base64(view.png)] }
+}
+
+fn look_message(asked: LookArgs, pose: Pose, input: bridge.render.ViewInput, view: bridge.render.ViewOutput, heading: str) -> str {
+    let eye = "(${tenth(pose.eye.x)}, ${tenth(pose.eye.y)}, ${tenth(pose.eye.z)})"
+    let whose: str = if pose.player.len() > 0 { " — ${pose.player}'s eyes" } else { "" }
+    let lean: str = if input.pitch > 0.0 { " (down)" } else if input.pitch < 0.0 { " (up)" } else { "" }
+    let yaw = js_number(bridge.render.js_round(input.yaw))
+    let pitch = js_number(bridge.render.js_round(input.pitch))
+    let out = "First-person view from $eye$whose, facing $heading (yaw $yaw°), pitch $pitch°$lean, FOV ${js_number(asked.fov)}°, ${asked.width}×${asked.height} rays, range ${js_number(asked.distance)}\n"
+    if view.center is .Some(c) {
+        let glass: str = if c.through_glass { " (seen through glass)" } else { "" }
+        let face = bridge.render.face_name(c.face)
+        out.push("Crosshair: ${short_id(input.frame.palette[c.slot])} at (${c.x}, ${c.y}, ${c.z}), ${std.text.ascii_lower_str(face)} face, ${js_number(c.distance)} blocks away$glass\n")
+    } else {
+        out.push("Crosshair: nothing within range\n")
+    }
+    let shares: Vec<str> = []
+    for b in view.blocks { shares.push("${b.block} ${b.percent}%") }
+    let seen: str = if shares.len() > 0 { std.text.join(shares, ", ") } else { "no blocks" }
+    out.push("In view: $seen · sky ${view.sky_percent}%")
+    if view.nearest is .Some(n) { out.push(" · nearest block ${js_number(n)}m") }
+    out.push("\nImage (attached below): ${input.title} (${view.width}×${view.height}) — crosshair = screen centre; compass letters mark headings; darker faces point east/west, brightest are tops; outlines = block edges; faded = far; blue-tinted = seen through glass")
+    out.push("\nMobs and players are not drawn.")
+    out
+}

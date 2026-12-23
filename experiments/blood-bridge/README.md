@@ -70,8 +70,16 @@ blood build -o /tmp/blood-bridge     # from this directory
 parity/real.sh parity/reads.ts blood=/tmp/blood-bridge ts=../../dist/bedrock-mcp
 ```
 
+## The first-person view
+
+`look` casts the same rays as the TypeScript bridge and draws them pixel for pixel the
+same, except that it does not draw mobs or players yet. Drawing and encoding take
+3.6–5.7 ms, against 8.6–13.6 ms for the TypeScript code under Bun
+(`parity/first-person.ts`). `parity/look-real.ts` compares pictures of a real world.
+
 ## Known limits
 
+- `look` does not draw mobs or players, and has no managed-player selectors.
 - At most 32 tool calls wait for the game at once. Another 256 may queue.
 - Jobs, agent events and bulk writes are not implemented.
 - `blocks` always probes whether chunks are loaded and always sends placement modes,
