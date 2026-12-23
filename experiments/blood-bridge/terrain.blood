@@ -1,0 +1,256 @@
+/// Pictures of terrain: the surface block of each column as a shaded map or a 3D diorama. Ported
+/// from `renderTerrainViews` in `src/utils/render/views.ts`.
+namespace bridge.render
+
+/// The surface of one x/z column. Without a height or a block, it is not loaded.
+pub struct TerrainColumn {
+    pub x: i64
+    pub z: i64
+    pub y: Option<i64>
+    pub block: Option<str>
+    /// Solid ground under a surface of water, lava or leaves, when the pack knows it.
+    pub ground_y: Option<i64> = .None
+    pub ground_block: Option<str> = .None
+}
+
+/// A labelled rectangle on the map, both corners included.
+pub struct TerrainRegion {
+    pub label: str
+    pub x0: i64
+    pub z0: i64
+    pub x1: i64
+    pub z1: i64
+    pub color: Option<Rgb> = .None
+}
+
+/// Opposite corners, in any order.
+@derive(Copy) pub struct TerrainBounds { pub x: i64, pub z: i64, pub x2: i64, pub z2: i64 }
+
+pub struct TerrainViewInput {
+    pub bounds: TerrainBounds
+    pub columns: Vec<TerrainColumn>
+    /// `Top` and the isometric names. A face of a building draws as `Iso`.
+    pub views: Vec<ViewName>
+    pub player: Option<ScenePlayer> = .None
+    pub entities: Vec<SceneEntity> = []
+    pub regions: Vec<TerrainRegion> = []
+    /// Deflate level of the files. Level 3 takes a third of the time or less, for larger files: a tenth in 3D, up to half for maps.
+    pub png_level: u8 = PNG_LEVEL
+}
+
+/// How a distinct block looks on terrain.
+@derive(Copy) struct TerrainStyle { color: Rgb, side: Rgb, shape: BlockShape, water: bool }
+
+@derive(Copy) struct Ground { y: i64, style: TerrainStyle }
+
+/// `y` is the ground that a plant or a carpet stands on, not the plant itself.
+@derive(Copy) struct Surface { x: i64, z: i64, y: i64, style: TerrainStyle, ground: Option<Ground> }
+
+/// Looks up each distinct block once.
+struct StyleBook { by_id: Map<str, TerrainStyle> }
+
+fn StyleBook.look_up(mut b: StyleBook, id: str) -> TerrainStyle {
+    if b.by_id.lookup(id) is .Some(found) { return found }
+    let style = TerrainStyle {
+        color: block_color(id), side: terrain_side_color(id),
+        shape: block_shape(id, false), water: is_water(id),
+    }
+    b.by_id.insert(id.clone(), style)
+    style
+}
+
+struct Terrain {
+    x0: i64
+    z0: i64
+    cols: i64
+    rows: i64
+    /// In the order the columns came in, which decides what is drawn first among equals.
+    surfaces: Vec<Surface>
+    /// Where each x/z is in `surfaces`.
+    places: Map<(i64, i64), u64>
+    /// Lowest and highest surface; the first is above the second when there is none.
+    low: i64
+    high: i64
+    /// Lowest solid ground.
+    floor: i64
+}
+
+const NO_HEIGHT: i64 = 1000000000
+
+fn Terrain.new(input: TerrainViewInput) -> Terrain {
+    let b = input.bounds
+    let x0 = std.num.min(b.x, b.x2)
+    let z0 = std.num.min(b.z, b.z2)
+    let t = Terrain {
+        x0, z0,
+        cols: std.num.max(b.x, b.x2) - x0 + 1, rows: std.num.max(b.z, b.z2) - z0 + 1,
+        surfaces: Vec.with_capacity(input.columns.len()), places: Map.new(),
+        low: NO_HEIGHT, high: -NO_HEIGHT, floor: NO_HEIGHT,
+    }
+    let book = StyleBook { by_id: Map.new() }
+    for c in input.columns {
+        let .Some(top) = c.y else { continue }
+        if c.block is .Some(id) {
+            let style = book.look_up(id)
+            let y = if style.shape == .Plant || style.shape == .Flat { top - 1 } else { top }
+            let ground: Option<Ground> = .None
+            if c.ground_y is .Some(gy) && c.ground_block is .Some(below) && !below.is_empty() {
+                ground = .Some(Ground { y: gy, style: book.look_up(below) })
+            }
+            t.put(Surface { x: c.x, z: c.z, y, style, ground })
+            t.low = std.num.min(t.low, y)
+            t.high = std.num.max(t.high, y)
+            t.floor = std.num.min(t.floor, c.ground_y ?? y)
+        }
+    }
+    t
+}
+
+/// A column that comes twice keeps its first place and its last look.
+fn Terrain.put(mut t: Terrain, s: Surface) {
+    if t.places.lookup((s.x, s.z)) is .Some(at) {
+        t.surfaces[at] = s
+        return
+    }
+    t.places.insert((s.x, s.z), t.surfaces.len())
+    t.surfaces.push(s)
+}
+
+fn Terrain.at(t: Terrain, x: i64, z: i64) -> Option<Surface> {
+    if t.places.lookup((x, z)) is .Some(i) { .Some(t.surfaces[i]) } else { .None }
+}
+
+fn Terrain.height(t: Terrain, x: i64, z: i64, fallback: i64) -> i64 {
+    if t.at(x, z) is .Some(s) { s.y } else { fallback }
+}
+
+fn Terrain.map_color(t: Terrain, s: Surface) -> Rgb {
+    if s.style.water {
+        // Darker is deeper, as on a map in the game.
+        let depth = if s.ground is .Some(g) { s.y - g.y } else { 1 }
+        return shade(s.style.color, std.f64.max(0.5, 1.12 - 0.1 * depth.to_f64()))
+    }
+    let north = t.height(s.x, s.z - 1, s.y)
+    let west = t.height(s.x - 1, s.z, s.y)
+    let slope = (s.y - north + (s.y - west)).to_f64()
+    let hill = std.f64.max(0.6, std.f64.min(1.28, 1.0 + 0.07 * slope))
+    let span = std.num.max(1, t.high - t.low)
+    let elevation = 0.9 + 0.18 * ((s.y - t.low).to_f64() / span.to_f64())
+    shade(s.style.color, hill * elevation)
+}
+
+fn Terrain.map(t: Terrain, input: TerrainViewInput) -> Drawing {
+    let cells: Vec<Option<Rgb>> = Vec.with_capacity((t.cols * t.rows).to_u64())
+    for r in 0i64..t.rows {
+        for c in 0i64..t.cols {
+            cells.push(if t.at(t.x0 + c, t.z0 + r) is .Some(s) { .Some(t.map_color(s)) } else { .None })
+        }
+    }
+    let x0 = t.x0.to_f64()
+    let z0 = t.z0.to_f64()
+    let markers: Vec<GridMarker> = []
+    for e in input.entities { markers.push(GridMarker { col: e.x - x0, row: e.z - z0, kind: entity_kind(e.type_id) }) }
+    if input.player is .Some(p) { markers.push(player_marker(p, p.x - x0, p.z - z0)) }
+    let regions: Vec<GridRegion> = []
+    for r in input.regions {
+        regions.push(GridRegion {
+            col: r.x0 - t.x0, row: r.z0 - t.z0, col2: r.x1 - t.x0, row2: r.z1 - t.z0,
+            label: r.label.clone(), color: r.color,
+        })
+    }
+    draw_grid(GridImage {
+        cols: t.cols, rows: t.rows, cells, markers, regions, north_up: true,
+        title: if t.surfaces.is_empty() { "TOP-DOWN  Y ?" } else { "TOP-DOWN  Y ${t.low}-${t.high}" },
+        x_axis: GridAxis { name: "X", origin: t.x0 }, y_axis: GridAxis { name: "Z", origin: t.z0 },
+    })
+}
+
+/// One box per column, down to a common base, with markers for the creatures on it.
+fn Terrain.scene(t: Terrain, input: TerrainViewInput) -> IsoScene {
+    let base = ((if t.surfaces.is_empty() { 0 } else { t.floor }) - 3).to_f64()
+    let scene = IsoScene { boxes: Vec.with_capacity(t.surfaces.len() * 2), pins: [] }
+    for s in t.surfaces {
+        let top = (s.y + 1).to_f64()
+        if s.ground is .Some(g) {
+            // The ground, then the water or the tree above it.
+            let ground_top = (g.y + 1).to_f64()
+            scene.boxes.push(column_box(s, base, ground_top, g.style))
+            let from = if s.style.water { ground_top } else { std.f64.max(ground_top, (s.y - 2).to_f64()) }
+            scene.boxes.push(IsoBox {
+                cy: 0.25, color: s.style.color, alpha: if s.style.water { 0.72 } else { 1.0 },
+                ..column_box(s, from, top, s.style)
+            })
+        } else {
+            scene.boxes.push(column_box(s, base, if s.style.shape == .Flat { top + 0.125 } else { top }, s.style))
+        }
+    }
+    let x_end = (t.x0 + t.cols).to_f64()
+    let z_end = (t.z0 + t.rows).to_f64()
+    for e in input.entities {
+        if e.x < t.x0.to_f64() || e.x > x_end || e.z < t.z0.to_f64() || e.z > z_end { continue }
+        // Under a roof, a tree or water only a pin shows where it is.
+        if t.surface_top(e.x, e.z) is .Some(top) && e.y + 0.5 < top {
+            scene.pins.push(IsoPin { x: e.x, y: top, z: e.z, color: marker_color(entity_kind(e.type_id)), height: 1.5 })
+        } else {
+            scene.add_turned(entity_iso_boxes(e, 1.0, Vec3 { x: 0.0, y: 0.0, z: 0.0 }), e.y)
+        }
+    }
+    if input.player is .Some(p) {
+        let top = t.surface_top(p.x, p.z) ?? p.y.floor()
+        let covered = p.y + 0.5 < top
+        let y = if covered { top } else { std.f64.max(top, p.y) + 2.0 }
+        scene.pins.push(IsoPin { x: p.x, y, z: p.z, color: marker_color(.You), height: 3.0 })
+        if !covered { scene.add_turned(player_boxes(p, Vec3 { x: 0.0, y: 0.0, z: 0.0 }), p.y) }
+    }
+    scene
+}
+
+fn Terrain.surface_top(t: Terrain, x: f64, z: f64) -> Option<f64> {
+    if t.at(x.floor().to_i64(), z.floor().to_i64()) is .Some(s) { .Some((s.y + 1).to_f64()) } else { .None }
+}
+
+fn column_box(s: Surface, y0: f64, y1: f64, style: TerrainStyle) -> IsoBox {
+    let x = s.x.to_f64()
+    let z = s.z.to_f64()
+    IsoBox { cx: x, cy: 0.0, cz: z, x0: x, x1: x + 1.0, y0, y1, z0: z, z1: z + 1.0, color: style.side, top: style.color }
+}
+
+/// Columns are ordered as if they were flat, so a creature that stands at `feet` is too.
+fn IsoScene.add_turned(mut s: IsoScene, move boxes: Vec<IsoBox>, feet: f64) {
+    for b in move boxes {
+        let cy = 0.5 + b.cy - feet
+        s.boxes.push(IsoBox { cy, ..b })
+    }
+}
+
+/// `iso` is what `Terrain.scene` makes; the map does not need it.
+fn Terrain.draw(t: Terrain, input: TerrainViewInput, iso: IsoScene, view: ViewName) -> Drawing {
+    if view == .Top { return t.map(input) }
+    let cam = view.camera()
+    draw_iso(iso, cam, "TERRAIN ISO FROM ${cam.name()}")
+}
+
+/// The boxes that the isometric views share; none when no view needs them.
+fn Terrain.scene_for(t: Terrain, input: TerrainViewInput) -> IsoScene {
+    for view in input.views { if view != .Top { return t.scene(input) } }
+    IsoScene { boxes: [], pins: [] }
+}
+
+/// Draws each view without encoding it.
+pub fn draw_terrain_views(input: TerrainViewInput) -> Vec<Drawing> {
+    let t = Terrain.new(input)
+    let iso = t.scene_for(input)
+    let out: Vec<Drawing> = Vec.with_capacity(input.views.len())
+    for view in input.views { out.push(t.draw(input, iso, view)) }
+    out
+}
+
+/// One picture per view, in the order of `views`.
+pub fn render_terrain_views(input: TerrainViewInput) -> Vec<RenderedImage> { encode_all(draw_terrain_views(input), input.png_level) }
+
+/// The same pictures, with one task per view.
+pub fn render_terrain_views_parallel(input: TerrainViewInput) -> Vec<RenderedImage> needs { std.tasks.Tasks } {
+    let t = Terrain.new(input)
+    let iso = t.scene_for(input)
+    std.tasks.par_map_dynamic(input.views, 1) { view => t.draw(input, iso, view).encode(input.png_level) }
+}

@@ -1,0 +1,391 @@
+/// Pictures of a box of blocks. Ported from `renderVoxelViews` in `src/utils/render/views.ts`.
+namespace bridge.render
+
+/// Opposite corners of the part to show, both included, in world coordinates.
+@derive(Copy) pub struct Crop { pub min: Cell, pub max: Cell }
+
+pub struct VoxelViewInput {
+    pub volume: Volume
+    pub views: Vec<ViewName>
+    /// The whole volume by default.
+    pub crop: Option<Crop> = .None
+    /// Hides everything above this height.
+    pub cut_y: Option<i64> = .None
+    pub player: Option<ScenePlayer> = .None
+    pub entities: Vec<SceneEntity> = []
+    /// Deflate level of the files. Level 3 takes a third of the time or less, for larger files: a tenth in 3D, up to half for maps.
+    pub png_level: u8 = PNG_LEVEL
+}
+
+/// How a distinct block looks.
+@derive(Copy)
+struct VoxelStyle {
+    shape: BlockShape
+    translucent: bool
+    water: bool
+    color: Rgb
+    side: Rgb
+    /// The same for every entry with the same id, whatever its states.
+    family: u64
+}
+
+const UNKNOWN_BLOCK: str = "mcp:unknown"
+/// Where the style of unread cells is in `VoxelScene.styles`.
+const UNKNOWN_SLOT: u64 = 0
+
+fn voxel_style(id: str, top_half: bool, family: u64) -> VoxelStyle {
+    VoxelStyle {
+        shape: block_shape(id, top_half), translucent: is_translucent(id), water: is_water(id),
+        color: block_color(id), side: block_side_color(id), family,
+    }
+}
+
+/// Whole numbers from `from` up to, but not including, `end`.
+@derive(Copy) struct Range { from: i64, end: i64 }
+
+fn Range.len(r: Range) -> i64 { r.end - r.from }
+
+fn Range.has(r: Range, i: i64) -> bool { i >= r.from && i < r.end }
+
+/// The part of `0..size` between two world coordinates, moved inside when they are not.
+fn Range.crop(lo: i64, hi: i64, origin: i64, size: i64) -> Range {
+    let from = std.num.max(0, std.num.min(size - 1, lo - origin))
+    let last = std.num.max(0, std.num.min(size - 1, hi - origin))
+    Range { from, end: std.num.max(from, last + 1) }
+}
+
+/// The volume with what all its views share.
+struct VoxelScene {
+    /// Styles by the numbers in `Volume.indices`; the first is that of unread cells.
+    styles: Vec<VoxelStyle>
+    x: Range
+    y: Range
+    z: Range
+    /// What a title says about the cut and unread cells.
+    unknown_note: str
+    cut_note: str
+}
+
+fn VoxelScene.new(input: VoxelViewInput) -> VoxelScene {
+    let v: view Volume = input.volume
+    let styles: Vec<VoxelStyle> = Vec.with_capacity(v.palette.len() + 1)
+    styles.push(voxel_style(UNKNOWN_BLOCK, false, 0))
+    let families: Map<str, u64> = Map.new()
+    families.insert(UNKNOWN_BLOCK.clone(), 0)
+    for kind in v.palette {
+        let family = families.len()
+        if families.lookup(kind.id) is .Some(known) { family = known } else { families.insert(kind.id.clone(), family) }
+        styles.push(voxel_style(kind.id, kind.top_half, family))
+    }
+    let x = Range { from: 0, end: v.size.x }
+    let y = Range { from: 0, end: v.size.y }
+    let z = Range { from: 0, end: v.size.z }
+    if input.crop is .Some(c) {
+        x = Range.crop(c.min.x, c.max.x, v.origin.x, v.size.x)
+        y = Range.crop(c.min.y, c.max.y, v.origin.y, v.size.y)
+        z = Range.crop(c.min.z, c.max.z, v.origin.z, v.size.z)
+    }
+    let unknown_note = if v.has_unknown() { "  UNKNOWN=MAGENTA" } else { "" }
+    let cut_note = unknown_note.clone()
+    if input.cut_y is .Some(cut) && cut - v.origin.y + 1 < y.end {
+        cut_note = "  CUT Y<=$cut$unknown_note"
+        y.end = std.num.max(y.from, cut - v.origin.y + 1)
+    }
+    VoxelScene { styles, x, y, z, unknown_note, cut_note }
+}
+
+/// Whether any cell could not be read, or has a number that is not in the palette.
+fn Volume.has_unknown(v: Volume) -> bool {
+    let cells = (v.size.x * v.size.y * v.size.z).to_u64()
+    if v.indices.len() < cells { return true }
+    let known = v.palette.len()
+    for i in v.indices.view_of()[..cells] { if i == 0 || i.to_u64() > known { return true } }
+    false
+}
+
+/// The look of a cell inside the volume; `.None` for air and other blocks that do not show.
+@inline
+fn VoxelScene.look(s: VoxelScene, v: Volume, x: i64, y: i64, z: i64) -> Option<VoxelStyle> {
+    if x >= v.size.x || y >= v.size.y || z >= v.size.z { return .None }
+    let slot = v.slot(x, y, z)
+    let index = if slot < v.indices.len() { v.indices[slot].to_u64() } else { UNKNOWN_SLOT }
+    let style = s.styles[if index < s.styles.len() { index } else { UNKNOWN_SLOT }]
+    if style.shape == .None { .None } else { .Some(style) }
+}
+
+// ─── Isometric ───────────────────────────────────────────────────────────────
+
+/// Whether the neighbour at a cell covers the face of a cube that touches it.
+fn VoxelScene.covers(s: VoxelScene, v: Volume, x: i64, y: i64, z: i64, behind: VoxelStyle) -> bool {
+    if !s.x.has(x) || !s.y.has(y) || !s.z.has(z) { return false }
+    let .Some(front) = s.look(v, x, y, z) else { return false }
+    front.shape == .Cube && (!front.translucent || (behind.translucent && front.family == behind.family))
+}
+
+/// Where a shape lies in its cell: sideways from, to, then upwards from, to.
+fn shape_extent(shape: BlockShape) -> (f64, f64, f64, f64) {
+    match shape {
+        .SlabBottom => (0.0, 1.0, 0.0, 0.5),
+        .SlabTop => (0.0, 1.0, 0.5, 1.0),
+        .Flat => (0.0, 1.0, 0.0, 0.125),
+        .Plant => (0.3, 0.7, 0.0, 0.7),
+        .Post => (0.35, 0.65, 0.0, 1.0),
+        .Cube | .None => (0.0, 1.0, 0.0, 1.0),
+    }
+}
+
+fn VoxelScene.block_boxes(s: VoxelScene, v: Volume) -> Vec<IsoBox> {
+    let boxes: Vec<IsoBox> = []
+    for y in s.y.from..s.y.end {
+        for z in s.z.from..s.z.end {
+            for x in s.x.from..s.x.end {
+                let .Some(style) = s.look(v, x, y, z) else { continue }
+                let faces = IsoFaces {}
+                if style.shape == .Cube {
+                    faces = IsoFaces {
+                        up: !s.covers(v, x, y + 1, z, style),
+                        px: !s.covers(v, x + 1, y, z, style), nx: !s.covers(v, x - 1, y, z, style),
+                        pz: !s.covers(v, x, y, z + 1, style), nz: !s.covers(v, x, y, z - 1, style),
+                    }
+                    if !(faces.up || faces.px || faces.nx || faces.pz || faces.nz) { continue }
+                }
+                let (side0, side1, up0, up1) = shape_extent(style.shape)
+                let cx = x.to_f64()
+                let cy = y.to_f64()
+                let cz = z.to_f64()
+                boxes.push(IsoBox {
+                    cx, cy, cz, x0: cx + side0, x1: cx + side1, y0: cy + up0, y1: cy + up1, z0: cz + side0, z1: cz + side1,
+                    color: style.side, top: style.color, faces,
+                    alpha: if !style.translucent { 1.0 } else if style.water { 0.65 } else { 0.45 },
+                })
+            }
+        }
+    }
+    boxes
+}
+
+fn VoxelScene.iso(s: VoxelScene, input: VoxelViewInput) -> IsoScene {
+    let v: view Volume = input.volume
+    let origin = Vec3 { x: v.origin.x.to_f64(), y: v.origin.y.to_f64(), z: v.origin.z.to_f64() }
+    let scene = IsoScene { boxes: s.block_boxes(v), pins: [] }
+    for e in input.entities {
+        if !s.holds(e.x - origin.x, e.y - origin.y, e.z - origin.z) { continue }
+        for b in move entity_iso_boxes(e, 1.0, origin) {
+            if input.cut_y is .Some(cut) {
+                let top = std.f64.min(b.y1, (cut + 1).to_f64() - origin.y)
+                if b.y0 < top { scene.boxes.push(IsoBox { y1: top, ..b }) }
+            } else {
+                scene.boxes.push(b)
+            }
+        }
+    }
+    if input.player is .Some(p) { s.add_you(mut scene, p.x - origin.x, p.y - origin.y, p.z - origin.z) }
+    scene
+}
+
+/// Whether a place, from the volume's origin, is inside what is shown.
+fn VoxelScene.holds(s: VoxelScene, x: f64, y: f64, z: f64) -> bool {
+    s.x.has(x.floor().to_i64()) && s.y.has(y.floor().to_i64()) && s.z.has(z.floor().to_i64())
+}
+
+fn VoxelScene.add_you(s: VoxelScene, mut scene: IsoScene, x: f64, y: f64, z: f64) {
+    if !s.holds(x, y, z) { return }
+    let white = marker_color(.You)
+    scene.pins.push(IsoPin { x, y: y + 1.8, z, color: white })
+    scene.boxes.push(IsoBox {
+        cx: x.floor(), cy: y.floor() + 0.5, cz: z.floor(),
+        x0: x - 0.4, x1: x + 0.4, y0: y, y1: y + 1.8, z0: z - 0.4, z1: z + 0.4, color: white, top: YOU_RED,
+    })
+}
+
+// ─── Plan ────────────────────────────────────────────────────────────────────
+
+/// The highest surface of a column. A column without one has `y` below zero.
+@derive(Copy) struct Roof { y: i64, color: Rgb }
+
+/// Looks down a column; glass tints what is below it, and plants do not count.
+fn VoxelScene.roof(s: VoxelScene, v: Volume, x: i64, z: i64) -> Roof {
+    let glass: Option<Rgb> = .None
+    let y = s.y.end - 1
+    while y >= s.y.from {
+        if s.look(v, x, y, z) is .Some(style) && style.shape != .Plant {
+            if !style.translucent {
+                return Roof { y, color: if glass is .Some(tint) { mix(style.color, tint, 0.55) } else { style.color } }
+            }
+            if glass is .None { glass = .Some(style.color) }
+        }
+        y -= 1
+    }
+    if glass is .Some(tint) { Roof { y: s.y.from, color: tint } } else { Roof { y: -1, color: rgb(18, 18, 22) } }
+}
+
+fn VoxelScene.plan(s: VoxelScene, input: VoxelViewInput) -> Drawing {
+    let v: view Volume = input.volume
+    let cols = s.x.len()
+    let roofs: Vec<Roof> = Vec.with_capacity((cols * s.z.len()).to_u64())
+    let low = NO_HEIGHT
+    let high = -NO_HEIGHT
+    for z in s.z.from..s.z.end {
+        for x in s.x.from..s.x.end {
+            let roof = s.roof(v, x, z)
+            roofs.push(roof)
+            if roof.y < 0 { continue }
+            low = std.num.min(low, roof.y)
+            high = std.num.max(high, roof.y)
+        }
+    }
+    let span = std.num.max(1, high - low).to_f64()
+    let cells: Vec<Option<Rgb>> = Vec.with_capacity(roofs.len())
+    let stride = cols.to_u64()
+    for i in 0..roofs.len() {
+        let roof = roofs[i]
+        if roof.y < 0 {
+            cells.push(.Some(roof.color))
+            continue
+        }
+        let north = if i >= stride && roofs[i - stride].y >= 0 { roofs[i - stride].y } else { roof.y }
+        let west = if i % stride > 0 && roofs[i - 1].y >= 0 { roofs[i - 1].y } else { roof.y }
+        let slope = (roof.y - north + (roof.y - west)).to_f64()
+        let hill = std.f64.max(0.65, std.f64.min(1.25, 1.0 + 0.08 * slope))
+        cells.push(.Some(shade(roof.color, hill * (0.55 + 0.45 * ((roof.y - low).to_f64() / span)))))
+    }
+    let x0 = v.origin.x + s.x.from
+    let z0 = v.origin.z + s.z.from
+    let markers: Vec<GridMarker> = []
+    for e in input.entities {
+        markers.push(GridMarker { col: e.x - x0.to_f64(), row: e.z - z0.to_f64(), kind: entity_kind(e.type_id) })
+    }
+    if input.player is .Some(p) { markers.push(player_marker(p, p.x - x0.to_f64(), p.z - z0.to_f64())) }
+    draw_grid(GridImage {
+        cols, rows: s.z.len(), cells, markers, north_up: true,
+        title: if input.cut_y is .Some(_) { "PLAN${s.cut_note}" } else { "TOP-DOWN${s.unknown_note}" },
+        x_axis: GridAxis { name: "X", origin: x0 }, y_axis: GridAxis { name: "Z", origin: z0 },
+    })
+}
+
+// ─── Elevation ───────────────────────────────────────────────────────────────
+
+/// The side of the volume that a face view stands on.
+@derive(Copy, Eq) enum Side { North, South, East, West }
+
+/// What a line of sight meets: a wall at a depth, only glass, or the open sky.
+@derive(Copy) enum Sight { Wall { depth: i64, color: Rgb }, Glass { color: Rgb }, Sky }
+
+const SKY: Rgb = Rgb { r: 152, g: 190, b: 232 }
+
+/// The cell (x, z) at column `u` of the picture, `depth` cells in.
+fn VoxelScene.behind(s: VoxelScene, side: Side, u: i64, depth: i64) -> (i64, i64) {
+    match side {
+        .North => (s.x.end - 1 - u, s.z.from + depth),
+        .South => (s.x.from + u, s.z.end - 1 - depth),
+        .East => (s.x.end - 1 - depth, s.z.end - 1 - u),
+        .West => (s.x.from + depth, s.z.from + u),
+    }
+}
+
+fn VoxelScene.sight(s: VoxelScene, v: Volume, side: Side, u: i64, y: i64) -> Sight {
+    let glass: Option<Rgb> = .None
+    let reach = if side == .North || side == .South { s.z.len() } else { s.x.len() }
+    for depth in 0i64..reach {
+        let (x, z) = s.behind(side, u, depth)
+        let .Some(style) = s.look(v, x, y, z) else { continue }
+        if style.shape == .Plant || style.shape == .Flat { continue }
+        if !style.translucent {
+            return .Wall { depth, color: if glass is .Some(tint) { mix(style.side, tint, 0.5) } else { style.side } }
+        }
+        if glass is .None { glass = .Some(style.color) }
+    }
+    if glass is .Some(tint) { .Glass { color: mix(SKY, tint, 0.6) } } else { .Sky }
+}
+
+fn VoxelScene.elevation(s: VoxelScene, input: VoxelViewInput, side: Side) -> Drawing {
+    let v: view Volume = input.volume
+    let cols = if side == .North || side == .South { s.x.len() } else { s.z.len() }
+    let rows = s.y.len()
+    let sights: Vec<Sight> = Vec.with_capacity((cols * rows).to_u64())
+    let nearest = NO_HEIGHT
+    for r in 0i64..rows {
+        for u in 0i64..cols {
+            let seen = s.sight(v, side, u, s.y.end - 1 - r)
+            if seen is .Wall { depth, .. } { nearest = std.num.min(nearest, depth) }
+            sights.push(seen)
+        }
+    }
+    let cells: Vec<Option<Rgb>> = Vec.with_capacity(sights.len())
+    for seen in sights {
+        cells.push(.Some(match seen {
+            .Wall { depth, color } => shade(color, std.f64.max(0.35, 1.0 - 0.09 * (depth - nearest).to_f64())),
+            .Glass { color } => color,
+            .Sky => SKY,
+        }))
+    }
+    let markers: Vec<GridMarker> = []
+    if input.player is .Some(p) {
+        let x = p.x - v.origin.x.to_f64()
+        let z = p.z - v.origin.z.to_f64()
+        let col = match side {
+            .North => s.x.end.to_f64() - x,
+            .South => x - s.x.from.to_f64(),
+            .East => s.z.end.to_f64() - z,
+            .West => z - s.z.from.to_f64(),
+        }
+        markers.push(GridMarker { col, row: s.y.end.to_f64() - (p.y - v.origin.y.to_f64() + 0.9), kind: .You })
+    }
+    let (heading, axis) = match side {
+        .North => ("NORTH FACE (FROM N, LOOKING S)", GridAxis { name: "X", origin: v.origin.x + s.x.end - 1, down: true }),
+        .South => ("SOUTH FACE (FROM S, LOOKING N)", GridAxis { name: "X", origin: v.origin.x + s.x.from }),
+        .East => ("EAST FACE (FROM E, LOOKING W)", GridAxis { name: "Z", origin: v.origin.z + s.z.end - 1, down: true }),
+        .West => ("WEST FACE (FROM W, LOOKING E)", GridAxis { name: "Z", origin: v.origin.z + s.z.from }),
+    }
+    draw_grid(GridImage {
+        cols, rows, cells, markers, title: "$heading${s.cut_note}", x_axis: axis,
+        y_axis: GridAxis { name: "Y", origin: v.origin.y + s.y.end - 1, down: true },
+    })
+}
+
+fn ViewName.is_iso(v: ViewName) -> bool {
+    match v {
+        .Iso | .IsoSe | .IsoSw | .IsoNe | .IsoNw => true,
+        .Top | .North | .South | .East | .West => false,
+    }
+}
+
+/// `iso` is what `VoxelScene.iso` makes; views from above and from a side do not need it.
+fn VoxelScene.draw(s: VoxelScene, input: VoxelViewInput, iso: IsoScene, view: ViewName) -> Drawing {
+    match view {
+        .Top => s.plan(input),
+        .North => s.elevation(input, .North),
+        .South => s.elevation(input, .South),
+        .East => s.elevation(input, .East),
+        .West => s.elevation(input, .West),
+        .Iso | .IsoSe | .IsoSw | .IsoNe | .IsoNw => {
+            let cam = view.camera()
+            draw_iso(iso, cam, "ISO FROM ${cam.name()}${s.cut_note}")
+        },
+    }
+}
+
+/// The boxes that the isometric views share; none when no view needs them.
+fn VoxelScene.iso_for(s: VoxelScene, input: VoxelViewInput) -> IsoScene {
+    for view in input.views { if view.is_iso() { return s.iso(input) } }
+    IsoScene { boxes: [], pins: [] }
+}
+
+/// Draws each view without encoding it.
+pub fn draw_voxel_views(input: VoxelViewInput) -> Vec<Drawing> {
+    let s = VoxelScene.new(input)
+    let iso = s.iso_for(input)
+    let out: Vec<Drawing> = Vec.with_capacity(input.views.len())
+    for view in input.views { out.push(s.draw(input, iso, view)) }
+    out
+}
+
+/// One picture per view, in the order of `views`.
+pub fn render_voxel_views(input: VoxelViewInput) -> Vec<RenderedImage> { encode_all(draw_voxel_views(input), input.png_level) }
+
+/// The same pictures, with one task per view.
+pub fn render_voxel_views_parallel(input: VoxelViewInput) -> Vec<RenderedImage> needs { std.tasks.Tasks } {
+    let s = VoxelScene.new(input)
+    let iso = s.iso_for(input)
+    std.tasks.par_map_dynamic(input.views, 1) { view => s.draw(input, iso, view).encode(input.png_level) }
+}

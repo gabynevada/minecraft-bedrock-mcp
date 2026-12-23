@@ -6,7 +6,37 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32, inflateSync } from "node:zlib";
 import type { RGB } from "../../../src/utils/render/canvas.js";
-import type { SceneEntity } from "../../../src/utils/render/views.js";
+import type {
+  SceneEntity,
+  ScenePlayer,
+  TerrainViewInput,
+  VoxelView,
+} from "../../../src/utils/render/views.js";
+
+/** The part of `VoxelViewInput` that the Blood renderer takes. */
+export interface PackedScene {
+  origin: { x: number; y: number; z: number };
+  size: [number, number, number];
+  packed: {
+    indices: Uint16Array;
+    palette: {
+      block: string;
+      states: Record<string, string | number | boolean>;
+    }[];
+  };
+  views: readonly VoxelView[];
+  crop?: {
+    x0: number;
+    y0: number;
+    z0: number;
+    x1: number;
+    y1: number;
+    z1: number;
+  };
+  cutY?: number;
+  player?: ScenePlayer;
+  entities?: SceneEntity[];
+}
 
 const PROJECT = join(import.meta.dir, "..");
 
@@ -74,6 +104,41 @@ export class Script {
     this.maybe(worn.head, text).maybe(worn.chest, text).maybe(worn.legs, text);
     this.maybe(worn.feet, text).maybe(worn.mainhand, text);
     return this.maybe(worn.offhand, text);
+  }
+  player(p: ScenePlayer | undefined): this {
+    return this.maybe(p, ({ x, y, z, yaw }) =>
+      this.num(x, y, z).maybe(yaw, (n) => this.num(n))
+    );
+  }
+  voxels(s: PackedScene): this {
+    this.num(s.origin.x, s.origin.y, s.origin.z, ...s.size);
+    this.words(s.packed.indices);
+    this.list(s.packed.palette, ({ block, states }) =>
+      this.text(block).flag(
+        states.top_slot_bit === true ||
+          states["minecraft:vertical_half"] === "top"
+      )
+    );
+    this.list(s.views, (view) => this.text(view));
+    this.maybe(s.crop, (c) => this.num(c.x0, c.y0, c.z0, c.x1, c.y1, c.z1));
+    this.maybe(s.cutY, (y) => this.num(y)).player(s.player);
+    return this.list(s.entities ?? [], (e) => this.entity(e));
+  }
+  terrain(s: TerrainViewInput): this {
+    this.num(s.bounds.x, s.bounds.z, s.bounds.x2, s.bounds.z2);
+    this.list(s.columns, (c) => {
+      this.num(c.x, c.z);
+      this.maybe(c.y ?? undefined, (y) => this.num(y));
+      this.maybe(c.blockName ?? undefined, (id) => this.text(id));
+      this.maybe(c.groundY, (y) => this.num(y));
+      this.maybe(c.groundBlock, (id) => this.text(id));
+    });
+    this.list(s.views, (view) => this.text(view)).player(s.player);
+    this.list(s.entities ?? [], (e) => this.entity(e));
+    return this.list(s.regions ?? [], (r) => {
+      this.text(r.label).num(r.x0, r.z0, r.x1, r.z1);
+      this.maybe(r.color, (c) => this.color(c));
+    });
   }
   bytes(): Uint8Array {
     return Buffer.concat(this.parts);
@@ -204,8 +269,8 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
 
 /**
  * Builds a package from the renderer and some files of `parity/` outside the
- * checkout, and gives its executable to `use`. Blood 0.0.20 only builds the
- * entry point that the manifest names.
+ * checkout, and gives its executable to `use`. `entry` is the function to run.
+ * Blood 0.0.20 only builds the entry point that the manifest names.
  */
 export async function withDriver<T>(
   entry: string,
@@ -227,9 +292,14 @@ export async function withDriver<T>(
         join(PROJECT, "parity", `${file}.blood`),
         join(dir, `parity_${file}.blood`)
       );
+    // Only the entry point may bring in threads.
+    writeFileSync(
+      join(dir, "root.blood"),
+      `namespace bridge.root\n\npub fn main() -> u8 needs { std.sys.Host } {\n    provide { std.tasks.PoolTasks } { ${entry}() }\n}\n`
+    );
     writeFileSync(
       join(dir, "package.blood"),
-      `Package {\n    name: "bridge"\n    entry: "${entry}"\n    toolchain: "0.0.20"\n}\n`
+      'Package {\n    name: "bridge"\n    entry: "bridge.root.main"\n    toolchain: "0.0.20"\n}\n'
     );
     await run(["blood", "build", "-o", join(dir, "driver")], dir);
     return await use((input) => run([join(dir, "driver")], dir, input));

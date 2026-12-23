@@ -1,0 +1,297 @@
+/// Isometric (2:1 dimetric) renderer, ported from `src/utils/render/iso-image.ts`.
+///
+/// Draws boxes (blocks, plants, whole terrain columns, parts of an entity) as shaded faces, back to
+/// front. A box can only be hidden by boxes whose cell is at or past its own on all three view
+/// axes, so sorting by the sum of the three is a valid painter's order.
+///
+/// The camera sits above one of the four horizontal diagonals: `Se` is south-east of the scene and
+/// looks north-west. A small compass shows where N and E ended up.
+namespace bridge.render
+
+@derive(Copy, Eq) pub enum IsoCamera { Se, Sw, Ne, Nw }
+
+/// A marker pin drawn over everything, so that it can be found behind walls.
+@derive(Copy)
+pub struct IsoPin {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub color: Rgb
+    /// How far the head stands above the point, in units.
+    pub height: f64 = 2.5
+}
+
+/// What an isometric picture shows; the camera is free.
+pub struct IsoScene { pub boxes: Vec<IsoBox>, pub pins: Vec<IsoPin> }
+
+const ISO_BACKGROUND: Rgb = Rgb { r: 34, g: 36, b: 42 }
+/// Screen pixels per unit of height, relative to the tile width.
+const HEIGHT_RATIO: f64 = 0.6
+const SHADE_LEFT: f64 = 0.82
+const SHADE_RIGHT: f64 = 0.64
+const ISO_TOP: f64 = 32.0
+const ISO_PAD: f64 = 16.0
+const ISO_MAX_W: f64 = 960.0
+const ISO_MAX_H: f64 = 760.0
+
+/// World (x, z) to view (u, v), with the camera always at +u, +v.
+@inline
+fn IsoCamera.view(c: IsoCamera, x: f64, z: f64) -> (f64, f64) {
+    match c {
+        .Se => (x, z),
+        .Sw => (z, -x),
+        .Nw => (-x, -z),
+        .Ne => (-z, x),
+    }
+}
+
+/// Whether the faces towards view +u and +v can be seen.
+@inline
+fn IsoCamera.sides(c: IsoCamera, f: IsoFaces) -> (bool, bool) {
+    match c {
+        .Se => (f.px, f.pz),
+        .Sw => (f.pz, f.nx),
+        .Nw => (f.nx, f.nz),
+        .Ne => (f.nz, f.px),
+    }
+}
+
+/// What JavaScript makes of `x` when it goes into a bitwise operator.
+fn to_int32(x: f64) -> u32 { x.to_i64().to_u32() }
+
+/// A slight change of brightness from cell to cell.
+@overflow(wrap)
+fn jitter(x: f64, y: f64, z: f64) -> f64 {
+    let h = to_int32(x * 73856093.0) ^ to_int32(y * 19349663.0) ^ to_int32(z * 83492791.0)
+    h = (h ^ (h >> 13)) * 1274126177
+    0.96 + (h % 1000).to_f64() / 1000.0 * 0.08
+}
+
+/// The four corners (x, z) of a box's footprint, turned about its centre.
+fn footprint(b: IsoBox) -> [(f64, f64); 4] {
+    let x = (b.x0 + b.x1) / 2.0
+    let z = (b.z0 + b.z1) / 2.0
+    let (s, c) = if b.yaw is .Some(yaw) { sin_cos(yaw) } else { (0.0f64, 1.0f64) }
+    let dx0 = b.x0 - x
+    let dx1 = b.x1 - x
+    let dz0 = b.z0 - z
+    let dz1 = b.z1 - z
+    [
+        (x + dx0 * c - dz0 * s, z + dx0 * s + dz0 * c),
+        (x + dx1 * c - dz0 * s, z + dx1 * s + dz0 * c),
+        (x + dx1 * c - dz1 * s, z + dx1 * s + dz1 * c),
+        (x + dx0 * c - dz1 * s, z + dx0 * s + dz1 * c),
+    ]
+}
+
+/// A box's place in the drawing order and its extent along the view axes.
+@derive(Copy) struct Placed { key: f64, u0: f64, u1: f64, v0: f64, v1: f64 }
+
+fn place(b: IsoBox, cam: IsoCamera) -> Placed {
+    let (cu, cv) = cam.view(b.cx, b.cz)
+    let corners = footprint(b)
+    let (x, z) = corners[0]
+    let (u0, v0) = cam.view(x, z)
+    let p = Placed { key: cu + cv + b.cy, u0, u1: u0, v0, v1: v0 }
+    for i in 1u64..4 {
+        let (x, z) = corners[i]
+        let (u, v) = cam.view(x, z)
+        if u < p.u0 { p.u0 = u }
+        if u > p.u1 { p.u1 = u }
+        if v < p.v0 { p.v0 = v }
+        if v > p.v1 { p.v1 = v }
+    }
+    p
+}
+
+/// The boxes by rising key; those with the same key stay in order.
+///
+/// Blocks have whole keys in a narrow range, so they are counted into buckets. Only creatures have
+/// others, and those are few enough to be moved into place one by one.
+fn drawing_order(placed: [Placed]) -> Vec<u32> {
+    let n = placed.len()
+    let low = std.f64.INFINITY
+    let high = std.f64.NEG_INFINITY
+    for p in placed {
+        if p.key < low { low = p.key }
+        if p.key > high { high = p.key }
+    }
+    let base = low.floor()
+    if n == 0 || !(high - base < (n * 4 + 4096).to_f64()) { return sorted_order(placed) }
+    let starts: Vec<u32> = Vec.filled((high - base).to_u64() + 2, 0)
+    for p in placed { starts[(p.key - base).to_u64() + 1] += 1 }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let order: Vec<u32> = Vec.filled(n, 0)
+    let between: u64 = 0
+    for i in 0..n {
+        let bucket = (placed[i].key - base).to_u64()
+        order[starts[bucket].to_u64()] = i.to_u32()
+        starts[bucket] += 1
+        if placed[i].key != placed[i].key.floor() { between += 1 }
+    }
+    if between == 0 { return order }
+    if between > MOST_MOVED { return sorted_order(placed) }
+    for i in 1..n {
+        let moving = order[i]
+        let key = placed[moving.to_u64()].key
+        let at = i
+        while at > 0 && placed[order[at - 1].to_u64()].key > key {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = moving
+    }
+    order
+}
+
+/// How many boxes between whole keys are moved one by one.
+const MOST_MOVED: u64 = 4096
+
+/// The same for any keys.
+fn sorted_order(placed: [Placed]) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(placed.len())
+    for i in 0..placed.len() { order.push(i.to_u32()) }
+    order.sort_by { (a: u32, b: u32) -> Ordering => placed[a.to_u64()].key.cmp(placed[b.to_u64()].key) }
+    order
+}
+
+/// From view coordinates to pixels. `tile` is the width of one unit.
+@derive(Copy) struct IsoLens { left: f64, top: f64, tile: f64, rise: f64 }
+
+@inline
+fn IsoLens.at(l: IsoLens, u: f64, v: f64, y: f64) -> Pt {
+    Pt { x: l.left + (u - v) * l.tile / 2.0, y: l.top + (u + v) * l.tile / 4.0 - y * l.rise }
+}
+
+/// The extent of a scene on a screen where one unit is one pixel.
+@derive(Copy) struct Extent { x0: f64, x1: f64, y0: f64, y1: f64 }
+
+fn Extent.cover(mut e: Extent, p: Placed, b: IsoBox) {
+    let x0 = (p.u0 - p.v1) / 2.0
+    let x1 = (p.u1 - p.v0) / 2.0
+    let y0 = (p.u0 + p.v0) / 4.0 - b.y1 * HEIGHT_RATIO
+    let y1 = (p.u1 + p.v1) / 4.0 - b.y0 * HEIGHT_RATIO
+    if x0 < e.x0 { e.x0 = x0 }
+    if x1 > e.x1 { e.x1 = x1 }
+    if y0 < e.y0 { e.y0 = y0 }
+    if y1 > e.y1 { e.y1 = y1 }
+}
+
+fn draw_iso(scene: IsoScene, cam: IsoCamera, title: str) -> Drawing {
+    let boxes: [IsoBox] = scene.boxes
+    let far = std.f64.INFINITY
+    let extent = Extent { x0: far, x1: -far, y0: far, y1: -far }
+    let placed: Vec<Placed> = Vec.with_capacity(boxes.len())
+    for i in 0..boxes.len() {
+        let p = place(boxes[i], cam)
+        extent.cover(p, boxes[i])
+        placed.push(p)
+    }
+    let order = drawing_order(placed)
+
+    let span_x = std.f64.max(1.0e-6, extent.x1 - extent.x0)
+    let span_y = std.f64.max(1.0e-6, extent.y1 - extent.y0)
+    let tile: f64 = 8.0
+    if !placed.is_empty() {
+        tile = std.f64.min(36.0, std.f64.min(ISO_MAX_W / span_x, (ISO_MAX_H - ISO_TOP) / span_y))
+    }
+    let title_w = text_width(title, FONT_SCALE) + 16.0
+    let width = std.f64.max(220.0, std.f64.max((span_x * tile).ceil() + ISO_PAD * 2.0, title_w))
+    let height = std.f64.max(120.0, (span_y * tile).ceil() + ISO_TOP + ISO_PAD)
+    let lens = IsoLens {
+        left: (width - span_x * tile) / 2.0 - extent.x0 * tile,
+        top: ISO_TOP + ISO_PAD / 2.0 - extent.y0 * tile,
+        tile, rise: tile * HEIGHT_RATIO,
+    }
+    // Without boxes the extent is infinite. Nothing but a pin could use it, and no pixel is there.
+    let painter = IsoPainter.new(Canvas.new(width.to_i64(), height.to_i64(), ISO_BACKGROUND))
+    for i in order {
+        let b: view IsoBox = boxes[i.to_u64()]
+        if b.yaw is .None { painter.straight_box(b, placed[i.to_u64()], cam, lens) } else { painter.turned_box(b, cam, lens) }
+    }
+    let canvas = move painter.canvas
+    for pin in scene.pins { canvas.pin(pin, cam, lens) }
+    canvas.words(8, 8, title, INK)
+    canvas.compass(cam)
+    Drawing { title: title.clone(), canvas: move canvas }
+}
+
+fn IsoPainter.straight_box(mut p: IsoPainter, b: IsoBox, at: Placed, cam: IsoCamera, l: IsoLens) {
+    let outline = l.tile >= 8.0
+    let j = jitter(b.cx, b.cy, b.cz)
+    let (show_u, show_v) = cam.sides(b.faces)
+    if show_v {
+        let pts = [l.at(at.u0, at.v1, b.y1), l.at(at.u1, at.v1, b.y1), l.at(at.u1, at.v1, b.y0), l.at(at.u0, at.v1, b.y0)]
+        p.face(pts, shade(b.color, SHADE_LEFT * j), b.alpha, outline)
+    }
+    if show_u {
+        let pts = [l.at(at.u1, at.v0, b.y1), l.at(at.u1, at.v1, b.y1), l.at(at.u1, at.v1, b.y0), l.at(at.u1, at.v0, b.y0)]
+        p.face(pts, shade(b.color, SHADE_RIGHT * j), b.alpha, outline)
+    }
+    if b.faces.up {
+        let pts = [l.at(at.u0, at.v0, b.y1), l.at(at.u1, at.v0, b.y1), l.at(at.u1, at.v1, b.y1), l.at(at.u0, at.v1, b.y1)]
+        p.face(pts, shade(b.top, j), b.alpha, outline)
+    }
+}
+
+/// A part of an entity: the sides that face the camera, then the top.
+fn IsoPainter.turned_box(mut p: IsoPainter, b: IsoBox, cam: IsoCamera, l: IsoLens) {
+    let outline = l.tile >= 8.0
+    let camera_x: f64 = if cam == .Se || cam == .Ne { 1.0 } else { -1.0 }
+    let camera_z: f64 = if cam == .Se || cam == .Sw { 1.0 } else { -1.0 }
+    let corners = footprint(b)
+    for i in 0u64..4 {
+        let (ax, az) = corners[i]
+        let (bx, bz) = corners[(i + 1) % 4]
+        let nx = bz - az
+        let nz = -(bx - ax)
+        if nx * camera_x + nz * camera_z <= 0.0 { continue }
+        let (au, av) = cam.view(ax, az)
+        let (bu, bv) = cam.view(bx, bz)
+        let pts = [l.at(au, av, b.y1), l.at(bu, bv, b.y1), l.at(bu, bv, b.y0), l.at(au, av, b.y0)]
+        p.face(pts, shade(b.color, if nx.abs() > nz.abs() { 0.72 } else { 0.88 }), b.alpha, outline)
+    }
+    let top: [Pt; 4] = [Pt { x: 0.0, y: 0.0 }; 4]
+    for i in 0u64..4 {
+        let (x, z) = corners[i]
+        let (u, v) = cam.view(x, z)
+        top[i] = l.at(u, v, b.y1)
+    }
+    p.face(top, b.top, b.alpha, outline)
+}
+
+fn Canvas.pin(mut cv: Canvas, p: IsoPin, cam: IsoCamera, l: IsoLens) {
+    let (u, v) = cam.view(p.x, p.z)
+    let foot = l.at(u, v, p.y)
+    let length = p.height * l.rise
+    let r = std.f64.max(4.0, l.tile * 0.28)
+    cv.fill_rect(foot.x - 1.5, foot.y - length, 3.0, length, BLACK_INK, 1.0)
+    cv.fill_rect(foot.x - 0.5, foot.y - length, 1.0, length, p.color, 1.0)
+    cv.fill_circle(foot.x, foot.y - length, r + 1.5, BLACK_INK, 1.0)
+    cv.fill_circle(foot.x, foot.y - length, r, p.color, 1.0)
+}
+
+/// Four arms in the top right corner, the one to the north bright.
+fn Canvas.compass(mut cv: Canvas, cam: IsoCamera) {
+    let cx = cv.width.to_f64() - 52.0
+    let cy = ISO_TOP + 40.0
+    let length = 22.0
+    cv.fill_circle(cx, cy, length + 18.0, BLACK_INK, 0.35)
+    let arms: [(f64, f64, str); 4] = [(0.0, 1.0, "S"), (-1.0, 0.0, "W"), (1.0, 0.0, "E"), (0.0, -1.0, "N")]
+    for (dx, dz, letter) in arms {
+        let (du, dv) = cam.view(dx, dz)
+        let size = distance(du - dv, (du + dv) / 2.0)
+        let sx = (du - dv) / size
+        let sy = (du + dv) / 2.0 / size
+        let north = letter == "N"
+        let color = if north { INK } else { mix(INK, ISO_BACKGROUND, 0.5) }
+        let half: i64 = if north { 1 } else { 0 }
+        for i in -half..=half {
+            let o = i.to_f64()
+            cv.line(cx - sy * o, cy + sx * o, cx + sx * length - sy * o, cy + sy * length + sx * o, color, 1.0)
+        }
+        let tx = cx + sx * (length + 9.0) - text_width(letter, FONT_SCALE) / 2.0
+        let ty = cy + sy * (length + 9.0) - TEXT_H.to_f64() / 2.0
+        cv.text(js_round(tx), js_round(ty), letter, color, FONT_SCALE)
+    }
+}
