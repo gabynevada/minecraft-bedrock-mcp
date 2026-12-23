@@ -1,3 +1,6 @@
+import { once } from "node:events";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test, expect } from "bun:test";
 import { agentContext } from "../src/agent/context.js";
 import { PackBridge, type Task } from "../src/transport/pack-bridge.js";
@@ -95,10 +98,12 @@ test("the last cancellation drains a shared scan and releases its reservations",
 });
 
 test("long polls wake on enqueue, respect mutation and dispatch boundaries and cannot survive a generation change", async () => {
-  const port = 9947,
-    url = "http://localhost:" + port + "/api/";
-  const bridge = new PackBridge(port);
+  const bridge = new PackBridge(0, undefined, undefined, "127.0.0.1");
   bridge.start();
+  const { httpServer } = bridge as unknown as { httpServer: Server };
+  if (!httpServer.listening) await once(httpServer, "listening");
+  const { port } = httpServer.address() as AddressInfo;
+  const url = `http://127.0.0.1:${port}/api/`;
   const post = async (path: string, body: unknown) => {
     const res = await fetch(url + path, {
       method: "POST",
