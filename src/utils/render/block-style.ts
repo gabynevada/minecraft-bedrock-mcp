@@ -423,14 +423,21 @@ function woodFamily(b: string): RGB | null {
 }
 
 /** Look up a block's base material after stripping a shape suffix. */
+/** Own entries only: `constructor` and the like are not colors. */
+function exactColor(name: string): RGB | undefined {
+  return Object.prototype.hasOwnProperty.call(EXACT, name)
+    ? EXACT[name]
+    : undefined;
+}
+
 function variantBase(b: string): RGB | null {
   if (!VARIANT_RE.test(b)) return null;
   const base = b.replace(VARIANT_RE, "");
   return (
-    EXACT[base] ??
-    EXACT[`${base}s`] ??
-    EXACT[`${base}_block`] ??
-    EXACT[base.replace(/^smooth_/, "")] ??
+    exactColor(base) ??
+    exactColor(`${base}s`) ??
+    exactColor(`${base}_block`) ??
+    exactColor(base.replace(/^smooth_/, "")) ??
     null
   );
 }
@@ -475,7 +482,7 @@ export function blockColor(id: string): RGB {
   if (cached) return cached;
   const b = strip(id);
   let c: RGB | null =
-    EXACT[b] ?? dyeFamily(b) ?? woodFamily(b) ?? variantBase(b) ?? null;
+    exactColor(b) ?? dyeFamily(b) ?? woodFamily(b) ?? variantBase(b) ?? null;
   if (!c) {
     for (const [re, col] of KEYWORDS) {
       if (re.test(b)) {
