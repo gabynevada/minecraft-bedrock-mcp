@@ -18,10 +18,23 @@ export type {
   JobSummary,
 } from "../jobs/protocol.js";
 export class JobError extends Error {}
+/** About 45 seconds of retries. If Bedrock looks up the bridge's hostname while
+ * its container is restarting, it caches the failure for 30 seconds and the pack
+ * cannot reconnect until then. The job keeps its place in the pack meanwhile. */
+const RECONNECT_ATTEMPTS = 25;
+/** Actions on a job the pack already holds. Starting work still fails fast. */
+const RESUMABLE = new Set<JobInput["action"]>([
+  "append",
+  "seal",
+  "cancel",
+  "status",
+  "results",
+]);
 export class JobsClient {
   constructor(
     private sdk: Pick<Client, "callTool"> &
-      Partial<Pick<Client, "readResource">>
+      Partial<Pick<Client, "readResource">>,
+    private pause: typeof delay = delay
   ) {}
   async call<T>(input: JobInput, signal?: AbortSignal): Promise<T> {
     // A restarted bridge can accept MCP before the pack registers again.
@@ -29,6 +42,7 @@ export class JobsClient {
     const maxAttempts =
       input.action === "status" || input.action === "results" ? 12 : 5;
     let attempts = 0;
+    let undelivered = 0;
     for (;;) {
       signal?.throwIfAborted();
       let result;
@@ -43,7 +57,9 @@ export class JobsClient {
       } catch (e) {
         signal?.throwIfAborted();
         if (++attempts >= maxAttempts) throw e;
-        await delay(Math.min(2000, 200 * 2 ** attempts), undefined, { signal });
+        await this.pause(Math.min(2000, 200 * 2 ** attempts), undefined, {
+          signal,
+        });
         continue;
       }
       const body = result.structuredContent
@@ -51,12 +67,26 @@ export class JobsClient {
         : undefined;
       if (!body || body.success !== true) {
         if (
+          RESUMABLE.has(input.action) &&
+          body?.code === "PACK_NOT_CONNECTED" &&
+          body.outcome === "not_started" &&
+          ++undelivered < RECONNECT_ATTEMPTS
+        ) {
+          // The bridge answered and confirms it never delivered this request,
+          // so a later connection failure gets its own full set of attempts.
+          attempts = 0;
+          await this.pause(Math.min(2000, 200 * 2 ** undelivered), undefined, {
+            signal,
+          });
+          continue;
+        }
+        if (
           body?.message?.startsWith("JOB_TRANSPORT_UNAVAILABLE") &&
           !(result.structuredContent as { delivery?: unknown } | undefined)
             ?.delivery &&
           ++attempts < maxAttempts
         ) {
-          await delay(Math.min(2000, 200 * 2 ** attempts), undefined, {
+          await this.pause(Math.min(2000, 200 * 2 ** attempts), undefined, {
             signal,
           });
           continue;
