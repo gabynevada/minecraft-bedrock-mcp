@@ -23,6 +23,8 @@ fn tool_list() -> str {
         tool_entry("blocks", BLOCKS_DESCRIPTION, BLOCKS_SCHEMA, false),
         tool_entry("block_query", BLOCK_QUERY_DESCRIPTION, BLOCK_QUERY_SCHEMA, true),
         tool_entry("look", LOOK_DESCRIPTION, LOOK_SCHEMA, true),
+        tool_entry("player", PLAYER_DESCRIPTION, PLAYER_SCHEMA, false),
+        tool_entry("persistent_data", PERSIST_DESCRIPTION, PERSIST_SCHEMA, false),
     ]
     "[${std.text.join(tools, ",")}]"
 }
