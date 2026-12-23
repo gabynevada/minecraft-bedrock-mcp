@@ -1,0 +1,107 @@
+/// An experimental Minecraft Bedrock MCP bridge in Blood.
+///
+///     MCP_BRIDGE_TOKEN=... bridge [--port=8059] [--mcp-port=8060]
+namespace bridge
+
+/// How many tool calls may wait for the pack at once: each one holds a thread.
+const MCP_THREADS: u64 = 8
+/// Pack threads besides the main one. A held poll occupies one while results arrive on another.
+const PACK_THREADS: u64 = 3
+const TICK_MS: u64 = 200
+
+fn port_arg(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    for arg in std.os.args() {
+        if arg.starts_with(name) {
+            let n = std.num.parse_u64(arg[name.len()..]) ?? 0
+            if n > 0 && n <= 65535 { return n.to_u16() }
+        }
+    }
+    fallback
+}
+
+fn serve_mcp(hub: Shared<Mutex<State>>, listener: std.os.Fd, move access: Access, stop: Atomic<bool>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        provide { McpApi(hub, move access) } {
+            http.serve_on(listener, http.ServeOptions { tick_ms: .Some(TICK_MS) }, { _ =>
+                if stop.load(.Acquire) { .Stop } else { .Continue }
+            })?
+        }
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => "MCP listener: $kind $path",
+        conflict => "MCP routes: $conflict",
+    }
+}
+
+fn serve_pack(hub: Shared<Mutex<State>>, listener: std.os.Fd, stop: Atomic<bool>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let options = http.ServeOptions { config: http.Config { max_body: PACK_BODY_LIMIT }, tick_ms: .Some(TICK_MS) }
+    try {
+        provide { PackApi(hub) } {
+            http.serve_on(listener, options, { _ => if stop.load(.Acquire) { .Stop } else { .Continue } })?
+        }
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => "pack listener: $kind $path",
+        conflict => "pack routes: $conflict",
+    }
+}
+
+/// Serves until SIGINT or SIGTERM. Returns why serving stopped early, or nothing.
+fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let pack_port = port_arg("--port=", 8059)
+    let mcp_port = port_arg("--mcp-port=", 8060)
+    let hub = Shared.new_mutex<State>(State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
+    defer Shared.release_mutex(move hub)
+    let pack_listener = http.listen_on(http.ANY_ADDR, pack_port)?
+    defer { std.sys.Net.close(move pack_listener) ?? () }
+    let mcp_listener = http.listen_on(http.ANY_ADDR, mcp_port)?
+    defer { std.sys.Net.close(move mcp_listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let stop: Atomic<bool> = Atomic.new<bool>(false)
+    std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp)")
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..MCP_THREADS {
+            workers.push_linear(fork { serve_mcp(hub, mcp_listener, Access { token: token.clone(), port: mcp_port }, stop) })
+        }
+        for _ in 0..PACK_THREADS { workers.push_linear(fork { serve_pack(hub, pack_listener, stop) }) }
+        let options = http.ServeOptions { config: http.Config { max_body: PACK_BODY_LIMIT } }
+        let fault: str = try {
+            provide { PackApi(hub) } {
+                http.serve_on_signals(pack_listener, signals, options, { _ => .Continue })?
+            }
+            ""
+        } catch {
+            std.sys.IoError { path, kind } => "pack listener: $kind $path",
+            conflict => "pack routes: $conflict",
+        }
+        stop.store(true, .Release)
+        workers.drain_with { move task =>
+            let said = std.tasks.Task.join_ok(move task)
+            if said.len() > 0 && fault.len() == 0 { fault = said.clone() }
+        }
+        fault
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let token = std.sys.Env.var("MCP_BRIDGE_TOKEN") ?? ""
+    if token.trim().len() == 0 {
+        std.sys.Stdio.eprintln("FATAL: MCP_BRIDGE_TOKEN is not set.")
+        return 1
+    }
+    provide { std.tasks.PoolTasks } {
+        let fault = try { run(token)? } catch {
+            std.sys.IoError { path, kind } => "$kind $path",
+            std.os.Errno { .. } => "the system gave no random bytes",
+        }
+        if fault.len() == 0 { return 0 }
+        std.sys.Stdio.eprintln("Blood bridge: $fault")
+        1
+    }
+}

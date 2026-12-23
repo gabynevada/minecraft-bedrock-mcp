@@ -1,0 +1,116 @@
+/// Unit tests: the queue, the pack API and the MCP endpoint, without sockets.
+namespace bridge
+
+const HELLO: str = r#"{"packVersion":"1","worldName":"Test","localPlayer":null,"players":[{"name":"Ada"}]}"#
+
+priv fn connected() -> State {
+    let s = State.new("secret", "run")
+    s.connected = true
+    s
+}
+
+priv fn rpc(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}"
+}
+
+test "a task goes to the pack once and its answer comes back once" {
+    let s = connected()
+    let id = s.enqueue("\"type\":\"cmd\",\"cmd\":\"say hi\"", 0)?
+    assert id == "run-1"
+    assert s.take_tasks() == r#"[{"id":"run-1","type":"cmd","cmd":"say hi"}]"#
+    assert s.take_tasks() == "[]"
+    assert s.collect(id) is .None
+    s.complete(id, r#"{"statusCode":0}"#)
+    assert s.collect(id) == .Some(r#"{"statusCode":0}"#)
+    assert s.collect(id) is .None && s.waiting() == 0
+}
+
+test "tasks stay in order when more are waiting than one poll takes" {
+    let s = connected()
+    for i in 0..MAX_TASKS_PER_POLL + 2 { let _ = s.enqueue("\"n\":$i", 0)? }
+    let first = s.take_tasks()
+    assert first.starts_with(r#"[{"id":"run-1","n":0}"#) && first.ends_with(r#""n":19}]"#)
+    assert s.take_tasks() == r#"[{"id":"run-21","n":20},{"id":"run-22","n":21}]"#
+}
+
+test "a silent or missing pack refuses work" {
+    let s = State.new("secret", "run")
+    let missing = try { let _ = s.enqueue("", 0)?; false } catch { NotConnected {} => true, Busy {} => false }
+    s.connected = true
+    let silent = try { let _ = s.enqueue("", PACK_SILENCE_NS)?; false } catch { NotConnected {} => true, Busy {} => false }
+    assert missing && silent
+}
+
+test "a late answer for a caller that left is ignored" {
+    let s = connected()
+    let id = s.enqueue("", 0)?
+    s.forget(id)
+    s.complete(id, "{}")
+    assert s.waiting() == 0
+}
+
+test "results arrive as an array or inside a generation" {
+    let s = connected()
+    let a = s.enqueue("", 0)?
+    let b = s.enqueue("", 0)?
+    file_results(mut s, r#"[{"id":"run-1","statusCode":0}]"#)?
+    file_results(mut s, r#"{"generation":"g","results":[{"id":"run-2","statusCode":-1}]}"#)?
+    assert s.collect(a) == .Some(r#"{"id":"run-1","statusCode":0}"#)
+    assert s.collect(b) == .Some(r#"{"id":"run-2","statusCode":-1}"#)
+}
+
+test "registration reads the world and its players" {
+    let s = State.new("secret", "run")
+    register(mut s, HELLO, 5)?
+    assert s.world == "Test" && s.players == 1 && s.alive(5)
+}
+
+test "MCP answers discovery, lists tools and refuses what it does not know" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        defer Shared.release_mutex(move hub)
+        let found = answer(hub, rpc("server/discover", ""))
+        assert found.status == 200 && found.body.contains(r#""supportedVersions":["2026-07-28"]"#) && found.body.ends_with(r#""id":7}"#)
+        let listed = std.json.Cursor.new(answer(hub, rpc("tools/list", "")).body.clone())
+        let tools = listed.field("result")?.field("tools")?
+        let names: Vec<str> = []
+        while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
+        assert names == ["execute_command", "world", "block_query"]
+        assert answer(hub, rpc("nope", "")).status == 404
+        assert answer(hub, "{").status == 400
+        assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).status == 400
+        assert answer(hub, rpc("tools/call", r#""name":"nope","#)).body.contains("Tool nope not found")
+    }
+}
+
+test "tools check their arguments and report a missing pack" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        defer Shared.release_mutex(move hub)
+        let wrong = answer(hub, rpc("tools/call", r#""name":"execute_command","arguments":{"command":5},"#))
+        assert wrong.body.contains("command: Invalid input: expected string") && wrong.body.contains(r#""isError":true"#)
+        let high = answer(hub, rpc("tools/call", r#""name":"block_query","arguments":{"op":"get","x":0,"y":320,"z":0},"#))
+        assert high.body.contains("y: must be from -64 to 319")
+        let absent = answer(hub, rpc("tools/call", r#""name":"world","arguments":{"action":"get_time"},"#))
+        assert absent.body.contains("not connected")
+    }
+}
+
+test "only local hosts on the right port may connect" {
+    let a = Access { token: "t", port: 8060 }
+    assert a.allows_host("localhost") && a.allows_host("127.0.0.1:8060")
+    assert !a.allows_host("localhost:1") && !a.allows_host("evil.example") && !a.allows_host("")
+}
+
+test "a poll needs the current token, and one without a token never waits" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        defer Shared.release_mutex(move hub)
+        assert poll(hub, .None) is .None
+        Shared.with_mutex(hub, { mut s => s.connected = true })
+        assert poll(hub, .Some("old")) is .None
+        assert poll(hub, .None) == .Some("[]")
+        Shared.with_mutex(hub, { mut s => { let _ = s.enqueue("\"n\":1", 0) ?? "" } })
+        assert poll(hub, .Some("secret")) == .Some(r#"[{"id":"run-1","n":1}]"#)
+    }
+}

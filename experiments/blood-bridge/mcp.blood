@@ -1,0 +1,119 @@
+/// The MCP 2026-07-28 endpoint: one JSON-RPC request per POST, and no sessions.
+namespace bridge
+
+const PROTOCOL: str = "2026-07-28"
+const SERVER_INFO: str = r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"minecraft-bedrock-blood","version":"0.1.0"}}"#
+const OUTPUT_SCHEMA: str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"success":{"type":"boolean"},"message":{"type":"string"},"data":{},"code":{"type":"string"}},"required":["success"],"additionalProperties":false}"#
+const COMMAND_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"command":{"type":"string","description":"Minecraft command to execute"}},"required":["command"]}"#
+const WORLD_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"action":{"type":"string","enum":["get_time"]}},"required":["action"],"additionalProperties":false}"#
+const BLOCK_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"op":{"type":"string","enum":["get"]},"x":{"type":"integer"},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer"}},"required":["op","x","y","z"],"additionalProperties":false}"#
+
+/// An HTTP status with a JSON body.
+pub struct Reply { pub status: u16, pub body: str }
+
+fn tool_entry(name: str, description: str, schema: str, read_only: bool) -> str {
+    "{\"name\":\"$name\",\"title\":\"$name\",\"description\":\"$description\",\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"idempotentHint\":$read_only,\"openWorldHint\":false},\"outputSchema\":$OUTPUT_SCHEMA}"
+}
+
+fn tool_list() -> str {
+    let command = tool_entry("execute_command", "Execute one Minecraft command.", COMMAND_SCHEMA, false)
+    let clock = tool_entry("world", "Read the world's time.", WORLD_SCHEMA, true)
+    let block = tool_entry("block_query", "Read one block.", BLOCK_SCHEMA, true)
+    "[$command,$clock,$block]"
+}
+
+fn rpc_error(status: u16, id: str, code: i64, message: str) -> Reply {
+    let text: str = std.json.encode(message)
+    Reply { status, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$text}}" }
+}
+
+/// Wraps the inside of a result object, `"tools":[..]` for example.
+fn rpc_result(id: str, fields: str) -> Reply {
+    Reply { status: 200, body: "{\"result\":{$fields,\"resultType\":\"complete\",$SERVER_INFO},\"jsonrpc\":\"2.0\",\"id\":$id}" }
+}
+
+fn tool_reply(id: str, done: Outcome) -> Reply {
+    let envelope = done.envelope()
+    let text: str = std.json.encode(envelope)
+    rpc_result(id, "\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$envelope,\"isError\":${!done.success}")
+}
+
+fn call(hub: Shared<Mutex<State>>, id: str, root: std.json.Cursor) -> Reply
+    needs { std.sys.Clock } fails { std.json.Bad }
+{
+    let params = root.field("params")?
+    let name = params.field("name")?.as_str()?
+    let args = member(params, "arguments") ?? std.json.Cursor.new("{}")
+    let done = try { call_tool(hub, name, args)? } catch {
+        BadArgs { why } => {
+            let text: str = std.json.encode("Input validation error: Invalid arguments for tool $name: $why")
+            return rpc_result(id, "\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":true")
+        },
+    }
+    match done {
+        .Some(outcome) => tool_reply(id, outcome),
+        .None => rpc_error(200, id, -32602, "Tool $name not found"),
+    }
+}
+
+/// Answers one JSON-RPC request body.
+pub fn answer(hub: Shared<Mutex<State>>, body: [u8]) -> Reply needs { std.sys.Clock } {
+    let id: str = "null"
+    try {
+        let root = std.json.Cursor.new(body)
+        if root.kind()? != .Object { return rpc_error(400, "null", -32600, "Invalid request") }
+        let method = root.field("method")?.as_str()?
+        if member(root, "id") is .Some(given) { id = std.text.from_utf8_lossy(given.raw()?) }
+        let meta = root.field("params")?.field("_meta")?
+        if meta.field("io.modelcontextprotocol/protocolVersion")?.as_str()? != PROTOCOL {
+            return rpc_error(400, id, -32022, "Unsupported protocol version")
+        }
+        match method {
+            "server/discover" => rpc_result(id, "\"supportedVersions\":[\"$PROTOCOL\"],\"capabilities\":{\"tools\":{}},\"ttlMs\":0,\"cacheScope\":\"private\""),
+            "tools/list" => rpc_result(id, "\"tools\":${tool_list()},\"ttlMs\":0,\"cacheScope\":\"private\""),
+            "tools/call" => call(hub, id, root)?,
+            _ => rpc_error(404, id, -32601, "Method not found"),
+        }
+    } catch {
+        std.json.Bad { .. } => rpc_error(400, id, -32700, "Parse error: the request body is not a valid MCP request"),
+    }
+}
+
+/// Who may connect. The token is checked in constant time.
+@derive(std.Eq)
+pub struct Access { pub token: str, pub port: u16 }
+
+fn Access.allows_host(a: Access, host: str) -> bool {
+    for name in ["localhost", "127.0.0.1"] {
+        if host == name || host == "$name:${a.port}" { return true }
+    }
+    false
+}
+
+layer McpApi(hub: Shared<Mutex<State>>, move access: Access): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/mcp", 1)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 405 {
+            return reply_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
+        }
+        if http.unmatched_response(req) is .Some(_) { return reply_json(404, "{\"error\":\"Not found\"}") }
+        let host = req.header("host") ?? ""
+        if !access.allows_host(host) {
+            return reply_json(403, "{\"error\":${std.json.encode("Invalid Host header: $host")}}")
+        }
+        if req.header("origin") is .Some(origin) {
+            if !(origin.starts_with("http://") && access.allows_host(origin[7..])) {
+                return reply_json(403, "{\"error\":\"Invalid Origin header\"}")
+            }
+        }
+        let given = req.bearer() ?? ""
+        if !std.crypto.ct_eq(given, access.token) {
+            let why = if (req.header("authorization") ?? "").len() > 0 { "invalid_token" } else { "invalid_request" }
+            return reply_json(401, "{\"error\":\"Unauthorized\"}")
+                .with_header("WWW-Authenticate", "Bearer realm=\"minecraft-bedrock-mcp\", error=\"$why\"")
+        }
+        let done = answer(hub, req.body_bytes())
+        reply_json(done.status, done.body.clone())
+    }
+}

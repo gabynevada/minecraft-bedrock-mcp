@@ -1,0 +1,112 @@
+/// Work passed between MCP callers and the behavior pack.
+///
+/// The pack polls for tasks and posts results on its own connection, so a tool call queues a
+/// task here and waits until the pack's thread files the answer under the same ID.
+namespace bridge
+
+/// How long the pack may go without polling before it counts as gone.
+const PACK_SILENCE_NS: u64 = 15_000_000_000
+/// How long a tool call waits for the pack to answer.
+const TASK_TIMEOUT_NS: u64 = 10_000_000_000
+/// The most tasks one poll hands out, matching the TypeScript bridge.
+const MAX_TASKS_PER_POLL: u64 = 20
+const MAX_PENDING: u64 = 512
+
+@derive(Copy)
+pub struct NotConnected {}
+@derive(Copy)
+pub struct Busy {}
+/// The pack took the task but never answered, so its effect is unknown.
+@derive(Copy)
+pub struct NoAnswer {}
+
+struct Pending {
+    id: str
+    /// The pack's result object, as JSON text, once it arrives.
+    result: Option<str> = .None
+}
+
+pub struct State {
+    /// Proves that a poll comes from the registered pack. Tool results must never show it.
+    pub token: str
+    /// Keeps task IDs unique across restarts. Callers see it.
+    run: str
+    pub world: str = "Unknown"
+    pub players: u64 = 0
+    pub connected: bool = false
+    pub last_poll_ns: u64 = 0
+    next_id: u64 = 1
+    queue: Vec<str> = []
+    pending: Vec<Pending> = []
+}
+
+pub fn State.new(move token: str, move run: str) -> State { State { token, run } }
+
+pub fn State.alive(s: State, now: u64) -> bool {
+    s.connected && now - s.last_poll_ns < PACK_SILENCE_NS
+}
+
+pub fn State.queued(s: State) -> u64 { s.queue.len() }
+pub fn State.waiting(s: State) -> u64 { s.pending.len() }
+
+/// Queues `{"id":ID,FIELDS}` and returns the new ID.
+pub fn State.enqueue(mut s: State, fields: str, now: u64) -> str fails { NotConnected, Busy } {
+    if !s.alive(now) { fail NotConnected {} }
+    if s.pending.len() >= MAX_PENDING { fail Busy {} }
+    let id = "${s.run}-${s.next_id}"
+    s.next_id += 1
+    s.queue.push("{\"id\":\"$id\",$fields}")
+    s.pending.push(Pending { id: id.clone() })
+    id
+}
+
+/// Hands the oldest queued tasks to the pack as a JSON array.
+pub fn State.take_tasks(mut s: State) -> str {
+    let n = std.num.min(s.queue.len(), MAX_TASKS_PER_POLL)
+    let out: str = "["
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push(s.queue[i])
+    }
+    out.push("]")
+    let rest: Vec<str> = []
+    for i in n..s.queue.len() { rest.push(s.queue[i].clone()) }
+    s.queue = move rest
+    out
+}
+
+/// Files a result. Late or unknown IDs are ignored: their caller has already gone.
+pub fn State.complete(mut s: State, id: str, move result: str) {
+    for i in 0..s.pending.len() {
+        if s.pending[i].id == id {
+            s.pending[i].result = .Some(move result)
+            return
+        }
+    }
+}
+
+/// Removes and returns the answer for `id`, if it has arrived.
+pub fn State.collect(mut s: State, id: str) -> Option<str> {
+    let i = s.pending.find_index({ p => p.id == id && p.result is .Some(_) }) ?? return .None
+    let done = s.pending.swap_remove(i) ?? return .None
+    done.result.clone()
+}
+
+/// Stops waiting for `id`.
+pub fn State.forget(mut s: State, id: str) { s.pending.retain({ p => p.id != id }) }
+
+/// Sends one task to the pack and waits for its result object.
+pub fn run_task(hub: Shared<Mutex<State>>, fields: str) -> str
+    needs { std.sys.Clock }
+    fails { NotConnected, Busy, NoAnswer }
+{
+    let started = std.sys.Clock.now()
+    let id = Shared.with_mutex(hub, { mut s => s.enqueue(fields, started)? })
+    while std.sys.Clock.now() - started < TASK_TIMEOUT_NS {
+        if Shared.with_mutex(hub, { mut s => s.collect(id) }) is .Some(found) { return found.clone() }
+        // The pack answers on 50 ms game ticks, so a 1 ms wait adds little.
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    Shared.with_mutex(hub, { mut s => s.forget(id) })
+    fail NoAnswer {}
+}

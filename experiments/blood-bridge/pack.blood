@@ -1,0 +1,116 @@
+/// The HTTP API that the unmodified Minecraft behavior pack polls.
+namespace bridge
+
+const PACK_BODY_LIMIT: u64 = 8_388_608
+/// How long an idle poll is held open, so new work leaves at once instead of on the next tick.
+const POLL_HOLD_NS: u64 = 400_000_000
+
+/// The tasks for one poll, or `None` when the pack must register again. A pack that sends its
+/// token understands held polls; any other gets an immediate answer.
+fn poll(hub: Shared<Mutex<State>>, token: Option<str>) -> Option<str> needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        let hold = token is .Some(_) && now - started < POLL_HOLD_NS
+        let turn = Shared.with_mutex(hub, { mut s =>
+            let stale = if token is .Some(t) { t != s.token } else { false }
+            if !s.connected || stale { return Turn.Stale }
+            s.last_poll_ns = now
+            if hold && s.queued() == 0 { return Turn.Wait }
+            Turn.Tasks(s.take_tasks())
+        })
+        match turn {
+            .Stale => return .None,
+            .Tasks(list) => return .Some(list.clone()),
+            .Wait => std.sys.Clock.sleep(std.time.millis(1)),
+        }
+    }
+}
+
+priv enum Turn { Stale, Wait, Tasks(str) }
+
+/// Reads the pack's registration. Its live state replaces whatever was there.
+fn register(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
+    let hello = std.json.Cursor.new(body)
+    s.world = hello.field("worldName")?.as_str()?
+    let players: u64 = 0
+    let list = hello.field("players")?
+    while list.next_elem()? is .Some(_) { players += 1 }
+    s.players = players
+    s.connected = true
+    s.last_poll_ns = now
+}
+
+/// Files every result in `body`: an array, or `{"generation":..,"results":[..]}` from newer packs.
+fn file_results(mut s: State, body: [u8]) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let list = if root.kind()? is .Array { root } else { root.field("results")? }
+    while list.next_elem()? is .Some(item) {
+        let id = item.field("id")?.as_str()?
+        let raw = std.text.from_utf8_lossy(item.raw()?)
+        s.complete(id, move raw)
+    }
+}
+
+fn reply_json(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json")
+}
+
+layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/hello", 1)?
+        b.add(.Get, "/api/poll", 2)?
+        b.add(.Post, "/api/results", 3)?
+        b.add(.Get, "/api/status", 4)?
+        b.add(.Post, "/api/disconnect", 5)?
+        b.add(.Post, "/api/event", 6)?
+        b.add(.Post, "/api/metrics", 7)?
+        b.add(.Post, "/api/agent-events", 8)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer.clone() }
+        let now = std.sys.Clock.now()
+        match req.route_id {
+            1 => {
+                let token = try {
+                    Shared.with_mutex(hub, { mut s =>
+                        register(mut s, req.body_bytes(), now)?
+                        s.token.clone()
+                    })
+                } catch {
+                    std.json.Bad { .. } => return reply_json(400, "{\"error\":\"unsupported registration\"}"),
+                }
+                // Leaving out protocolRevision keeps the pack on the plain poll protocol.
+                reply_json(200, "{\"ok\":true,\"agentEventToken\":\"$token\"}")
+            },
+            2 => {
+                let tasks = poll(hub, req.header("x-mcp-poll"))
+                match tasks {
+                    .Some(list) => reply_json(200, "{\"tasks\":$list,\"connected\":true}"),
+                    .None => reply_json(200, "{\"tasks\":[],\"connected\":false}"),
+                }
+            },
+            3 => {
+                try {
+                    Shared.with_mutex(hub, { mut s =>
+                        s.last_poll_ns = now
+                        file_results(mut s, req.body_bytes())?
+                    })
+                } catch {
+                    std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid results\"}"),
+                }
+                reply_json(200, "{\"ok\":true}")
+            },
+            4 => Shared.with_mutex(hub, { s =>
+                let world: str = std.json.encode(s.world)
+                reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()}}")
+            }),
+            5 => {
+                Shared.with_mutex(hub, { mut s => s.connected = false })
+                reply_json(200, "{\"ok\":true}")
+            },
+            _ => reply_json(200, "{\"ok\":true}"),
+        }
+    }
+}

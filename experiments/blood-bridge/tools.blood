@@ -1,0 +1,160 @@
+/// The tools this experiment ports. Results use the TypeScript bridge's envelope.
+namespace bridge
+
+/// What a tool call did. `data` is JSON text, empty when there is none.
+pub struct Outcome {
+    pub success: bool
+    pub message: str
+    pub data: str = ""
+    pub code: str = ""
+}
+
+/// Arguments that break the tool's schema.
+pub struct BadArgs { pub why: str }
+
+/// The shared result object: `{"success":..,"message":..,"data":..,"code":..}`.
+pub fn Outcome.envelope(o: Outcome) -> str {
+    let message: str = std.json.encode(o.message)
+    let out: str = "{\"success\":${o.success},\"message\":$message"
+    if o.data.len() > 0 { out.push(",\"data\":${o.data}") }
+    if o.code.len() > 0 { out.push(",\"code\":\"${o.code}\"") }
+    out.push("}")
+    out
+}
+
+fn arg_str(args: std.json.Cursor, key: str) -> str fails { BadArgs } {
+    let found = args.field(key) catch { std.json.Bad { .. } => fail BadArgs { why: "$key: Required" } }
+    found.as_str() catch { std.json.Bad { .. } => fail BadArgs { why: "$key: Invalid input: expected string" } }
+}
+
+fn arg_int(args: std.json.Cursor, key: str) -> i64 fails { BadArgs } {
+    let found = args.field(key) catch { std.json.Bad { .. } => fail BadArgs { why: "$key: Required" } }
+    found.as_i64() catch { std.json.Bad { .. } => fail BadArgs { why: "$key: Invalid input: expected int" } }
+}
+
+/// Runs a task and returns its result object, or the failure a tool should report.
+fn ask(hub: Shared<Mutex<State>>, fields: str) -> Result<str, Outcome> needs { std.sys.Clock } {
+    try { Result<str, Outcome>.Ok(run_task(hub, fields)?) } catch {
+        NotConnected {} => .Err(Outcome {
+            success: false
+            message: "Minecraft behavior pack is not connected. Deploy the behavior pack in BDS and ensure it can reach this bridge."
+            code: "TOOL_ERROR"
+        }),
+        Busy {} => .Err(Outcome { success: false, message: "Too many tasks are waiting for the pack. Retry later.", code: "TOOL_ERROR" }),
+        NoAnswer {} => .Err(Outcome { success: false, message: "The pack did not answer in time. The effect is unknown.", code: "TOOL_ERROR" }),
+    }
+}
+
+const BAD_RESULT: str = "The pack returned an invalid result"
+
+fn execute_command(hub: Shared<Mutex<State>>, args: std.json.Cursor) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs }
+{
+    let command: str = std.json.encode(arg_str(args, "command")?)
+    let raw = match ask(hub, "\"type\":\"cmd\",\"cmd\":$command") {
+        .Ok(text) => text.clone(),
+        .Err(failed) => return failed.clone(),
+    }
+    try {
+        let result = std.json.Cursor.new(raw)
+        let code = result.field("statusCode")?.as_i64()?
+        let message = result.field("statusMessage")?.as_str()?
+        let data: str = "{"
+        for key in ["id", "statusCode", "statusMessage", "data"] {
+            if member(result, key) is .Some(value) {
+                if data.len() > 1 { data.push(",") }
+                data.push("\"$key\":${std.text.from_utf8_lossy(value.raw()?)}")
+            }
+        }
+        // The TypeScript bridge also repeats the inner fields at the top level.
+        if member(result, "data") is .Some(inner) {
+            while inner.next_field()? is .Some(f) {
+                data.push(",\"${std.json.key_str(f.key_raw)?}\":${std.text.from_utf8_lossy(f.value.raw()?)}")
+            }
+        }
+        data.push("}")
+        Outcome { success: code >= 0, message, data }
+    } catch {
+        std.json.Bad { .. } => Outcome { success: false, message: BAD_RESULT, code: "TOOL_ERROR" },
+    }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// A member of an object, or `None` when it is absent.
+fn member(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { Option.Some(c.field(key)?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn part_of_day(ticks: i64) -> str {
+    if ticks < 6000 { "Dawn" } else if ticks < 12000 { "Day" } else if ticks < 18000 { "Dusk" } else { "Night" }
+}
+
+fn world(hub: Shared<Mutex<State>>, args: std.json.Cursor) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs }
+{
+    if arg_str(args, "action")? != "get_time" { fail BadArgs { why: "action: this experiment supports get_time" } }
+    let raw = match ask(hub, "\"type\":\"worldOp\",\"op\":\"getTime\"") {
+        .Ok(text) => text.clone(),
+        .Err(failed) => return failed.clone(),
+    }
+    try {
+        let total = std.json.Cursor.new(raw).field("data")?.field("absoluteTime")?.as_i64()?
+        let time = total % 24000
+        let day = total / 24000
+        let label = part_of_day(time)
+        Outcome {
+            success: true
+            message: "Current time: $time ticks ($label) on day $day"
+            data: "{\"action\":\"get_time\",\"result\":{\"timeOfDay\":$time,\"day\":$day,\"totalTicks\":$total,\"description\":\"$label\"},\"timestamp\":${wall_ms()}}"
+        }
+    } catch {
+        std.json.Bad { .. } => Outcome { success: false, message: BAD_RESULT, code: "TOOL_ERROR" },
+    }
+}
+
+fn block_query(hub: Shared<Mutex<State>>, args: std.json.Cursor) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs }
+{
+    if arg_str(args, "op")? != "get" { fail BadArgs { why: "op: this experiment supports get" } }
+    let x = arg_int(args, "x")?
+    let y = arg_int(args, "y")?
+    let z = arg_int(args, "z")?
+    if y < -64 || y > 319 { fail BadArgs { why: "y: must be from -64 to 319" } }
+    let raw = match ask(hub, "\"type\":\"blockQueryOp\",\"op\":\"get\",\"x\":$x,\"y\":$y,\"z\":$z") {
+        .Ok(text) => text.clone(),
+        .Err(failed) => return failed.clone(),
+    }
+    let place = "\"location\":{\"x\":$x,\"y\":$y,\"z\":$z}"
+    try {
+        let result = std.json.Cursor.new(raw)
+        if result.field("statusCode")?.as_i64()? < 0 {
+            return Outcome { success: false, message: result.field("statusMessage")?.as_str()?, code: "TOOL_ERROR" }
+        }
+        let data = result.field("data")?
+        if data.kind()? is .Null || data.field("block")?.kind()? is .Null {
+            return Outcome { success: false, message: "Block at $x,$y,$z: unknown (chunk unloaded). Load this region and retry.", data: "{\"op\":\"get\",\"block\":null,$place,\"loaded\":false,\"timestamp\":${wall_ms()}}" }
+        }
+        let block = data.field("block")?.as_str()?
+        let states = std.text.from_utf8_lossy(data.field("states")?.raw()?)
+        Outcome {
+            success: true
+            message: "Block at $x,$y,$z: $block"
+            data: "{\"op\":\"get\",\"block\":${std.json.encode(block)},\"states\":$states,$place,\"loaded\":true,\"timestamp\":${wall_ms()}}"
+        }
+    } catch {
+        std.json.Bad { .. } => Outcome { success: false, message: BAD_RESULT, code: "TOOL_ERROR" },
+    }
+}
+
+/// Runs a tool, or answers `None` when no tool has that name.
+pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) -> Option<Outcome>
+    needs { std.sys.Clock } fails { BadArgs }
+{
+    match name {
+        "execute_command" => .Some(execute_command(hub, args)?),
+        "world" => .Some(world(hub, args)?),
+        "block_query" => .Some(block_query(hub, args)?),
+        _ => .None,
+    }
+}
