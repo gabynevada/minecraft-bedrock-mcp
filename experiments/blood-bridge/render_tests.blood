@@ -1,0 +1,127 @@
+/// Unit tests for the canvas, the PNG encoder and the block styles. `parity/foundation.ts`
+/// compares them with the TypeScript originals in full.
+namespace bridge.render
+
+const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 }
+
+/// How many pixels are not black.
+priv fn painted(c: Canvas) -> u64 {
+    let n: u64 = 0
+    for y in 0..c.height {
+        for x in 0..c.width { if c.get(x, y) != BLACK { n += 1 } }
+    }
+    n
+}
+
+test "js_round sends halves up" {
+    assert js_round(-2.5) == -2.0 && js_round(2.5) == 3.0 && js_round(-2.6) == -3.0
+    assert js_round(0.49999999999999994) == 0.0
+    assert js_round(4503599627370497.0) == 4503599627370497.0
+}
+
+test "shade clamps and mix rounds" {
+    assert shade(rgb(100, 200, 3), 1.5) == rgb(150, 255, 5)
+    assert shade(rgb(100, 200, 3), -1.0) == BLACK
+    assert shade(WHITE, std.f64.NAN) == BLACK
+    assert mix(BLACK, rgb(1, 255, 10), 0.5) == rgb(1, 128, 5)
+}
+
+test "shapes outside the canvas are clipped" {
+    let c = Canvas.new(4, 3, BLACK)
+    c.pixel(-1, 0, WHITE, 1.0)
+    c.pixel(4, 0, WHITE, 1.0)
+    c.pixel(0, 3, WHITE, 1.0)
+    c.fill_rect(4.0, 0.0, 5.0, 5.0, WHITE, 1.0)
+    c.fill_rect(std.f64.NAN, 0.0, 5.0, 5.0, WHITE, 1.0)
+    c.fill_circle(-9.0, -9.0, 3.0, WHITE, 1.0)
+    assert painted(c) == 0
+    c.fill_rect(-1.0e300, -5.0, 1.0e301, 6.9, WHITE, 1.0)
+    assert painted(c) == 4
+}
+
+test "blending rounds each channel" {
+    let c = Canvas.new(1, 1, rgb(10, 20, 30))
+    c.pixel(0, 0, rgb(11, 0, 255), 0.5)
+    assert c.get(0, 0) == rgb(11, 10, 143)
+    c.pixel(0, 0, WHITE, 0.0)
+    assert c.get(0, 0) == rgb(11, 10, 143)
+}
+
+test "polygons that share an edge neither overlap nor leave a gap" {
+    let c = Canvas.new(20, 20, BLACK)
+    let a = Pt { x: 1.3, y: 2.7 }
+    let b = Pt { x: 18.4, y: 17.1 }
+    c.fill_polygon([a, Pt { x: 18.4, y: 2.7 }, b], rgb(100, 0, 0), 0.5)
+    c.fill_polygon([a, b, Pt { x: 1.3, y: 17.1 }], rgb(100, 0, 0), 0.5)
+    for y in 3i64..17 {
+        for x in 1i64..18 { assert c.get(x, y) == rgb(50, 0, 0) }
+    }
+    assert painted(c) == 14 * 17
+}
+
+test "text maps to uppercase and counts UTF-16 units" {
+    let small = Canvas.new(40, 9, BLACK)
+    let large = Canvas.new(40, 9, BLACK)
+    small.text(1.0, 1.0, "az\u{df}", WHITE, 1.0)
+    large.text(1.0, 1.0, "AZSS", WHITE, 1.0)
+    assert painted(small) > 0 && small.data == large.data
+    assert text_width("", 2.0) == 0.0 && text_width("ab", 2.0) == 22.0 && text_width("\u{1f600}", 1.0) == 11.0
+    assert text_height(1.5) == 10.5
+}
+
+test "a scene matches the TypeScript canvas" {
+    let c = Canvas.new(96, 64, rgb(20, 30, 40))
+    c.fill_rect(-3.5, 40.2, 60.7, 30.0, rgb(90, 140, 50), 1.0)
+    let tile: [Pt; 4] = [Pt { x: 48.3, y: 5.1 }, Pt { x: 80.6, y: 20.4 }, Pt { x: 47.9, y: 36.2 }, Pt { x: 15.2, y: 21.0 }]
+    c.fill_polygon(tile, rgb(200, 120, 40), 0.45)
+    c.fill_circle(80.5, 50.25, 11.3, rgb(36, 137, 199), 0.6)
+    c.line(-5.0, 60.0, 100.0, 3.5, WHITE, 0.28)
+    c.text(2.5, 2.0, "Az 09?", rgb(250, 200, 80), 1.5)
+    c.label(30.0, 50.0, "N=-7", WHITE, 1.0, BLACK, 0.55)
+    assert std.hash.crc32(c.data) == 0xc068a4ad
+}
+
+test "a PNG holds its header, the filtered rows and correct checksums" {
+    let file = encode_png(2, 2, [1, 2, 3, 4, 6, 8, 9, 9, 9, 0, 0, 0])
+    let d: [u8] = file
+    assert d[0..8] == [137, 80, 78, 71, 13, 10, 26, 10]
+    assert d[8..29] == [0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0]
+    let header = std.bytes.Reader.new(d[29..])
+    assert header.u32_be() == .Some(std.hash.crc32(d[12..29]))
+    let size = header.u32_be() ?? 0
+    let end = 41 + size.to_u64()
+    let rows = std.compress.deflate.inflate_zlib(d[41..end], std.compress.deflate.Options.default())?
+    assert rows == [1, 1, 2, 3, 3, 4, 5, 1, 9, 9, 9, 247, 247, 247]
+    let body = std.bytes.Reader.new(d[end..])
+    assert body.u32_be() == .Some(std.hash.crc32(d[37..end]))
+    assert d[end + 4..] == [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+}
+
+test "colours come from the table, then families, variants, keywords and a hash" {
+    assert block_color("minecraft:stone") == rgb(125, 125, 125) && block_color("stone") == rgb(125, 125, 125)
+    assert block_color("blue_terracotta") == rgb(74, 60, 91)
+    assert block_color("blue_wool") == rgb(70, 72, 156)
+    assert block_color("blue_ice") == rgb(116, 167, 253)
+    assert block_color("dark_oak_log") == rgb(60, 46, 26)
+    assert block_color("oak_door") == rgb(100, 81, 49) && block_color("oak_trapdoor") == rgb(162, 131, 79)
+    assert block_color("stone_brick_stairs") == rgb(122, 121, 122)
+    assert block_color("lit_deepslate_redstone_ore") == rgb(80, 80, 82)
+    assert block_color("mcp:unknown") == rgb(225, 55, 210)
+}
+
+test "sides of grassy blocks and covered columns are dirt" {
+    assert block_side_color("minecraft:grass_block") == DIRT && block_side_color("snow") == rgb(249, 254, 254)
+    assert terrain_side_color("snow") == DIRT && terrain_side_color("poppy") == DIRT
+    assert terrain_side_color("sand") == rgb(219, 207, 163)
+}
+
+test "shapes and transparency" {
+    assert block_shape("oak_slab", false) is .SlabBottom && block_shape("oak_slab", true) is .SlabTop
+    assert block_shape("oak_double_slab", true) is .Cube && block_shape("light_block_15", false) is .None
+    assert block_shape("light_block_x", false) is .Cube && block_shape("golden_rail", false) is .Flat
+    assert block_shape("oak_sign", false) is .Plant && block_shape("oak_fence", false) is .Post
+    assert block_shape("oak_fence_gate", false) is .Cube
+    assert is_translucent("red_stained_glass") && !is_translucent("tinted_glass") && is_translucent("ice")
+    assert is_water("minecraft:flowing_water") && !is_water("lava")
+}
