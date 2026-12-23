@@ -1,0 +1,362 @@
+/// A small software raster, ported from `src/utils/render/canvas.ts`: an RGB framebuffer with
+/// blended shapes and a 5×7 bitmap font. Every pixel matches the TypeScript original.
+namespace bridge.render
+
+@derive(Copy, Eq) pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgb { Rgb { r, g, b } }
+
+@derive(Copy) pub struct Pt { pub x: f64, pub y: f64 }
+
+/// `Math.round` of JavaScript: halves go up, so `-2.5` gives `-2` and `-0.5` gives `-0`.
+pub fn js_round(x: f64) -> f64 {
+    let low = x.floor()
+    // The subtraction is exact where it matters; `floor(x + 0.5)` is wrong just below one half.
+    std.f64.copysign(if x - low >= 0.5 { low + 1.0 } else { low }, x)
+}
+
+/// What JavaScript stores when a number goes into a `Uint8Array`: the whole part modulo 256.
+fn wrap_u8(x: f64) -> u8 { if x < 9.0e18 { x.to_i64().to_u8() } else { 0 } }
+
+// `to_u8` clamps a float and turns NaN into 0, unlike the same call on an integer, which wraps.
+fn shade_channel(v: u8, f: f64) -> u8 { js_round(v.to_f64() * f).to_u8() }
+
+/// Scales a colour's brightness, clamped to `0..=255`.
+pub fn shade(c: Rgb, f: f64) -> Rgb {
+    Rgb { r: shade_channel(c.r, f), g: shade_channel(c.g, f), b: shade_channel(c.b, f) }
+}
+
+fn mix_channel(a: u8, b: u8, t: f64) -> u8 {
+    let from = a.to_f64()
+    wrap_u8(js_round(from + (b.to_f64() - from) * t))
+}
+
+/// Linear blend: `t` = 0 gives `a`, 1 gives `b`. Outside that range a channel wraps as it would
+/// when TypeScript draws it.
+pub fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    Rgb { r: mix_channel(a.r, b.r, t), g: mix_channel(a.g, b.g, t), b: mix_channel(a.b, b.b, t) }
+}
+
+/// `width * height` pixels of packed RGB, top row first.
+pub struct Canvas { pub width: i64, pub height: i64, pub data: Vec<u8> }
+
+pub fn Canvas.new(width: i64, height: i64, background: Rgb) -> Canvas
+    requires width >= 0 && height >= 0
+{
+    let data: Vec<u8> = Vec.filled<u8>((width * height * 3).to_u64(), 0)
+    paint_run(mut data.view_of_mut(), background)
+    Canvas { width, height, data }
+}
+
+/// Fills a run of whole pixels with one opaque colour.
+fn paint_run(mut run: [u8], color: Rgb) {
+    let i: u64 = 0
+    while i + 3 <= run.len() {
+        run[i] = color.r
+        run[i + 1] = color.g
+        run[i + 2] = color.b
+        i += 3
+    }
+}
+
+/// `Math.round(d + (c - d) * alpha)` for `0 <= alpha < 1`, where the result is in `0..=255`.
+/// Adding the largest number below one half and truncating rounds halves up without a branch.
+@inline(always)
+fn blend_channel(d: u8, c: f64, alpha: f64) -> u8 {
+    let under = d.to_f64()
+    (under + (c - under) * alpha + 0.49999999999999994).to_i32().to_u8()
+}
+
+/// Blends one colour over a run of whole pixels.
+fn blend_run(mut run: [u8], color: Rgb, alpha: f64) {
+    if !(alpha >= 0.0) {
+        // JavaScript wraps what a negative or missing alpha gives.
+        for i in 0..run.len() {
+            let c = if i % 3 == 0 { color.r } else if i % 3 == 1 { color.g } else { color.b }
+            run[i] = mix_channel(run[i], c, alpha)
+        }
+        return
+    }
+    let r = color.r.to_f64()
+    let g = color.g.to_f64()
+    let b = color.b.to_f64()
+    let i: u64 = 0
+    while i + 3 <= run.len() {
+        run[i] = blend_channel(run[i], r, alpha)
+        run[i + 1] = blend_channel(run[i + 1], g, alpha)
+        run[i + 2] = blend_channel(run[i + 2], b, alpha)
+        i += 3
+    }
+}
+
+/// Paints pixels `from..to` of `row`, which must lie inside the canvas.
+@inline
+fn Canvas.span(mut c: Canvas, row: i64, from: i64, to: i64, color: Rgb, alpha: f64) {
+    let start = row * c.width
+    let run = c.data.slice_mut(((start + from) * 3).to_u64(), ((start + to) * 3).to_u64())
+    if alpha >= 1.0 { paint_run(mut run, color) } else { blend_run(mut run, color, alpha) }
+}
+
+/// Blends one pixel (`alpha` 0..1). Pixels outside the canvas are dropped.
+pub fn Canvas.pixel(mut c: Canvas, x: i64, y: i64, color: Rgb, alpha: f64) {
+    if x < 0 || y < 0 || x >= c.width || y >= c.height { return }
+    c.span(y, x, x + 1, color, alpha)
+}
+
+/// The colour at a pixel inside the canvas.
+pub fn Canvas.get(c: Canvas, x: i64, y: i64) -> Rgb requires x >= 0 && x < c.width && y >= 0 && y < c.height {
+    let at = ((y * c.width + x) * 3).to_u64()
+    Rgb { r: c.data[at], g: c.data[at + 1], b: c.data[at + 2] }
+}
+
+/// The whole numbers `from..to` that lie in `0..size`; none when either end is not a number.
+@inline
+fn clip(from: f64, to: f64, size: i64) -> (i64, i64) {
+    let end = size.to_f64()
+    if !(from < to && from < end && to > 0.0) { return (0, 0) }
+    (if from > 0.0 { from.to_i64() } else { 0 }, if to < end { to.to_i64() } else { size })
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, color: Rgb, alpha: f64) {
+    let (x0, x1) = clip(x.floor(), (x + w).floor(), c.width)
+    let (y0, y1) = clip(y.floor(), (y + h).floor(), c.height)
+    c.fill_box(x0, x1, y0, y1, color, alpha)
+}
+
+/// Fills columns `x0..x1` of rows `y0..y1`, already clipped to the canvas.
+fn Canvas.fill_box(mut c: Canvas, x0: i64, x1: i64, y0: i64, y1: i64, color: Rgb, alpha: f64) {
+    if x0 >= x1 { return }
+    for row in y0..y1 { c.span(row, x0, x1, color, alpha) }
+}
+
+/// Fills a simple polygon by scanline. Pixel centres and a half-open rule make two polygons
+/// that share an edge tile exactly.
+pub fn Canvas.fill_polygon(mut c: Canvas, pts: [Pt], color: Rgb, alpha: f64) {
+    let n = pts.len()
+    if n < 3 { return }
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for p in pts {
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let (first, end) = clip((min_y - 0.5).ceil(), (max_y - 0.5).floor() + 1.0, c.height)
+    let xs: Vec<f64> = Vec.with_capacity(n)
+    for row in first..end {
+        let yc = row.to_f64() + 0.5
+        xs.clear()
+        let a = pts[n - 1]
+        for b in pts {
+            if (a.y <= yc && yc < b.y) || (b.y <= yc && yc < a.y) {
+                insert_sorted(mut xs, a.x + ((yc - a.y) / (b.y - a.y)) * (b.x - a.x))
+            }
+            a = b
+        }
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            let (from, to) = clip((xs[k] - 0.5).ceil(), (xs[k + 1] - 0.5).ceil(), c.width)
+            if from < to { c.span(row, from, to, color, alpha) }
+            k += 2
+        }
+    }
+}
+
+fn insert_sorted(mut xs: Vec<f64>, x: f64) {
+    let i = xs.len()
+    xs.push(x)
+    while i > 0 && xs[i - 1] > x {
+        xs[i] = xs[i - 1]
+        i -= 1
+    }
+    xs[i] = x
+}
+
+/// Fills the disc centred on (`cx`, `cy`).
+pub fn Canvas.fill_circle(mut c: Canvas, cx: f64, cy: f64, r: f64, color: Rgb, alpha: f64) {
+    let (x0, x1) = clip((cx - r).floor(), (cx + r).ceil() + 1.0, c.width)
+    let (y0, y1) = clip((cy - r).floor(), (cy + r).ceil() + 1.0, c.height)
+    let limit = r * r
+    for y in y0..y1 {
+        let dy = y.to_f64() + 0.5 - cy
+        let rise = dy * dy
+        // The pixels inside the disc are one run: close in on it from both ends.
+        let from = x0
+        while from < x1 && !in_disc(from, cx, rise, limit) { from += 1 }
+        let to = x1
+        while to > from && !in_disc(to - 1, cx, rise, limit) { to -= 1 }
+        if from < to { c.span(y, from, to, color, alpha) }
+    }
+}
+
+@inline
+fn in_disc(x: i64, cx: f64, rise: f64, limit: f64) -> bool {
+    let dx = x.to_f64() + 0.5 - cx
+    dx * dx + rise <= limit
+}
+
+/// A line one pixel wide.
+pub fn Canvas.line(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, color: Rgb, alpha: f64) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let n = std.f64.max(1.0, std.f64.max(dx.abs(), dy.abs()).ceil())
+    if !(dx.is_finite() && dy.is_finite()) { return }
+    let width = c.width.to_f64()
+    let height = c.height.to_f64()
+    for i in 0..=n.to_i64() {
+        let t = i.to_f64() / n
+        let x = js_round(x0 + dx * t)
+        let y = js_round(y0 + dy * t)
+        if x >= 0.0 && y >= 0.0 && x < width && y < height {
+            let col = x.to_i64()
+            c.span(y.to_i64(), col, col + 1, color, alpha)
+        }
+    }
+}
+
+const GLYPH_W: u64 = 5
+const GLYPH_H: u64 = 7
+/// Glyph width plus the gap after it.
+const ADVANCE: f64 = 6.0
+
+/// Width in pixels of `text` drawn at `scale`. Counts UTF-16 units, as JavaScript does.
+pub fn text_width(text: str, scale: f64) -> f64 {
+    let units: u64 = 0
+    for ch in text.chars() { units += if ch > 0xffff { 2 } else { 1 } }
+    if units == 0 { 0.0 } else { (units.to_f64() * ADVANCE - 1.0) * scale }
+}
+
+pub fn text_height(scale: f64) -> f64 { GLYPH_H.to_f64() * scale }
+
+/// Draws text with its top left at (`x`, `y`). Lowercase maps to uppercase, and a character
+/// without a glyph leaves a gap.
+pub fn Canvas.text(mut c: Canvas, x: f64, y: f64, text: str, color: Rgb, scale: f64) {
+    let rows: [(i64, i64); 7] = [(0, 0); 7]
+    for i in 0..GLYPH_H {
+        let top = y + i.to_f64() * scale
+        rows[i] = clip(top.floor(), (top + scale).floor(), c.height)
+    }
+    let left = x
+    for ch in text.chars() {
+        if ch < 0x80 {
+            c.glyph(left, rows, ch.to_u8(), color, scale)
+            left += ADVANCE * scale
+        } else {
+            let parts = uppercase(ch)
+            for i in 0..parts.len() {
+                c.glyph(left, rows, parts.byte(i), color, scale)
+                left += ADVANCE * scale
+            }
+        }
+    }
+}
+
+fn Canvas.glyph(mut c: Canvas, x: f64, rows: [(i64, i64); 7], ch: u8, color: Rgb, scale: f64) {
+    let bits = glyph_rows(if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch })
+    for col in 0..GLYPH_W {
+        let left = x + col.to_f64() * scale
+        let (x0, x1) = clip(left.floor(), (left + scale).floor(), c.width)
+        for i in 0..GLYPH_H {
+            if (bits[i] >> (GLYPH_W - 1 - col).to_u8()) & 1 == 1 {
+                let (y0, y1) = rows[i]
+                c.fill_box(x0, x1, y0, y1, color, 1.0)
+            }
+        }
+    }
+}
+
+/// Text on a translucent plate, so that it reads over any terrain.
+pub fn Canvas.label(mut c: Canvas, x: f64, y: f64, text: str, color: Rgb, scale: f64, plate: Rgb, plate_alpha: f64) {
+    let w = text_width(text, scale) + scale * 2.0
+    let h = text_height(scale) + scale * 2.0
+    c.fill_rect(x - scale, y - scale, w, h, plate, plate_alpha)
+    c.text(x, y, text, color, scale)
+}
+
+pub fn Canvas.to_png(c: Canvas) -> Vec<u8> { encode_png(c.width, c.height, c.data) }
+
+/// The uppercase form of a character past ASCII, as `toUpperCase` gives it. Only its length and
+/// its ASCII letters matter to the font, so `_` stands for every other character.
+fn uppercase(ch: u32) -> str {
+    match ch {
+        0xdf => "SS",
+        0x131 => "I",
+        0x149 => "_N",
+        0x17f => "S",
+        0x1f0 => "J_",
+        0x390 | 0x3b0 => "___",
+        0x587 => "__",
+        0x1e96 => "H_",
+        0x1e97 => "T_",
+        0x1e98 => "W_",
+        0x1e99 => "Y_",
+        0x1e9a => "A_",
+        0xfb00 => "FF",
+        0xfb01 => "FI",
+        0xfb02 => "FL",
+        0xfb03 => "FFI",
+        0xfb04 => "FFL",
+        0xfb05 | 0xfb06 => "ST",
+        // Greek letters with several marks.
+        0x1f52 | 0x1f54 | 0x1f56 | 0x1fb7 | 0x1fc7 | 0x1fd2 | 0x1fd3 | 0x1fd7 | 0x1fe2 | 0x1fe3 | 0x1fe7 | 0x1ff7 => "___",
+        0x1f50 | 0x1fb2 | 0x1fb3 | 0x1fb4 | 0x1fb6 | 0x1fbc | 0x1fc2 | 0x1fc3 | 0x1fc4 | 0x1fc6 | 0x1fcc => "__",
+        0x1fd6 | 0x1fe4 | 0x1fe6 | 0x1ff2 | 0x1ff3 | 0x1ff4 | 0x1ff6 | 0x1ffc => "__",
+        _ if (ch >= 0x1f80 && ch <= 0x1faf) || (ch >= 0xfb13 && ch <= 0xfb17) => "__",
+        _ => "_",
+    }
+}
+
+/// The seven rows of a glyph, top first, five bits each. All zero when the font has none.
+fn glyph_rows(ch: u8) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b00100, 0b01000],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+        '/' => [0b00000, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b00000],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+        '^' => [0b00100, 0b01110, 0b10101, 0b00100, 0b00100, 0b00100, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        _ => [0; 7],
+    }
+}
