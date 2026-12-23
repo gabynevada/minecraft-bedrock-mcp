@@ -6,7 +6,7 @@
       "name": "minecraft-mcp-bridge-pack",
       "devDependencies": {
         "@minecraft/server": "2.13.0-beta.1.26.71-stable",
-        "@minecraft/server-gametest": "1.0.0-beta.1.26.71-stable",
+        "@minecraft/server-gametest": "1.0.0-beta.11940b23",
         "@minecraft/server-net": "1.0.0-beta.1.26.71-stable",
         "typescript": "^7.1.2",
       },
@@ -19,7 +19,7 @@
 
     "@minecraft/server-admin": ["@minecraft/server-admin@1.0.0-beta.release.1.19.50", "", {}, "sha512-RVHU4LLs0gZeTntbfcUEc+WM9DEWXbl1kK+vh02kCta8KSWWmW2aGX+vNdrJjrlyAVy3+uZgzLAb3O67g24xig=="],
 
-    "@minecraft/server-gametest": ["@minecraft/server-gametest@1.0.0-beta.1.26.71-stable", "", { "peerDependencies": { "@minecraft/common": "^1.0.0", "@minecraft/server": "^1.17.0 || ^2.0.0 || ^2.13.0-beta.1.26.71-stable" } }, "sha512-z8oBEIbPf3x8NUUO7z0KChfNwpXj0oVmkqWVjDhwudPxeA98lZkOe+1XJQLBN1Nb865Om6wDJx9jEz5RPXl1xA=="],
+    "@minecraft/server-gametest": ["@minecraft/server-gametest@1.0.0-beta.11940b23", "", { "dependencies": { "@minecraft/server": "1.0.0-beta.11940b23" } }, "sha512-2nevSMWIcV4cQKP4QfBjRSQJDAK7T9GSqwNc7kTV1AbPnKg+PrUQPY28vZWR/aTIA1d5BpQocNmcp3bxnIWOSQ=="],
 
     "@minecraft/server-net": ["@minecraft/server-net@1.0.0-beta.1.26.71-stable", "", { "peerDependencies": { "@minecraft/common": "^1.0.0", "@minecraft/server": "^1.17.0 || ^2.0.0", "@minecraft/server-admin": "^1.0.0-beta.1.26.71-stable" } }, "sha512-5a1Szc6Lg4U/90W0WVaE+qbRNC6QBBgrviKJ/LNjpbguXVNn2CNOB1qIPW7++zPnOgjBT/qc3/IwVQdj6MvlSg=="],
 
@@ -68,5 +68,7 @@
     "@typescript/typescript-win32-x64": ["@typescript/typescript-win32-x64@7.1.2", "", { "os": "win32", "cpu": "x64" }, "sha512-SNVdGaIOq1Ju3DwgbFp6ZgO3mLjR2Glav8VZkTVcfl3yrVVnU5XXKHLHzSNuuQzh/eB72A/+ekqeJ3vr8ofvgQ=="],
 
     "typescript": ["typescript@7.1.2", "", { "optionalDependencies": { "@typescript/typescript-aix-ppc64": "7.1.2", "@typescript/typescript-android-arm64": "7.1.2", "@typescript/typescript-darwin-arm64": "7.1.2", "@typescript/typescript-darwin-x64": "7.1.2", "@typescript/typescript-freebsd-arm64": "7.1.2", "@typescript/typescript-freebsd-x64": "7.1.2", "@typescript/typescript-linux-arm": "7.1.2", "@typescript/typescript-linux-arm64": "7.1.2", "@typescript/typescript-linux-loong64": "7.1.2", "@typescript/typescript-linux-mips64el": "7.1.2", "@typescript/typescript-linux-ppc64": "7.1.2", "@typescript/typescript-linux-riscv64": "7.1.2", "@typescript/typescript-linux-s390x": "7.1.2", "@typescript/typescript-linux-x64": "7.1.2", "@typescript/typescript-netbsd-arm64": "7.1.2", "@typescript/typescript-netbsd-x64": "7.1.2", "@typescript/typescript-openbsd-arm64": "7.1.2", "@typescript/typescript-openbsd-x64": "7.1.2", "@typescript/typescript-sunos-x64": "7.1.2", "@typescript/typescript-win32-arm64": "7.1.2", "@typescript/typescript-win32-x64": "7.1.2" }, "bin": { "tsc": "bin/tsc" } }, "sha512-cdQgy9zeZD9/O33DgeCRmRCC2Krndfwy28I/iE3smiIe94nXIxVHOHTWDa/uVFOXVjsUlc6IWAgtn7cGAVIEog=="],
+
+    "@minecraft/server-gametest/@minecraft/server": ["@minecraft/server@1.0.0-beta.11940b23", "", {}, "sha512-oEBXpy3xRaT3ZHARwRVH9MfoDSghWKwwmLdUlmEw+aJhGnbRWTNMwOIsx8p4zOwnQxOeorAb0Ndisi5NMkKikA=="],
   }
 }
