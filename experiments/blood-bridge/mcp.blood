@@ -90,30 +90,43 @@ fn Access.allows_host(a: Access, host: str) -> bool {
     false
 }
 
-layer McpApi(hub: Shared<Mutex<State>>, move access: Access): http.App needs { std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/mcp", 1)? }
+/// The answer for a request that may not connect, or `None` when it may.
+fn Access.refusal(a: Access, req: http.Request) -> Option<http.Response> {
+    let host = req.header("host") ?? ""
+    if !a.allows_host(host) {
+        return .Some(reply_json(403, "{\"error\":${std.json.encode("Invalid Host header: $host")}}"))
+    }
+    if req.header("origin") is .Some(origin) {
+        if !(origin.starts_with("http://") && a.allows_host(origin[7..])) {
+            return .Some(reply_json(403, "{\"error\":\"Invalid Origin header\"}"))
+        }
+    }
+    let given = req.bearer() ?? ""
+    if std.crypto.ct_eq(given, a.token) { return .None }
+    let why = if (req.header("authorization") ?? "").len() > 0 { "invalid_token" } else { "invalid_request" }
+    .Some(reply_json(401, "{\"error\":\"Unauthorized\"}")
+        .with_header("WWW-Authenticate", "Bearer realm=\"minecraft-bedrock-mcp\", error=\"$why\""))
+}
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if req.match_status == 405 {
-            return reply_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
-        }
-        if http.unmatched_response(req) is .Some(_) { return reply_json(404, "{\"error\":\"Not found\"}") }
-        let host = req.header("host") ?? ""
-        if !access.allows_host(host) {
-            return reply_json(403, "{\"error\":${std.json.encode("Invalid Host header: $host")}}")
-        }
-        if req.header("origin") is .Some(origin) {
-            if !(origin.starts_with("http://") && access.allows_host(origin[7..])) {
-                return reply_json(403, "{\"error\":\"Invalid Origin header\"}")
-            }
-        }
-        let given = req.bearer() ?? ""
-        if !std.crypto.ct_eq(given, access.token) {
-            let why = if (req.header("authorization") ?? "").len() > 0 { "invalid_token" } else { "invalid_request" }
-            return reply_json(401, "{\"error\":\"Unauthorized\"}")
-                .with_header("WWW-Authenticate", "Bearer realm=\"minecraft-bedrock-mcp\", error=\"$why\"")
-        }
+/// Sends every MCP request to a worker, because a tool call waits for the game.
+layer McpRoutes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/mcp", 1, http.BodyPlan.Worker {})?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(if meta.match_status == 405 {
+            reply_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
+        } else {
+            reply_json(404, "{\"error\":\"Not found\"}")
+        })
+    }
+}
+
+layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if access.refusal(req) is .Some(refused) { return http.Outcome.Reply(refused.clone()) }
         let done = answer(hub, req.body_bytes())
-        reply_json(done.status, done.body.clone())
+        http.Outcome.Reply(reply_json(done.status, done.body.clone()))
     }
 }

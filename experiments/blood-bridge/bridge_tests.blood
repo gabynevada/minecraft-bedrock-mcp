@@ -20,7 +20,7 @@ test "a task goes to the pack once and its answer comes back once" {
     assert s.take_tasks() == r#"[{"id":"run-1","type":"cmd","cmd":"say hi"}]"#
     assert s.take_tasks() == "[]"
     assert s.collect(id) is .None
-    s.complete(id, r#"{"statusCode":0}"#)
+    assert s.complete(id, r#"{"statusCode":0}"#)
     assert s.collect(id) == .Some(r#"{"statusCode":0}"#)
     assert s.collect(id) is .None && s.waiting() == 0
 }
@@ -45,24 +45,23 @@ test "a late answer for a caller that left is ignored" {
     let s = connected()
     let id = s.enqueue("", 0)?
     s.forget(id)
-    s.complete(id, "{}")
-    assert s.waiting() == 0
+    assert !s.complete(id, "{}") && s.waiting() == 0
 }
 
 test "results arrive as an array or inside a generation" {
     let s = connected()
     let a = s.enqueue("", 0)?
     let b = s.enqueue("", 0)?
-    file_results(mut s, r#"[{"id":"run-1","statusCode":0}]"#)?
-    file_results(mut s, r#"{"generation":"g","results":[{"id":"run-2","statusCode":-1}]}"#)?
+    let _ = file_results(mut s, r#"[{"id":"run-1","statusCode":0}]"#)?
+    let _ = file_results(mut s, r#"{"generation":"g","results":[{"id":"run-2","statusCode":-1}]}"#)?
     assert s.collect(a) == .Some(r#"{"id":"run-1","statusCode":0}"#)
     assert s.collect(b) == .Some(r#"{"id":"run-2","statusCode":-1}"#)
 }
 
 test "registration reads the world and its players" {
     let s = State.new("secret", "run")
-    register(mut s, HELLO, 5)?
-    assert s.world == "Test" && s.players == 1 && s.alive(5)
+    s.register(read_registration(HELLO)?, 5)
+    assert s.world == "Test" && s.players.len() == 1 && s.players[0].name == "Ada" && s.alive(5) && s.generation is .None
 }
 
 test "MCP answers discovery, lists tools and refuses what it does not know" {
@@ -106,11 +105,65 @@ test "a poll needs the current token, and one without a token never waits" {
     provide { std.sys.Clock.Fixed } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
-        assert poll(hub, .None) is .None
+        let gone: str = r#"{"tasks":[],"connected":false}"#
+        assert poll(hub, .None, "") == gone
         Shared.with_mutex(hub, { mut s => s.connected = true })
-        assert poll(hub, .Some("old")) is .None
-        assert poll(hub, .None) == .Some("[]")
+        assert poll(hub, .Some("old"), "") == gone
+        assert poll(hub, .None, "") == r#"{"tasks":[],"connected":true}"#
         Shared.with_mutex(hub, { mut s => { let _ = s.enqueue("\"n\":1", 0) ?? "" } })
-        assert poll(hub, .Some("secret")) == .Some(r#"[{"id":"run-1","n":1}]"#)
+        assert poll(hub, .Some("secret"), "") == r#"{"tasks":[{"id":"run-1","n":1}],"connected":true}"#
     }
+}
+
+const READ: str = r#""type":"blockQueryOp","op":"get""#
+
+priv fn modern() -> State {
+    let s = connected()
+    s.generation = .Some("g")
+    s
+}
+
+test "an offer holds the leading reads, repeats until confirmed and then is gone" {
+    let s = modern()
+    for fields in [READ, READ, r#""type":"cmd""#, READ] { let _ = s.enqueue(fields, 0)? }
+    let offer = s.make_offer("run-0") ?? ""
+    assert offer == "{\"generation\":\"g\",\"dispatchId\":\"run-offer-5\",\"tasks\":[{\"id\":\"run-1\",$READ},{\"id\":\"run-2\",$READ}]}"
+    assert s.queued() == 2 && s.open_offer() == .Some(offer)
+    s.forget("run-1")
+    assert !(s.open_offer() ?? "").contains("run-1\"")
+    assert !s.confirm_offer("other") && s.confirm_offer("run-offer-5") && s.open_offer() is .None
+    // The command is next, and an offer must not overtake it.
+    assert s.make_offer("") is .None && s.queued() == 2
+}
+
+test "a result reply carries the next read only when the pack asks" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(modern())
+        defer Shared.release_mutex(move hub)
+        Shared.with_mutex(hub, { mut s => for _ in 0..2 { let _ = s.enqueue(READ, 0) ?? "" } })
+        let first = poll(hub, .Some("secret"), "")
+        assert first.contains("run-1\"") && first.contains("run-2\"") && first.contains("run-offer-3")
+        Shared.with_mutex(hub, { mut s => { let _ = s.enqueue(READ, 0) ?? "" } })
+        let body: str = r#"{"generation":"g","results":[{"id":"run-1"}]}"#
+        let reply = take_results(hub, body, "run-offer-3", true)?
+        assert reply.contains("run-4\"")
+        let again = take_results(hub, body, "run-offer-3", true)?
+        assert again == reply
+        assert take_results(hub, r#"{"results":[{"id":"run-2"}]}"#, "", false)? == r#"{"ok":true}"#
+    }
+}
+
+test "revision 2 needs matching limits, and old player lists are ignored" {
+    let hello: str = "{\"worldName\":\"W\",\"players\":[],\"protocolRevision\":2,\"generation\":\"g\",\"rosterRevision\":4,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true}}"
+    assert read_registration(hello)?.generation == .Some("g")
+    assert read_registration(hello.replace("8388608", "1"))?.generation is .None
+    let s = modern()
+    s.register(read_registration(hello)?, 0)
+    apply_event(mut s, r#"{"type":"playerJoin","playerName":"Ada","rosterRevision":5}"#)?
+    apply_event(mut s, r#"{"type":"playerLeave","playerName":"Ada","rosterRevision":5}"#)?
+    apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#)?
+    assert s.players.len() == 1
+    apply_metrics(mut s, r#"{"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#)?
+    assert s.players == [Player { name: "Bo", id: "7" }]
+    assert !s.knows(.None) && s.knows(.Some("secret")) && !s.knows(.Some("other"))
 }

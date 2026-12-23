@@ -5,56 +5,185 @@ const PACK_BODY_LIMIT: u64 = 8_388_608
 /// How long an idle poll is held open, so new work leaves at once instead of on the next tick.
 const POLL_HOLD_NS: u64 = 400_000_000
 
-/// The tasks for one poll, or `None` when the pack must register again. A pack that sends its
-/// token understands held polls; any other gets an immediate answer.
-fn poll(hub: Shared<Mutex<State>>, token: Option<str>) -> Option<str> needs { std.sys.Clock } {
+/// How long the reply to a result waits for the caller's next read.
+const OFFER_WAIT_NS: u64 = 12_000_000
+/// After work arrives for a waiting pack, how long to gather more of the same burst.
+const BURST_MS: i64 = 4
+const REVISION: u64 = 2
+const LIMITS: str = r#"{"resultBytes":8388608,"results":512,"roster":256,"controlBytes":524288}"#
+
+/// Whether the pack's registration names exactly our revision and limits.
+fn speaks_revision(hello: std.json.Cursor) -> bool {
+    try {
+        let limits = hello.field("limits")?
+        hello.field("protocolRevision")?.as_u64()? == REVISION
+            && limits.field("resultBytes")?.as_u64()? == PACK_BODY_LIMIT
+            && limits.field("results")?.as_u64()? == 512
+            && limits.field("roster")?.as_u64()? == 256
+            && limits.field("controlBytes")?.as_u64()? == 524_288
+            && hello.field("capabilities")?.field("resultReceipts")?.as_bool()?
+            && hello.field("capabilities")?.field("readDispatch")?.as_bool()?
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn read_player(p: std.json.Cursor) -> Player fails { std.json.Bad } {
+    let id = match member(p, "uniqueId") {
+        .Some(given) => if given.kind()? is .Str { given.as_str()? } else { "" },
+        .None => "",
+    }
+    Player { name: p.field("name")?.as_str()?, id }
+}
+
+fn read_players(given: std.json.Cursor) -> Vec<Player> fails { std.json.Bad } {
+    let list = given
+    let out: Vec<Player> = []
+    while list.next_elem()? is .Some(p) { out.push(read_player(p)?) }
+    out
+}
+
+fn roster_of(body: std.json.Cursor) -> i64 {
+    match member(body, "rosterRevision") {
+        .Some(n) => n.as_i64() ?? -1,
+        .None => -1,
+    }
+}
+
+fn read_registration(body: [u8]) -> Registration fails { std.json.Bad } {
+    let hello = std.json.Cursor.new(body)
+    Registration {
+        world: hello.field("worldName")?.as_str()?
+        players: read_players(hello.field("players")?)?
+        roster: roster_of(hello)
+        generation: if speaks_revision(hello) { .Some(hello.field("generation")?.as_str()?) } else { .None }
+    }
+}
+
+/// Files every result in `body` and returns the IDs a caller was waiting for. A body is an array,
+/// or `{"generation":..,"results":[..]}` on revision 2.
+fn file_results(mut s: State, body: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let list = if root.kind()? is .Array { root } else { root.field("results")? }
+    let filed: Vec<str> = []
+    while list.next_elem()? is .Some(item) {
+        let id = item.field("id")?.as_str()?
+        let raw = std.text.from_utf8_lossy(item.raw()?)
+        if s.complete(id, move raw) { filed.push(id) }
+    }
+    filed
+}
+
+/// Applies a join, leave or update. Chat and other events are not used.
+fn apply_event(mut s: State, body: [u8]) fails { std.json.Bad } {
+    let event = std.json.Cursor.new(body)
+    let kind = event.field("type")?.as_str()?
+    if kind != "playerJoin" && kind != "playerLeave" && kind != "playerUpdate" { return }
+    let name = event.field("playerName")?.as_str()?
+    let id = match member(event, "player") {
+        .Some(p) => read_player(p)?.id.clone(),
+        .None => "",
+    }
+    s.player_changed(name, id, kind != "playerLeave", roster_of(event))
+}
+
+/// Metrics carry the full player list, which repairs any missed event.
+fn apply_metrics(mut s: State, body: [u8]) fails { std.json.Bad } {
+    let metrics = std.json.Cursor.new(body)
+    if member(metrics, "players") is .Some(list) { s.see_players(read_players(list)?, roster_of(metrics)) }
+}
+
+priv enum Turn { Stale, Wait, Body(str) }
+
+/// The reply to one poll. A pack that sends its token understands held polls and offers; any
+/// other gets an immediate answer.
+fn poll(hub: Shared<Mutex<State>>, token: Option<str>, seen: str) -> str needs { std.sys.Clock } {
     let started = std.sys.Clock.now()
+    let waited = false
     loop {
         let now = std.sys.Clock.now()
         let hold = token is .Some(_) && now - started < POLL_HOLD_NS
+        if waited && hold && Shared.with_mutex(hub, { s => s.queued() > 0 }) {
+            std.sys.Clock.sleep(std.time.millis(BURST_MS))
+        }
         let turn = Shared.with_mutex(hub, { mut s =>
-            let stale = if token is .Some(t) { t != s.token } else { false }
-            if !s.connected || stale { return Turn.Stale }
+            if !s.knows(token) { return Turn.Stale }
             s.last_poll_ns = now
+            let _ = s.confirm_offer(seen)
+            if s.open_offer() is .Some(repeat) {
+                return Turn.Body("{\"tasks\":[],\"connected\":true,\"dispatch\":$repeat}")
+            }
+            if s.only_reads() {
+                if s.make_offer("") is .Some(offer) {
+                    return Turn.Body("{\"tasks\":[],\"connected\":true,\"dispatch\":$offer}")
+                }
+            }
             if hold && s.queued() == 0 { return Turn.Wait }
-            Turn.Tasks(s.take_tasks())
+            Turn.Body("{\"tasks\":${s.take_tasks()},\"connected\":true}")
         })
         match turn {
-            .Stale => return .None,
-            .Tasks(list) => return .Some(list.clone()),
-            .Wait => std.sys.Clock.sleep(std.time.millis(1)),
+            .Stale => return "{\"tasks\":[],\"connected\":false}",
+            .Body(text) => return text.clone(),
+            .Wait => {
+                waited = true
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
         }
     }
 }
 
-priv enum Turn { Stale, Wait, Tasks(str) }
-
-/// Reads the pack's registration. Its live state replaces whatever was there.
-fn register(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
-    let hello = std.json.Cursor.new(body)
-    s.world = hello.field("worldName")?.as_str()?
-    let players: u64 = 0
-    let list = hello.field("players")?
-    while list.next_elem()? is .Some(_) { players += 1 }
-    s.players = players
-    s.connected = true
-    s.last_poll_ns = now
-}
-
-/// Files every result in `body`: an array, or `{"generation":..,"results":[..]}` from newer packs.
-fn file_results(mut s: State, body: [u8]) fails { std.json.Bad } {
-    let root = std.json.Cursor.new(body)
-    let list = if root.kind()? is .Array { root } else { root.field("results")? }
-    while list.next_elem()? is .Some(item) {
-        let id = item.field("id")?.as_str()?
-        let raw = std.text.from_utf8_lossy(item.raw()?)
-        s.complete(id, move raw)
+/// Files results. When the pack asked for more work, the reply may carry the next reads, which
+/// saves a trip through the game loop.
+fn take_results(hub: Shared<Mutex<State>>, body: [u8], seen: str, wants_more: bool) -> str
+    needs { std.sys.Clock } fails { std.json.Bad }
+{
+    let started = std.sys.Clock.now()
+    let filed = Shared.with_mutex(hub, { mut s =>
+        s.last_poll_ns = started
+        let ids = file_results(mut s, body)?
+        if ids.len() > 0 { let _ = s.confirm_offer(seen) }
+        ids
+    })
+    if !wants_more || filed.len() == 0 { return "{\"ok\":true}" }
+    let parent = filed[filed.len() - 1].clone()
+    let waiting = false
+    loop {
+        let waited = std.sys.Clock.now() - started
+        if waiting && Shared.with_mutex(hub, { s => s.queued() > 0 }) { std.sys.Clock.sleep(std.time.millis(BURST_MS)) }
+        let offer = Shared.with_mutex(hub, { mut s =>
+            if s.open_offer() is .Some(repeat) {
+                // Only a repeat of the same result may see an offer again.
+                let mine = filed.contains(s.offer_parent())
+                return if mine { Option.Some(repeat.clone()) } else { Option<str>.Some("") }
+            }
+            if s.queued() > 0 { return Option.Some(s.make_offer(parent) ?? "") }
+            Option<str>.None
+        })
+        if offer is .Some(text) {
+            return if text.len() > 0 { "{\"ok\":true,\"dispatch\":$text}" } else { "{\"ok\":true}" }
+        }
+        if waited >= OFFER_WAIT_NS { return "{\"ok\":true}" }
+        waiting = true
+        std.sys.Clock.sleep(std.time.millis(1))
     }
 }
 
 fn reply_json(status: u16, move body: str) -> http.Response {
     http.Response.text(status, move body).with_content_type("application/json")
 }
+
+/// Whether a request that changes state comes from the registered pack.
+fn from_pack(hub: Shared<Mutex<State>>, req: http.Request) -> bool {
+    let token = req.bearer()
+    let claimed = member(std.json.Cursor.new(req.body_bytes()), "generation")
+    Shared.with_mutex(hub, { s =>
+        if !s.knows(token) { return false }
+        match s.generation {
+            .Some(current) => if claimed is .Some(given) { (given.as_str() ?? "") == current } else { false },
+            .None => true,
+        }
+    })
+}
+
+fn stale_reply() -> http.Response { reply_json(409, "{\"error\":\"stale registration\"}") }
 
 layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -73,41 +202,46 @@ layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
         let now = std.sys.Clock.now()
         match req.route_id {
             1 => {
-                let token = try {
-                    Shared.with_mutex(hub, { mut s =>
-                        register(mut s, req.body_bytes(), now)?
-                        s.token.clone()
-                    })
-                } catch {
+                let r = read_registration(req.body_bytes()) catch {
                     std.json.Bad { .. } => return reply_json(400, "{\"error\":\"unsupported registration\"}"),
                 }
-                // Leaving out protocolRevision keeps the pack on the plain poll protocol.
-                reply_json(200, "{\"ok\":true,\"agentEventToken\":\"$token\"}")
+                let extra: str = if r.generation is .Some(_) {
+                    ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true}"
+                } else { "" }
+                let token = Shared.with_mutex(hub, { mut s =>
+                    s.register(r.clone(), now)
+                    s.token.clone()
+                })
+                reply_json(200, "{\"ok\":true,\"agentEventToken\":\"$token\"$extra}")
             },
-            2 => {
-                let tasks = poll(hub, req.header("x-mcp-poll"))
-                match tasks {
-                    .Some(list) => reply_json(200, "{\"tasks\":$list,\"connected\":true}"),
-                    .None => reply_json(200, "{\"tasks\":[],\"connected\":false}"),
-                }
-            },
+            2 => reply_json(200, poll(hub, req.header("x-mcp-poll"), req.header("x-mcp-dispatch") ?? "")),
             3 => {
-                try {
-                    Shared.with_mutex(hub, { mut s =>
-                        s.last_poll_ns = now
-                        file_results(mut s, req.body_bytes())?
-                    })
-                } catch {
+                if !from_pack(hub, req) { return stale_reply() }
+                let next = req.header("x-mcp-next")
+                let current = if next is .Some(_) { Shared.with_mutex(hub, { s => s.knows(next) }) } else { false }
+                let done = take_results(hub, req.body_bytes(), req.header("x-mcp-dispatch") ?? "", current) catch {
                     std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid results\"}"),
                 }
-                reply_json(200, "{\"ok\":true}")
+                reply_json(200, move done)
             },
             4 => Shared.with_mutex(hub, { s =>
                 let world: str = std.json.encode(s.world)
-                reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()}}")
+                reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()}}")
             }),
             5 => {
                 Shared.with_mutex(hub, { mut s => s.connected = false })
+                reply_json(200, "{\"ok\":true}")
+            },
+            6 | 7 => {
+                if !from_pack(hub, req) { return stale_reply() }
+                let metrics = req.route_id == 7
+                try {
+                    Shared.with_mutex(hub, { mut s =>
+                        if metrics { apply_metrics(mut s, req.body_bytes())? } else { apply_event(mut s, req.body_bytes())? }
+                    })
+                } catch {
+                    std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid event\"}"),
+                }
                 reply_json(200, "{\"ok\":true}")
             },
             _ => reply_json(200, "{\"ok\":true}"),

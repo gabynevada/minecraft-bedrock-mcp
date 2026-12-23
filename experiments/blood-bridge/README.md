@@ -36,19 +36,24 @@ Taken on 2026-12-23 on Apple Silicon against the native TypeScript bridge. That
 bridge does much more, so size, memory and startup are not a like-for-like
 comparison of the languages.
 
-|                                   | Blood      | TypeScript |
-| --------------------------------- | ---------- | ---------- |
-| Executable                        | 845 KB     | 71 MB      |
-| Startup                           | 3 ms       | 30 ms      |
-| Memory after load                 | 5 MB       | 64 MB      |
-| `server/discover`, one client     | 0.04 ms    | 0.11 ms    |
-| One block read, simulated pack    | 1.4–2.8 ms | 1.3–1.7 ms |
-| One block read, Bedrock 1.26.71.1 | 200 ms     | 102 ms     |
+|                                   | Blood  | TypeScript |
+| --------------------------------- | ------ | ---------- |
+| Executable                        | 0.9 MB | 71 MB      |
+| Startup                           | 3 ms   | 30 ms      |
+| Memory after the run below        | 10 MB  | 52 MB      |
+| One block read, Bedrock 1.26.71.1 | 101 ms | 104 ms     |
+| Eight block reads at once         | 99 ms  | 101 ms     |
+| One command                       | 202 ms | 200 ms     |
 
-Real reads are slower because the TypeScript bridge returns the next read in its reply
-to the previous result (`readDispatch`), which saves a round trip through the game.
+The game's 50 ms ticks set the last three rows, not the language. Repeat them with:
+
+```sh
+bun run build                        # from the repository root
+blood build -o /tmp/blood-bridge     # from this directory
+parity/real.sh parity/reads.ts blood=/tmp/blood-bridge ts=../../dist/bedrock-mcp
+```
 
 ## Known limits
 
-- Each waiting tool call holds one of eight threads.
-- It uses the pack's older protocol, without negotiated revisions or result receipts.
+- At most 32 tool calls wait for the game at once. Another 256 may queue.
+- Jobs, agent events and bulk writes are not implemented.
