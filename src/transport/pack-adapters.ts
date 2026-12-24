@@ -325,7 +325,7 @@ export class PackWorldAdapter implements World {
           receipts
         );
       }
-      const benign = /0 blocks? filled/i.test(result.statusMessage);
+      const benign = /\b0 blocks? filled/i.test(result.statusMessage);
       const data = result.data as { placed?: number } | undefined;
       const success = result.statusCode >= 0 || benign;
       receipts.push(

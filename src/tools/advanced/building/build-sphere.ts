@@ -190,6 +190,23 @@ export class BuildSphereTool extends BuildingTool {
         };
       }
 
+      if (
+        !this.validateCoordinates(
+          center.x - radius,
+          center.y,
+          center.z - radius
+        ) ||
+        !this.validateCoordinates(
+          center.x + radius,
+          center.y,
+          center.z + radius
+        )
+      ) {
+        return this.createErrorResponse(
+          "Sphere extends beyond valid coordinates"
+        );
+      }
+
       // Validate the radius
       if (radius < 1 || radius > 20) {
         return {

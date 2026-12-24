@@ -87,6 +87,44 @@ describe("sphere-calculator", () => {
   });
 });
 
+test("a sphere with a fractional radius has whole, symmetric blocks", () => {
+  const ps = calculateSpherePositions({ x: 5, y: 70, z: -3 }, 2.5);
+  expect(ps.length).toBe(81);
+  for (const p of ps) {
+    expect([p.x, p.y, p.z].every(Number.isInteger)).toBe(true);
+    expect(has(ps, { x: 10 - p.x, y: 140 - p.y, z: -6 - p.z })).toBe(true);
+  }
+});
+
+/** The same blocks with the upright axis turned to `axis`. */
+const turned = (ps: Position[], axis: "x" | "z") =>
+  toSet(
+    ps.map(({ x, y, z }) =>
+      axis === "x" ? { x: y, y: x, z } : { x, y: z, z: y }
+    )
+  );
+
+test("rings, bowls and towers turn to the requested axis", () => {
+  const o = { x: 0, y: 0, z: 0 };
+  for (const hollow of [false, true])
+    for (const axis of ["x", "z"] as const) {
+      expect(toSet(calculateTorusPositions(o, 6, 2, hollow, axis))).toEqual(
+        turned(calculateTorusPositions(o, 6, 2, hollow), axis)
+      );
+      expect(
+        toSet(calculateHyperboloidPositions(o, 5, 9, 0.4, hollow, axis))
+      ).toEqual(
+        turned(calculateHyperboloidPositions(o, 5, 9, 0.4, hollow), axis)
+      );
+      for (const side of ["positive", "negative"] as const)
+        expect(
+          toSet(calculateParaboloidPositions(o, 5, 6, side, hollow, axis))
+        ).toEqual(
+          turned(calculateParaboloidPositions(o, 5, 6, side, hollow), axis)
+        );
+    }
+});
+
 describe("line-calculator (3D Bresenham)", () => {
   test("a single point when start equals end", () => {
     const ps = calculateLinePositions(
@@ -202,6 +240,37 @@ describe("helix-calculator", () => {
     }
   });
 
+  test("grows either way and turns either way", () => {
+    const o = { x: 0, y: 0, z: 0 };
+    for (const axis of ["x", "y", "z"] as const) {
+      const helix = (side: "positive" | "negative", mirrored: boolean) =>
+        calculateHelixPositions(o, 12, 4, 2, axis, side, mirrored);
+      const right = helix("positive", false);
+      expect(right).toEqual(calculateHelixPositions(o, 12, 4, 2, axis));
+      // The second coordinate of the circle is the one that the sine moves.
+      const side = axis === "z" ? "y" : "z";
+      const flip = (ps: Position[], ...names: Array<"x" | "y" | "z">) =>
+        toSet(
+          ps.map((p) => {
+            const q = { ...p };
+            for (const name of names) q[name] = 0 - q[name];
+            return q;
+          })
+        );
+      expect(toSet(helix("positive", true))).not.toEqual(toSet(right));
+      // Rounding of exact halves may move single blocks, so compare most.
+      const alike = (a: Set<string>, b: Set<string>) =>
+        [...a].filter((k) => b.has(k)).length / Math.max(a.size, b.size);
+      expect(
+        alike(toSet(helix("positive", true)), flip(right, side))
+      ).toBeGreaterThan(0.85);
+      // Two flips keep the handedness.
+      expect(
+        alike(toSet(helix("negative", false)), flip(right, side, axis))
+      ).toBeGreaterThan(0.85);
+    }
+  });
+
   test("contains no duplicate coordinates", () => {
     const ps = calculateHelixPositions({ x: 0, y: 0, z: 0 }, 30, 4, 5, "y");
     expect(toSet(ps).size).toBe(ps.length);
@@ -210,19 +279,32 @@ describe("helix-calculator", () => {
 
 describe("paraboloid-calculator", () => {
   test("spans the requested height and widens from the apex", () => {
-    const ps = calculateParaboloidPositions({ x: 0, y: 0, z: 0 }, 8, 10, "up");
+    const ps = calculateParaboloidPositions({ x: 0, y: 0, z: 0 }, 8, 10);
     expect(ps.length).toBeGreaterThan(0);
     const ys = ps.map((p) => p.y);
-    expect(Math.max(...ys) - Math.min(...ys)).toBeLessThanOrEqual(10);
+    expect([Math.min(...ys), Math.max(...ys)]).toEqual([0, 9]);
+    const layer = (y: number) => ps.filter((p) => p.y === y).length;
+    expect(layer(0)).toBe(1);
+    expect(layer(9)).toBeGreaterThan(layer(4));
   });
 
-  test("up and down directions produce the same block count", () => {
-    const up = calculateParaboloidPositions({ x: 0, y: 0, z: 0 }, 8, 10, "up");
+  test("a single layer is a full disc", () => {
+    const o = { x: 0, y: 0, z: 0 };
+    expect(calculateParaboloidPositions(o, 2, 1).length).toBe(13);
+  });
+
+  test("both directions produce the same block count", () => {
+    const up = calculateParaboloidPositions(
+      { x: 0, y: 0, z: 0 },
+      8,
+      10,
+      "positive"
+    );
     const down = calculateParaboloidPositions(
       { x: 0, y: 0, z: 0 },
       8,
       10,
-      "down"
+      "negative"
     );
     expect(down.length).toBe(up.length);
   });
@@ -239,9 +321,17 @@ describe("hyperboloid-calculator", () => {
       const layer = ps.filter((p) => p.y === targetY);
       return Math.max(...layer.map((p) => Math.hypot(p.x, p.z)));
     };
-    const midRadius = radiusAt(0); // y = i - height/2 → 0 at the waist
-    const endRadius = radiusAt(Math.floor(height / 2) - 1);
-    expect(midRadius).toBeLessThan(endRadius);
+    const midRadius = radiusAt(height / 2);
+    expect(midRadius).toBeLessThan(radiusAt(0));
+    expect(midRadius).toBeLessThan(radiusAt(height - 1));
+  });
+
+  test("stands on its base with whole blocks for odd heights", () => {
+    const ps = calculateHyperboloidPositions({ x: 3, y: 60, z: -4 }, 6, 7, 0.3);
+    expect(ps.every((p) => Number.isInteger(p.y))).toBe(true);
+    expect([...new Set(ps.map((p) => p.y))]).toEqual([
+      60, 61, 62, 63, 64, 65, 66,
+    ]);
   });
 });
 
@@ -256,6 +346,19 @@ describe("bezier-calculator", () => {
     for (const p of ps) {
       expect(p.y).toBe(0);
       expect(p.z).toBe(0);
+    }
+  });
+
+  test("a flat curve has no blocks beside its plane", () => {
+    const at = (x: number, y: number) => ({ x, y, z: 7 });
+    for (const segments of [50, 137, 1000]) {
+      const ps = calculateBezierPositions(
+        at(0, 70),
+        at(60, 70),
+        [at(20, 95), at(33, 41), at(40, 60)],
+        segments
+      );
+      expect(ps.filter((p) => p.z !== 7)).toEqual([]);
     }
   });
 

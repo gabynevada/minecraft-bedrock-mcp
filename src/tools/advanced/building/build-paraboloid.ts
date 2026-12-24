@@ -183,14 +183,6 @@ export class BuildParaboloidTool extends BuildingTool {
         z: Math.floor(centerZ),
       };
 
-      // Validate Y coordinates
-      if (center.y < -64 || center.y + height > 320) {
-        return {
-          success: false,
-          message: "Paraboloid extends beyond valid Y coordinates (-64 to 320)",
-        };
-      }
-
       // Validate radius and height
       if (radius < 2 || radius > 50) {
         return {
@@ -215,13 +207,20 @@ export class BuildParaboloidTool extends BuildingTool {
       const radiusInt = Math.round(radius);
       const heightInt = Math.round(height);
 
+      if (!this.fitsAlongAxis(center, axis, 0, heightInt - 1, radiusInt)) {
+        return this.createErrorResponse(
+          "Paraboloid extends beyond valid coordinates"
+        );
+      }
+
       // Calculate the paraboloid coordinates
       const positions = calculateParaboloidPositions(
         center,
         radiusInt,
         heightInt,
-        direction as "up" | "down",
-        hollow
+        direction,
+        hollow,
+        axis
       );
 
       // Execute the optimized build (limit check + optimized placement)
