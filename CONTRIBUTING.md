@@ -40,6 +40,10 @@ For pack, tool, or rendering changes, follow the
 `bun run test:bds:full` runs the core real-game suites in a disposable world.
 Never use your personal world for automated tests.
 
+A change to what the bridge does also belongs in `blood/`, the same bridge in
+Blood. [AGENTS.md](AGENTS.md) explains how the two are kept in step. If you cannot
+do that part, say so in the pull request.
+
 ## Licensing and conduct
 
 Contributions are provided under the project's [MIT license](LICENSE).

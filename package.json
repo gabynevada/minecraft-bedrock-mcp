@@ -25,9 +25,12 @@
     "test:bds:full": "bash scripts/run-bds-e2e.sh",
     "lint": "bun lint --type-aware --max-warnings=0",
     "typecheck": "bun check",
-    "typecheck:tests": "bun check -p tests/tsconfig.json",
+    "typecheck:tests": "bun check -p tests/tsconfig.json && bun check -p blood/parity/tsconfig.json",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
+    "blood:check": "cd blood && blood check && blood lint *.blood && blood test",
+    "blood:build": "cd blood && blood build -o bridge",
+    "blood:parity": "bun blood/parity/all.ts",
     "setup": "bash scripts/setup.sh",
     "release:package": "bash scripts/package-release.sh",
     "release:binary": "bash scripts/package-binary.sh"

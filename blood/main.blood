@@ -1,0 +1,272 @@
+/// An experimental Minecraft Bedrock MCP bridge in Blood.
+///
+///     MCP_BRIDGE_TOKEN=... bridge [--port=8059] [--mcp-port=8060]
+///
+/// The README lists the settings for managed players and restricted callers.
+namespace bridge
+
+/// Threads that serve the pack. A held poll occupies one while results arrive on another.
+const PACK_THREADS: u64 = 4
+/// How many of the pack's requests may wait for them.
+const PACK_QUEUE: u64 = 64
+/// The largest reply to an MCP client: a picture of a kept result, which may take all the room for
+/// such results. Other replies stay below 3 MiB.
+const MCP_REPLY_LIMIT: u64 = 41_943_040
+/// How often to look whether the MCP server was told to stop.
+const STOP_CHECK_MS: i64 = 20
+/// How often the pack's server looks whether it should stop.
+const TICK_MS: u64 = 200
+/// Threads besides those of the calls in flight, which tell further clients that the bridge is full.
+const SPARE_WORKERS: u64 = 8
+/// How many requests may queue for a thread before new ones get a plain `503`.
+const MCP_QUEUE: u64 = 256
+/// How often an open stream looks whether it has something to say.
+const STREAM_TICK_MS: u64 = 200
+/// How long a shutdown waits for the pack to remove ticking areas.
+const LEFTOVERS_NS: u64 = 2_000_000_000
+
+fn read_port(text: str) -> Option<u16> {
+    let n = std.num.parse_u64(text) ?? 0
+    if n > 0 && n <= 65535 { .Some(n.to_u16()) } else { .None }
+}
+
+fn port_arg(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    for arg in std.os.args() {
+        if arg.starts_with(name) && read_port(arg[name.len()..]) is .Some(port) { return port }
+    }
+    fallback
+}
+
+/// Where the pack's server listens, from `PACK_BIND_HOST`.
+fn bind_address() -> u32 needs { std.sys.Env } fails { BadSetting } {
+    let host = setting("PACK_BIND_HOST").trim()
+    if host.len() == 0 { return http.ANY_ADDR }
+    let ip = std.sys.Ipv4Addr.parse(if host == "localhost" { "127.0.0.1" } else { host }) catch {
+        std.Malformed { .. } => fail BadSetting { name: "PACK_BIND_HOST", why: "must be an IPv4 address" },
+    }
+    ip.bits()
+}
+
+/// Renews leases and closes idle controllers.
+/// Once the MCP server stops, ends every wait in the tools and every stream, so that it need not wait
+/// for them.
+fn keep_house(hub: Shared<Mutex<State>>, handle: http.ServerHandle) needs { std.sys.Clock } {
+    while !handle.is_stopping() && !handle.is_done() {
+        let (now, wall) = (std.sys.Clock.now(), std.sys.Clock.wall())
+        Shared.with_mutex(hub, { mut s =>
+            s.note_wall(now, wall)
+            s.keep_house(now)
+        })
+        std.sys.Clock.sleep(std.time.millis(STOP_CHECK_MS))
+    }
+    Shared.with_mutex(hub, { mut s => s.stopping = true })
+    handle.wake()
+}
+
+/// Serves MCP until a signal arrives. Returns why it stopped early, or nothing.
+fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http.ServerHandle, crew: Crew, signals: std.sys.SignalWatcher, access: Access) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+{
+    provide { http.SseHub.None, McpWorker(hub, access) } {
+        scope {
+            let workers = fork { crew.run() }
+            let watcher = fork { keep_house(hub, handle) }
+            defer crew.close()
+            let ended: str = provide { CrewLane(crew) } {
+                provide { McpRoutes(hub, access), http.Ticker.None, http.PipeLane.None } {
+                    try {
+                        srv.run_on_signals(signals)?
+                        ""
+                    } catch {
+                        std.sys.IoError { path, kind } => "MCP listener: $kind $path",
+                        conflict => "MCP routes: $conflict",
+                    }
+                }
+            }
+            crew.close()
+            watcher.join_ok()
+            workers.join_ok()
+            ended
+        }
+    }
+}
+
+/// Ends the pack's server once `stop` is set.
+layer PackStop(stop: Atomic<bool>): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if stop.load(.Acquire) { .Stop } else { .Continue } }
+}
+
+/// Serves the pack until `stop` is set. Returns why it stopped early, or nothing.
+fn serve_pack(hub: Shared<Mutex<State>>, listener: std.os.Fd, pool: http.WorkerPool, stop: Atomic<bool>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    let options = http.ServeOptions { config: http.Config { max_body: PACK_BODY_LIMIT }, tick_ms: .Some(TICK_MS) }
+    provide { http.SseHub.None, PackWorker(hub) } {
+        scope {
+            let workers = fork { pool.run() }
+            defer pool.close()
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { PackRoutes, PackStop(stop), http.PipeLane.None } {
+                    try {
+                        http.serve_exchange_on(listener, options)?
+                        ""
+                    } catch {
+                        std.sys.IoError { path, kind } => "pack listener: $kind $path",
+                        conflict => "pack routes: $conflict",
+                    }
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            ended
+        }
+    }
+}
+
+/// Removes ticking areas whose first removal failed. The pack must still be served.
+fn remove_leftovers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + LEFTOVERS_NS
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { mut s => s.remove_areas(now) })
+    while std.sys.Clock.now() < until && Shared.with_mutex(hub, { s => s.cleaning() }) { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+/// A setting from the environment, or empty.
+fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+fn read_settings() -> AgentSettings needs { std.sys.Env } fails { BadSetting } {
+    let settings = AgentSettings.read(setting("MCP_AGENT_MODE"), setting("MCP_AGENT_SPAWN"), setting("MCP_AGENT_PROFILES"))?
+    settings.idle_ns = whole_setting("MCP_CONTROLLER_IDLE_MS", setting("MCP_CONTROLLER_IDLE_MS"), 2_147_483_647, 60_000)? * 1_000_000
+    settings.max_requests = whole_setting("MCP_MAX_IN_FLIGHT", setting("MCP_MAX_IN_FLIGHT"), 4096, 128)?
+    settings.keep_alive_ms = whole_setting("MCP_SSE_KEEP_ALIVE_MS", setting("MCP_SSE_KEEP_ALIVE_MS"), 2_147_483_647, KEEP_ALIVE_MS)?
+    settings.max_controllers = whole_setting("MCP_MAX_CONTROLLERS", setting("MCP_MAX_CONTROLLERS"), 4096, 32)?
+    settings
+}
+
+/// Has [[KnownRoots]] read the certificates. The first question to the decision service would otherwise
+/// wait for them, longer than a decision may take on a busy machine. If that fails, the question tries
+/// again.
+fn read_roots(needed: bool) needs { std.sys.TlsRoots } {
+    if needed { let _ = try { std.sys.TlsRoots.system_roots()?; true } catch { std.sys.IoError { .. } => false } }
+}
+
+/// Serves until SIGINT or SIGTERM. `service` decides for goals, if there is one. Returns why serving
+/// stopped early, or nothing.
+fn run(token: str, route: WikiRoute, service: Option<bridge.goal.Jev>) -> str
+    needs { http.Tls, http.Client, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded, BadSetting }
+{
+    let pack_port = port_arg("--port=", 8059)
+    let mcp_port = port_arg("--mcp-port=", read_port(setting("MCP_PORT").trim()) ?? 8060)
+    let pack_address = bind_address()?
+    let settings = read_settings()?
+    let access = Access.read(token, mcp_port, AccessSettings {
+        agents: setting(AGENT_TOKENS)
+        players: setting(PLAYER_TOKENS)
+        hosts: setting("MCP_ALLOWED_HOSTS")
+        origins: setting("MCP_ALLOWED_ORIGINS")
+    })?
+    let memories = memory_dir(setting("JEV_MEMORY_DIR"), setting("HOME"))
+    if memories.len() == 0 { std.sys.Stdio.eprintln(NO_MEMORY) }
+    let hub = Shared.new_mutex<State>(State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
+    defer Shared.release_mutex(move hub)
+    Shared.with_mutex(hub, { mut s =>
+        s.pack_port = pack_port
+        s.settings = settings.clone()
+        s.goals.has_service = service is .Some(_)
+        s.embodied.dir = memories
+    })
+    // A small machine has fewer threads. Requests then wait for one.
+    let workers = std.num.min(settings.max_requests + SPARE_WORKERS, http.WorkerPool.max_workers())
+    let crew = Crew.new(workers, workers + MCP_QUEUE, MCP_REPLY_LIMIT)
+    defer crew.release()
+    let pack_pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: PACK_THREADS + PACK_QUEUE },
+        workers: PACK_THREADS,
+    })?
+    defer pack_pool.release()
+    let listener = http.listen_on(pack_address, pack_port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: mcp_port, config: http.Config { max_body: MCP_BODY_LIMIT }, tick_ms: .Some(STREAM_TICK_MS) })?
+    defer handle.release()
+    let stop: Atomic<bool> = Atomic.new<bool>(false)
+    let closing: Atomic<bool> = Atomic.new<bool>(false)
+    // Everything that asks the decision service shares its turns.
+    let turns = Shared.new_mutex<bridge.goal.DecisionScheduler>(bridge.goal.DecisionScheduler {})
+    defer Shared.release_mutex(move turns)
+    std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp, /mcp/agent, /mcp/player)")
+    scope {
+        let pack = fork { serve_pack(hub, listener, pack_pool, stop) }
+        let wiki = fork { provide { PatientTls(hub) } { serve_wiki(hub, route, WIKI_THREADS, stop) } }
+        let roots = fork { read_roots(service is .Some(_)) }
+        let goals = fork { run_goals(hub, service, turns, closing) }
+        let fault = serve_mcp(hub, move srv, handle, crew, signals, access)
+        closing.store(true, .Release)
+        goals.join_ok()
+        roots.join_ok()
+        close_controllers(hub)
+        remove_leftovers(hub)
+        stop.store(true, .Release)
+        let said = pack.join_ok()
+        wiki.join_ok()
+        if fault.len() == 0 { said } else { fault }
+    }
+}
+
+fn refuse_start(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("FATAL: $why")
+    1
+}
+
+/// Runs the bridge, or asks a running one. See `command_line.blood` and `controller_command.blood`.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "--" }
+    let is_client = is_among(["call", "controller", "embodied"], command)
+    if !is_client && !command.starts_with("--") {
+        std.sys.Stdio.eprintln("Unknown command: $command. Use \"call\" or server flags.")
+        return 2
+    }
+    let token = std.sys.Env.var("MCP_BRIDGE_TOKEN") ?? ""
+    if !is_client && token.trim().len() == 0 { return refuse_start("MCP_BRIDGE_TOKEN is not set.") }
+    let more = match read_more_roots() {
+        .Ok(more) => more,
+        .Err(why) => return refuse_start(why),
+    }
+    let service = bridge.goal.Jev.configured(std.sys.Env.var("TYPESAFE_API_KEY"), std.sys.Env.var("TYPESAFE_MODEL"))
+    // The bridge may be on this machine or in the same network.
+    let near = http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)
+    if command == "call" {
+        return provide { std.tasks.PoolTasks, KnownRoots(more), http.DnsLookup } {
+            provide { http.tls.Live, http.Client.Reactor(near) } { run_call(if args.len() > 1 { args[1].clone() } else { "" }, if args.len() > 2 { args[2].clone() } else { "{}" }) }
+        }
+    }
+    if is_client {
+        let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { kind, .. } => return refuse_start("cannot hear signals: $kind") }
+        defer signals.close() ?? ()
+        return provide { std.tasks.PoolTasks, KnownRoots(more), http.DnsLookup } {
+            provide { http.tls.Live, http.Client.Reactor(near) } { if command == "embodied" { run_embodied(args[1..], service, signals) } else { run_controller(args[1..], service, signals) } }
+        }
+    }
+    provide { std.tasks.PoolTasks, KnownRoots(more), http.DnsLookup } {
+        provide { http.tls.Live, http.Client.Live } { serve(token, service) }
+    }
+}
+
+/// [[run]] as the exit status of a program.
+fn serve(token: str, service: Option<bridge.goal.Jev>) -> u8 needs { http.Tls, http.Client, std.sys.Host, std.tasks.Tasks } {
+    let route = match read_route() {
+        .Ok(route) => route,
+        .Err(why) => return refuse_start(why),
+    }
+    let fault = try { run(token, route, service)? } catch {
+        std.sys.IoError { path, kind } => "$kind $path",
+        std.os.Errno { .. } => "the system gave no random bytes",
+        BadSetting { name, why } => "$name $why",
+        http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
+    }
+    if fault.len() == 0 { return 0 }
+    std.sys.Stdio.eprintln("Blood bridge: $fault")
+    1
+}

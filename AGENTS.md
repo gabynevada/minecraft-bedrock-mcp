@@ -9,6 +9,8 @@ pack. The pack polls the bridge over HTTP; there is no `/connect` step.
   native executable that `bun run build` compiles.
 - `behavior-pack/src/`: in-game code; `behavior-pack/scripts/` is committed
   compiler output. Rebuild the pack when changing its source.
+- `blood/`: the same bridge in the language Blood, with the comparisons of both
+  in `blood/parity/`. See "Two bridges".
 - `tests/`: Bun tests and real-Bedrock integration fixtures.
 - `.agents/skills/`: canonical project skills, including their scripts and
   references. `.claude/skills` is a relative symlink to this directory.
@@ -34,6 +36,31 @@ Use `bun run --cwd behavior-pack sync:check` to check for stale copies.
 For changes that need real Minecraft validation, use the `local-test-world`
 skill. For in-game building, player actions, and verification, select the
 matching skill under `.agents/skills/`.
+
+## Two bridges
+
+The TypeScript bridge in `src/` is the reference, and the only one that is
+released and deployed. The bridge in `blood/` does the same with the same
+behavior pack. Blood is pre-alpha and its TLS is unaudited, so do not deploy it.
+
+- Change what the bridge does in both, in the same pull request: tools, schemas,
+  messages, resources, limits, settings, and tasks for the pack. Start with
+  `src/` and its tests. `blood/README.md` says which file is the counterpart.
+- Then run the comparisons: `bun run blood:check`, `bun run blood:build` and
+  `bun run blood:parity`. The last takes about 15 minutes. While you work,
+  `bun run blood:parity --only=tools,agents` runs a few of them. Run nothing
+  heavy beside them, since some are about time.
+- Add a case to `blood/parity/` for new behavior. A difference that has to stay
+  goes into the list of the script with its reason. Never loosen a comparison to
+  make it pass.
+- A bug in both is fixed in both. If the comparisons find one in `src/`, fix it
+  there first.
+- `scripts/install-blood.sh` installs the version that `blood/package.blood`
+  pins. For a new version, change it there and the checksums in the script.
+- Give the comparisons no real `TYPESAFE_API_KEY`. They use a fake decision service.
+
+The workflow `Blood` runs all of this on Linux. It is not a required check. If a
+change to `src/` has to go in without its counterpart, say so in the pull request.
 
 ## Harness configuration
 

@@ -123,6 +123,20 @@ See [development conventions](docs/development.md), [integration testing](docs/I
 and the [documentation index](docs/README.md). Unit and fake-world tests verify
 bridge logic; real BDS tests verify Minecraft behavior.
 
+### The bridge in Blood
+
+[`blood/`](blood/README.md) holds the same bridge in [Blood](https://github.com/anomalyco/blood),
+a pre-alpha language. It uses the same behavior pack, starts faster and needs less memory. It is an
+experiment: releases and images contain only the TypeScript bridge, and Blood's TLS is unaudited.
+Both are kept in step by comparisons that send the same calls to each:
+
+```sh
+scripts/install-blood.sh  # the pinned version, needs Clang 16 or newer
+bun run blood:check
+bun run blood:build
+bun run blood:parity
+```
+
 ## License and attribution
 
 [MIT](LICENSE).

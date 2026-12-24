@@ -1,0 +1,38 @@
+/// `bridge controller` and `bridge embodied` with another decision service: a fake one on this machine,
+/// for `controller.ts`, `embodied-command.ts` and their real counterparts. Not part of the bridge, whose
+/// key only ever goes to the real one.
+///
+/// `PARITY_JEV_URL` names the service. `addresses` reads a list of addresses from stdin instead, as JSON,
+/// and tells how `embodied` reads each: its memory file for the token `t`, or why it is refused.
+namespace bridge.parity.controller
+
+/// The memory file for an address, or why it is refused.
+fn judge(address: str) -> str {
+    let a = bridge.read_player_address(address, "t") catch { bridge.CallFailed { why } => return "no $why" }
+    "${a.href()} ${bridge.embodied.MemoryFile.owned("d", a.href(), "t").path()}"
+}
+
+fn judge_addresses() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let list = std.json.decode<Vec<str>>(std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(10_000_000)?))?
+    std.sys.Stdio.write_out(std.bytes.of_str(bridge.json_list([bridge.quoted(judge(a)) for a in list])))?
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "addresses" { 
+        judge_addresses() catch { _ => return 1 }
+        return 0
+    }
+    let service: Option<bridge.goal.Jev> = .None
+    if bridge.goal.Jev.configured(std.sys.Env.var("TYPESAFE_API_KEY"), std.sys.Env.var("TYPESAFE_MODEL")) is .Some(real) {
+        let fake = real.clone()
+        fake.url = std.sys.Env.var("PARITY_JEV_URL") ?? "http://127.0.0.1:9/"
+        service = .Some(fake)
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
+    defer signals.close() ?? ()
+    let near = http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)
+    provide { bridge.KnownRoots(""), http.DnsLookup } {
+        provide { http.tls.Live, http.Client.Reactor(near) } { if args[0] == "embodied" { bridge.run_embodied(args[1..], service, signals) } else { bridge.run_controller(args[1..], service, signals) } }
+    }
+}
