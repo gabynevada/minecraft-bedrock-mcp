@@ -165,13 +165,16 @@ export async function executePlannedBuild(
         );
       } catch (error) {
         if (error instanceof RegionNotLoadedError) throw error;
-        // Counts from previously acknowledged batches stay valid. The first
-        // unacknowledged rectangle marks where placement became uncertain.
-        failure = {
-          rect: operations[Math.min(rectanglesDone, operations.length - 1)]!,
-          errorMsg: error instanceof Error ? error.message : String(error),
-        };
-        placementUncertain = error instanceof UncertainBlockWriteError;
+        // Losing the connection after the last receipt takes nothing back.
+        if (rectanglesDone < operations.length) {
+          // Counts from previously acknowledged batches stay valid. The first
+          // unacknowledged rectangle marks where placement became uncertain.
+          failure = {
+            rect: operations[rectanglesDone]!,
+            errorMsg: error instanceof Error ? error.message : String(error),
+          };
+          placementUncertain = error instanceof UncertainBlockWriteError;
+        }
       }
       return {
         failure,
@@ -205,10 +208,23 @@ export async function executePlannedBuild(
         isComplete
       );
     } catch (error) {
-      // A lost connection also ends the wait for the region. It must not hide
-      // that blocks may have been placed.
-      if (!last?.placementUncertain) throw error;
-      outcome = last;
+      // Losing the connection also ends the wait for the region. It must not
+      // hide what was placed, or that blocks may have been.
+      if (!last || (last.placed === 0 && !last.placementUncertain)) throw error;
+      outcome =
+        last.failure || isComplete(last)
+          ? last
+          : {
+              ...last,
+              failure: {
+                rect: {
+                  from: { x: bounds!.minX, y: bounds!.minY, z: bounds!.minZ },
+                  to: { x: bounds!.maxX, y: bounds!.maxY, z: bounds!.maxZ },
+                },
+                errorMsg:
+                  error instanceof Error ? error.message : String(error),
+              },
+            };
     }
 
     const failure = outcome.failure;

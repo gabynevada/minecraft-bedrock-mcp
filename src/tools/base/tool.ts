@@ -384,7 +384,7 @@ export abstract class BaseTool implements Tool {
    * Validates that Minecraft coordinates are valid
    *
    * @param x - X coordinate
-   * @param y - Y coordinate (must be within the range -64 to 320)
+   * @param y - Y coordinate (must be within the range -64 to 319)
    * @param z - Z coordinate
    * @returns Whether the coordinates are valid
    *
@@ -400,7 +400,7 @@ export abstract class BaseTool implements Tool {
     // Basic limits for Minecraft coordinates
     const MAX_COORD = 30000000;
     const MIN_Y = -64;
-    const MAX_Y = 320;
+    const MAX_Y = 319;
 
     return (
       Math.abs(x) <= MAX_COORD &&
