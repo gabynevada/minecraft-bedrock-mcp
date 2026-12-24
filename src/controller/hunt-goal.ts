@@ -9,7 +9,7 @@ import {
   type HuntProgress,
 } from "./hunt-controller.js";
 import type { HuntGoal } from "./hunt-policy.js";
-import { runSessions } from "./persistent.js";
+import { runSessions, revoke } from "./persistent.js";
 
 /** Jev-directed pursuit and combat against named players. */
 export const huntGoal: GoalKind<HuntGoal> = {
@@ -69,7 +69,7 @@ function runHunt(goal: HuntGoal, run: GoalRun): Promise<ControlResult> {
           },
         });
       } finally {
-        await run.agents.hunt(status.agent_id, null);
+        await revoke(() => run.agents.hunt(status.agent_id, null));
       }
     },
   });
