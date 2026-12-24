@@ -21,8 +21,6 @@ const OWNER_SEQUENCE_BYTES: u64 = 67_108_864
 const SUMMARY_UNITS: u64 = 4096
 /// Seconds between two attempts at a step.
 const RETRY_WAIT: f64 = 0.5
-/// Tools of the TypeScript bridge that this one lacks.
-const MISSING_TOOLS: [str; 1] = ["embodied_agent"]
 
 // ── Schemas ────────────────────────────────────────────────────────────────
 
@@ -192,7 +190,7 @@ fn read_named_step(given: Fields) -> Step fails { BadArgs } {
 /// mean its type as `action` or as `op`.
 fn Step.check(mut s: Step, blank: Shared<Mutex<State>>) needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome } {
     if !has_tool(blank, s.tool) {
-        fail failed("Tool '${s.tool}' ${if is_among(MISSING_TOOLS, s.tool) { "is not supported by this bridge" } else { "not found in registry" }}")
+        fail failed("Tool '${s.tool}' not found in registry")
     }
     let is_nested = s.tool == "sequence" || ["action", "category"].any({ key => is_text_member(s.args, key, "sequence") })
     if is_nested { fail failed("Nested sequences are not supported") }

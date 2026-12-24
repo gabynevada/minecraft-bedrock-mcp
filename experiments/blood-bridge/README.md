@@ -82,7 +82,7 @@ These resources match the TypeScript bridge:
 - `minecraft://diagnostics/tools`: how often each action ran, and how long it took.
 - `minecraft://help/agent-goal`: what each goal does, for administrators and agents.
 
-A sequence checks every step before it runs the first. It refuses `embodied_agent`.
+A sequence checks every step before it runs the first.
 
 - `hub.blood`: the queue between tool calls and the pack.
 - `calls.blood`: the requests under way: whose they are, which thread works for them, and whether the

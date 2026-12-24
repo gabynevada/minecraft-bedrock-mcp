@@ -102,22 +102,6 @@ const KNOWN: Record<
       assert.deepEqual([ts.tasks, blood.tasks], [[], []]);
     },
   },
-  unsupported: {
-    reason:
-      "Blood lacks the tool embodied_agent. It refuses a sequence with such a step before anything runs.",
-    parts: ["steps"],
-    settle: (ts, blood) => {
-      assert(ts.envelope, "TypeScript accepts the arguments");
-      assert.doesNotMatch(messageOf(ts), /^Invalid \S+ step/);
-      assert.deepEqual(blood.tasks, []);
-      assert.equal(blood.envelope!["success"], false);
-      assert.match(
-        messageOf(blood),
-        /^Tool '\w+' is not supported by this bridge$/
-      );
-      Object.assign(ts, structuredClone(blood));
-    },
-  },
   halfCharacter: {
     reason:
       "TypeScript can cut a character that counts double in half where the 4,096 characters of step messages end. Blood leaves it out.",
@@ -1367,21 +1351,16 @@ const afterFailure = (second: JsonObject, more: Partial<Case> = {}): Case => ({
   script: nthTask(0, refuse("no")),
   ...more,
 });
-const unsupportedCases: Case[] = [
-  ...[
-    step("agent", { action: "list" }),
-    step("player", { action: "get_info", agent: "a" }),
-    step("player", { action: "get_info", agent_id: "a" }),
-    step("look", { agent: "a" }),
-    step("agent_goal", { action: "list" }),
-    { tool: "agent_goal", type: "list" },
-    // Nothing asks the wiki here. See wiki.ts.
-    step("minecraft_wiki", { action: "search", query: "a" }),
-  ].map((second) => afterFailure(second)),
-  afterFailure(step("embodied_agent", { action: "list" }), {
-    known: ["unsupported"],
-  }),
-];
+const afterFailureCases: Case[] = [
+  step("agent", { action: "list" }),
+  step("player", { action: "get_info", agent: "a" }),
+  step("player", { action: "get_info", agent_id: "a" }),
+  step("look", { agent: "a" }),
+  step("agent_goal", { action: "list" }),
+  { tool: "agent_goal", type: "list" },
+  // Nothing asks the wiki here. See wiki.ts.
+  step("minecraft_wiki", { action: "search", query: "a" }),
+].map((second) => afterFailure(second));
 
 /** Structures and exact reads as steps, given both ways. */
 const structure: JsonObject = {
@@ -2111,7 +2090,7 @@ const lanesOf: Record<Part, () => Lane[]> = {
     ...chunks("sequence", stepCases, 4),
     { groups: [["refused sequences", refusedCases]] },
     {
-      groups: [["not in Blood", unsupportedCases]],
+      groups: [["after a failure", afterFailureCases]],
     },
     { groups: [["structures", structureCases]] },
     { groups: [["the tools' own sequences", ownCases]] },

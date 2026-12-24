@@ -85,7 +85,14 @@ pub struct Tactics {
 }
 
 /// The attempts at one observation.
-pub struct Reading { attempt: u64 = 0, first: f64 = 0.0, started: f64 = 0.0, profile: str = "combat" }
+pub struct Reading {
+    attempt: u64 = 0
+    first: f64 = 0.0
+    started: f64 = 0.0
+    profile: str = "combat"
+    /// Whether this attempt may take as long as the goal has left, so that a late one ends the goal.
+    is_last: bool = false
+}
 
 /// An action on its way.
 pub struct Sent {
@@ -262,7 +269,10 @@ pub fn Tactics.begin_reading(mut t: Tactics, mut r: Reading, aborted: bool, at: 
     r.started = at.mono
     t.observation_id = t.ids.next()
     t.note("observation_started", "{\"details\":{\"attempt\":${r.attempt},\"profile\":${quote(r.profile)}}", .None, at)
-    most(1.0, least(least(READING_MS, t.expires_at - at.wall), READINGS_MS - (at.mono - r.first)))
+    let left = t.expires_at - at.wall
+    let patience = least(READING_MS, READINGS_MS - (at.mono - r.first))
+    r.is_last = left <= patience
+    most(1.0, least(patience, left))
 }
 
 /// Takes an observation. It must be of the same world, and of a living character. Then the goal
@@ -297,6 +307,7 @@ pub fn Tactics.reading_failed(mut t: Tactics, r: Reading, reason: str, at: Momen
     add_text(mut more, "reason", why)
     add_number(mut more, "elapsed_ms", at.mono - r.started)
     t.note_latest("observation_failed", more, at)
+    if why == "OBSERVATION_TIMEOUT" && r.is_last { fail fault("CONTROL_LIMIT") }
     if !is_passing(why) || r.attempt >= MAX_READINGS || at.mono - r.first >= READINGS_MS || at.wall >= t.expires_at { fail fault(why) }
     t.progress.add("observation_retries", 1.0)
     t.note_latest("observation_retry", "{\"reason\":${quote(why)},\"details\":{\"attempt\":${r.attempt}}", at)
