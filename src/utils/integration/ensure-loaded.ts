@@ -279,8 +279,9 @@ export async function withLoadedRegion<T>(
  * already the requested block. That is a successful no-op, not a failure.
  */
 export function isBenignZeroFill(err: unknown): boolean {
-  const m = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return m.includes("0 blocks filled");
+  return /\b0 blocks? filled/i.test(
+    err instanceof Error ? err.message : String(err)
+  );
 }
 
 /** Bounding box of a list of {from,to} rectangles. */

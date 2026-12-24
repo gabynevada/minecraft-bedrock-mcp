@@ -194,13 +194,22 @@ export async function executePlannedBuild(
       (o.failure === null && o.placed >= requestedTotal);
 
     const bounds = boundsOfRectangles(optimization.rectangles);
-    const outcome = await withWriteRegion(
-      world,
-      bounds,
-      operations,
-      writeAll,
-      isComplete
-    );
+    let last: WriteOutcome | undefined;
+    let outcome: WriteOutcome;
+    try {
+      outcome = await withWriteRegion(
+        world,
+        bounds,
+        operations,
+        async (requireLoaded) => (last = await writeAll(requireLoaded)),
+        isComplete
+      );
+    } catch (error) {
+      // A lost connection also ends the wait for the region. It must not hide
+      // that blocks may have been placed.
+      if (!last?.placementUncertain) throw error;
+      outcome = last;
+    }
 
     const failure = outcome.failure;
     const actualBlocksPlaced = outcome.placed;

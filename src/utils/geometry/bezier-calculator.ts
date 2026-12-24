@@ -9,6 +9,10 @@ import {
   removeDuplicatePositions,
 } from "./coordinate-utils.js";
 
+/** The basis weights add up to slightly less than 1, which must not push a
+ * whole coordinate into the block below. */
+const ROUNDING_SLACK = 1e-6;
+
 export interface Position {
   x: number;
   y: number;
@@ -81,9 +85,9 @@ export function calculateBezierPositions(
     }
 
     // Round to integer coordinates
-    const roundedX = Math.floor(x);
-    const roundedY = Math.floor(y);
-    const roundedZ = Math.floor(z);
+    const roundedX = Math.floor(x + ROUNDING_SLACK);
+    const roundedY = Math.floor(y + ROUNDING_SLACK);
+    const roundedZ = Math.floor(z + ROUNDING_SLACK);
 
     // Avoid duplicates
     if (roundedX !== lastX || roundedY !== lastY || roundedZ !== lastZ) {

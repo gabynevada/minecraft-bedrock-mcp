@@ -187,15 +187,6 @@ export class BuildHyperboloidTool extends BuildingTool {
         z: Math.floor(centerZ),
       };
 
-      // Validate Y coordinates
-      if (center.y < -64 || center.y + height > 320) {
-        return {
-          success: false,
-          message:
-            "Hyperboloid extends beyond valid Y coordinates (-64 to 320)",
-        };
-      }
-
       // Parameter validation
       if (baseRadius < 3 || baseRadius > 50) {
         return {
@@ -235,13 +226,23 @@ export class BuildHyperboloidTool extends BuildingTool {
       const waistRadiusInt = Math.round(waistRadius);
       const heightInt = Math.round(height);
 
+      // The ends are wider than the base radius, which is their distance from the
+      // curve's own axis at the waist.
+      const reach = Math.floor(Math.hypot(baseRadiusInt, waistRadiusInt));
+      if (!this.fitsAlongAxis(center, axis, 0, heightInt - 1, reach)) {
+        return this.createErrorResponse(
+          "Hyperboloid extends beyond valid coordinates"
+        );
+      }
+
       // Calculate the hyperboloid coordinates
       const positions = calculateHyperboloidPositions(
         center,
         baseRadiusInt,
         heightInt,
         waistRadiusInt / baseRadiusInt,
-        hollow
+        hollow,
+        axis
       );
 
       // Execute optimized build (limit check + optimized placement)

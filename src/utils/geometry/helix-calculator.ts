@@ -12,6 +12,8 @@ import { Position } from "../block-optimizer.js";
  * @param radius Radius of the helix
  * @param turns Number of turns of the helix
  * @param axis Axis direction of the helix
+ * @param direction Side of the axis to which the helix grows
+ * @param mirrored Whether to turn the other way; growing the other way does not mirror it
  * @returns Array of coordinates that make up the helix
  */
 export function calculateHelixPositions(
@@ -19,7 +21,9 @@ export function calculateHelixPositions(
   height: number,
   radius: number,
   turns: number,
-  axis: "x" | "y" | "z" = "y"
+  axis: "x" | "y" | "z" = "y",
+  direction: "positive" | "negative" = "positive",
+  mirrored: boolean = false
 ): Position[] {
   const positionSet = new Set<string>();
   const positions: Position[] = [];
@@ -32,24 +36,28 @@ export function calculateHelixPositions(
   );
   const steps = Math.max(height * 2, Math.round(helixLength)); // Density that preserves continuity
 
+  const growth = direction === "positive" ? height : -height;
+  // Growing the other way mirrors the helix, so turn it the other way too.
+  const spin = mirrored === (direction === "positive") ? -1 : 1;
+
   for (let i = 0; i <= steps; i++) {
     const progress = i / steps;
     const angle = turns * 2 * Math.PI * progress;
 
     const dx = Math.cos(angle) * radius;
-    const dz = Math.sin(angle) * radius;
+    const dz = Math.sin(angle) * radius * spin;
 
     let pos: Position;
 
     if (axis === "y") {
-      const y = start.y + height * progress;
+      const y = start.y + growth * progress;
       pos = {
         x: Math.round(start.x + dx),
         y: Math.round(y),
         z: Math.round(start.z + dz),
       };
     } else if (axis === "x") {
-      const x = start.x + height * progress;
+      const x = start.x + growth * progress;
       pos = {
         x: Math.round(x),
         y: Math.round(start.y + dx),
@@ -57,7 +65,7 @@ export function calculateHelixPositions(
       };
     } else {
       // axis === 'z'
-      const z = start.z + height * progress;
+      const z = start.z + growth * progress;
       pos = {
         x: Math.round(start.x + dx),
         y: Math.round(start.y + dz),
