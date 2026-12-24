@@ -539,6 +539,7 @@ fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Caller)
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     if !caller.may_use(name) { return .None }
+    if caller.role == .Player { return .Some(player_mode(hub, name, given, caller)?) }
     let result = try {
         match name {
             "agent" => agent(hub, given, caller)?,

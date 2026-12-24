@@ -117,6 +117,14 @@ fn has_stopped(hub: Shared<Mutex<State>>, caller: Caller) -> bool needs { std.sy
 /// Runs an action of a player and waits for its end, for as long as `wait_ms` allows. `input` has
 /// passed [[read_agent_args]], or comes from the bridge itself.
 fn agent_execute(hub: Shared<Mutex<State>>, caller: Caller, input: Fields) -> Outcome needs { std.sys.Clock } {
+    let sent_ms: u64 = 0
+    agent_execute_looking(hub, caller, input, "", mut sent_ms)
+}
+
+/// [[agent_execute]] whose answers also hold what the player sees, if `profile` is not empty. The pack
+/// adds that at the end of a turn, a move or a wait. `sent_ms` gets the time from the start to the
+/// last question: the view is not older.
+fn agent_execute_looking(hub: Shared<Mutex<State>>, caller: Caller, input: Fields, profile: str, mut sent_ms: u64) -> Outcome needs { std.sys.Clock } {
     if !is_open(hub, caller) { return agent_refused(NO_SESSION) }
     let why: str = match caller.role {
         .Admin => "",
@@ -133,7 +141,7 @@ fn agent_execute(hub: Shared<Mutex<State>>, caller: Caller, input: Fields) -> Ou
     if is_off { return agent_refused("AGENT_DISABLED: configure MCP_AGENT_MODE=manual") }
     let request = input.clone()
     if !is_among(READING_ACTIONS, action) && request.raw("request_id") is .None { request.set_str("request_id", uuid_from(fresh_bytes(hub))) }
-    let result = agent_run(hub, caller, request, action, generation) catch {
+    let result = agent_run(hub, caller, request, action, generation, profile, mut sent_ms) catch {
         AgentLost { error, .. } => {
             let data = Fields {}
             if request.raw("request_id") is .Some(id) { data.set("action_id", id) }
@@ -161,14 +169,17 @@ fn cancel_action(hub: Shared<Mutex<State>>, caller: Caller, request: Fields) nee
     })
 }
 
-fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action: str, generation: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action: str, generation: str, profile: str, mut sent_ms: u64) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+    // Not a part of the action, which must stay the same when it is sent again.
+    let sensing = if profile.len() > 0 && is_among(["turn", "move", "wait"], action) { ",\"observation_profile\":\"$profile\"" } else { "" }
+    let started = std.sys.Clock.now()
     let controller = caller.controller.clone()
     let changes = !is_among(READING_ACTIONS, action)
     let action_id = text_of_member(request, "request_id")
     // Read first: a short action can end before the answer that says that it began.
     let first = player_key(text_of_member(request, "agent_id"), controller, action_id)
     let seen = Shared.with_mutex(hub, { s => s.changes.last(first) })
-    let result = agent_send(hub, caller, "command", request, "")?
+    let result = agent_send(hub, caller, "command", request, sensing)?
     let view = AgentView.of(result.data)
     // The pack answers with a snapshot only once the caller has control. An action that then fails
     // keeps it, so the lease must be tracked too.
@@ -200,7 +211,8 @@ fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action:
         }
         let ask = status_input(selector_of("agent_id", view.agent))
         ask.set_str("action_id", view.action)
-        result = agent_send(hub, caller, "command", ask, "")?
+        sent_ms = (std.sys.Clock.now() - started) / 1_000_000
+        result = agent_send(hub, caller, "command", ask, sensing)?
         view = AgentView.of(result.data)
     }
     if caller.step.len() > 0 && view.is_busy() { return Outcome { success: false, message: "ACTION_PENDING", data: result.data.clone(), code: "TOOL_ERROR" } }

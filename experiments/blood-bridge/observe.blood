@@ -115,12 +115,15 @@ fn draw_glance(data: str) -> Option<str> {
             i += bridge.render.VIEW_STRIDE
         }
         let camera = root.field("camera")?
-        let eye = read_vec(camera.field("eye")?) ?? return .None
+        // Without its place, nothing can be put into the picture. The rays need none.
+        let from = read_vec(camera.field("eye")?)
+        let eye = from ?? bridge.render.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
         let pitch = std.f64.max(-89.0, std.f64.min(89.0, camera.field("pitch")?.as_f64()?))
         let entities: Vec<bridge.render.SceneEntity> = []
         let seen = root.field("visible")?
         while seen.next_elem()? is .Some(e) {
-            let at = read_vec(e.field("position")?) ?? return .None
+            if from is .None { break }
+            let at = read_vec(member(e, "position") ?? continue) ?? continue
             let name = text_member(e, "name") ?? ""
             entities.push(bridge.render.SceneEntity {
                 id: .None

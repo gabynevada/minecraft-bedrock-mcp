@@ -56,6 +56,7 @@ test "each role has its own tools and resources" {
     let team = Caller { role: Role.Agent, principal: "team" }
     let player = Caller { role: Role.Player, principal: "player:a", player: "a" }
     for tool in ["agent", "jobs"] { assert Caller {}.may_use(tool) && team.may_use(tool) && !player.may_use(tool) }
+    assert player.may_use("act") && player.may_use("observe") && !team.may_use("act")
     assert team.may_use("observe") && !Caller {}.may_use("observe") && !team.may_use("execute_command") && !team.may_use("sequence")
     assert team.may_read("minecraft://operations/a") && !team.may_read("minecraft://blocks/a") && !team.may_read("minecraft://diagnostics/tools")
     assert player.may_read("minecraft://results/a/b") && !player.may_read("minecraft://operations/a")
@@ -237,7 +238,7 @@ test "a restricted caller is offered its own tools only" {
     let tools = std.json.Cursor.new(tool_list(Caller { role: Role.Agent, principal: "team" }))
     let names: Vec<str> = []
     while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
-    assert names == ["agent", "agent_goal", "observe", "jobs"] && tool_list(Caller { role: Role.Player }) == "[]"
+    assert names == ["agent", "agent_goal", "observe", "jobs"]
     let schema = agent_schema(true)
     assert !schema.contains("\"spawn\"") && !schema.contains("\"leave\"") && !schema.contains("\"remove\"") && !jobs_schema(true).contains("\"commands\"")
 }

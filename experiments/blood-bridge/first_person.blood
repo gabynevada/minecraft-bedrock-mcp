@@ -82,7 +82,13 @@ pub fn face_name(face: u64) -> str { if face < 6 { FACE_NAMES[face].clone() } el
 
 fn clamp01(x: f64) -> f64 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
 
-fn hypot2(a: f64, b: f64) -> f64 { (a * a + b * b).sqrt() }
+/// `Math.hypot` of two numbers, which Bun takes from the system. This is what Apple's library
+/// computes. The last bit matters: a search ends within exactly three blocks.
+fn hypot2(x: f64, y: f64) -> f64 {
+    let (a, b) = (x.abs(), y.abs())
+    if a < b { std.f64.fma(a, a, b * b).sqrt() } else { std.f64.fma(b, b, a * a).sqrt() }
+}
+/// `Math.hypot` of three, which Bun computes like this.
 fn hypot3(a: f64, b: f64, c: f64) -> f64 { (a * a + b * b + c * c).sqrt() }
 
 /// Camera axes for a Minecraft yaw and pitch in degrees. Yaw 0 looks south and 90 looks west;
