@@ -8,7 +8,6 @@
  * shows up fails the run too, so the list cannot go stale.
  */
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
 import type { Task, TaskResult } from "../../../src/transport/pack-bridge.js";
 import {
   PACK_LIMITS,
@@ -17,6 +16,7 @@ import {
 import { FakePack } from "../../../tests/helpers/fake-pack.js";
 import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
 import { startHarness } from "../../../tests/helpers/harness.js";
+import { bridgeExecutable } from "./harness.js";
 import { hidePort, hideReceipts, keptResult } from "./delivery.js";
 import { onFreePorts, startNative } from "./ports.js";
 
@@ -3007,9 +3007,7 @@ async function compareTogether({ ts, blood }: Pair): Promise<void> {
   }
 }
 
-const executable = resolve(
-  process.argv[2] ?? resolve(import.meta.dir, "../bridge")
-);
+const executable = bridgeExecutable(process.argv[2]);
 const mutated = mutatedCases(600, 2, commonTemplates);
 const mutatedPlayer = mutatedCases(
   600,

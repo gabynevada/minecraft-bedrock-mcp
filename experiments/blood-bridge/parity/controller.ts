@@ -14,7 +14,6 @@
  * Every accepted difference is in KNOWN with its reason. The script fails when one no longer occurs.
  */
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   ADMIN,
@@ -28,7 +27,7 @@ import {
 import { difference } from "./delivery.js";
 import { choose, type Scene, type Service, simple } from "./goal-scenes.js";
 import { GoalWorld, item, type Play, point, seen } from "./goal-world.js";
-import { withExecutable } from "./harness.js";
+import { bridgeExecutable, withExecutable } from "./harness.js";
 import { FakeJev, type Question, reply } from "./jev-service.js";
 import {
   assertDiscreet,
@@ -55,7 +54,7 @@ const note = (name: keyof typeof KNOWN) =>
   void seenKnown.set(name as string, (seenKnown.get(name as string) ?? 0) + 1);
 
 let failures = 0;
-const totals = { runs: 0, messages: 0, tasks: 0, questions: 0 };
+const totals = { runs: 0, messages: 0, tasks: 0, questions: 0, again: 0 };
 const { log } = console;
 function fail(text: string): void {
   failures++;
@@ -82,8 +81,16 @@ interface Case {
   status: number;
   /** A part of what TypeScript prints. */
   says: string;
-  /** Takes about a minute, so it has a bridge of its own. */
-  long?: true;
+  /** Takes a minute, so it has bridges of its own. The scene decides where the minute ends. */
+  minute?: () => Minute;
+}
+
+/** What a run of a minute does until its time is over. */
+interface Minute {
+  play: Play;
+  service: Service;
+  /** Whether the minute ended where it should, by the clock of the scene. */
+  isCertain: () => boolean;
 }
 
 const follow = { type: "follow", entity_id: "guide" };
@@ -98,6 +105,49 @@ const near = (more: Play = {}): Play => ({
   setup: (s) => void (s.visible = [guideAt(5.5)]),
   ...more,
 });
+/** The time of a run, and how many actions it does before the last thing that happens. */
+const RUN_MS = 60_000;
+const ACTIONS = 21;
+/**
+ * A run whose time ends during its 22nd look, question or action. The 21 actions before end by a
+ * timetable, each less than three seconds after the last, so that delays do not add up. After the last
+ * one, there is a second or more for what leads to the end. A look and its question may take 1.5 seconds
+ * together, so a question at the end must not be asked too early.
+ */
+function minute(end: "look" | "question" | "action"): Minute {
+  const last = { look: 57_500, question: 58_900, action: 58_200 }[end];
+  let began = 0;
+  let acts = 0;
+  let asked = 0;
+  let reached = Infinity;
+  const usual = choose();
+  const reach = () => void (reached = Date.now() - began);
+  return {
+    play: far({
+      look: (_s, n) => {
+        if (n === 1) began = Date.now();
+        if (end !== "look" || n !== ACTIONS + 1) return undefined;
+        reach();
+        return { silent: true };
+      },
+      act: (_s, { action }) => {
+        if (action === "join" || action === "stop") return undefined;
+        if (++acts > ACTIONS) {
+          reach();
+          return { ms: RUN_MS };
+        }
+        const due = began + (last * acts) / ACTIONS;
+        return { ms: Math.max(1, due - Date.now()) };
+      },
+    }),
+    service: (question) => {
+      if (++asked <= ACTIONS || end !== "question") return usual(question);
+      reach();
+      return { ...usual(question), late: 5000 } as never;
+    },
+    isCertain: () => reached < RUN_MS - 100,
+  };
+}
 const nth =
   (n: number, trouble: Trouble) =>
   (at: number): Trouble | undefined =>
@@ -126,19 +176,14 @@ const more: Case[] = [
     says: '"reason":"CONTROL_LIMIT","actions":64',
     status: 1,
   },
-  {
-    name: "ends after a minute",
+  ...(["look", "question", "action"] as const).map((end): Case => ({
+    name: `the minute ends during a${end === "action" ? "n" : ""} ${end}`,
     goal: follow,
-    play: () =>
-      far({
-        act: (_s, { action }) => (action === "move" ? { ms: 60 } : undefined),
-      }),
-    // Each question takes a second, so that the time is over before the actions are.
-    service: () => (asked) => ({ ...choose()(asked), late: 1050 }) as never,
-    says: '"reason":"CONTROL_LIMIT"',
+    minute: () => minute(end),
+    // Nobody knows what becomes of an action whose end the program did not see.
+    says: `"reason":"${end === "action" ? "RESULT_UNKNOWN" : "CONTROL_LIMIT"}","actions":${ACTIONS + (end === "action" ? 1 : 0)}`,
     status: 1,
-    long: true,
-  },
+  })),
   {
     name: "the service answers too late three times",
     goal: follow,
@@ -645,6 +690,7 @@ signals.push({
 interface Done extends Ended {
   tasks: JsonObject[];
   owner: string;
+  isCertain: boolean;
 }
 
 async function run(
@@ -658,11 +704,13 @@ async function run(
   await side.pack.settle();
   world.agents.clear();
   world.add("agent_fake1_a", "Ann", "team");
-  world.begins("Ann", c.play?.() ?? {});
+  const long = c.minute?.();
+  world.begins("Ann", long?.play ?? c.play?.() ?? {});
+  world.pace = long ? "clock" : "waits";
   await c.before?.(side);
   await side.pack.settle();
   side.pack.seen.length = 0;
-  const service = (c.service ?? (() => choose()))();
+  const service = long?.service ?? (c.service ?? (() => choose()))();
   const args = c.args ?? [
     "Ann",
     typeof c.goal === "string" ? c.goal : JSON.stringify(c.goal),
@@ -694,12 +742,19 @@ async function run(
     [TEAM.token]
   );
   const { owner } = world.agents.get("agent_fake1_a")!;
-  return { ...ended, tasks: tasksOf(side), owner };
+  const isCertain = long?.isCertain() ?? true;
+  return { ...ended, tasks: tasksOf(side), owner, isCertain };
 }
+
+/** How often a case is played at most, when the machine was too busy to tell anything about time. */
+const TRIES = 5;
 
 /**
  * Runs both programs and compares them. `twin` is another bridge of the same kind, on which the second
  * program can run at the same time.
+ *
+ * Both have to take about the same time. On a busy machine either can be late, so a case is played again
+ * when they differ, and the best time of each counts. Everything else has to match every time.
  */
 async function compare(
   side: Side,
@@ -709,59 +764,66 @@ async function compare(
   twin?: Side
 ): Promise<void> {
   const label = `${side.name} bridge: ${c.name}`;
+  const best = [Infinity, Infinity];
   try {
-    const first = run("TypeScript", driver, side, jev, c);
-    if (!twin) await first;
-    const other = twin ? await FakeJev.start() : jev;
-    const second = run("Blood", driver, twin ?? side, other, c);
-    const [ts, blood] = await Promise.all([first, second]);
-    if (twin) other.stop();
-    totals.runs++;
-    totals.messages += ts.sent.length;
-    totals.tasks += ts.tasks.length;
-    totals.questions += ts.questions.length;
-    assert.equal(
-      ts.status,
-      c.status,
-      `TypeScript: ${ts.status} ${ts.out} ${ts.err.slice(0, 900)}`
-    );
-    assert(
-      `${ts.out}${ts.err}`.includes(c.says),
-      `TypeScript says ${ts.out} ${ts.err}`
-    );
-    assert.equal(blood.status, ts.status, `status: ${blood.out} ${blood.err}`);
-    for (const part of [
-      "out",
-      "sent",
-      "questions",
-      "tasks",
-      "owner",
-    ] as const) {
-      const [a, b] = [ts, blood].map((done) => steady(done[part]));
-      assert(isDeepStrictEqual(a, b), `${part}${difference(a, b)}`);
-    }
-    const spans = [ts, blood].map(({ out }) =>
-      Number(/"elapsedMs":(\d+)/.exec(out)?.[1] ?? 0)
-    );
-    assert(
-      Math.abs(spans[0]! - spans[1]!) < 700,
-      `ran for ${spans[1]} ms, not ${spans[0]} ms`
-    );
-    if (ts.err || blood.err) {
-      if (ts.status === 2) {
-        assert.equal(
-          blood.err,
-          ts.err.replace("bun run controller", "bridge controller")
-        );
-        note("usage");
-      } else {
-        assert.equal(!!blood.err, !!ts.err, `stderr: ${blood.err} ${ts.err}`);
-        assert.match(blood.err, /^bridge controller: [^\n]+\n$/);
-        note("stackTraces");
+    for (let tries = 1; ; tries++) {
+      const first = run("TypeScript", driver, side, jev, c);
+      if (!twin) await first;
+      const other = twin ? await FakeJev.start() : jev;
+      const second = run("Blood", driver, twin ?? side, other, c);
+      const [ts, blood] = await Promise.all([first, second]);
+      if (twin) other.stop();
+      if (!(ts.isCertain && blood.isCertain)) {
+        assert(tries < TRIES, "the machine is too busy for this scene");
+        totals.again++;
+        continue;
       }
+      check(c, ts, blood);
+      for (const [i, { out }] of [ts, blood].entries())
+        best[i] = Math.min(
+          best[i]!,
+          Number(/"elapsedMs":(\d+)/.exec(out)?.[1] ?? 0)
+        );
+      if (Math.abs(best[0]! - best[1]!) < 700) break;
+      assert(tries < TRIES, `ran for ${best[1]} ms, not ${best[0]} ms`);
+      totals.again++;
     }
+    totals.runs++;
   } catch (error) {
     fail(`${label}\n${String((error as Error).message).slice(0, 2500)}`);
+  }
+}
+
+/** Fails when the programs did not do the same, or not what the case says. */
+function check(c: Case, ts: Done, blood: Done): void {
+  totals.messages += ts.sent.length;
+  totals.tasks += ts.tasks.length;
+  totals.questions += ts.questions.length;
+  assert.equal(
+    ts.status,
+    c.status,
+    `TypeScript: ${ts.status} ${ts.out} ${ts.err.slice(0, 900)}`
+  );
+  assert(
+    `${ts.out}${ts.err}`.includes(c.says),
+    `TypeScript says ${ts.out} ${ts.err}`
+  );
+  assert.equal(blood.status, ts.status, `status: ${blood.out} ${blood.err}`);
+  for (const part of ["out", "sent", "questions", "tasks", "owner"] as const) {
+    const [a, b] = [ts, blood].map((done) => steady(done[part]));
+    assert(isDeepStrictEqual(a, b), `${part}${difference(a, b)}`);
+  }
+  if (!ts.err && !blood.err) return;
+  if (ts.status === 2) {
+    assert.equal(
+      blood.err,
+      ts.err.replace("bun run controller", "bridge controller")
+    );
+    note("usage");
+  } else {
+    assert.equal(!!blood.err, !!ts.err, `stderr: ${blood.err} ${ts.err}`);
+    assert.match(blood.err, /^bridge controller: [^\n]+\n$/);
+    note("stackTraces");
   }
 }
 
@@ -769,21 +831,26 @@ async function main(driver: string): Promise<void> {
   const all = [...played, ...more, ...settings, ...lost, ...signals].filter(
     ({ name }) => !only || name.includes(only)
   );
-  const executable = resolve(
-    process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-      resolve(import.meta.dir, "../bridge")
+  const executable = bridgeExecutable(
+    process.argv.slice(2).find((a) => !a.startsWith("--"))
   );
   console.log = console.error = () => {};
-  // Two pairs of bridges share the work, and one more is for what takes a minute.
-  const brief = all.filter((c) => !c.long);
+  // Two pairs of bridges share the work, and each case of a minute has two pairs of its own.
+  const brief = all.filter((c) => !c.minute);
   const lanes = [0, 1].map((half) => brief.filter((_, i) => i % 2 === half));
-  const long = all.filter((c) => c.long);
+  const long = all.filter((c) => c.minute);
   const start = () =>
     startPair(executable, {
-      world: (generation) => new GoalWorld(generation),
+      world: (generation) => {
+        const world = new GoalWorld(generation);
+        // A bridge learns from a renewal, which comes every three seconds, that a character is lost.
+        // It then has nothing to give back. Here it learns that from what the program does.
+        world.renewsAll = true;
+        return world;
+      },
     });
   const pairs: Pair[] = [];
-  for (const _ of [...lanes, long, long]) pairs.push(await start());
+  for (const _ of [...lanes, ...long, ...long]) pairs.push(await start());
   const kinds = ["ts", "blood"] as const;
   const work = async (cases: Case[], side: Side, twin?: Side) => {
     const jev = await FakeJev.start();
@@ -793,7 +860,9 @@ async function main(driver: string): Promise<void> {
   await Promise.all(
     kinds.flatMap((kind) => [
       ...lanes.map((cases, i) => work(cases, pairs[i]![kind])),
-      work(long, pairs[2]![kind], pairs[3]![kind]),
+      ...long.map((c, i) =>
+        work([c], pairs[2 + i]![kind], pairs[2 + long.length + i]![kind])
+      ),
     ])
   );
   for (const pair of pairs) await pair.stop();
@@ -818,6 +887,7 @@ for (const [name, reason] of Object.entries(KNOWN)) {
   if (count) log(`known difference ${name} (${count}): ${reason}`);
   else if (!only) fail(`known difference ${name} no longer occurs`);
 }
+if (totals.again) log(`played again for the time: ${totals.again}`);
 log(
   `${totals.runs} runs of both programs with ${totals.messages} messages, ${totals.tasks} tasks and ${totals.questions} questions, ${failures} mismatches`
 );

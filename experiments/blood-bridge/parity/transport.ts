@@ -11,12 +11,11 @@
  */
 import assert from "node:assert/strict";
 import { connect } from "node:net";
-import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { McpHttpServer } from "../../../src/transport/mcp-http.js";
 import type { Task } from "../../../src/transport/pack-bridge.js";
 import { difference } from "./delivery.js";
-import { option } from "./harness.js";
+import { bridgeExecutable, option } from "./harness.js";
 import { onFreePorts } from "./ports.js";
 import {
   type Json,
@@ -1935,6 +1934,50 @@ async function askAs(
 const evenOut = ({ blood }: Pair) =>
   askAs(blood, "admin", "harness", message("tools/list"));
 
+/** A call of an administrator that the pack has, and answers only when told to. */
+interface Held {
+  client: AbortController;
+  /** The status of the reply, or "hung up". */
+  status: Promise<Json>;
+  finish: () => void;
+}
+
+/** Keeps a controller busy. Returns the status if the bridge refuses the call. */
+async function hold(
+  side: Side,
+  controller: string,
+  command: string
+): Promise<Held | { refused: Json }> {
+  const { pack } = side;
+  const client = new AbortController();
+  const had = pack.seen.length;
+  let isOver = false;
+  let finish = () => {};
+  const finished = new Promise<void>((resolve) => (finish = resolve));
+  pack.world.begin((task) =>
+    task.type === "cmd" && task.cmd === command ? { silent: true } : undefined
+  );
+  const status = askAs(
+    side,
+    "admin",
+    controller,
+    message("tools/call", {
+      name: "execute_command",
+      arguments: { command },
+    }),
+    client.signal
+  )
+    .then(({ status }) => status)
+    .finally(() => (isOver = true));
+  while (!isOver && pack.seen.length === had) await Bun.sleep(1);
+  if (isOver) return { refused: await status };
+  const { id } = pack.seen.at(-1)!.task;
+  void finished.then(() =>
+    pack.report({ id, statusCode: 0, statusMessage: "" })
+  );
+  return { client, status, finish };
+}
+
 /**
  * Controllers of several roles come, stay busy, hang up and send nonsense. None grows idle. The pack
  * answers a call that keeps a controller busy only when the moves say so, and not by the clock.
@@ -1967,20 +2010,14 @@ async function controllers(pair: Pair, lane: number): Promise<void> {
     return { do: "end all" };
   });
   const run = async (side: Side) => {
-    const { pack } = side;
     const seen: Json[] = [];
-    // Calls whose tasks the pack has and does not answer yet.
-    const open: Array<{
-      client: AbortController;
-      status: Promise<Json>;
-      finish: () => void;
-    }> = [];
+    const open: Held[] = [];
     // The bridge has noticed the end of a call before it answers these.
     const settle = async () => {
       for (let i = 0; i < 3; i++)
         await askAs(side, "admin", "settler", message("tools/list"));
     };
-    const end = async (one: (typeof open)[number] | undefined) => {
+    const end = async (one: Held | undefined) => {
       if (!one) return;
       open.splice(open.indexOf(one), 1);
       one.finish();
@@ -1988,7 +2025,6 @@ async function controllers(pair: Pair, lane: number): Promise<void> {
       await settle();
     };
     let held = 0;
-    pack.world.begin(undefined);
     for (const move of moves) {
       if (move.do === "end all") {
         while (open.length) await end(open[0]);
@@ -2003,39 +2039,9 @@ async function controllers(pair: Pair, lane: number): Promise<void> {
         await settle();
         one.finish();
       } else if (move.do === "hold") {
-        const command = `say hold ${held++}`;
-        const client = new AbortController();
-        const had = pack.seen.length;
-        let isOver = false;
-        let finish = () => {};
-        const finished = new Promise<void>((resolve) => (finish = resolve));
-        pack.world.begin((task) =>
-          task.type === "cmd" && task.cmd === command
-            ? { silent: true }
-            : undefined
-        );
-        const status = askAs(
-          side,
-          "admin",
-          move.name,
-          message("tools/call", {
-            name: "execute_command",
-            arguments: { command },
-          }),
-          client.signal
-        )
-          .then(({ status }) => status)
-          .finally(() => (isOver = true));
-        while (!isOver && pack.seen.length === had) await Bun.sleep(1);
-        if (isOver) {
-          seen.push(await status);
-          continue;
-        }
-        const { id } = pack.seen.at(-1)!.task;
-        void finished.then(() =>
-          pack.report({ id, statusCode: 0, statusMessage: "" })
-        );
-        open.push({ client, status, finish });
+        const one = await hold(side, move.name, `say hold ${held++}`);
+        if ("refused" in one) seen.push(one.refused);
+        else open.push(one);
       } else {
         const body =
           move.do === "nonsense"
@@ -2046,7 +2052,7 @@ async function controllers(pair: Pair, lane: number): Promise<void> {
       }
     }
     while (open.length) await end(open[0]);
-    pack.world.begin(undefined);
+    side.pack.world.begin(undefined);
     return seen;
   };
   const [a, b] = await both(pair, run);
@@ -2054,65 +2060,114 @@ async function controllers(pair: Pair, lane: number): Promise<void> {
     console.log(`  moves: ${JSON.stringify(moves)}`);
 }
 
-/** Controllers go when they were idle for 700 ms, but not while a request is open. */
+/** After this time without a request a controller goes, in the comparison below. */
+const IDLE_MS = 1500;
+
+/**
+ * Notes when controllers were used last, and what that means whenever somebody comes: which of them
+ * have been idle for so long that they must go, and which are certain to stay.
+ */
+class Idle {
+  private readonly last = new Map<string, { from: number; to: number }>();
+  readonly found: string[] = [];
+
+  /** Something that somebody did from `from` until now. */
+  used(name: string, from: number): void {
+    this.last.set(name, { from, to: performance.now() });
+  }
+
+  /** A request that came between `from` and now. Busy controllers never count as idle. */
+  look(from: number, busy: ReadonlySet<string>): void {
+    const to = performance.now();
+    let all = "";
+    for (const [name, at] of this.last) {
+      if (busy.has(name)) all += "b";
+      else if (from - at.to >= IDLE_MS) {
+        all += "1";
+        this.last.delete(name);
+      } else all += to - at.from < IDLE_MS ? "0" : "?";
+    }
+    this.found.push(all);
+  }
+}
+
+/**
+ * Controllers go when they were idle for a while, but not while a request is open. On a busy machine
+ * one can be idle for too long on one side only, or nobody can tell. Then all of it is played again.
+ */
 async function expiry(pair: Pair): Promise<void> {
-  // The controller of the harness goes first.
-  await evenOut(pair);
-  await Bun.sleep(900);
   const run = async (side: Side) => {
+    // Everybody from before goes first.
+    await Bun.sleep(IDLE_MS + 300);
     const out: Json[] = [];
+    const idle = new Idle();
+    const busy = new Set<string>();
     const list = async (who: string, name: string) => {
+      const from = performance.now();
       const { status } = await askAs(side, who, name, message("tools/list"));
+      idle.look(from, busy);
+      if (status === 200) idle.used(`${who} ${name}`, from);
       out.push([who, name, status]);
     };
-    const hold = (name: string, ms: number, signal?: AbortSignal) =>
-      askAs(
-        side,
-        "admin",
-        name,
-        message("tools/call", {
-          name: "sequence",
-          arguments: { steps: [{ type: "wait", wait_time: ms / 1000 }] },
-        }),
-        signal
-      );
+    const keep = async (name: string) => {
+      const from = performance.now();
+      const one = await hold(side, name, `say ${name} ${out.length}`);
+      idle.look(from, busy);
+      assert(!("refused" in one), `${side.name} has no room for ${name}`);
+      busy.add(`admin ${name}`);
+      return {
+        end: async (leaves = false) => {
+          const from = performance.now();
+          if (leaves) one.client.abort();
+          else one.finish();
+          out.push(await one.status);
+          if (leaves) await Bun.sleep(5);
+          one.finish();
+          busy.delete(`admin ${name}`);
+          idle.used(`admin ${name}`, from);
+        },
+      };
+    };
     // Five controllers are all that fit.
-    for (const [who, name] of [
-      ["admin", "a"],
-      ["team", "a"],
-      ["other", "a"],
-      ["player", "a"],
-    ] as const)
-      await list(who, name);
-    const long = hold("busy", 1700);
-    await Bun.sleep(30);
+    for (const who of ["admin", "team", "other", "player"])
+      await list(who, "a");
+    const long = await keep("busy");
     await list("team", "b");
-    await Bun.sleep(350);
+    await Bun.sleep(700);
     // Two of them stay in use.
     await list("admin", "a");
     await list("team", "a");
-    await Bun.sleep(520);
-    // The two others were idle for 900 ms, so there is room for two.
+    await Bun.sleep(1100);
+    // The two others were idle for long enough, so there is room for two.
     await list("team", "b");
     await list("other", "b");
     await list("other", "c");
-    await Bun.sleep(900);
+    await Bun.sleep(IDLE_MS + 300);
     // Only the busy one is left. It was silent, but never idle.
-    const [gone, client] = [hold("gone", 5000), new AbortController()];
-    void gone;
+    const gone = await keep("gone");
     for (const name of ["d", "e", "f", "g"]) await list("team", name);
-    out.push((await long).status);
+    await long.end();
     // A client that hangs up frees its request at once, and its controller after a while.
-    const left = hold("busy", 5000, client.signal);
+    const left = await keep("busy");
     await Bun.sleep(300);
-    client.abort();
-    out.push((await left).status);
-    await Bun.sleep(500);
+    await left.end(true);
+    await Bun.sleep(700);
     await list("admin", "busy");
-    return out;
+    await list("team", "g");
+    await Bun.sleep(IDLE_MS + 300);
+    for (const name of ["h", "i", "j", "k", "l"]) await list("team", name);
+    await gone.end();
+    side.pack.world.begin(undefined);
+    return { out, found: idle.found };
   };
-  const [a, b] = await both(pair, run);
-  same("idle controllers", a, b);
+  let [a, b] = await both(pair, run);
+  for (let tries = 1; tries < 8; tries++) {
+    if (isDeepStrictEqual(a.found, b.found) && !a.found.join("").includes("?"))
+      break;
+    [a, b] = await both(pair, run);
+  }
+  if (!same("idle controllers", a.out, b.out))
+    console.log(`  idle: ${a.found.join()} and ${b.found.join()}`);
 }
 
 /** What one caller leaves behind, no other role or principal can read. */
@@ -2536,16 +2591,15 @@ const WORK: Record<Part, Work[]> = {
       env: { ...ROLES, MCP_MAX_IN_FLIGHT: "64", MCP_MAX_CONTROLLERS: "6" },
       run: (pair) => controllers(pair, lane),
     })),
-    { env: { ...ROLES, MCP_CONTROLLER_IDLE_MS: "700" }, run: expiry },
+    { env: { ...ROLES, MCP_CONTROLLER_IDLE_MS: String(IDLE_MS) }, run: expiry },
     // Every caller of this one has two controllers.
     { env: { ...ROLES, MCP_MAX_CONTROLLERS: "32" }, run: secrets },
     { env: ROLES, run: roleStreams },
   ],
 };
 
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 const chosen = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 if (chosen) {

@@ -630,10 +630,10 @@ export const guarding: Scene[] = [
     service: () => (asked) => {
       const activities = Object.keys(asked.questions["activity"]!.criteria);
       const shield = Object.entries(asked.questions).find(
-        ([, q]) => "brace" in q.criteria
+        ([, q]) => "shield" in q.criteria
       );
       return shield && asked.n < 3
-        ? choose(shield[0], "brace")(asked)
+        ? choose(shield[0], "shield")(asked)
         : choose(activities.includes("recover") ? "recover" : "attacker")(
             asked
           );

@@ -225,6 +225,9 @@ The script sends the same calls to both bridges, each with its own simulated pac
 compares the tasks, the results and the advertised schemas, and takes under 30 seconds.
 Accepted differences are listed in the script with their reasons.
 
+Without a path, the scripts compare the file `bridge` in this directory. They refuse to start when it is
+older than any of the sources, since it would fail for reasons that are long gone.
+
 `bun parity/sequence.ts` does the same for `sequence`, `batch`, `camera` and `system`, about 2,300
 calls in 20 seconds. Its simulated packs also stop polling, lose answers and drop the connection.
 `--part=tools|steps|lost|random` runs one part, and `--seed=N` changes the random calls.
@@ -283,8 +286,9 @@ claims, cancelled looks, closing at bad moments and lost worlds. It needs `blood
 badly, 77 calls in 6 seconds, and compares what they send, print and return.
 
 `bun parity/controller.ts` runs `bridge controller` and `src/controller/cli.ts` against the same bridges
-with a fake decision service: 290 runs of both in about a minute. A proxy between them sends signals,
-drops connections and breaks answers at every message. It compares the messages, the tasks, the
+with a fake decision service: 294 runs of both in 75 seconds. A proxy between them sends signals,
+drops connections and breaks answers at every message. In three scenes the minute of a run ends during a
+look, a question or an action. It compares the messages, the tasks, the
 questions, stdout and the exit status. `--only=TEXT` runs the cases with that name. It needs `blood` in
 the `PATH`. `parity/controller-real.ts` runs nine goals with both programs on a real server. Its first
 lines show how.
@@ -471,7 +475,7 @@ turns of one decision scheduler, which `run` in `main.blood` makes for whoever a
 What the thread of a request sends counts as part of that request: it stops when the client hangs up. So
 nothing that outlives its request may run there. On other threads, only the `Caller` and its `Link` decide:
 `State.open_ticket` makes the ticket for the link, and `State.close_ticket` ends it. A shutdown sets
-`State.stopping` and ends every wait. `KnownRoots` reads the certificates of the system once, for every
+`State.stopping` and ends every wait, except those of a link that `drains`. `KnownRoots` reads the certificates of the system once, for every
 client that uses TLS.
 
 A call that starts or resumes a goal goes on when its client hangs up: `detached` in `goals.blood` puts
@@ -479,7 +483,18 @@ it under a shield. A client that only waits for a goal ends nothing but its own 
 
 Goals survive the client that started them, and lost connections as far as their kind allows. After the
 world starts again, a persistent `protect` goal brings its player back and goes on. When the bridge itself
-stops, it forgets its goals, as the TypeScript bridge does. Every player is free by then.
+stops, it forgets its goals, as the TypeScript bridge does. Looks, questions and waits end at once, but an
+action goes on until the pack reports its end (`Link.drains`). Then the goal takes its orders back, and
+every player is free. A pack that no longer answers cannot hold the bridge up: one that has stopped
+polling is given up after 15 seconds, and every task has a deadline. With a pack that polls and never
+answers, stopping during an action took 31 seconds on both bridges.
+
+`bun parity/stopping.ts --bridge=PATH` stops both bridges in the middle of something, 28 times: during an
+action, a look, a question or a wait, with a shield held up, with a pack that is slow, silent or gone, and
+with several goals and embodied runs at once. It compares the tasks of every character and their order,
+the orders that remain, who is free, the memory files, and how long it takes. That is done in 45 seconds.
+Without `--bridge` it builds a bridge first. `--only=TEXT` picks scenes by name. `parity/stopping-real.ts` stops both
+bridges on a real server while a goal walks its character. Its first lines show how.
 
 With a key, the bridge reads the system's certificates as soon as it starts. The first secure question
 then takes 5 ms on this machine, not counting the network, and nobody waits for the 0.2 to 0.8 s of reading.
@@ -520,12 +535,15 @@ goals share the four turns of the decision scheduler. Stopping a run ends its lo
 once, but an action goes on until its end is known, even while the bridge stops (`Link.drains`).
 Otherwise the memory file would say `unknown`, and nobody could start the player again. A lost connection
 ends every run in that world, as in TypeScript. Files go to `JEV_MEMORY_DIR` or `~/.bedrock-mcp/players`.
+Blood's library finds the home directory only through `HOME`, while Node also asks the system. With
+neither variable set, the bridge writes no such files. It says so when it starts, and in the field
+`memory` of every embodied agent.
 
 `bun parity/embodied-service.ts` plays the same scenes on both bridges, each with a simulated pack and a
 fake decision service: whole runs, wrong arguments, retries, calls that exclude each other, stops and
 pauses at bad moments, clients that hang up, lost connections and worlds, a service that is slow, wrong
 or gone, 62 runs at once, goals beside runs, and a shutdown in the middle. Every result, task, question,
-picture and file must match. It takes 80 seconds. `--part=NAME` runs one part, and `--seed=N` changes the
+picture and file must match. It takes 95 seconds. `--part=NAME` runs one part, and `--seed=N` changes the
 random runs. On a real server, `parity/embodied-real.ts` does the same with a few of them.
 
 `bun parity/embodied.ts` compares views, choices, prompts, reflexes, roles, arguments, memory files and
@@ -555,5 +573,4 @@ service.
   streamed reply has none, but the library then closes the connection, which costs more.
 - The decision service must speak TLS 1.3 and answer with at most 8 MiB. A name lookup cannot be
   interrupted, and neither can the reading of the certificates in the first second.
-- When the bridge stops, actions of goals end at once. The TypeScript bridge lets them finish first.
 - State names that are not ASCII may come in another order. Minecraft has none.

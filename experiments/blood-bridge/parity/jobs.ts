@@ -13,10 +13,9 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
 import { coalesceSets, JobsClient } from "../../../src/client/jobs.js";
 import type { JobOperation } from "../../../src/jobs/protocol.js";
-import { option } from "./harness.js";
+import { bridgeExecutable, option } from "./harness.js";
 import {
   GENERATION,
   random,
@@ -1730,9 +1729,8 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
   return failures === 0;
 }
 
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 const chosen = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 if (chosen) {

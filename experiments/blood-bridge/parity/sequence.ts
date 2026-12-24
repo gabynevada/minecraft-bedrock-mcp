@@ -14,10 +14,9 @@
  * Every accepted difference is in KNOWN with its reason. One that no longer shows up fails its part.
  */
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
 import type { Task } from "../../../src/transport/pack-bridge.js";
 import { hidePort, hideReceipts, keptResult } from "./delivery.js";
-import { decodePng, option } from "./harness.js";
+import { bridgeExecutable, decodePng, option } from "./harness.js";
 import {
   random,
   readRetained,
@@ -2195,9 +2194,8 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
   return failures === 0;
 }
 
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 const chosen = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 if (chosen) {

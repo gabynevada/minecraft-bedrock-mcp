@@ -120,7 +120,7 @@ test "a bridge that stops halts every goal and ends every wait" {
     let ticket = s.open_ticket(0)
     s.stopping = true
     let _ = s.tend_goals(0, TEST_WALL)
-    assert s.is_over(ticket) && s.is_over(s.goals.records[0].acts) && s.goals.records[1].state == "cancelling"
+    assert s.is_over(ticket) && s.goals.records[1].state == "cancelling"
     for i in 0..2u64 { finish_run(mut s, i, .Ok(goal_end("cancelled", "CANCELLED"))) }
     let _ = s.tend_goals(0, TEST_WALL)
     assert !s.has_goals() && standing(s, 1) == "cancelled CANCELLED"

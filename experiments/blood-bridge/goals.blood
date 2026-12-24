@@ -56,10 +56,8 @@ struct GoalRecord {
     ended_at: Option<f64> = .None
     /// What a halted goal becomes: `paused`, `cancelled` or `limit`. Empty for one that nobody halted.
     requested: str = ""
-    /// The ticket that ends its looks and waits when it is halted, and the one that ends its actions
-    /// when the bridge stops.
+    /// The ticket that ends its looks and waits when it is halted. Nothing ends its actions.
     looks: u64 = 0
-    acts: u64 = 0
     /// Whether it wants a thread, and whether one pursues it.
     is_due: bool = false
     runs: bool = false
@@ -165,10 +163,8 @@ fn State.prune_goals(mut s: State, wall: f64) {
 /// Asks for a thread that pursues the goal.
 fn State.launch_goal(mut s: State, i: u64, wall: f64) {
     let looks = s.open_ticket(0)
-    let acts = s.open_ticket(0)
     let r = s.goals.records[i].clone()
     r.looks = looks
-    r.acts = acts
     r.state = "running"
     r.reason = "RUNNING"
     r.requested = ""

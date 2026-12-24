@@ -165,13 +165,15 @@ fn run(token: str, route: WikiRoute, service: Option<bridge.goal.Jev>) -> str
         hosts: setting("MCP_ALLOWED_HOSTS")
         origins: setting("MCP_ALLOWED_ORIGINS")
     })?
+    let memories = memory_dir(setting("JEV_MEMORY_DIR"), setting("HOME"))
+    if memories.len() == 0 { std.sys.Stdio.eprintln(NO_MEMORY) }
     let hub = Shared.new_mutex<State>(State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
     defer Shared.release_mutex(move hub)
     Shared.with_mutex(hub, { mut s =>
         s.pack_port = pack_port
         s.settings = settings.clone()
         s.goals.has_service = service is .Some(_)
-        s.embodied.dir = memory_dir(setting("JEV_MEMORY_DIR"), setting("HOME"))
+        s.embodied.dir = memories
     })
     // A small machine has fewer threads. Requests then wait for one.
     let workers = std.num.min(settings.max_requests + SPARE_WORKERS, http.WorkerPool.max_workers())

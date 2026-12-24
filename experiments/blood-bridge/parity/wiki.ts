@@ -17,11 +17,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { isDeepStrictEqual } from "node:util";
 import { difference, keptResult } from "./delivery.js";
-import { option } from "./harness.js";
+import { bridgeExecutable, option } from "./harness.js";
 import {
   type Json,
   type JsonObject,
@@ -1672,9 +1672,8 @@ const WORK: Record<Part, (pair: Pair) => Promise<void>> = {
   hangups,
 };
 
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 const chosen = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 const DIR = "PARITY_WIKI_CERTIFICATES";
