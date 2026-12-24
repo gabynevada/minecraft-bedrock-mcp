@@ -315,52 +315,22 @@ fn fresh_bytes(hub: Shared<Mutex<State>>) -> [u8; 32] {
 
 /// A version 4 UUID made of the first 16 of `bytes`.
 fn uuid_from(bytes: [u8]) -> str {
-    let digits = "0123456789abcdef"
     let out: str = ""
     for i in 0..16u64 {
         if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
         let b = bytes[i]
         if i == 6 { b = (b & 0x0f) | 0x40 }
         if i == 8 { b = (b & 0x3f) | 0x80 }
-        let high = (b >> 4).to_u64()
-        let low = (b & 0x0f).to_u64()
-        out.push(digits[high..high + 1])
-        out.push(digits[low..low + 1])
+        out.push(hex_byte(b))
     }
     out
 }
 
-/// The smallest box around some points.
-@derive(Copy)
-struct SpawnBox { low: bridge.render.Vec3, high: bridge.render.Vec3 }
-
-fn SpawnBox.around(points: Vec<bridge.render.Vec3>) -> SpawnBox {
-    let low = points[0]
-    let high = points[0]
-    // Unlike `min` and `max`, these keep NaN, as in JavaScript.
-    for p in points {
-        low = bridge.render.Vec3 { x: std.f64.minimum(low.x, p.x), y: std.f64.minimum(low.y, p.y), z: std.f64.minimum(low.z, p.z) }
-        high = bridge.render.Vec3 { x: std.f64.maximum(high.x, p.x), y: std.f64.maximum(high.y, p.y), z: std.f64.maximum(high.z, p.z) }
-    }
-    SpawnBox { low, high }
-}
-
-/// Waits until the box is loaded, or for the settling time when the pack cannot tell. Like
-/// `settle`, but for coordinates of any size.
-fn SpawnBox.settle(b: SpawnBox, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    let probe = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${point_json(b.low)},\"to\":${point_json(b.high)}"
-    let ready = try { std.json.Cursor.new(ask_ok(hub, "", probe)?.data).field("loaded")?.as_bool()? } catch {
-        Outcome { .. } => false,
-        std.json.Bad { .. } => false,
-    }
-    let spent = std.sys.Clock.now() - started
-    if !ready && spent < SETTLE_NS { std.sys.Clock.sleep(std.time.nanos(SETTLE_NS - spent)) }
-}
-
-fn SpawnBox.corners(b: SpawnBox) -> str {
-    let low = "${show_number(b.low.x)} ${show_number(b.low.y)} ${show_number(b.low.z)}"
-    "$low ${show_number(b.high.x)} ${show_number(b.high.y)} ${show_number(b.high.z)}"
+fn hex_byte(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let high = (b >> 4).to_u64()
+    let low = (b & 0x0f).to_u64()
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
 }
 
 /// Spawns a group while a temporary ticking area keeps its chunks loaded. The task is sent once:
@@ -376,23 +346,17 @@ fn spawn_owned(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.s
     for p in points { places.push(point_json(p)) }
     let kind: str = std.json.encode(with_namespace(s.entity))
     let task = "\"type\":\"entityOp\",\"op\":\"spawn_owned\",\"owner\":\"$ENTITIES_OWNER\",\"groupId\":\"$group\",\"entityType\":$kind,\"positions\":[${std.text.join(places, ",")}]"
-    let ground = SpawnBox.around(points)
-    let name = area_name(hub)
-    let held = false
-    let unsure = false
-    try { held = !ask(hub, "", command_task("tickingarea add ${ground.corners()} $name"))?.failed } catch {
-        Outcome { outcome, .. } => unsure = outcome == "unknown",
-    }
-    if held { ground.settle(hub) }
+    let link = current_link(hub)
     let result = try {
+        let area = AreaBox.around(points).hold(hub, link)?
+        defer area.release(hub)
         need_owned_groups(hub, ENTITIES_SPAWN_ERROR)?
-        s.outcome(ask(hub, ENTITIES_SPAWN_ERROR, task)?, group)?
+        s.outcome(ask_on(hub, link, ENTITIES_SPAWN_ERROR, task)?, group)?
     } catch {
         std.json.Bad { .. } => failed("$ENTITIES_SPAWN_ERROR$BAD_RESULT"),
+        WorldChanged {} => failed("$ENTITIES_SPAWN_ERROR$WORLD_CHANGED"),
         lost => lost,
     }
-    // An unanswered add may still have worked, and removing a missing area does no harm.
-    if held || unsure { let _ = remove_area(hub, name) }
     if result.data.len() == 0 {
         // Some entities may exist, so the caller needs the handle that cleans them up.
         result.data = "{\"group_id\":\"$group\"}"

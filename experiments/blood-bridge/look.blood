@@ -91,7 +91,7 @@ fn cast_or_fail(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.View
         ViewFailed { why } => fail failed("$LOOK_ERROR$why"),
         NotConnected {} => fail Outcome { success: false, message: "$LOOK_ERROR$NO_WORLD", code: "TOOL_ERROR" },
         Busy {} => fail failed("${LOOK_ERROR}Too many tasks are waiting for the pack. Retry later."),
-        NoAnswer {} => fail failed("${LOOK_ERROR}The pack did not answer in time."),
+        NoAnswer { .. } => fail failed("${LOOK_ERROR}The pack did not answer in time."),
         std.json.Bad { .. } => fail failed("$LOOK_ERROR$BAD_RESULT"),
     }
 }
@@ -110,12 +110,12 @@ fn cast_anywhere(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.Vie
         y: std.num.min(MAX_Y, (eye.y + 32.0).floor().to_i64())
         z: (eye.z + reach).floor().to_i64()
     }
-    if is_loaded(hub, low, high) { return cast_or_fail(hub, camera)? }
-    let name = area_name(hub)
-    let _ = ask(hub, LOOK_ERROR, command_task("tickingarea add ${low.x} ${low.y} ${low.z} ${high.x} ${high.y} ${high.z} $name"))?
-    settle(hub, low, high)
+    let link = current_link(hub)
+    let ground = AreaBox.between(low, high)
+    if ground.is_loaded(hub, link) { return cast_or_fail(hub, camera)? }
+    let area = ground.hold(hub, link) catch { WorldChanged {} => fail failed("$LOOK_ERROR$WORLD_CHANGED") }
     let cast = try { Result<bridge.render.ViewFrame, Outcome>.Ok(cast_or_fail(hub, camera)?) } catch { why => .Err(why) }
-    let _ = remove_area(hub, name)
+    area.release(hub)
     match move cast {
         .Ok(frame) => frame,
         .Err(why) => fail why,

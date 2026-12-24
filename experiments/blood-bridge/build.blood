@@ -77,7 +77,7 @@ fn Work.ask(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> Answe
         Unconfirmed { why } => fail Unconfirmed { why },
     }
     let raw = wait_task(hub, id) catch {
-        NoAnswer {} => {
+        NoAnswer { .. } => {
             let gone = w.world_changed(hub)
             fail Unconfirmed {
                 why: if gone { "The pack disconnected. The effect is unknown." } else { "The pack did not answer in time. The effect is unknown." }
@@ -87,9 +87,7 @@ fn Work.ask(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> Answe
     let got = Answer.read(raw) catch { std.json.Bad { .. } => fail Unconfirmed { why: BAD_RESULT } }
     let reply = std.json.Cursor.new(raw)
     if is_set(reply, "detailUnavailable") {
-        fail Unconfirmed {
-            why: "Native operation responded, but its result exceeded retention capacity; request smaller reads or reconcile world state"
-        }
+        fail Unconfirmed { why: RESULT_GONE }
     }
     if is_set(reply, "notStarted") { fail Unconfirmed { why: got.message.clone() } }
     got

@@ -235,7 +235,7 @@ const KNOWN_DIFFERENCES = {
   },
   unsupported: {
     reason:
-      "`sequence`, block_query `read`, spawns without owned:true (which run as pack jobs) and the managed-player selectors `agent` and `agent_id` are out of scope. Blood neither advertises nor accepts them.",
+      "block_query `read`, spawns without owned:true (which run as pack jobs) and the managed-player selectors `agent` and `agent_id` are out of scope. Blood neither advertises nor accepts them.",
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts this call");
       assert(blood.invalid, "Blood refuses this call");
@@ -258,16 +258,11 @@ const OTHER_DIFFERENCES = [
 ];
 
 const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
-  execute_command: [["Use batch for many commands; use", "Use"]],
-  world: [
-    [" (all players, or target), sequence.", " (all players, or target)."],
-  ],
+  execute_command: [],
+  world: [],
   effects: [],
   sounds: [],
-  blocks: [
-    ["use block_query or scan.", "use block_query."],
-    [" sequence accepts 1-100 typed steps, preflighted before edits.", ""],
-  ],
+  blocks: [],
   block_query: [
     [
       ", read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. Use format:rle to omit advisory cells and regions. For spatial summaries and building-site checks use scan.",
@@ -291,8 +286,16 @@ const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
     ],
   ],
   biome: [],
-  player: [[" Supports sequences.", ""]],
+  player: [],
   persistent_data: [],
+  system: [],
+  camera: [],
+  batch: [],
+  // There are no resources to page through, and no managed players.
+  sequence: [
+    [", with paginated results", ""],
+    ["; agent.batch remains available", ""],
+  ],
 };
 
 /** Changes a TypeScript schema, once its references are gone, to what Blood supports. */
@@ -648,7 +651,7 @@ function membersOf(schema: JsonObject): JsonObject {
   return all;
 }
 
-/** Whether a branch is for a sequence, a bulk read or a managed player. */
+/** Whether a branch is for a bulk read or a managed player. */
 function isUnsupported(branch: Json): boolean {
   const { properties, required } = (branch ?? {}) as {
     properties?: Record<string, JsonObject>;
@@ -656,7 +659,6 @@ function isUnsupported(branch: Json): boolean {
   };
   const op = (properties?.["action"] ?? properties?.["op"])?.["const"];
   return (
-    op === "sequence" ||
     op === "read" ||
     (Array.isArray(required) &&
       (required.includes("agent") || required.includes("agent_id")))
@@ -711,7 +713,7 @@ async function compareTools(ts: Side, blood: Side): Promise<number> {
   const list = async (side: Side) =>
     ((await rpc(side, "tools/list", "")) as { tools: JsonObject[] }).tools;
   const [theirs, all] = await Promise.all([list(ts), list(blood)]);
-  // scan.ts compares that tool.
+  // scan.ts and build.ts compare those tools. sequence.ts compares the calls of the last four.
   const ours = all.filter(
     (tool) => tool["name"] !== "scan" && tool["name"] !== "build_shape"
   );
@@ -844,11 +846,6 @@ const worldCases: Case[] = [
     "world",
     { action: "send_message", message: "hi" },
     { script: only("cmd", "silence"), known: "noReceipt" }
-  ),
-  ok(
-    "world",
-    { action: "sequence", steps: [{ type: "get_day" }] },
-    { known: "unsupported" }
   ),
   ...invalid(
     "world",
@@ -1105,11 +1102,6 @@ const blocksCases: Case[] = [
     "blocks",
     { action: "get_top_solid_block" },
     { script: only("dimQuery", { data: null }) }
-  ),
-  ok(
-    "blocks",
-    { action: "sequence", steps: [{ type: "get_top_solid_block" }] },
-    { known: "unsupported" }
   ),
   ...invalid(
     "blocks",
@@ -2124,11 +2116,6 @@ const playerCases: Case[] = [
     playerCall("check_tag", { tag: "vip" }),
     "success",
     playerReplies({ getTags: { data: "vip" } })
-  ),
-  ok(
-    "player",
-    { action: "sequence", steps: [{ type: "get_ping" }] },
-    { known: "unsupported" }
   ),
   fails(
     "player",

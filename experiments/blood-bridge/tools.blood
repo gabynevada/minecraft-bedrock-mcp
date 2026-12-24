@@ -35,13 +35,18 @@ fn done(message: str, data: Fields) -> Outcome {
 }
 
 /// The shared result object: `{"success":..,"message":..,"data":..,"code":..}`.
-pub fn Outcome.envelope(o: Outcome) -> str {
+pub fn Outcome.envelope(o: Outcome) -> str { o.with_code(o.code) }
+
+/// The result as a part of another one. Only whole results name the code of an ordinary failure.
+fn Outcome.nested(o: Outcome) -> str { o.with_code(if o.code == "TOOL_ERROR" { "" } else { o.code.clone() }) }
+
+fn Outcome.with_code(o: Outcome, code: str) -> str {
     let message: str = std.json.encode(o.message)
     let out: str = "{\"success\":${o.success},\"message\":$message"
     if o.data.len() > 0 { out.push(",\"data\":${o.data}") }
     if o.outcome.len() > 0 { out.push(",\"outcome\":\"${o.outcome}\"") }
     if o.retryable is .Some(again) { out.push(",\"retryable\":$again") }
-    if o.code.len() > 0 { out.push(",\"code\":\"${o.code}\"") }
+    if code.len() > 0 { out.push(",\"code\":\"$code\"") }
     out.push("}")
     out
 }
@@ -74,6 +79,7 @@ fn Answer.fields(a: Answer) -> Fields fails { std.json.Bad } {
 }
 
 const BAD_RESULT: str = "The pack returned an invalid result"
+const RESULT_GONE: str = "Native operation responded, but its result exceeded retention capacity; request smaller reads or reconcile world state"
 const NO_WORLD: str = "World not available. Ensure Minecraft is connected."
 
 fn is_online(hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
@@ -90,17 +96,55 @@ fn need_world(hub: Shared<Mutex<State>>, retryable: Option<bool>) needs { std.sy
 /// `label` starts the message when no usable reply arrives.
 fn ask(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     let raw = try { run_task(hub, fields)? } catch {
-        NotConnected {} => fail Outcome { success: false, message: NO_WORLD, code: "TOOL_ERROR" },
-        Busy {} => fail failed("${label}Too many tasks are waiting for the pack. Retry later."),
-        NoAnswer {} => fail Outcome {
+        NotConnected {} => fail not_connected(label),
+        Busy {} => fail too_busy(label),
+        NoAnswer { sent, lost } => fail unanswered(label, NoAnswer { sent, lost }),
+    }
+    read_answer(label, raw)?
+}
+
+/// [[ask]] for a call that must stay in one world.
+fn ask_on(hub: Shared<Mutex<State>>, link: Link, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    let raw = try { run_task_on(hub, link, fields)? } catch {
+        NotConnected {} => fail not_connected(label),
+        WorldChanged {} => fail not_started("$label$WORLD_CHANGED", "WORLD_CHANGED", false),
+        Busy {} => fail too_busy(label),
+        NoAnswer { sent, lost } => fail unanswered(label, NoAnswer { sent, lost }),
+    }
+    read_answer(label, raw)?
+}
+
+/// A task that the pack never ran. `again` says whether the same call may work later.
+fn not_started(message: str, code: str, again: bool) -> Outcome {
+    Outcome { success: false, message: message.clone(), code: code.clone(), outcome: "not_started", retryable: .Some(again) }
+}
+
+fn not_connected(label: str) -> Outcome { not_started("${label}Pack not connected", "PACK_NOT_CONNECTED", true) }
+
+fn too_busy(label: str) -> Outcome { failed("${label}Too many tasks are waiting for the pack. Retry later.") }
+
+fn unanswered(label: str, how: NoAnswer) -> Outcome {
+    let why = if how.lost { "The pack disconnected." } else { "The pack did not answer in time." }
+    let code = if how.lost { "PACK_DISCONNECTED" } else { "PACK_TASK_TIMEOUT" }
+    if !how.sent { return not_started("$label$why It had not started the task.", code, true) }
+    Outcome { success: false, message: "$label$why The effect is unknown.", code, outcome: "unknown", retryable: .Some(false) }
+}
+
+/// Reads the pack's reply, unless it says that the task did not run or that its result is gone.
+fn read_answer(label: str, raw: str) -> Answer fails { Outcome } {
+    let got = Answer.read(raw) catch { std.json.Bad { .. } => fail failed("$label$BAD_RESULT") }
+    let reply = std.json.Cursor.new(raw)
+    if is_set(reply, "notStarted") { fail not_started("$label${got.message}", "PACK_BATCH_INTERRUPTED", false) }
+    if is_set(reply, "detailUnavailable") {
+        fail Outcome {
             success: false
-            message: "${label}The pack did not answer in time. The effect is unknown."
-            code: "PACK_TASK_TIMEOUT"
+            message: "$label$RESULT_GONE"
+            code: "RESULT_DETAIL_UNAVAILABLE"
             outcome: "unknown"
             retryable: .Some(false)
-        },
+        }
     }
-    Answer.read(raw) catch { std.json.Bad { .. } => fail failed("$label$BAD_RESULT") }
+    got
 }
 
 /// Like `ask`, but a failure that the pack reports also ends the call.
@@ -130,15 +174,18 @@ fn task_fields(f: Fields) -> str {
     whole[1..whole.len() - 1].clone()
 }
 
+/// What a command reports while no pack is connected.
+fn no_pack() -> Outcome {
+    Outcome {
+        success: false
+        message: "Minecraft behavior pack is not connected. Deploy the behavior pack in BDS and ensure it can reach this bridge."
+        code: "TOOL_ERROR"
+    }
+}
+
 /// Runs one Minecraft command and reports it as `execute_command` does.
 fn run_command(hub: Shared<Mutex<State>>, command: str) -> Outcome needs { std.sys.Clock } {
-    if !is_online(hub) {
-        return Outcome {
-            success: false
-            message: "Minecraft behavior pack is not connected. Deploy the behavior pack in BDS and ensure it can reach this bridge."
-            code: "TOOL_ERROR"
-        }
-    }
+    if !is_online(hub) { return no_pack() }
     let text: str = std.json.encode(command)
     let got = ask(hub, "", command_task(command)) catch {
         Outcome { message, code, outcome, retryable, .. } => {
@@ -282,7 +329,10 @@ fn get_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sy
         list.push(at.json())
         once.push(at)
     }
-    let got = ask(hub, QUERY_ERROR, "\"type\":\"blockQueryOp\",\"op\":\"scan\",\"locations\":[$list]")?
+    let got = ask(hub, QUERY_ERROR, "\"type\":\"blockQueryOp\",\"op\":\"scan\",\"locations\":[$list]") catch {
+        // A read has no effect that could be unknown.
+        lost => fail if lost.code == "PACK_DISCONNECTED" { failed("$QUERY_ERROR$WORLD_CHANGED") } else { lost.clone() },
+    }
     if got.failed {
         let why = if got.message.len() > 0 { got.message.clone() } else { "Block scan failed" }
         return failed("$QUERY_ERROR$why")
@@ -428,7 +478,17 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     let raw = args.raw() catch { std.json.Bad { .. } => fail BadArgs { why: "arguments: Invalid JSON" } }
-    let given = read_args(raw, "arguments")?
+    let .Some(result) = run_tool(hub, name, read_args(raw, "arguments")?)? else { return .None }
+    let told = result.clone()
+    if !told.success { told.message = with_hint(told.message) }
+    .Some(told)
+}
+
+/// [[call_tool]] without the advice on failures. A tool checks its arguments before it looks for a
+/// pack, so on a hub without one this only checks them. Sequences rely on that.
+fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields) -> Option<Outcome>
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
+{
     let result = try {
         match name {
             "execute_command" => execute_command(hub, given)?,
@@ -438,18 +498,24 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
             "blocks" => blocks(hub, given)?,
             "block_query" => block_query(hub, given)?,
             "look" => look(hub, given)?,
-            "scan" => scan(hub, args)?,
+            "scan" => {
+                let text = given.json()
+                scan(hub, std.json.Cursor.new(text))?
+            },
             "entities" => entities(hub, given)?,
             "biome" => biome(hub, given)?,
             "player" => player(hub, given)?,
             "persistent_data" => persistent_data(hub, given)?,
             "build_shape" => build_shape(hub, given)?,
+            "system" => system(hub, given)?,
+            "camera" => camera(hub, given)?,
+            "batch" => batch(hub, given)?,
+            "sequence" => sequence(hub, given)?,
             _ => return .None,
         }
     } catch {
         BadArgs { why } => fail BadArgs { why },
         early => early,
     }
-    if !result.success { result.message = with_hint(result.message) }
     .Some(result)
 }

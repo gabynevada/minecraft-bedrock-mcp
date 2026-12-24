@@ -1,14 +1,11 @@
-/// The `blocks` tool: typed block edits in the overworld. It has every action of
-/// `src/tools/core/blocks.ts` except `sequence`.
+/// The `blocks` tool: typed block edits in the overworld, as in `src/tools/core/blocks.ts`.
 namespace bridge
 
-const BLOCKS_DESCRIPTION: str = "Edit overworld blocks: set_block(x,y,z,block_id,states?,mode?), fill_area(x,y,z,x2,y2,z2,block_id,states?,mode?), get_top_solid_block(x?,z?,y?). Coordinates are integers; Y -64..319, fills at most 32768 inclusive cells, either corner order. states is a typed map (string/number/boolean), never inline in block_id. keep preserves non-air; destroy drops replaced blocks; hollow clears the interior; outline preserves it. For reads use block_query."
+const BLOCKS_DESCRIPTION: str = "Edit overworld blocks: set_block(x,y,z,block_id,states?,mode?), fill_area(x,y,z,x2,y2,z2,block_id,states?,mode?), get_top_solid_block(x?,z?,y?). Coordinates are integers; Y -64..319, fills at most 32768 inclusive cells, either corner order. states is a typed map (string/number/boolean), never inline in block_id. keep preserves non-air; destroy drops replaced blocks; hollow clears the interior; outline preserves it. For reads use block_query or scan. sequence accepts 1-100 typed steps, preflighted before edits."
 const BLOCKS_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","oneOf":[{"type":"object","properties":{"action":{"type":"string","const":"set_block"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"block_id":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"},"states":{"type":"object","propertyNames":{"type":"string","minLength":1},"additionalProperties":{"type":["string","number","boolean"]}},"mode":{"type":"string","enum":["replace","keep","destroy"]}},"required":["action","x","y","z","block_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"fill_area"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"x2":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y2":{"type":"integer","minimum":-64,"maximum":319},"z2":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"block_id":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"},"states":{"type":"object","propertyNames":{"type":"string","minLength":1},"additionalProperties":{"type":["string","number","boolean"]}},"mode":{"type":"string","enum":["replace","keep","destroy","hollow","outline"]}},"required":["action","x","y","z","x2","y2","z2","block_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_top_solid_block"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["action"],"additionalProperties":false}]}"#
 
 const BLOCKS_ERROR: str = "Block operation error: "
 const MAX_FILL_VOLUME: f64 = 32768.0
-/// How long new chunks get to load when the pack cannot say that they are ready.
-const SETTLE_NS: u64 = 800_000_000
 
 /// A checked write between two ordered corners.
 struct Edit {
@@ -92,82 +89,43 @@ fn Edit.outcome(e: Edit, placed: f64, now: i64) -> Outcome {
 }
 
 /// Sends the write once and returns how many cells it placed.
-fn Edit.write(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } fails { Outcome } {
-    let got = ask_ok(hub, BLOCKS_ERROR, e.task())?
+fn Edit.write(e: Edit, hub: Shared<Mutex<State>>, link: Link) -> f64 needs { std.sys.Clock } fails { Outcome } {
+    let modes = Shared.with_mutex(hub, { s => s.features.write_modes })
+    if !modes && e.mode.len() > 0 && e.mode != "replace" {
+        let why = "Connected behavior pack does not support block placement modes; rebuild and redeploy it."
+        fail not_started("$BLOCKS_ERROR$why", "BLOCK_MODES_UNSUPPORTED", true)
+    }
+    let got = ask_on(hub, link, BLOCKS_ERROR, e.task())?
+    if got.failed { fail failed("$BLOCKS_ERROR${got.message}") }
     if !e.fill { return 1.0 }
     number_in(need_data(got, BLOCKS_ERROR)?, "placed") ?? fail failed("$BLOCKS_ERROR$BAD_RESULT")
 }
 
-/// Whether every chunk of a box is loaded. A pack that cannot tell counts as no.
-fn is_loaded(hub: Shared<Mutex<State>>, from: Cell, to: Cell) -> bool needs { std.sys.Clock } {
-    let probe = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${from.json()},\"to\":${to.json()}"
-    try {
-        let got = ask_ok(hub, "", probe)?
-        std.json.Cursor.new(got.data).field("loaded")?.as_bool()?
-    } catch { Outcome { .. } => false, std.json.Bad { .. } => false }
-}
-
-/// Waits until a box is loaded, or for the settling time when the pack cannot tell.
-fn settle(hub: Shared<Mutex<State>>, from: Cell, to: Cell) needs { std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    let ready = is_loaded(hub, from, to)
-    let spent = std.sys.Clock.now() - started
-    if !ready && spent < SETTLE_NS { std.sys.Clock.sleep(std.time.nanos(SETTLE_NS - spent)) }
-}
-
-/// Writes while the area is held loaded. New chunks can take seconds to come up, so a write that
-/// the pack refused is tried again. One with an unknown effect never is.
-fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } fails { Outcome } {
-    settle(hub, e.from, e.to)
+/// Writes while the area is held. New chunks can take seconds to come up, so a write that the pack
+/// refused is tried again. One with an unknown effect never is, and neither is one without an area.
+fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>, link: Link, held: bool) -> f64 needs { std.sys.Clock } fails { Outcome } {
     let last = failed("")
-    for wait_ms in [0i64, 800, 1500, 2500, 4000] {
-        if wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(wait_ms)) }
-        need_world(hub, .Some(false))?
-        try { return e.write(hub)? } catch { refused => last = refused }
-        if last.outcome == "unknown" { break }
+    for wait_s in [0.0f64, 0.8, 1.5, 2.5, 4.0] {
+        if !link.sleep(hub, wait_s) { fail failed("$BLOCKS_ERROR$WORLD_CHANGED") }
+        try {
+            let placed = e.write(hub, link)?
+            if link.is_over(hub) { fail failed("$BLOCKS_ERROR$WORLD_CHANGED") }
+            return placed
+        } catch { refused => last = refused }
+        if !held || last.outcome == "unknown" { break }
     }
     fail last
-}
-
-/// A name for a ticking area that no other call uses, even one in the same millisecond.
-fn area_name(hub: Shared<Mutex<State>>) -> str needs { std.sys.Clock } {
-    let serial = Shared.with_mutex(hub, { mut s =>
-        s.next_id += 1
-        s.next_id
-    })
-    "mcpld_${base36(wall_ms().to_u64())}_${base36(serial)}"
-}
-
-fn base36(n: u64) -> str {
-    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    let rest = n / 36
-    let last = (n % 36)
-    let out: str = if rest > 0 { base36(rest) } else { "" }
-    out.push(digits[last..last + 1])
-    out
-}
-
-/// Removes a ticking area and says whether that worked. The TypeScript bridge tries again when it
-/// shuts down; this one does not, so a failure here leaves the area in the world.
-fn remove_area(hub: Shared<Mutex<State>>, name: str) -> bool needs { std.sys.Clock } {
-    try { !ask(hub, "", command_task("tickingarea remove $name"))?.failed } catch { Outcome { .. } => false }
 }
 
 /// Writes with a temporary ticking area over the target, so that it works away from players.
 /// Without the area the write still goes ahead, once.
 fn Edit.run(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } fails { Outcome } {
-    let name = area_name(hub)
-    let box = "${e.from.x} ${e.from.y} ${e.from.z} ${e.to.x} ${e.to.y} ${e.to.z}"
-    let held = false
-    let unsure = false
-    try { held = !ask(hub, "", command_task("tickingarea add $box $name"))?.failed } catch {
-        Outcome { outcome, .. } => unsure = outcome == "unknown",
-    }
-    let result = try { Result<f64, Outcome>.Ok(if held { e.write_held(hub)? } else { e.write(hub)? }) } catch {
+    let link = current_link(hub)
+    let area = AreaBox.between(e.from, e.to).hold(hub, link) catch { WorldChanged {} => fail failed("$BLOCKS_ERROR$WORLD_CHANGED") }
+    let result = try { Result<f64, Outcome>.Ok(e.write_held(hub, link, area.held)?) } catch {
         why => .Err(why),
     }
-    // An unanswered add may still have worked, and removing a missing area does no harm.
-    if held || unsure { let _ = remove_area(hub, name) }
+    area.release(hub)
     match move result {
         .Ok(placed) => placed,
         .Err(why) => fail why,
@@ -175,9 +133,14 @@ fn Edit.run(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } f
 }
 
 fn blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
-    needs { std.sys.Clock } fails { BadArgs, Outcome }
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
-    let action = need(args.word("action", ["set_block", "fill_area", "get_top_solid_block"])?, "action")?
+    let action = need(args.word("action", ["set_block", "fill_area", "get_top_solid_block", "sequence"])?, "action")?
+    if action == "sequence" {
+        let steps = own_steps("blocks", args, [])?
+        need_world(hub, .Some(false))?
+        return run_steps(hub, steps)
+    }
     if action == "get_top_solid_block" { return top_block(hub, args)? }
     let edit = Edit.read(args, action == "fill_area")?
     need_world(hub, .Some(false))?

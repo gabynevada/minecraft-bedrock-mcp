@@ -55,7 +55,7 @@ test "world checks the members of each action" {
     assert refusal("world", r#"{"action":"set_time","time":24001}"#).contains("<=24000")
     assert refusal("world", r#"{"action":"set_weather","weather":"snow"}"#).contains("clear|rain|thunder")
     assert refusal("world", r#"{"action":"send_message","message":""}"#).contains("message: Too small")
-    assert refusal("world", r#"{"action":"sequence","steps":[]}"#).starts_with("action: Invalid option")
+    assert refusal("world", r#"{"action":"nope"}"#).starts_with("action: Invalid option")
 }
 
 test "effects and sounds check the members of each op" {

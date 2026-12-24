@@ -15,31 +15,42 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 
 ## What it does
 
-| Tool              | Supported                                       | Missing                                       |
-| ----------------- | ----------------------------------------------- | --------------------------------------------- |
-| `execute_command` | All commands                                    |                                               |
-| `world`           | Every action except `sequence`                  | `sequence`                                    |
-| `effects`         | `add`, `list`, `remove`, `clear`                |                                               |
-| `sounds`          | `play_player`, `play_world`                     |                                               |
-| `blocks`          | `set_block`, `fill_area`, `get_top_solid_block` | `sequence`                                    |
-| `block_query`     | `get`, `get_many`, `find`                       | `read`                                        |
-| `look`            | Any player's eyes or a free camera              | Managed-player selectors                      |
-| `scan`            | `inspect` with `bounds`                         | `survey`, `validate_site`, snapshots, `plans` |
-| `entities`        | Every op; a spawn must set `owned:true`         | Other spawns (pack jobs)                      |
-| `biome`           | `list`, `get`, `locate`                         |                                               |
-| `player`          | Every action except `sequence`                  | `sequence`, managed-player selectors          |
-| `persistent_data` | `get`, `set`, `delete`, `list_keys`             |                                               |
-| `build_shape`     | Every shape, `build` and `describe`             |                                               |
+| Tool              | Supported                                      | Missing                                       |
+| ----------------- | ---------------------------------------------- | --------------------------------------------- |
+| `execute_command` | All commands                                   |                                               |
+| `world`           | Every action                                   |                                               |
+| `effects`         | `add`, `list`, `remove`, `clear`               |                                               |
+| `sounds`          | `play_player`, `play_world`                    |                                               |
+| `blocks`          | Every action                                   |                                               |
+| `block_query`     | `get`, `get_many`, `find`                      | `read`                                        |
+| `look`            | Any player's eyes or a free camera             | Managed-player selectors                      |
+| `scan`            | `inspect` with `bounds`                        | `survey`, `validate_site`, snapshots, `plans` |
+| `entities`        | Every op; a spawn must set `owned:true`        | Other spawns (pack jobs)                      |
+| `biome`           | `list`, `get`, `locate`                        |                                               |
+| `player`          | Every action                                   | Managed-player selectors                      |
+| `persistent_data` | `get`, `set`, `delete`, `list_keys`            |                                               |
+| `build_shape`     | Every shape, `build` and `describe`            |                                               |
+| `system`          | Every scoreboard and screen action, `sequence` |                                               |
+| `camera`          | Every action                                   |                                               |
+| `batch`           | Up to 1,000 commands                           |                                               |
+| `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools or missing options      |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
 shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
 agents and per-player access, none of which exist here.
+
+A sequence checks every step before it runs the first. It refuses `agent`, `agent_goal`, `jobs`,
+`schematic` and `minecraft_wiki`, and every option that the table above lists as missing.
 
 - `hub.blood`: the queue between tool calls and the pack.
 - `pack.blood`: the HTTP API that the pack polls.
 - `mcp.blood`: the MCP endpoint.
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
 - `world.blood`, `effects.blood`, `sounds.blood`, `blocks.blood`: one tool each.
+- `sequence.blood`: the `sequence` tool, and the `sequence` actions of the other tools.
+- `batch.blood`: runs many commands as one job in the pack.
+- `system.blood`, `camera.blood`: one tool each. The hub keeps which call controls which camera.
+- `areas.blood`: temporary ticking areas for the tools that change or read far chunks.
 - `reader.blood`: reads a box of blocks, in slices, with its chunks loaded if necessary.
 - `scan.blood`: the `scan` tool.
 - `entities.blood`, `biome.blood`: one tool each. `biome` keeps the biome list and the queue of
@@ -61,7 +72,14 @@ blood build -o bridge && bun parity/tools.ts
 The script sends the same calls to both bridges, each with its own simulated pack. It
 compares the tasks, the results and the advertised schemas, and takes under 30 seconds.
 Accepted differences are listed in the script with their reasons.
-Run one copy at a time: each leaves thousands of closed connections behind, and several
+
+`bun parity/sequence.ts` does the same for `sequence`, `batch`, `camera` and `system`, about 2,300
+calls in 20 seconds. Its simulated packs also stop polling, lose answers and drop the connection.
+`--part=tools|steps|lost|random` runs one part, and `--seed=N` changes the random calls.
+`parity/sequence-real.ts` compares such calls on a real server, but the server has no players, so it
+cannot show a camera or a title.
+
+Run one copy of `tools.ts` at a time: each leaves thousands of closed connections behind, and several
 copies can use up the outgoing ports of a Mac. Calls then fail with `EADDRNOTAVAIL`.
 
 ## Measurements
@@ -145,11 +163,15 @@ set the pace.
 
 ## Known limits
 
-- At most 32 tool calls wait for the game at once. Another 256 may queue.
+- At most 32 tool calls wait for the game at once. Another 256 may queue. A sequence counts as one
+  call for as long as it runs, waits included.
+- A sequence goes on when its caller hangs up. The TypeScript bridge stops it.
 - Scans share the pack in the order they ask. The TypeScript bridge also shares fairly between
   callers, limits how many scans run at once and stops when the caller hangs up.
-- Jobs and agent events are not implemented. Only `build_shape` writes in bulk.
-- `blocks` always probes whether chunks are loaded and always sends placement modes,
-  without checking that an older pack supports them.
-- A ticking area whose removal fails stays in the world. TypeScript retries on shutdown.
-- Results over 32 KB are sent inline, because there are no resources to hold them.
+- There is no `jobs` tool, and events of managed players are ignored. Only `build_shape` writes
+  blocks in bulk.
+- A call notices between its steps that the connection was lost. Within a step, only batches, block
+  writes, scans, builds, cameras and owned spawns do. Other steps with several tasks, such as
+  `get_location`, could end in the next world.
+- Results over 32 KB are sent inline, because there are no resources to hold them. A sequence keeps
+  up to 31 MB of results, as in the TypeScript bridge, but there is no limit for all calls together.

@@ -1,0 +1,279 @@
+/// The `system` tool: scoreboards, and titles on a player's screen, as in `src/tools/core/system.ts`.
+namespace bridge
+
+const SYSTEM_DESCRIPTION: str = "System features, selected by `category` + `action`. category=scoreboard actions: list_objectives, create_objective, remove_objective, get_score, set_score, add_score, remove_score, reset_score, set_display, get_all_scores. category=screen actions: show_title (big centered text; supports subtitle + fade_in/stay/fade_out), update_subtitle, show_action_bar (bottom message), set_title_duration, clear_title, reset_title, check_screen_valid. category=sequence: run multiple system steps in order. Use for scoreboards/game stats, on-screen titles & action bars, and player UI notifications."
+
+const SYSTEM_ERROR: str = "System operation error: "
+
+// ── What each action takes ─────────────────────────────────────────────────
+
+/// One action, with the members it may have and those it must have.
+struct SystemForm { category: str, action: str, allowed: Vec<str>, needed: Vec<str> }
+
+fn system_forms() -> Vec<SystemForm> {
+    let out: Vec<SystemForm> = []
+    let rows: [(str, str, str, str); 17] = [
+        ("scoreboard", "list_objectives", "", ""),
+        ("scoreboard", "create_objective", "display_name", "objective_id"),
+        ("scoreboard", "remove_objective", "", "objective_id"),
+        ("scoreboard", "get_score", "player_name", "objective_id"),
+        ("scoreboard", "set_score", "player_name", "objective_id score"),
+        ("scoreboard", "add_score", "player_name", "objective_id score"),
+        ("scoreboard", "remove_score", "player_name", "objective_id score"),
+        ("scoreboard", "reset_score", "player_name objective_id", ""),
+        ("scoreboard", "get_all_scores", "player_name", ""),
+        ("scoreboard", "set_display", "objective_id sort_order", "display_slot"),
+        ("screen", "show_title", "player_name subtitle fade_in stay fade_out", "title"),
+        ("screen", "update_subtitle", "player_name", "subtitle"),
+        ("screen", "show_action_bar", "player_name", "message"),
+        ("screen", "set_title_duration", "player_name", "fade_in stay fade_out"),
+        ("screen", "clear_title", "player_name", ""),
+        ("screen", "reset_title", "player_name", ""),
+        ("screen", "check_screen_valid", "player_name", ""),
+    ]
+    for (category, action, allowed, needed) in rows {
+        out.push(SystemForm { category: category.clone(), action: action.clone(), allowed: name_list(allowed), needed: name_list(needed) })
+    }
+    out
+}
+
+/// The names in a text with one space between two of them.
+fn name_list(text: str) -> Vec<str> { if text.len() == 0 { [] } else { text.split(" ") } }
+
+/// The type and the description of a member, as JSON Schema without its braces.
+fn system_member(name: str) -> str {
+    match name {
+        "objective_id" => r#""type":"string","description":"Scoreboard objective ID""#,
+        "display_name" => r#""type":"string","description":"Display name for objective""#,
+        "player_name" => r#""type":"string","description":"Target player name (optional, defaults to local player)""#,
+        "score" => r#""type":"number","description":"Score value""#,
+        "display_slot" => r#""type":"string","enum":["sidebar","list","belowname"],"description":"Display slot for scoreboard""#,
+        "sort_order" => r#""type":"string","enum":["ascending","descending"],"description":"Sort order for scoreboard""#,
+        "title" => r#""type":"string","description":"Title text""#,
+        "subtitle" => r#""type":"string","description":"Subtitle text""#,
+        "message" => r#""type":"string","description":"Action bar message""#,
+        "fade_in" => r#""type":"number","description":"Fade in duration in ticks (default: 10)""#,
+        "stay" => r#""type":"number","description":"Stay duration in ticks (default: 70)""#,
+        _ => r#""type":"number","description":"Fade out duration in ticks (default: 20)""#,
+    }
+}
+
+/// Whether a member is any text, which must not be empty where it is needed.
+fn is_free_text(name: str) -> bool {
+    is_among(["objective_id", "display_name", "player_name", "title", "subtitle", "message"], name)
+}
+
+/// The schema of an action, or of a step that takes it, for which `more` and `more_needed` are added.
+fn SystemForm.schema(f: SystemForm, more: str, more_needed: str) -> str {
+    let members: str = "\"action\":{\"type\":\"string\",\"const\":\"${f.action}\"}"
+    let needed: str = "\"action\""
+    for name in f.allowed { members.push(",\"$name\":{${system_member(name)}}") }
+    for name in f.needed {
+        members.push(",\"$name\":{${system_member(name)}${if is_free_text(name) { ",\"minLength\":1" } else { "" }}}")
+        needed.push(",\"$name\"")
+    }
+    members.push(",\"category\":{\"type\":\"string\",\"const\":\"${f.category}\"}")
+    "{\"type\":\"object\",\"properties\":{$members$more},\"required\":[$needed,$more_needed],\"additionalProperties\":false}"
+}
+
+fn system_schema() -> str {
+    let calls: Vec<str> = []
+    let steps: Vec<str> = []
+    for f in system_forms() {
+        calls.push(f.schema("", "\"category\""))
+        // The type of a step is its category, or anything beside an explicit category.
+        steps.push(f.schema(",\"type\":{\"type\":\"string\",\"const\":\"${f.category}\"},$CONTROLS_SCHEMA", "\"type\""))
+        steps.push(f.schema(",\"type\":{\"type\":\"string\",\"minLength\":1,\"pattern\":\"^(?!wait$$)[\\\\s\\\\S]+$$\"},$CONTROLS_SCHEMA", "\"category\",\"type\""))
+    }
+    let list = "{\"minItems\":1,\"maxItems\":$MAX_STEPS,\"type\":\"array\",\"items\":{\"anyOf\":[${std.text.join(steps, ",")},$WAIT_SCHEMA]}}"
+    calls.push("{\"type\":\"object\",\"properties\":{\"category\":{\"type\":\"string\",\"const\":\"sequence\"},\"action\":{\"type\":\"string\"},\"steps\":$list},\"required\":[\"category\",\"action\",\"steps\"],\"additionalProperties\":false}")
+    "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(calls, ",")}]}"
+}
+
+/// Refuses arguments that do not fit the action.
+fn check_system(args: Fields, category: str, action: str) fails { BadArgs } {
+    let forms = system_forms()
+    let i = forms.find_index({ f => f.category == category && f.action == action }) ?? fail BadArgs { why: "action: Invalid input: $category has no such action" }
+    let f = forms[i]
+    let known: Vec<str> = ["category", "action"]
+    for name in f.allowed { known.push(name.clone()) }
+    for name in f.needed { known.push(name.clone()) }
+    args.only(known)?
+    for name in f.needed { let _ = need(args.raw(name), name)? }
+    for name in known {
+        match name {
+            "display_slot" => { let _ = args.word(name, ["sidebar", "list", "belowname"])? },
+            "sort_order" => { let _ = args.word(name, ["ascending", "descending"])? },
+            "score" | "fade_in" | "stay" | "fade_out" => { let _ = system_number(args, name)? },
+            _ => if f.needed.contains(name) { let _ = args.filled(name)? } else { let _ = args.text(name)? },
+        }
+    }
+}
+
+fn system_number(args: Fields, name: str) -> Option<f64> fails { BadArgs } { args.number(name, -std.f64.MAX, std.f64.MAX)? }
+
+// ── Running ────────────────────────────────────────────────────────────────
+
+/// What an action did: its message, and its result as JSON text or empty.
+struct SystemResult { message: str, result: str = "" }
+
+fn system(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
+{
+    let category = need(args.word("category", ["scoreboard", "screen", "sequence"])?, "category")?
+    let action = need(args.text("action")?, "action")?
+    let steps: Vec<Step> = []
+    if category == "sequence" { steps = own_steps("system", args, [])? } else { check_system(args, category, action)? }
+    if !is_online(hub) { fail Outcome { success: false, message: "World not available for system operations.", code: "TOOL_ERROR" } }
+    if category == "sequence" { return run_steps(hub, steps) }
+    let wanted = args.text("player_name")? ?? ""
+    let data = Fields {}
+    data.set_str("category", category)
+    data.set_str("action", action)
+    let found = if category == "screen" {
+        let who = player_find(hub, wanted)?
+        data.set_str("targetPlayer", who.name)
+        run_screen(hub, args, action, who)?
+    } else {
+        run_scoreboard(hub, args, action, wanted)?
+    }
+    if found.result.len() > 0 { data.set("result", found.result) }
+    data.set("timestamp", "${wall_ms()}")
+    done(found.message, data)
+}
+
+/// Runs a command that must succeed.
+fn system_command(hub: Shared<Mutex<State>>, command: str) needs { std.sys.Clock } fails { Outcome } {
+    let _ = ask_ok(hub, SYSTEM_ERROR, command_task(command))?
+}
+
+/// A member of what the pack knows about scores.
+fn ask_scores(hub: Shared<Mutex<State>>, fields: str, name: str) -> str needs { std.sys.Clock } fails { Outcome } {
+    let data = need_data(ask_ok(hub, SYSTEM_ERROR, "\"type\":\"scoreboardOp\",$fields")?, SYSTEM_ERROR)?
+    let value = member(std.json.Cursor.new(data), name) ?? fail failed("$SYSTEM_ERROR$BAD_RESULT")
+    let kind = value.kind() catch { std.json.Bad { .. } => fail failed("$SYSTEM_ERROR$BAD_RESULT") }
+    let good = if name == "score" { kind is .Number } else { kind is .Array }
+    if !good { fail failed("$SYSTEM_ERROR$BAD_RESULT") }
+    std.text.from_utf8_lossy(value.raw() catch { std.json.Bad { .. } => fail failed("$SYSTEM_ERROR$BAD_RESULT") })
+}
+
+fn run_scoreboard(hub: Shared<Mutex<State>>, args: Fields, action: str, wanted: str) -> SystemResult
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    let objective = args.text("objective_id")?
+    let id = objective ?? ""
+    let score = js_number(system_number(args, "score")? ?? 0.0)
+    match action {
+        "list_objectives" => return SystemResult {
+            message: "Scoreboard objectives listed"
+            result: ask_scores(hub, "\"op\":\"getObjectives\"", "objectives")?
+        },
+        "create_objective" => {
+            let shown = args.text("display_name")?
+            let title: str = if shown is .Some(name) { " \"$name\"" } else { "" }
+            system_command(hub, "scoreboard objectives add $id dummy$title")?
+            let created = Fields {}
+            created.set_str("id", id)
+            created.set_str("displayName", shown ?? id)
+            return SystemResult { message: "Objective $id created", result: created.json() }
+        },
+        "remove_objective" => {
+            system_command(hub, "scoreboard objectives remove $id")?
+            return SystemResult { message: "Objective $id removed", result: "true" }
+        },
+        "set_display" => {
+            let slot = args.text("display_slot")? ?? ""
+            let command: str = "scoreboard objectives setdisplay $slot"
+            if objective is .Some(name) { command.push(" $name") }
+            if args.text("sort_order")? is .Some(order) { command.push(" $order") }
+            system_command(hub, command)?
+            return SystemResult { message: "Display set for $slot" }
+        },
+        _ => {},
+    }
+    // The others are about one player, who need not be online.
+    let who = if wanted.len() > 0 { wanted.clone() } else { Shared.with_mutex(hub, { s => s.local_name() }) }
+    if who.len() == 0 { fail refused("No player available") }
+    let quoted_name: str = std.json.encode(who)
+    match action {
+        "get_score" => {
+            let objective_name: str = std.json.encode(id)
+            let found = ask_scores(hub, "\"op\":\"getScore\",\"objectiveId\":$objective_name,\"player\":$quoted_name", "score")?
+            let value = js_number(std.json.Cursor.new(found).as_f64() catch { std.json.Bad { .. } => fail failed("$SYSTEM_ERROR$BAD_RESULT") })
+            SystemResult { message: "Score retrieved for $who in $id: $value", result: value }
+        },
+        "set_score" => {
+            system_command(hub, "scoreboard players set $who $id $score")?
+            SystemResult { message: "Score set to $score for $who in $id", result: score }
+        },
+        "add_score" => {
+            system_command(hub, "scoreboard players add $who $id $score")?
+            SystemResult { message: "Added $score to $who in $id", result: score }
+        },
+        "remove_score" => {
+            system_command(hub, "scoreboard players remove $who $id $score")?
+            SystemResult { message: "Removed $score from $who in $id", result: "0" }
+        },
+        "reset_score" => {
+            system_command(hub, "scoreboard players reset $who${if objective is .Some(name) { " $name" } else { "" }}")?
+            SystemResult { message: "Score reset for $who" }
+        },
+        _ => SystemResult {
+            message: "All scores retrieved for $who"
+            result: ask_scores(hub, "\"op\":\"getScores\",\"player\":$quoted_name", "scores")?
+        },
+    }
+}
+
+fn run_screen(hub: Shared<Mutex<State>>, args: Fields, action: str, who: Player) -> SystemResult
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    let name = who.name.clone()
+    let target = "@a[name=${quoted(name)}]"
+    let subtitle = args.text("subtitle")?
+    // As in TypeScript, `show_title` takes the default for a duration of zero.
+    let ticks: Vec<f64> = []
+    let usual_ticks: [(str, f64); 3] = [("fade_in", 10.0), ("stay", 70.0), ("fade_out", 20.0)]
+    for (member_name, usual) in usual_ticks {
+        let given = system_number(args, member_name)? ?? 0.0
+        ticks.push(if given == 0.0 && action == "show_title" { usual } else { given })
+    }
+    let whole = ticks.map({ n => js_number(bridge.render.js_round(n)) })
+    let times = "titleraw $target times ${std.text.join(whole, " ")}"
+    match action {
+        "show_title" => {
+            let title = args.filled("title")?
+            system_command(hub, times)?
+            if subtitle is .Some(text) { system_command(hub, "titleraw $target subtitle ${title_text(text)}")? }
+            system_command(hub, "titleraw $target title ${title_text(title)}")?
+            let under = subtitle ?? ""
+            SystemResult { message: "Title displayed to $name: \"$title\"${if under.len() > 0 { " with subtitle: \"$under\"" } else { "" }}" }
+        },
+        "update_subtitle" => {
+            let text = args.filled("subtitle")?
+            system_command(hub, "titleraw $target subtitle ${title_text(text)}")?
+            SystemResult { message: "Subtitle updated for $name: \"$text\"" }
+        },
+        "show_action_bar" => {
+            let text = args.filled("message")?
+            system_command(hub, "titleraw $target actionbar ${title_text(text)}")?
+            SystemResult { message: "Action bar shown to $name: \"$text\"" }
+        },
+        "set_title_duration" => {
+            system_command(hub, times)?
+            SystemResult { message: "Title duration set for $name: fadeIn=${js_number(ticks[0])}, stay=${js_number(ticks[1])}, fadeOut=${js_number(ticks[2])}" }
+        },
+        "clear_title" => {
+            system_command(hub, "title $target clear")?
+            SystemResult { message: "Title cleared for $name" }
+        },
+        "reset_title" => {
+            system_command(hub, "title $target reset")?
+            SystemResult { message: "Title reset for $name" }
+        },
+        _ => SystemResult { message: "Screen display validity checked for $name: ${who.is_valid}", result: "${who.is_valid}" },
+    }
+}
+
+/// Text for `titleraw`, which cannot break out of the command.
+fn title_text(text: str) -> str { "{\"rawtext\":[{\"text\":${quoted(text)}}]}" }

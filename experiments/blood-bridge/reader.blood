@@ -453,7 +453,7 @@ fn Scan.send(mut s: Scan, hub: Shared<Mutex<State>>, reads: [Read], rolling: boo
                     arrived = true
                     if !s.take(reads[flights[i].read], text) { more = false }
                 },
-                .Lost => more = false,
+                .Lost(_) => more = false,
                 .Waiting => {
                     if now - flights[i].started < TASK_TIMEOUT_NS {
                         waiting.push(flights[i].clone())
@@ -493,7 +493,7 @@ fn Scan.command(s: Scan, hub: Shared<Mutex<State>>, command: str) -> Option<bool
     needs { std.sys.Clock } fails { WorldChanged }
 {
     let answer = try { Option<str>.Some(run_task(hub, "\"type\":\"cmd\",\"cmd\":\"$command\"")?) } catch {
-        NotConnected {} | Busy {} | NoAnswer {} => .None,
+        NotConnected {} | Busy {} | NoAnswer { .. } => .None,
     }
     s.same_world(hub)?
     if answer is .Some(text) { .Some(succeeded(text)) } else { .None }
@@ -512,7 +512,7 @@ fn Scan.settle(s: Scan, hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails
         ready = try {
             std.json.Cursor.new(run_task(hub, task)?).field("data")?.field("loaded")?.as_bool()?
         } catch {
-            NotConnected {} | Busy {} | NoAnswer {} => false,
+            NotConnected {} | Busy {} | NoAnswer { .. } => false,
             std.json.Bad { .. } => false,
         }
     }

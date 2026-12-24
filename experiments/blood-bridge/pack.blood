@@ -10,6 +10,7 @@ const OFFER_WAIT_NS: u64 = 12_000_000
 /// After work arrives for a waiting pack, how long to gather more of the same burst.
 const BURST_MS: i64 = 4
 const REVISION: u64 = 2
+const MAX_ENDED_JOBS: u64 = 4096
 const LIMITS: str = r#"{"resultBytes":8388608,"results":512,"roster":256,"controlBytes":524288}"#
 
 /// Whether the pack's registration names exactly our revision and limits.
@@ -49,6 +50,8 @@ fn read_features(hello: std.json.Cursor) -> Features {
         bulk_writes
         small_batches: bulk_writes && flag(c, "smallWriteBatches")
         guarded_writes: bulk_writes && flag(c, "guardedWrites")
+        write_modes: flag(c, "blockWriteModes")
+        job_events: flag(c, "agentEvents") && flag(c, "jobEvents")
     }
 }
 
@@ -92,13 +95,20 @@ fn read_registration(body: [u8]) -> Registration fails { std.json.Bad } {
         .Some(p) => if p.kind()? is .Object { Option.Some(read_player(p)?) } else { Option<Player>.None },
         .None => Option<Player>.None,
     }
+    let generation: Option<str> = if speaks_revision(hello) { .Some(hello.field("generation")?.as_str()?) } else { .None }
+    // The simulated players brought the reports about jobs, and an older pack only names its world
+    // for them.
+    let job_world = if flag(member(hello, "capabilities"), "simulatedPlayer") {
+        generation.clone() ?? text_member(hello, "agentGeneration") ?? ""
+    } else { "" }
     Registration {
         local
         world: hello.field("worldName")?.as_str()?
         players: read_players(hello.field("players")?)?
         roster: roster_of(hello)
-        generation: if speaks_revision(hello) { .Some(hello.field("generation")?.as_str()?) } else { .None }
+        generation
         features: read_features(hello)
+        job_world
     }
 }
 
@@ -136,6 +146,17 @@ fn apply_metrics(mut s: State, body: [u8]) fails { std.json.Bad } {
     if member(metrics, "players") is .Some(list) { s.see_players(read_players(list)?, roster_of(metrics)) }
 }
 
+/// Notes the jobs that the pack says have ended. Other events are for managed players.
+fn apply_agent_events(mut s: State, body: [u8]) fails { std.json.Bad } {
+    let given = std.json.Cursor.new(body)
+    if !s.features.job_events || (text_member(given, "generation") ?? "") != s.job_world { return }
+    let jobs = member(given, "jobs") ?? return
+    while jobs.next_elem()? is .Some(job) {
+        if s.ended_jobs.len() >= MAX_ENDED_JOBS { s.ended_jobs.drop_front(1) }
+        s.ended_jobs.push(job.field("id")?.as_str()?)
+    }
+}
+
 priv enum Turn { Stale, Wait, Body(str) }
 
 /// The reply to one poll. A pack that sends its token understands held polls and offers; any
@@ -152,6 +173,7 @@ fn poll(hub: Shared<Mutex<State>>, token: Option<str>, seen: str) -> str needs {
         let turn = Shared.with_mutex(hub, { mut s =>
             if !s.knows(token) { return Turn.Stale }
             s.last_poll_ns = now
+            s.clear_due_cameras(now)
             let _ = s.confirm_offer(seen)
             if s.open_offer() is .Some(repeat) {
                 return Turn.Body("{\"tasks\":[],\"connected\":true,\"dispatch\":$repeat}")
@@ -230,71 +252,90 @@ fn from_pack(hub: Shared<Mutex<State>>, req: http.Request) -> bool {
 
 fn stale_reply() -> http.Response { reply_json(409, "{\"error\":\"stale registration\"}") }
 
-layer PackApi(hub: Shared<Mutex<State>>): http.App needs { std.sys.Clock } {
+/// The pack's requests. Workers answer them, because a held poll must not keep the end of a job, on
+/// another connection, waiting.
+layer PackRoutes: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Post, "/api/hello", 1)?
-        b.add(.Get, "/api/poll", 2)?
-        b.add(.Post, "/api/results", 3)?
-        b.add(.Get, "/api/status", 4)?
-        b.add(.Post, "/api/disconnect", 5)?
-        b.add(.Post, "/api/event", 6)?
-        b.add(.Post, "/api/metrics", 7)?
-        b.add(.Post, "/api/agent-events", 8)?
+        b.add_with_plan(.Post, "/api/hello", 1, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/api/poll", 2, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/results", 3, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/api/status", 4, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/disconnect", 5, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/event", 6, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/metrics", 7, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/agent-events", 8, http.BodyPlan.Worker {})?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer.clone() }
-        let now = std.sys.Clock.now()
-        match req.route_id {
-            1 => {
-                let r = read_registration(req.body_bytes()) catch {
-                    std.json.Bad { .. } => return reply_json(400, "{\"error\":\"unsupported registration\"}"),
-                }
-                let f = r.features
-                let extra: str = if r.generation is .Some(_) {
-                    ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true,\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes}}"
-                } else { "" }
-                let wall = std.sys.Clock.wall()
-                let token = Shared.with_mutex(hub, { mut s =>
-                    s.register(r.clone(), now, wall)
-                    s.token.clone()
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(if meta.match_status == 405 {
+            reply_json(405, "{\"error\":\"method not allowed\"}")
+        } else {
+            reply_json(404, "{\"error\":\"not found\"}")
+        })
+    }
+}
+
+layer PackWorker(hub: Shared<Mutex<State>>): http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(answer_pack(hub, meta.route_id, req))
+    }
+}
+
+/// Answers one request of the pack.
+fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match route {
+        1 => {
+            let r = read_registration(req.body_bytes()) catch {
+                std.json.Bad { .. } => return reply_json(400, "{\"error\":\"unsupported registration\"}"),
+            }
+            let f = r.features
+            let extra: str = if r.generation is .Some(_) {
+                ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true,\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"agentEvents\":${f.job_events},\"jobEvents\":${f.job_events}}"
+            } else { "" }
+            let wall = std.sys.Clock.wall()
+            let token = Shared.with_mutex(hub, { mut s =>
+                s.register(r.clone(), now, wall)
+                s.token.clone()
+            })
+            reply_json(200, "{\"ok\":true,\"agentEventToken\":\"$token\"$extra}")
+        },
+        2 => reply_json(200, poll(hub, req.header("x-mcp-poll"), req.header("x-mcp-dispatch") ?? "")),
+        3 => {
+            if !from_pack(hub, req) { return stale_reply() }
+            let next = req.header("x-mcp-next")
+            let current = if next is .Some(_) { Shared.with_mutex(hub, { s => s.knows(next) }) } else { false }
+            let done = take_results(hub, req.body_bytes(), req.header("x-mcp-dispatch") ?? "", current) catch {
+                std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid results\"}"),
+            }
+            reply_json(200, move done)
+        },
+        4 => Shared.with_mutex(hub, { s =>
+            let world: str = std.json.encode(s.world)
+            reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()}}")
+        }),
+        5 => {
+            // A world that already has a successor must not disconnect it.
+            if !from_pack(hub, req) { return stale_reply() }
+            Shared.with_mutex(hub, { mut s => s.disconnect() })
+            reply_json(200, "{\"ok\":true}")
+        },
+        6 | 7 | 8 => {
+            if !from_pack(hub, req) { return stale_reply() }
+            try {
+                Shared.with_mutex(hub, { mut s =>
+                    if route == 7 { s.last_poll_ns = now }
+                    match route {
+                        6 => apply_event(mut s, req.body_bytes())?,
+                        7 => apply_metrics(mut s, req.body_bytes())?,
+                        _ => apply_agent_events(mut s, req.body_bytes())?,
+                    }
                 })
-                reply_json(200, "{\"ok\":true,\"agentEventToken\":\"$token\"$extra}")
-            },
-            2 => reply_json(200, poll(hub, req.header("x-mcp-poll"), req.header("x-mcp-dispatch") ?? "")),
-            3 => {
-                if !from_pack(hub, req) { return stale_reply() }
-                let next = req.header("x-mcp-next")
-                let current = if next is .Some(_) { Shared.with_mutex(hub, { s => s.knows(next) }) } else { false }
-                let done = take_results(hub, req.body_bytes(), req.header("x-mcp-dispatch") ?? "", current) catch {
-                    std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid results\"}"),
-                }
-                reply_json(200, move done)
-            },
-            4 => Shared.with_mutex(hub, { s =>
-                let world: str = std.json.encode(s.world)
-                reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()}}")
-            }),
-            5 => {
-                // A world that already has a successor must not disconnect it.
-                if !from_pack(hub, req) { return stale_reply() }
-                Shared.with_mutex(hub, { mut s => s.disconnect() })
-                reply_json(200, "{\"ok\":true}")
-            },
-            6 | 7 => {
-                if !from_pack(hub, req) { return stale_reply() }
-                let metrics = req.route_id == 7
-                try {
-                    Shared.with_mutex(hub, { mut s =>
-                        if metrics { s.last_poll_ns = now }
-                        if metrics { apply_metrics(mut s, req.body_bytes())? } else { apply_event(mut s, req.body_bytes())? }
-                    })
-                } catch {
-                    std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid event\"}"),
-                }
-                reply_json(200, "{\"ok\":true}")
-            },
-            _ => reply_json(200, "{\"ok\":true}"),
-        }
+            } catch {
+                std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid event\"}"),
+            }
+            reply_json(200, "{\"ok\":true}")
+        },
+        _ => reply_json(200, "{\"ok\":true}"),
     }
 }

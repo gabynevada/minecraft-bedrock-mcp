@@ -1,0 +1,430 @@
+/// The `camera` tool: moves players' cameras, as in `src/tools/core/camera.ts`.
+///
+/// Each player's camera belongs to the newest call that named the player. Animations clear it again
+/// some time after their call has returned, unless a newer call has taken it over by then.
+namespace bridge
+
+const CAMERA_DESCRIPTION: str = "Control human players' in-game cameras. Select exact player_name, players, or deliberately all_players:true (snapshots currently online players). Actions: move_to, smooth_move, track_entity, fade, reset, set_mode, sequence. Use scan for agent images. New calls supersede earlier camera timers only for their targets. Cancellation clears only still-owned cameras. reset clears the view; input permissions are changed only by set_mode. Animated actions and sequences auto-clear by default; move_to/set_mode persist until reset."
+
+const CAMERA_EDGE: f64 = 30_000_000.0
+const CAMERA_MODES: [str; 7] = ["first_person", "third_person", "front_view", "enable_movement", "disable_movement", "enable_camera_control", "disable_camera_control"]
+const CAMERA_EASINGS: [str; 4] = ["linear", "smooth", "bounce", "elastic"]
+const CAMERA_COLORS: [str; 5] = ["black", "white", "red", "green", "blue"]
+/// Seconds that an animation takes when the caller does not say.
+const CAMERA_SECONDS: f64 = 3.0
+/// Seconds between the end of an animation and the return to the player's own view.
+const CAMERA_LINGER: f64 = 0.5
+
+// ── Schema ─────────────────────────────────────────────────────────────────
+
+fn camera_member(name: str) -> str {
+    match name {
+        "x" | "z" | "look_at_x" | "look_at_z" => r#"{"type":"number","minimum":-30000000,"maximum":30000000}"#,
+        "y" | "look_at_y" => r#"{"type":"number","minimum":-64,"maximum":320}"#,
+        "entity" => r#"{"type":"string","minLength":1,"maxLength":512,"pattern":"^[^\\r\\n\\u0000]+$"}"#,
+        "pitch" => r#"{"type":"number","minimum":-90,"maximum":90}"#,
+        "yaw" => r#"{"type":"number","minimum":-180,"maximum":180}"#,
+        "duration" => r#"{"type":"number","minimum":0.1,"maximum":60}"#,
+        "easing" => r#"{"type":"string","enum":["linear","smooth","bounce","elastic"]}"#,
+        "color" => r#"{"type":"string","enum":["black","white","red","green","blue"]}"#,
+        "mode" => r#"{"type":"string","enum":["first_person","third_person","front_view","enable_movement","disable_movement","enable_camera_control","disable_camera_control"]}"#,
+        "auto_clear" => r#"{"type":"boolean"}"#,
+        "all_players" => r#"{"type":"boolean","const":true}"#,
+        "player_name" => CAMERA_NAME_SCHEMA,
+        "players" => "{\"minItems\":1,\"maxItems\":100,\"type\":\"array\",\"items\":$CAMERA_NAME_SCHEMA}",
+        // The parts of a fade and a wait.
+        _ => r#"{"type":"number","minimum":0,"maximum":60}"#,
+    }
+}
+
+const CAMERA_NAME_SCHEMA: str = r#"{"type":"string","minLength":1,"maxLength":64,"pattern":"^[^@\\r\\n\\u0000][^\\r\\n\\u0000]*$"}"#
+
+/// One way to write a shot or a call: the names of its needed and of its optional members.
+struct CameraForm { kind: str, needed: str, allowed: str = "" }
+
+fn CameraForm.schema(f: CameraForm, key: str, target: str) -> str {
+    let members: str = "\"$key\":{\"type\":\"string\",\"const\":\"${f.kind}\"}"
+    let needed: str = "\"$key\""
+    for name in name_list(f.needed) {
+        members.push(",\"$name\":${if name == "shots" { camera_shots() } else { camera_member(name) }}")
+        needed.push(",\"$name\"")
+    }
+    for name in name_list(f.allowed) { members.push(",\"$name\":${camera_member(name)}") }
+    if target.len() > 0 {
+        members.push(",\"$target\":${camera_member(target)}")
+        needed.push(",\"$target\"")
+    }
+    "{\"type\":\"object\",\"properties\":{$members},\"required\":[$needed],\"additionalProperties\":false}"
+}
+
+/// Every way to write a shot, or a call except for its players. `more` names what a call adds.
+fn camera_forms(more: str) -> Vec<CameraForm> {
+    let out: Vec<CameraForm> = []
+    let aims = ["", " look_at_x look_at_y look_at_z", " entity", " pitch yaw"]
+    for aim in aims { out.push(CameraForm { kind: "move_to", needed: "x y z$aim" }) }
+    for aim in aims { out.push(CameraForm { kind: "smooth_move", needed: "x y z$aim", allowed: "duration easing$more" }) }
+    for place in ["", " x y z"] { out.push(CameraForm { kind: "track_entity", needed: "entity$place", allowed: "duration easing$more" }) }
+    out.push(CameraForm { kind: "fade", needed: "", allowed: "fade_in fade_hold fade_out color" })
+    out
+}
+
+fn camera_shots() -> str {
+    let shots = camera_forms("")
+    shots.push(CameraForm { kind: "wait", needed: "", allowed: "wait_time" })
+    shots.push(CameraForm { kind: "reset", needed: "" })
+    shots.push(CameraForm { kind: "set_mode", needed: "mode" })
+    let list = shots.map({ f => f.schema("type", "") })
+    "{\"minItems\":1,\"maxItems\":$MAX_STEPS,\"type\":\"array\",\"items\":{\"anyOf\":[${std.text.join(list, ",")}]}}"
+}
+
+fn camera_schema() -> str {
+    let calls = camera_forms(" auto_clear")
+    calls.push(CameraForm { kind: "reset", needed: "" })
+    calls.push(CameraForm { kind: "set_mode", needed: "mode" })
+    calls.push(CameraForm { kind: "sequence", needed: "shots", allowed: "auto_clear" })
+    let list: Vec<str> = []
+    for f in calls { for target in ["player_name", "players", "all_players"] { list.push(f.schema("action", target)) } }
+    "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(list, ",")}]}"
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+/// One thing to do with a camera.
+struct Shot {
+    kind: str
+    /// The command, around the player's quoted name.
+    command: PlayerText
+    /// How long it takes, in seconds.
+    seconds: f64 = 0.0
+}
+
+fn camera_number(args: Fields, name: str, low: f64, high: f64) -> Option<str> fails { BadArgs } {
+    if args.number(name, low, high)? is .Some(n) { .Some(js_number(n)) } else { .None }
+}
+
+/// `x y z` for three members with these names, or `None` when all are absent.
+fn camera_point(args: Fields, before: str) -> Option<str> fails { BadArgs } {
+    let x = camera_number(args, "${before}x", -CAMERA_EDGE, CAMERA_EDGE)?
+    let y = camera_number(args, "${before}y", -64.0, 320.0)?
+    let z = camera_number(args, "${before}z", -CAMERA_EDGE, CAMERA_EDGE)?
+    if x is .None && y is .None && z is .None { return .None }
+    .Some("${need(x, "${before}x")?} ${need(y, "${before}y")?} ${need(z, "${before}z")?}")
+}
+
+/// Whether a text has a line break or a NUL, which must not get into a command.
+fn breaks_command(text: str) -> bool { text.contains("\n") || text.contains("\r") || text.contains("\0") }
+
+fn camera_entity(args: Fields) -> Option<str> fails { BadArgs } {
+    if args.raw("entity") is .None { return .None }
+    let selector = args.filled("entity")?
+    if is_longer(selector, 512) || breaks_command(selector) { fail BadArgs { why: "entity: Invalid string: at most 512 characters, on one line" } }
+    .Some(selector)
+}
+
+/// Where the camera looks: at most one of a point, an entity and two angles.
+fn camera_aim(args: Fields) -> str fails { BadArgs } {
+    let point = camera_point(args, "look_at_")?
+    let entity = camera_entity(args)?
+    let pitch = camera_number(args, "pitch", -90.0, 90.0)?
+    let yaw = camera_number(args, "yaw", -180.0, 180.0)?
+    if pitch.is_some() != yaw.is_some() { fail BadArgs { why: "Provide both pitch and yaw, or neither." } }
+    let ways: u64 = 0
+    for given in [point.is_some(), entity.is_some(), pitch.is_some()] { if given { ways += 1 } }
+    if ways > 1 { fail BadArgs { why: "Aim at a point, at an entity or by pitch and yaw, not at several." } }
+    if point is .Some(at) { return " facing $at" }
+    if entity is .Some(selector) { return " facing $selector" }
+    if pitch is .Some(angle) { " rot $angle ${yaw ?? "0"}" } else { "" }
+}
+
+/// Reads a shot of a known kind. `args` may have the members in `common` besides its own.
+fn Shot.read(args: Fields, kind: str, common: [str]) -> Shot fails { BadArgs } {
+    let names: str = match kind {
+        "move_to" => "x y z look_at_x look_at_y look_at_z entity pitch yaw",
+        "smooth_move" => "x y z look_at_x look_at_y look_at_z entity pitch yaw duration easing",
+        "track_entity" => "entity x y z duration easing",
+        "fade" => "fade_in fade_hold fade_out color",
+        "set_mode" => "mode",
+        "wait" => "wait_time",
+        _ => "",
+    }
+    let known = name_list(names)
+    for name in common { known.push(name.clone()) }
+    args.only(known)?
+    match kind {
+        "reset" => Shot { kind: kind.clone(), command: PlayerText { before: "camera ", after: " clear" } },
+        "wait" => Shot { kind: kind.clone(), command: PlayerText { before: "" }, seconds: args.number("wait_time", 0.0, 60.0)? ?? 1.0 },
+        "set_mode" => Shot { kind: kind.clone(), command: camera_mode(need(args.word("mode", CAMERA_MODES)?, "mode")?) },
+        "fade" => {
+            let parts: Vec<f64> = []
+            for name in ["fade_in", "fade_hold", "fade_out"] { parts.push(args.number(name, 0.0, 60.0)? ?? 1.0) }
+            let color = match args.word("color", CAMERA_COLORS)? ?? "black" {
+                "white" => "255 255 255",
+                "red" => "255 0 0",
+                "green" => "0 255 0",
+                "blue" => "0 0 255",
+                _ => "0 0 0",
+            }
+            let after = " fade time ${js_number(parts[0])} ${js_number(parts[1])} ${js_number(parts[2])} color $color"
+            Shot { kind: kind.clone(), command: PlayerText { before: "camera ", after }, seconds: parts[0] + parts[1] + parts[2] }
+        },
+        _ => {
+            let place = camera_point(args, "")?
+            let after: str = " set minecraft:free"
+            let seconds = 0.0
+            if kind != "move_to" {
+                seconds = args.number("duration", 0.1, 60.0)? ?? CAMERA_SECONDS
+                let easing = match args.word("easing", CAMERA_EASINGS)? ?? "smooth" {
+                    "linear" => "linear",
+                    "bounce" => "out_bounce",
+                    "elastic" => "out_elastic",
+                    _ => "in_out_cubic",
+                }
+                after.push(" ease ${js_number(seconds)} $easing")
+            }
+            if kind != "track_entity" { let _ = need(place.clone(), "x, y, z")? }
+            if place is .Some(at) { after.push(" pos $at") }
+            after.push(camera_aim(args)?)
+            if kind == "track_entity" { let _ = need(args.raw("entity"), "entity")? }
+            Shot { kind: kind.clone(), command: PlayerText { before: "camera ", after }, seconds }
+        },
+    }
+}
+
+fn camera_mode(mode: str) -> PlayerText {
+    let preset = match mode {
+        "first_person" | "third_person" => mode.clone(),
+        "front_view" => "third_person_front",
+        _ => "",
+    }
+    if preset.len() > 0 { return PlayerText { before: "camera ", after: " set minecraft:$preset" } }
+    let what = if mode.ends_with("movement") { "movement" } else { "camera" }
+    let on = if mode.starts_with("enable") { "enabled" } else { "disabled" }
+    PlayerText { before: "inputpermission set ", after: " $what $on" }
+}
+
+/// A checked call.
+struct CameraCall {
+    shots: Vec<Shot>
+    /// The players as the caller named them, or `None` for everyone online.
+    players: Option<Vec<str>>
+    is_sequence: bool
+    /// Seconds until an animation is cleared once its call is over, if it is.
+    clear_after: Option<f64> = .None
+    /// Whether a sequence clears the cameras itself.
+    auto_clear: bool = true
+}
+
+fn camera_name(text: str) -> bool {
+    text.len() > 0 && !is_longer(text, 64) && !text.starts_with("@") && !breaks_command(text)
+}
+
+/// Reads the one member that says whose cameras to use.
+fn camera_players(args: Fields) -> Option<Vec<str>> fails { BadArgs } {
+    let ways: u64 = 0
+    for name in ["player_name", "players", "all_players"] { if args.raw(name) is .Some(_) { ways += 1 } }
+    if ways != 1 { fail BadArgs { why: "Name the players with exactly one of player_name, players and all_players:true." } }
+    if args.flag("all_players")? is .Some(all) {
+        if !all { fail BadArgs { why: "all_players: Invalid input: expected true" } }
+        return .None
+    }
+    let names: Vec<str> = []
+    if args.text("player_name")? is .Some(name) { names.push(name) } else {
+        player_strings(args, "players")?
+        let list = std.json.Cursor.new(args.raw("players") ?? "[]")
+        while (list.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(item) { names.push(item.as_str() ?? "") }
+        if names.len() == 0 || names.len() > 100 { fail BadArgs { why: "players: Invalid input: expected 1 to 100 names" } }
+    }
+    for name in names { if !camera_name(name) { fail BadArgs { why: "Invalid player name: 1 to 64 characters on one line, not a selector" } } }
+    .Some(names)
+}
+
+fn CameraCall.read(args: Fields) -> CameraCall fails { BadArgs } {
+    let actions = ["move_to", "smooth_move", "track_entity", "fade", "reset", "set_mode", "sequence"]
+    let action = need(args.word("action", actions)?, "action")?
+    let players = camera_players(args)?
+    let common: Vec<str> = ["action", "player_name", "players", "all_players"]
+    let animated = action == "smooth_move" || action == "track_entity"
+    if animated || action == "sequence" { common.push("auto_clear") }
+    let auto_clear = args.flag("auto_clear")? ?? true
+    if action != "sequence" {
+        let shot = Shot.read(args, action, common)?
+        let clear_after: Option<f64> = if animated && auto_clear { .Some(shot.seconds + CAMERA_LINGER) } else { .None }
+        return CameraCall { shots: [shot], players, is_sequence: false, clear_after }
+    }
+    common.push("shots")
+    args.only(common)?
+    let listed = Fields {}
+    listed.set("steps", need(args.raw("shots"), "shots")?)
+    let shots: Vec<Shot> = []
+    for given in step_list(listed) catch { BadArgs { why } => fail BadArgs { why: why.replace("steps", "shots") } } {
+        let kind = need(given.word("type", ["move_to", "smooth_move", "track_entity", "fade", "wait", "reset", "set_mode"])?, "type")?
+        shots.push(Shot.read(given, kind, ["type"]) catch { BadArgs { why } => fail BadArgs { why: "shots.${shots.len()}.$why" } })
+    }
+    CameraCall { shots, players, is_sequence: true, auto_clear }
+}
+
+// ── Who controls which camera ──────────────────────────────────────────────
+
+/// The players whose cameras one call controls. Newer calls take players over.
+struct CameraHold {
+    serial: u64
+    targets: Vec<str>
+    /// When to clear the cameras. `None` while the call still runs.
+    clear_at: Option<u64> = .None
+    /// The clearing command that the pack has not answered yet, and when it was sent. They go out
+    /// one by one.
+    clearing: Option<(str, u64)> = .None
+}
+
+fn CameraHold.let_go(mut c: CameraHold, names: [str]) { c.targets = c.targets.filter({ t => !is_among(names, t) }) }
+
+fn State.hold_cameras(mut s: State, targets: Vec<str>) -> u64 {
+    for c in mut s.cameras { c.let_go(targets) }
+    s.cameras.retain({ c => c.clear_at is .None || c.targets.len() > 0 })
+    s.next_id += 1
+    s.cameras.push(CameraHold { serial: s.next_id, targets: targets.clone() })
+    s.next_id
+}
+
+/// The players that a call still controls.
+fn State.held_cameras(s: State, serial: u64) -> Vec<str> {
+    if s.cameras.find_index({ c => c.serial == serial }) is .Some(i) { s.cameras[i].targets.clone() } else { [] }
+}
+
+fn State.release_cameras(mut s: State, serial: u64) { s.cameras.retain({ c => c.serial != serial }) }
+
+fn State.release_camera(mut s: State, serial: u64, name: str) {
+    for c in mut s.cameras { if c.serial == serial { c.let_go([name.clone()]) } }
+}
+
+fn clear_command(name: str) -> str { "camera ${quoted(name)} clear" }
+
+/// Queues the clearing commands whose time has come. Nobody waits for their answers.
+fn State.clear_due_cameras(mut s: State, now: u64) {
+    for i in 0..s.cameras.len() {
+        let due = s.cameras[i].clear_at ?? continue
+        if now < due || s.cameras[i].targets.len() == 0 { continue }
+        if s.cameras[i].clearing is .Some(sent) && now < sent.1 + TASK_TIMEOUT_NS { continue }
+        let name = s.cameras[i].targets[0].clone()
+        s.cameras[i].targets.drop_front(1)
+        let id = s.push_task(command_task(clear_command(name)), 1)
+        s.cameras[i].clearing = .Some((id, now))
+    }
+    s.cameras.retain({ c => c.clear_at is .None || c.targets.len() > 0 })
+}
+
+/// Notes the answer to a clearing command, which lets the next one go.
+fn State.camera_answered(mut s: State, id: str) {
+    for c in mut s.cameras {
+        let mine = if c.clearing is .Some(sent) { sent.0 == id } else { false }
+        if mine { c.clearing = .None }
+    }
+}
+
+// ── Running ────────────────────────────────────────────────────────────────
+
+/// A call that has its cameras.
+struct CameraRun { serial: u64, targets: Vec<str>, link: Link }
+
+fn CameraRun.held(r: CameraRun, hub: Shared<Mutex<State>>) -> Vec<str> { Shared.with_mutex(hub, { s => s.held_cameras(r.serial) }) }
+
+/// Does one shot for every player still held. `None` means that the connection is over.
+fn CameraRun.shoot(r: CameraRun, hub: Shared<Mutex<State>>, shot: Shot) -> Option<Outcome> needs { std.sys.Clock } {
+    if r.link.is_over(hub) { return .None }
+    if r.held(hub).len() == 0 { return .Some(cancelled("Camera action superseded by a newer call")) }
+    if shot.kind == "wait" {
+        if !r.link.sleep(hub, shot.seconds) { return .None }
+        return .Some(Outcome { success: true, message: "Waited ${js_number(shot.seconds)}s" })
+    }
+    let result = Outcome { success: true, message: "Camera ${shot.kind}" }
+    let parts: Vec<str> = []
+    for target in r.targets {
+        if r.link.is_over(hub) { return .None }
+        if !r.held(hub).contains(target) { continue }
+        let got = run_command(hub, shot.command.with(quoted(target)))
+        parts.push(got.nested())
+        if !got.success {
+            result = got
+            break
+        }
+    }
+    result.data = "{\"results\":[${std.text.join(parts, ",")}]}"
+    .Some(result)
+}
+
+fn CameraRun.play(r: CameraRun, hub: Shared<Mutex<State>>, c: CameraCall) -> Option<Outcome> needs { std.sys.Clock } {
+    let result = Outcome { success: true, message: "" }
+    let parts: Vec<str> = []
+    for shot in c.shots {
+        let got = r.shoot(hub, shot)?
+        parts.push(got.nested())
+        if !got.success {
+            result = got
+            break
+        }
+        if shot.kind != "wait" && !r.link.sleep(hub, shot.seconds) { return .None }
+    }
+    result.message = "Camera sequence: ${parts.len()}/${c.shots.len()} shots executed"
+    let data: str = "{\"results\":[${std.text.join(parts, ",")}],\"skipped\":${c.shots.len() - parts.len()}"
+    if c.auto_clear {
+        let cleared: Vec<str> = []
+        let failing = false
+        while !r.link.is_over(hub) {
+            let name = r.held(hub).get_cloned(0) ?? break
+            Shared.with_mutex(hub, { mut s => s.release_camera(r.serial, name) })
+            let got = run_command(hub, clear_command(name))
+            cleared.push(got.nested())
+            if !got.success { failing = true }
+            if got.outcome == "unknown" { result.outcome = "unknown" }
+        }
+        if failing {
+            result.success = false
+            result.message = "Camera sequence cleanup failed"
+            if result.code.len() == 0 { result.code = "TOOL_ERROR" }
+            data.push(",\"cleanup\":[${std.text.join(cleared, ",")}]")
+        }
+    }
+    data.push("}")
+    result.data = data
+    .Some(result)
+}
+
+/// The result of a call whose connection ended. Its cameras can no longer be cleared.
+fn CameraRun.cut_short(r: CameraRun, hub: Shared<Mutex<State>>) -> Outcome {
+    let cleanup = r.held(hub).map({ _ => no_pack().nested() })
+    Shared.with_mutex(hub, { mut s => s.release_cameras(r.serial) })
+    let result = cancelled("Camera cancelled; cleanup attempted for still-owned targets")
+    result.data = "{\"targets\":${names_json(r.targets)},\"cleanup\":[${std.text.join(cleanup, ",")}]}"
+    result
+}
+
+fn names_json(names: Vec<str>) -> str { "[${std.text.join(names.map({ n => quoted(n) }), ",")}]" }
+
+fn camera(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    let c = CameraCall.read(args)?
+    if !is_online(hub) { fail failed("Minecraft world not connected") }
+    let link = current_link(hub)
+    let online = Shared.with_mutex(hub, { s => s.players.map({ p => p.name.clone() }) })
+    let targets: Vec<str> = []
+    for name in c.players ?? online.clone() { if !targets.contains(name) { targets.push(name.clone()) } }
+    if targets.len() == 0 { fail failed("No players online for camera action") }
+    let missing = targets.filter({ name => !online.contains(name) })
+    if missing.len() > 0 { fail failed("Players not online: ${std.text.join(missing, ", ")}") }
+    let r = CameraRun { serial: Shared.with_mutex(hub, { mut s => s.hold_cameras(targets) }), targets, link }
+    let got = if c.is_sequence { r.play(hub, c) } else { r.shoot(hub, c.shots[0]) }
+    let .Some(result) = got else { return r.cut_short(hub) }
+    if result.outcome != "unknown" && link.is_over(hub) { return r.cut_short(hub) }
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { mut s =>
+        if result.success && c.clear_after is .Some(seconds) {
+            for hold in mut s.cameras { if hold.serial == r.serial { hold.clear_at = .Some(now + (seconds * 1.0e9).to_u64()) } }
+        } else {
+            s.release_cameras(r.serial)
+        }
+    })
+    let whole = result.clone()
+    if !whole.success { whole.retryable = .Some(false) }
+    let data = if whole.data.len() > 0 { "${whole.data[..whole.data.len() - 1]}," } else { "{" }
+    whole.data = "$data\"targets\":${names_json(r.targets)}}"
+    whole
+}
