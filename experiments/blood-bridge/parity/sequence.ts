@@ -18,6 +18,9 @@ import { resolve } from "node:path";
 import type { Task } from "../../../src/transport/pack-bridge.js";
 import { decodePng, option } from "./harness.js";
 import {
+  hiddenOutcome,
+  hideReceipts,
+  random,
   readRetained,
   rpc,
   startPair,
@@ -88,46 +91,13 @@ const KNOWN: Record<
     applies: (ts) =>
       JSON.stringify(ts.envelope ?? null).includes("minecraft://operations/"),
     settle: (ts, blood) => {
-      const receipt = String.raw`\. Reconcile receipt: minecraft://operations/[\w-]+`;
-      const change = (r: Result, ...rules: Array<[RegExp, string]>) => {
-        let text = JSON.stringify(r.envelope);
-        for (const [from, to] of rules) text = text.replace(from, to);
-        r.envelope = JSON.parse(text) as JsonObject;
-      };
-      change(
-        ts,
-        [/PackTaskError: /g, ""],
-        [
-          new RegExp(
-            String.raw`Task timed out \(10000ms\); outcome (\w+): \w+${receipt}`,
-            "g"
-          ),
-          "<timeout $1>",
-        ],
-        [
-          new RegExp(String.raw`Pack disconnected: [\w ]+${receipt}`, "g"),
-          "<disconnected>",
-        ],
-        [new RegExp(receipt, "g"), ""]
-      );
-      const time = "The pack did not answer in time";
-      change(
-        blood,
-        [
-          new RegExp(`${time}\\. The effect is unknown\\.`, "g"),
-          "<timeout unknown>",
-        ],
-        [
-          new RegExp(`${time}\\. It had not started the task\\.`, "g"),
-          "<timeout not_started>",
-        ],
-        [
-          /The pack disconnected\. (?:The effect is unknown|It had not started the task)\./g,
-          "<disconnected>",
-        ]
+      [ts.envelope, blood.envelope] = hideReceipts(
+        ts.envelope!,
+        blood.envelope!
       );
     },
   },
+  hiddenOutcome: { ...hiddenOutcome, parts: ["random"] },
   noPortInMessage: {
     reason:
       "Blood's tools do not know the pack port, so a command without a pack says 'this bridge' instead.",
@@ -159,7 +129,7 @@ const KNOWN: Record<
   },
   unsupported: {
     reason:
-      "Blood lacks some tools (agent, agent_goal, jobs, minecraft_wiki) and options (managed players, scan plans, spawns that are not owned). It refuses a sequence with such a step before anything runs.",
+      "Blood lacks some tools (agent, agent_goal, minecraft_wiki) and options (managed players, scan plans). It refuses a sequence with such a step before anything runs.",
     parts: ["steps"],
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts the arguments");
@@ -248,7 +218,7 @@ function settleValues(
     Object.entries(value).map(([key, v]) => {
       if (key === "id" && typeof v === "string" && ids.has(v))
         return [key, "TASK"];
-      if (/^(?:timestamp|startedAt|completedAt)$/.test(key)) {
+      if (/^(?:timestamp|startedAt|completedAt|server_time)$/.test(key)) {
         assert(typeof v === "number");
         assert(v >= since - 2 && v <= Date.now() + 2, `odd time ${v}`);
         return [key, "NOW"];
@@ -1245,6 +1215,8 @@ const everyTool: Array<[string, JsonObject, string?]> = [
   ["system", screen("clear_title"), "action"],
   ["camera", { action: "reset", ...gaby }, "action"],
   ["batch", { commands: ["say a", "say b"] }],
+  ["jobs", { action: "capabilities" }, "action"],
+  ["entities", { op: "spawn", entityType: "pig", count: 3, ...at }, "op"],
 ];
 const inline = ([tool, args, key]: (typeof everyTool)[number]): JsonObject => {
   const { [key ?? ""]: kind, ...rest } = args;
@@ -1424,7 +1396,6 @@ const refusedCases: Case[] = [
 const unsupportedCases: Case[] = [
   step("agent", { action: "list" }),
   step("agent_goal", { action: "list" }),
-  step("jobs", { action: "capabilities" }),
   step("minecraft_wiki", { action: "search", query: "a" }),
   step("player", { action: "get_info", agent: "a" }),
   step("player", { action: "get_info", agent_id: "a" }),
@@ -1433,7 +1404,6 @@ const unsupportedCases: Case[] = [
     bounds: { min: at, max: at },
     render: { format: "plans" },
   }),
-  step("entities", { op: "spawn", entityType: "pig", count: 1, ...at }),
 ].map((bad) => ({
   tool: "sequence",
   args: seq(run("say a"), bad),
@@ -1871,16 +1841,6 @@ const droppedCases: Case[] = [
 ];
 
 // ── Generated cases ────────────────────────────────────────────────────────
-
-/** A small seeded generator (mulberry32), so that a seed always gives the same calls. */
-function random(seed: number): () => number {
-  return () => {
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 /** Calls of the new tools that are fine as they are. */
 const newTools: Array<[string, JsonObject]> = [

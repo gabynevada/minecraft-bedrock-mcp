@@ -1,12 +1,12 @@
 /// The `entities` tool: find, count, remove, tag and spawn overworld entities, as in
-/// `src/tools/core/entities.ts` and `spawn.ts`. A spawn must set `owned`: any other spawn runs as a
-/// job of the pack, and this bridge has no jobs.
+/// `src/tools/core/entities.ts` and `spawn.ts`. The pack keeps the entities of an owned spawn as a
+/// group. Any other spawn is a batch of `summon` commands.
 namespace bridge
 
-const ENTITIES_DESCRIPTION: str = "Query/filter/operate on overworld entities. spawn requires entityType,count,x,y,z and owned:true; optional radius,pattern:ring/grid/scatter,y_offset,seed. It captures exact IDs and returns group_id. group_query/group_remove require that handle and the same credentials; cleanup never uses broad filters. Missing/unloaded IDs remain reported and retained for retry. Groups survive bridge reconnects, not world restarts; 128 retained groups, empty receipts expire after ten minutes. query returns max 64; count counts matches; remove despawns matches (players skipped); tag_add/tag_remove require tagName. Non-group operations require entityType, maxDistance+location, closest, or tags. Search origin defaults to the first player."
+const ENTITIES_DESCRIPTION: str = "Query/filter/operate on overworld entities. spawn requires entityType,count,x,y,z; optional radius,pattern:ring/grid/scatter,y_offset,seed. Set owned:true to capture exact IDs and return group_id. group_query/group_remove require that handle and the same credentials; cleanup never uses broad filters. Missing/unloaded IDs remain reported and retained for retry. Groups survive bridge reconnects, not world restarts; 128 retained groups, empty receipts expire after ten minutes. query returns max 64; count counts matches; remove despawns matches (players skipped); tag_add/tag_remove require tagName. Non-group operations require entityType, maxDistance+location, closest, or tags. Search origin defaults to the first player."
 
 /// The branches that do not depend on filters.
-const ENTITIES_GROUP_SCHEMAS: str = r##"{"type":"object","properties":{"op":{"type":"string","const":"spawn"},"radius":{"type":"number","minimum":0,"description":"spawn: spread radius (default 6)"},"pattern":{"type":"string","enum":["ring","grid","scatter"],"description":"spawn: placement pattern (default ring)"},"y_offset":{"type":"number","description":"spawn: offset from center Y (default 0)"},"owned":{"type":"boolean","const":true,"description":"spawn: record exact IDs for safe group cleanup"},"seed":{"type":"integer","minimum":0,"maximum":4294967295,"description":"spawn: reproducible scatter seed"},"entityType":{"minLength":1,"$ref":"#/$defs/entityType"},"count":{"type":"number","minimum":1,"maximum":200,"description":"spawn: entity count (1-200)"},"x":{"$ref":"#/$defs/x"},"y":{"$ref":"#/$defs/y"},"z":{"$ref":"#/$defs/z"}},"required":["op","entityType","count","x","y","z","owned"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"group_query"},"group_id":{"$ref":"#/$defs/group"}},"required":["op","group_id"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"group_remove"},"group_id":{"$ref":"#/$defs/group"}},"required":["op","group_id"],"additionalProperties":false}"##
+const ENTITIES_GROUP_SCHEMAS: str = r##"{"type":"object","properties":{"op":{"type":"string","const":"spawn"},"radius":{"type":"number","minimum":0,"description":"spawn: spread radius (default 6)"},"pattern":{"type":"string","enum":["ring","grid","scatter"],"description":"spawn: placement pattern (default ring)"},"y_offset":{"type":"number","description":"spawn: offset from center Y (default 0)"},"owned":{"type":"boolean","description":"spawn: record exact IDs for safe group cleanup"},"seed":{"type":"integer","minimum":0,"maximum":4294967295,"description":"spawn: reproducible scatter seed"},"entityType":{"minLength":1,"$ref":"#/$defs/entityType"},"count":{"type":"number","minimum":1,"maximum":200,"description":"spawn: entity count (1-200)"},"x":{"$ref":"#/$defs/x"},"y":{"$ref":"#/$defs/y"},"z":{"$ref":"#/$defs/z"}},"required":["op","entityType","count","x","y","z"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"group_query"},"group_id":{"$ref":"#/$defs/group"}},"required":["op","group_id"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"group_remove"},"group_id":{"$ref":"#/$defs/group"}},"required":["op","group_id"],"additionalProperties":false}"##
 const ENTITIES_SCHEMA_PARTS: str = r##"{"none":{"not":{}},"entityType":{"type":"string","description":"Entity type id filter, e.g. minecraft:zombie, minecraft:item"},"x":{"type":"number","description":"Center X (search origin)"},"y":{"type":"number","description":"Center Y (search origin)"},"z":{"type":"number","description":"Center Z (search origin)"},"maxDistance":{"type":"number","minimum":0,"description":"Search radius in blocks from the center"},"closest":{"type":"number","minimum":1,"description":"Limit to the N nearest entities to the center"},"tags":{"type":"array","items":{"type":"string","description":"Tag"},"description":"Entity must have ALL listed tags"},"tagName":{"type":"string","minLength":1,"description":"Tag to add/remove (required for tag_add/tag_remove)"},"group":{"type":"string","minLength":1,"format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$","description":"Owned group handle from spawn; scoped to these credentials"}}"##
 
 const ENTITIES_ERROR: str = "Entities error: "
@@ -55,7 +55,10 @@ fn entities(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
     let ops = ["query", "count", "remove", "tag_add", "tag_remove", "spawn", "group_query", "group_remove"]
     let op = need(args.word("op", ops)?, "op")?
     match op {
-        "spawn" => spawn_owned(hub, SpawnArgs.read(args)?)?,
+        "spawn" => {
+            let s = SpawnArgs.read(args)?
+            if s.owned { spawn_owned(hub, s)? } else { spawn_free(hub, s)? }
+        },
         "group_query" | "group_remove" => entities_group(hub, args, op)?,
         _ => search_entities(hub, args, op)?,
     }
@@ -215,9 +218,9 @@ fn group_outcome(got: Answer, removing: bool) -> Outcome fails { std.json.Bad } 
     result
 }
 
-// ── Owned spawns ───────────────────────────────────────────────────────────
+// ── Spawns ─────────────────────────────────────────────────────────────────
 
-/// A checked owned spawn.
+/// A checked spawn.
 struct SpawnArgs {
     /// As the caller wrote it.
     entity: str
@@ -226,13 +229,12 @@ struct SpawnArgs {
     radius: f64
     pattern: str
     seed: Option<i64>
+    /// Whether the pack keeps the entities as a group.
+    owned: bool
 }
 
 fn SpawnArgs.read(args: Fields) -> SpawnArgs fails { BadArgs } {
     args.only(["op", "entityType", "count", "x", "y", "z", "radius", "pattern", "y_offset", "owned", "seed"])?
-    if !need(args.flag("owned")?, "owned")? {
-        fail BadArgs { why: "owned: Invalid input: expected true. This bridge only spawns owned groups." }
-    }
     let count = need(args.number("count", 1.0, 200.0)?, "count")?
     let y = need(entities_number(args, "y")?, "y")?
     SpawnArgs {
@@ -246,6 +248,7 @@ fn SpawnArgs.read(args: Fields) -> SpawnArgs fails { BadArgs } {
         radius: args.number("radius", 0.0, std.f64.MAX)? ?? 6.0
         pattern: args.word("pattern", ["ring", "grid", "scatter"])? ?? "ring"
         seed: args.whole("seed", 0, 4_294_967_295)?
+        owned: args.flag("owned")? ?? false
     }
 }
 
@@ -333,15 +336,20 @@ fn hex_byte(b: u8) -> str {
     "${digits[high..high + 1]}${digits[low..low + 1]}"
 }
 
+/// A random seed made of the bytes that [[uuid_from]] leaves.
+fn luck_from(bytes: [u8]) -> u64 {
+    let luck: u64 = 0
+    for i in 16..20u64 { luck = luck * 256 + bytes[i].to_u64() }
+    luck
+}
+
 /// Spawns a group while a temporary ticking area keeps its chunks loaded. The task is sent once:
 /// after an answer that never came, a second one could double the group.
 fn spawn_owned(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.sys.Clock } fails { Outcome } {
     need_world(hub, .None)?
     let bytes = fresh_bytes(hub)
     let group = uuid_from(bytes)
-    let luck: u64 = 0
-    for i in 16..20u64 { luck = luck * 256 + bytes[i].to_u64() }
-    let points = s.layout(luck)
+    let points = s.layout(luck_from(bytes))
     let places: Vec<str> = []
     for p in points { places.push(point_json(p)) }
     let kind: str = std.json.encode(with_namespace(s.entity))
@@ -389,6 +397,59 @@ fn SpawnArgs.outcome(s: SpawnArgs, got: Answer, group: str) -> Outcome fails { s
     if spawned <= 0.0 || failures > 0 {
         result.success = false
         result.code = "TOOL_ERROR"
+    }
+    result
+}
+
+/// Summons the entities with one batch of commands, while a temporary ticking area keeps their chunks
+/// loaded.
+fn spawn_free(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+    need_world(hub, .None)?
+    let points = s.layout(luck_from(fresh_bytes(hub)))
+    let commands: Vec<str> = []
+    for p in points { commands.push("summon ${s.entity} ${show_number(p.x)} ${show_number(p.y)} ${show_number(p.z)}") }
+    let link = current_link(hub)
+    let area = AreaBox.around(points).hold(hub, link) catch {
+        WorldChanged {} => fail not_started("Spawn error: $WORLD_CHANGED", "WORLD_CHANGED", false),
+    }
+    let batch = run_batch(hub, link, commands, false)
+    area.release(hub)
+    s.batch_outcome(batch) catch { std.json.Bad { .. } => failed(BAD_RESULT) }
+}
+
+/// Turns the result of the batch into the tool's result.
+fn SpawnArgs.batch_outcome(s: SpawnArgs, batch: Outcome) -> Outcome fails { std.json.Bad } {
+    let data = Fields {}
+    if batch.data.len() > 0 && batch.data != "null" { data.merge(batch.data)? }
+    let count = s.count.to_f64()
+    let counted = number_in(batch.data, "succeeded")
+    let spawned = counted ?? if batch.success { count } else { 0.0 }
+    let failures = number_in(batch.data, "failed") ?? if batch.success { 0.0 } else { count }
+    if counted is .Some(n) { data.set("successful", js_number(n)) }
+    data.set("totalCommands", "${s.count}")
+    data.set_str("entity", s.entity)
+    data.set("requested", "${s.count}")
+    data.set("spawned", js_number(spawned))
+    data.set_str("pattern", s.pattern)
+    data.set("radius", js_number(s.radius))
+    if batch.outcome == "unknown" || batch.outcome == "not_started" || batch.outcome == "cancelled" {
+        let result = batch.clone()
+        result.success = false
+        result.retryable = .Some(batch.outcome == "not_started" && batch.retryable == .Some(true))
+        result.data = data.json()
+        return result
+    }
+    data.set("failed", js_number(failures))
+    data.set("center", point_json(s.center))
+    let at = "(${show_number(s.center.x)}, ${show_number(s.center.y)}, ${show_number(s.center.z)})"
+    let message: str = "Spawned ${js_number(spawned)}/${s.count} ${s.entity} (${s.pattern}, radius ${js_number(s.radius)}) around $at."
+    if failures > 0.0 { message.push(" ${js_number(failures)} failed (likely unloaded chunk or invalid entity).") }
+    let result = done(message, data)
+    if !batch.success || spawned != count {
+        result.success = false
+        result.code = "TOOL_ERROR"
+        result.outcome = "partial"
+        result.retryable = .Some(false)
     }
     result
 }

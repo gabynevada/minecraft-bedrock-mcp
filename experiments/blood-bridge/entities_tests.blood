@@ -25,11 +25,24 @@ test "entities checks the members of each op" {
     assert refusal("entities", r#"{"op":"group_query","group_id":"nope"}"#) == "group_id: Invalid UUID"
 }
 
-test "only owned spawns are accepted" {
+test "a spawn without a group needs no more than a place and a number" {
     let free = r#"{"op":"spawn","entityType":"pig","count":4,"x":0,"y":64,"z":0}"#
-    assert refusal("entities", free) == "owned: Required"
-    assert refusal("entities", free.replace("\"z\":0", "\"z\":0,\"owned\":false")).starts_with("owned: Invalid input")
-    assert refusal("entities", free.replace("\"z\":0", "\"z\":0,\"owned\":true")) == ""
+    assert refusal("entities", free) == "" && refusal("entities", free.replace("\"z\":0", "\"z\":0,\"owned\":false")) == ""
+    assert refusal("entities", free.replace("\"z\":0", "\"z\":0,\"owned\":1")).starts_with("owned: Invalid input")
+    assert !SpawnArgs.read(read_args(free, "arguments")?)?.owned && SpawnArgs.read(spawn_args(""))?.owned
+}
+
+test "a spawn without a group tells what its batch did" {
+    let s = SpawnArgs.read(spawn_args(",\"y_offset\":0.5"))?
+    let all = s.batch_outcome(Outcome { success: true, message: "", data: r#"{"succeeded":4,"failed":0}"# })?
+    assert all.success && all.message == "Spawned 4/4 pig (ring, radius 6) around (0.5, 65.4, -0.5)."
+    let some = s.batch_outcome(Outcome { success: false, message: "", data: r#"{"succeeded":3,"failed":1}"#, outcome: "partial" })?
+    assert !some.success && some.outcome == "partial" && some.message.ends_with(" 1 failed (likely unloaded chunk or invalid entity).")
+    let none = s.batch_outcome(failed("JOB_CAPACITY"))?
+    assert none.message.starts_with("Spawned 0/4 pig") && none.outcome == "partial" && none.retryable == .Some(false)
+    let lost = s.batch_outcome(unanswered("Oh: ", NoAnswer { sent: true, lost: true }))?
+    assert lost.message.starts_with("Oh: The pack disconnected.") && lost.outcome == "unknown" && lost.detail("spawned") == "0"
+    assert s.batch_outcome(not_started("no", "A", true))?.retryable == .Some(true)
 }
 
 test "spawns stand on whole coordinates in a ring, a grid or a pile" {

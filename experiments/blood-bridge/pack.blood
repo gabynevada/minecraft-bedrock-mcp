@@ -153,6 +153,7 @@ fn apply_agent_events(mut s: State, body: [u8]) fails { std.json.Bad } {
     if !s.features.job_events || (text_member(given, "generation") ?? "") != s.job_world { return }
     let jobs = member(given, "jobs") ?? return
     while jobs.next_elem()? is .Some(job) {
+        if (text_member(job, "scope") ?? "") != JOB_SCOPE { continue }
         if s.ended_jobs.len() >= MAX_ENDED_JOBS { s.ended_jobs.drop_front(1) }
         s.ended_jobs.push(job.field("id")?.as_str()?)
     }

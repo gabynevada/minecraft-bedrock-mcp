@@ -1,5 +1,6 @@
 /// The `batch` tool: many commands in one call. They run as one job inside the pack, as in
-/// `src/tools/core/batch.ts` and `JobService.commands` of `src/jobs/service.ts`.
+/// `src/tools/core/batch.ts` and `JobService.commands` of `src/jobs/service.ts`. `jobs.blood` has the
+/// requests about a job.
 namespace bridge
 
 const BATCH_DESCRIPTION: str = "Run many raw Minecraft commands in ONE call (server-side, throttled, chunk-loaded). Pass `commands` as an array of command strings (no leading slash). Block-affecting commands with absolute coordinates are kept chunk-loaded automatically. Returns a per-command success tally plus failures. Use this instead of issuing many execute_command calls (e.g. hundreds of fill/summon)."
@@ -13,13 +14,10 @@ const JOB_PAGE: u64 = 512
 const JOB_PAGE_BYTES: u64 = 200_000
 /// Only smaller batches list the result of every command.
 const BATCH_DETAIL: u64 = 25
-/// Who owns the jobs of this bridge.
-const JOB_SCOPE: str = "admin:admin"
-const JOB_ERROR: str = "JOB_TRANSPORT_UNAVAILABLE: "
 /// Seconds between two looks at a job when the pack does not report its end, and the longest wait
-/// for that report.
+/// for that report in milliseconds.
 const JOB_POLL: f64 = 0.1
-const JOB_WAIT_NS: u64 = 1_000_000_000
+const JOB_WAIT_MS: u64 = 1000
 
 // ── Reading ────────────────────────────────────────────────────────────────
 
@@ -33,12 +31,15 @@ fn read_commands(args: Fields) -> Vec<str> fails { BadArgs } {
     } catch { std.json.Bad { .. } => fail BadArgs { why: "commands: Invalid JSON" } }
     if out.len() == 0 { fail BadArgs { why: "commands: Too small: expected array to have >=1 items" } }
     if out.len() > MAX_COMMANDS { fail BadArgs { why: "commands: Too big: expected array to have <=$MAX_COMMANDS items" } }
-    for i in 0..out.len() {
-        if is_longer(out[i], MAX_COMMAND_CHARS) { fail BadArgs { why: "commands.$i: Too big: expected string to have <=$MAX_COMMAND_CHARS characters" } }
-        // The schema counts characters, but the job counts as JavaScript does.
-        if utf16_len(out[i]) > MAX_COMMAND_CHARS { fail BadArgs { why: "commands.$i: Command exceeds $MAX_COMMAND_CHARS characters" } }
-    }
+    for i in 0..out.len() { check_command(out[i], "commands.$i")? }
     out
+}
+
+/// Refuses a command that is too long for a job. `at` names it in the message.
+fn check_command(command: str, at: str) fails { BadArgs } {
+    if is_longer(command, MAX_COMMAND_CHARS) { fail BadArgs { why: "$at: Too big: expected string to have <=$MAX_COMMAND_CHARS characters" } }
+    // The schema counts characters, but the job counts as JavaScript does.
+    if utf16_len(command) > MAX_COMMAND_CHARS { fail BadArgs { why: "$at: Command exceeds $MAX_COMMAND_CHARS characters" } }
 }
 
 /// What JavaScript's `\s` and `trim` count as space.
@@ -111,48 +112,11 @@ fn commands_box(commands: Vec<str>) -> Option<AreaBox> {
 struct PackJob {
     link: Link
     id: str
+    generation: str
     /// `"job_id":..,"generation":..`.
     key: str
-    /// Whether the pack says when a job ends, and does so for this world.
+    /// Whether the pack says when a job ends.
     reports: bool
-    can_wait: bool
-}
-
-/// One request about a job.
-struct JobRequest {
-    action: str
-    /// The job's own members, `PackJob.key`. A failure repeats them.
-    key: str = ""
-    /// Other members, each after a comma.
-    more: str = ""
-    /// The commands to run, as a JSON array or empty.
-    operations: str = ""
-}
-
-fn JobRequest.task(r: JobRequest) -> str {
-    let task: str = "\"type\":\"jobOp\",\"scope\":\"$JOB_SCOPE\",\"input\":{\"action\":\"${r.action}\""
-    if r.key.len() > 0 { task.push(",${r.key}") }
-    task.push(r.more)
-    if r.operations.len() == 0 { return "$task}" }
-    let hash: str = ""
-    for byte in std.crypto.sha256(r.operations) { hash.push(hex_byte(byte)) }
-    "$task,\"operations\":${r.operations}},\"hash\":\"$hash\""
-}
-
-fn JobRequest.send(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outcome needs { std.sys.Clock } {
-    let got = ask_on(hub, link, JOB_ERROR, r.task()) catch {
-        lost => {
-            let told = lost.clone()
-            told.data = "{${r.key}}"
-            return told
-        },
-    }
-    Outcome {
-        success: !got.failed
-        message: got.message.clone()
-        data: if got.data == "null" { "" } else { got.data.clone() }
-        code: if got.failed { "TOOL_ERROR" } else { "" }
-    }
 }
 
 fn PackJob.request(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str, operations: str) -> Outcome needs { std.sys.Clock } {
@@ -161,12 +125,7 @@ fn PackJob.request(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str
 
 /// Asks how the job stands, once it has probably ended or a second has passed.
 fn PackJob.look(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str) -> Outcome needs { std.sys.Clock } {
-    if j.can_wait {
-        let until = std.sys.Clock.now() + JOB_WAIT_NS
-        while std.sys.Clock.now() < until && !j.link.is_over(hub) && !Shared.with_mutex(hub, { s => s.ended_jobs.contains(j.id) }) {
-            std.sys.Clock.sleep(std.time.millis(1))
-        }
-    }
+    await_job_end(hub, j.link, j.id, j.generation, JOB_WAIT_MS)
     j.request(hub, action, more, "")
 }
 
@@ -213,19 +172,17 @@ fn PackJob.interrupted(j: PackJob, why: Outcome) -> Outcome {
 
 /// Runs the commands in order as one job and waits for its end.
 fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bool) -> Outcome needs { std.sys.Clock } {
+    // Refused as a whole, before a running job has the first ones.
+    if commands.any({ c => utf16_len(c) > MAX_COMMAND_CHARS }) {
+        return Outcome { success: false, message: "Command exceeds $MAX_COMMAND_CHARS characters", code: "TOOL_ERROR" }
+    }
     let able = JobRequest { action: "capabilities" }.send(hub, link)
     if !able.success { return able }
     let generation = std.json.Cursor.new(able.detail("generation")).as_str() catch { std.json.Bad { .. } => return failed("$BAD_RESULT") }
     let time = std.json.Cursor.new(able.detail("server_time")).as_f64() catch { std.json.Bad { .. } => return failed("$BAD_RESULT") }
     let id = "${js_number(time)}_${uuid_from(fresh_bytes(hub))}"
-    let (reports, job_world) = Shared.with_mutex(hub, { s => (s.features.job_events, s.job_world.clone()) })
-    let j = PackJob {
-        link
-        id
-        key: "\"job_id\":\"$id\",\"generation\":${quoted(generation)}"
-        reports
-        can_wait: reports && job_world.len() > 0 && job_world == generation
-    }
+    let reports = Shared.with_mutex(hub, { s => s.features.job_events })
+    let j = PackJob { link, id, generation, key: "\"job_id\":\"$id\",\"generation\":${quoted(generation)}", reports }
     let pages = command_pages(commands)
     let whole = able.detail("submit_commands") == "true" && pages.len() == 1
     let about = ",\"kind\":\"commands\",\"on_error\":\"${if stop { "stop" } else { "continue" }}\""

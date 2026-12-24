@@ -428,9 +428,14 @@ fn read_sample(record: Fields, at: Cell) -> Option<str> {
 /// Reads block states: strings, finite numbers and booleans by name.
 fn read_states(raw: str, at: str) -> Fields fails { BadArgs } {
     let given = read_args(raw, at)?
+    if is_among(given.names, "") { fail BadArgs { why: "$at: Invalid key in record" } }
+    state_values(given, at)?
+}
+
+/// The checked values of block states under any names.
+fn state_values(given: Fields, at: str) -> Fields fails { BadArgs } {
     let states = Fields {}
     for name in given.names {
-        if name.len() == 0 { fail BadArgs { why: "$at: Invalid key in record" } }
         let value = given.raw(name) ?? "null"
         let c = std.json.Cursor.new(value)
         let clean = try {
@@ -513,6 +518,7 @@ fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields) -> Option<Outco
             "system" => system(hub, given)?,
             "camera" => camera(hub, given)?,
             "batch" => batch(hub, given)?,
+            "jobs" => jobs(hub, given)?,
             "sequence" => sequence(hub, given)?,
             _ => return .None,
         }
