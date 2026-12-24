@@ -19,7 +19,7 @@ const SUMMARY_UNITS: u64 = 4096
 /// Seconds between two attempts at a step.
 const RETRY_WAIT: f64 = 0.5
 /// Tools of the TypeScript bridge that this one lacks.
-const MISSING_TOOLS: [str; 4] = ["agent", "agent_goal", "jobs", "minecraft_wiki"]
+const MISSING_TOOLS: [str; 3] = ["agent", "agent_goal", "minecraft_wiki"]
 
 // ── Schemas ────────────────────────────────────────────────────────────────
 

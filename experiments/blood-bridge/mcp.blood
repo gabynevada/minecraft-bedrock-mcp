@@ -35,6 +35,7 @@ fn tool_list() -> str {
         tool_entry("system", SYSTEM_DESCRIPTION, system_schema(), false),
         tool_entry("camera", CAMERA_DESCRIPTION, camera_schema(), false),
         tool_entry("batch", BATCH_DESCRIPTION, BATCH_SCHEMA, false),
+        tool_entry("jobs", JOBS_DESCRIPTION, JOBS_SCHEMA, false),
         tool_entry("sequence", SEQUENCE_DESCRIPTION, SEQUENCE_SCHEMA, false),
     ]
     "[${std.text.join(tools, ",")}]"

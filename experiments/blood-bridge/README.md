@@ -25,7 +25,7 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `block_query`     | Every op                                       |                                               |
 | `look`            | Any player's eyes or a free camera             | Managed-player selectors                      |
 | `scan`            | `inspect` with `bounds`                        | `survey`, `validate_site`, snapshots, `plans` |
-| `entities`        | Every op; a spawn must set `owned:true`        | Other spawns (pack jobs)                      |
+| `entities`        | Every op                                       |                                               |
 | `biome`           | `list`, `get`, `locate`                        |                                               |
 | `player`          | Every action                                   | Managed-player selectors                      |
 | `persistent_data` | `get`, `set`, `delete`, `list_keys`            |                                               |
@@ -34,14 +34,15 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `system`          | Every scoreboard and screen action, `sequence` |                                               |
 | `camera`          | Every action                                   |                                               |
 | `batch`           | Up to 1,000 commands                           |                                               |
+| `jobs`            | Every action for commands, sets and fills      | `blueprint`, kind `agent`, `build` steps      |
 | `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools or missing options      |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
-shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
-agents and per-player access, none of which exist here.
+shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources,
+agents and per-player access; only the tools above exist here.
 
-A sequence checks every step before it runs the first. It refuses `agent`, `agent_goal`, `jobs`,
-`schematic` and `minecraft_wiki`, and every option that the table above lists as missing.
+A sequence checks every step before it runs the first. It refuses `agent`, `agent_goal`
+and `minecraft_wiki`, and every option that the table above lists as missing.
 
 - `hub.blood`: the queue between tool calls and the pack.
 - `pack.blood`: the HTTP API that the pack polls.
@@ -49,7 +50,8 @@ A sequence checks every step before it runs the first. It refuses `agent`, `agen
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
 - `world.blood`, `effects.blood`, `sounds.blood`, `blocks.blood`: one tool each.
 - `sequence.blood`: the `sequence` tool, and the `sequence` actions of the other tools.
-- `batch.blood`: runs many commands as one job in the pack.
+- `jobs.blood`: the `jobs` tool, and the requests about jobs that `batch.blood` shares.
+- `batch.blood`: runs many commands as one job in the pack, for `batch` and for spawns without a group.
 - `system.blood`, `camera.blood`: one tool each. The hub keeps which call controls which camera.
 - `areas.blood`: temporary ticking areas for the tools that change or read far chunks.
 - `reader.blood`: reads a box of blocks, in slices, with its chunks loaded if necessary.
@@ -84,6 +86,12 @@ calls in 20 seconds. Its simulated packs also stop polling, lose answers and dro
 `--part=tools|steps|lost|random` runs one part, and `--seed=N` changes the random calls.
 `parity/sequence-real.ts` compares such calls on a real server, but the server has no players, so it
 cannot show a camera or a title.
+
+`bun parity/jobs.ts` compares `jobs` and the spawns that no group owns: about 3,100 calls in 15
+seconds, with the worlds that the jobs leave. It covers backpressure, full buffers, forgotten jobs,
+waits, lost answers, dropped connections and packs that do not report the ends of jobs, and it streams
+9,000 operations with the published client. `--part=requests|streams|spawns|lost|random` runs one part,
+and `--seed=N` changes the random calls. `parity/jobs-real.ts` runs 53 such calls on a real server.
 
 Run one copy of `tools.ts` at a time: each leaves thousands of closed connections behind, and several
 copies can use up the outgoing ports of a Mac. Calls then fail with `EADDRNOTAVAIL`.
@@ -199,10 +207,11 @@ have 4 MiB on both bridges, so a structure without repetition ends at about 650,
 - A sequence goes on when its caller hangs up. The TypeScript bridge stops it.
 - Scans share the pack in the order they ask. The TypeScript bridge also shares fairly between
   callers, limits how many scans run at once and stops when the caller hangs up.
-- There is no `jobs` tool, and events of managed players are ignored. Only `build_shape` and
-  `schematic` write blocks in bulk.
-- A call notices between its steps that the connection was lost. Within a step, only batches, block
-  writes, scans, builds, cameras and owned spawns do. Other steps with several tasks, such as
+- Without managed players, `jobs` refuses jobs of kind `agent`, blueprints, and the operations `agent`
+  and `build`. Its schema leaves them out. Events of managed players are ignored.
+- The TypeScript bridge refuses more than 8 MiB of waiting tasks. Here only their number is limited.
+- A call notices between its steps that the connection was lost. Within a step, only batches, jobs,
+  block writes, scans, builds, cameras and spawns do. Other steps with several tasks, such as
   `get_location`, could end in the next world.
 - Results over 32 KB are sent inline, because there are no resources to hold them. A sequence keeps
   up to 31 MB of results, as in the TypeScript bridge, but there is no limit for all calls together.

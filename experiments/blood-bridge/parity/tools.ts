@@ -235,7 +235,7 @@ const KNOWN_DIFFERENCES = {
   },
   unsupported: {
     reason:
-      "Spawns without owned:true (which run as pack jobs) and the managed-player selectors `agent` and `agent_id` are out of scope. Blood neither advertises nor accepts them.",
+      "The managed-player selectors `agent` and `agent_id` are out of scope. Blood neither advertises nor accepts them.",
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts this call");
       assert(blood.invalid, "Blood refuses this call");
@@ -253,7 +253,7 @@ const OTHER_DIFFERENCES = [
   "The advertised result schema leaves out `error` and `delivery`, which Blood never sends.",
   "Ticking-area names differ. The script checks that each bridge adds and removes the same name.",
   "Group handles are random. The script checks that each is a new version 4 UUID and used throughout.",
-  "The entities schema requires owned:true for a spawn; SCHEMA_EDITS makes the same change to TypeScript's.",
+  "The jobs schema leaves out what needs a managed player: jobs of kind agent, blueprints, and the operations agent and build.",
   "The look schema states with dependentRequired what TypeScript states with branches, so only its members are compared here. first-person.ts and look-real.ts compare the tool.",
 ];
 
@@ -270,22 +270,24 @@ const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
       "",
     ],
   ],
-  entities: [
-    [
-      "spawn requires entityType,count,x,y,z; optional",
-      "spawn requires entityType,count,x,y,z and owned:true; optional",
-    ],
-    [
-      "Set owned:true to capture exact IDs and return group_id.",
-      "It captures exact IDs and returns group_id.",
-    ],
-  ],
+  entities: [],
   biome: [],
   player: [],
   persistent_data: [],
   system: [],
   camera: [],
   batch: [],
+  jobs: [
+    [
+      "generation, kind; agent jobs require agent or agent_id.",
+      "generation, kind:commands.",
+    ],
+    [" Restricted credentials can only submit physical gameplay.", ""],
+    [
+      " For physical construction, call capabilities then blueprint with job_id, generation, agent or agent_id and 1-512 ordered blocks [{position:{x,y,z},block,face?}]. Or blocks:{origin,palette:{A:'white_carpet'},rows:['AA','.A']} from NW (+X,+Z; dot skips). Optional wait_ms up to 15000 on blueprint. Position is the destination. Support face defaults to Up. Uses actual inventory, walks, retries and verifies. Poll status for build metrics and failures. Matching block IDs are skipped. After fixing a blocker, resubmit under a new ID. For larger layouts append type:build operations to an agent job.",
+      "",
+    ],
+  ],
   // There are no resources to page through, and no managed players.
   sequence: [
     [", with paginated results", ""],
@@ -295,12 +297,16 @@ const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
 
 /** Changes a TypeScript schema, once its references are gone, to what Blood supports. */
 const SCHEMA_EDITS: Record<string, (schema: JsonObject) => JsonObject> = {
-  entities: (schema) => {
-    const spawn = (schema["anyOf"] as JsonObject[])[0]!;
-    const members = spawn["properties"] as Record<string, JsonObject>;
-    assert.equal(members["op"]!["const"], "spawn");
-    members["owned"]!["const"] = true;
-    (spawn["required"] as Json[]).push("owned");
+  jobs: (schema) => {
+    const append = (schema["anyOf"] as JsonObject[])
+      .map((branch) => branch["properties"] as Record<string, JsonObject>)
+      .find(({ action }) => action!["const"] === "append")!;
+    const items = append["operations"]!["items"] as { oneOf: JsonObject[] };
+    const kindOf = (branch: JsonObject) =>
+      (branch["properties"] as Record<string, JsonObject>)["type"]!["const"];
+    const kinds = ["command", "set", "fill", "agent", "build"];
+    assert.deepEqual(items.oneOf.map(kindOf), kinds);
+    items.oneOf = items.oneOf.slice(0, 3);
     return schema;
   },
   look: (schema) => {
@@ -551,6 +557,7 @@ async function call(side: Side, c: Case): Promise<Outcome> {
   const ids = tasks.map((task) => task["id"]);
   for (const task of tasks) delete task["id"];
   hideAreaNames(tasks);
+  hideJob(tasks, result.structuredContent);
 
   hideGroup(side, tasks, before);
 
@@ -602,6 +609,23 @@ function hideTimestamp(side: Side, envelope: JsonObject, since: number): void {
     `${side.name}: timestamp ${JSON.stringify(stamp)} is not from this call`
   );
   data["timestamp"] = "NOW";
+}
+
+/** Hides the ID of the job that a spawn without a group makes. jobs.ts compares such spawns. */
+function hideJob(tasks: JsonObject[], envelope?: JsonObject): void {
+  const id = tasks
+    .map((task) => (task["input"] as JsonObject | undefined)?.["job_id"])
+    .find((given) => given !== undefined);
+  if (id === undefined) return;
+  assert.match(
+    words(id),
+    /^\d{13}_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+  );
+  for (const value of [...tasks, envelope ?? {}])
+    Object.assign(
+      value,
+      JSON.parse(JSON.stringify(value).replaceAll(words(id), "JOB"))
+    );
 }
 
 /** Checks that a group's handle is a new random UUID. */
@@ -703,7 +727,8 @@ async function compareTools(ts: Side, blood: Side): Promise<number> {
   const list = async (side: Side) =>
     ((await rpc(side, "tools/list", "")) as { tools: JsonObject[] }).tools;
   const [theirs, all] = await Promise.all([list(ts), list(blood)]);
-  // Scripts of their own compare these. sequence.ts compares the calls of the last four.
+  // Scripts of their own compare these. jobs.ts compares the calls of jobs, sequence.ts those of the
+  // other tools that have no cases here.
   const elsewhere = ["scan", "build_shape", "schematic"];
   const ours = all.filter((tool) => !elsewhere.includes(words(tool["name"])));
   assert.deepEqual(
@@ -1534,11 +1559,6 @@ const entitiesCases: Case[] = [
     { op: "count", closest: 1 },
     { ...entityReply({ data: { count: { n: 1 } } }), known: "madeUpValue" }
   ),
-  ...[{}, { owned: false }].map((more) => {
-    const args = spawn(more);
-    if (!("owned" in more)) delete args["owned"];
-    return ok("entities", args, { known: "unsupported" });
-  }),
   ...invalid(
     "entities",
     {},

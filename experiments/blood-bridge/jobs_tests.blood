@@ -1,0 +1,69 @@
+/// Unit tests of the `jobs` tool, without a pack. `parity/jobs.ts` compares the whole tool with the
+/// TypeScript bridge.
+namespace bridge
+
+/// Why the tool refuses the arguments, or empty.
+priv fn job_refusal(text: str) -> str {
+    try {
+        let _ = read_job_request(read_args(text, "arguments")?)?
+        ""
+    } catch { BadArgs { why } => why }
+}
+
+priv fn operations_text(list: str) -> str { read_operations(list) catch { BadArgs { why } => why } }
+
+const JOB_KEY: str = r#""job_id":"a","generation":"g""#
+
+test "each action has its own members" {
+    assert job_refusal(r#"{"action":"capabilities"}"#) == "" && job_refusal("{}") == "action: Required"
+    assert job_refusal("{\"action\":\"create\",$JOB_KEY,\"kind\":\"commands\",\"on_error\":\"stop\"}") == ""
+    assert job_refusal("{\"action\":\"create\",$JOB_KEY}") == "kind: Required"
+    assert job_refusal("{\"action\":\"seal\",$JOB_KEY,\"wait_ms\":5}").starts_with("Unrecognized key")
+    assert job_refusal("{\"action\":\"status\",$JOB_KEY,\"wait_ms\":1001}").contains("<=1000")
+    assert job_refusal("{\"action\":\"results\",$JOB_KEY,\"after\":-1}") == ""
+    assert job_refusal("{\"action\":\"append\",$JOB_KEY,\"sequence\":0,\"operations\":[]}").contains(">=1 items")
+    assert job_refusal("{\"action\":\"cancel\",\"job_id\":\"${"é".repeat(96)}\",\"generation\":\"g\"}") == ""
+    assert job_refusal("{\"action\":\"cancel\",\"job_id\":\"${"é".repeat(97)}\",\"generation\":\"g\"}").contains("<=96")
+}
+
+test "work for managed players is refused by name" {
+    let why = "needs a managed player, which this bridge does not have"
+    assert job_refusal("{\"action\":\"create\",$JOB_KEY,\"kind\":\"agent\",\"agent\":\"bot\"}") == "kind: 'agent' $why"
+    assert job_refusal("{\"action\":\"blueprint\",$JOB_KEY,\"agent\":\"bot\",\"blocks\":[]}") == "action: 'blueprint' $why"
+    assert operations_text(r#"[{"type":"command","command":"a"},{"type":"build"}]"#) == "operations.1.type: 'build' $why"
+}
+
+test "one page has one text, however it was written" {
+    let plain = r#"[{"type":"set","position":{"x":0,"y":1,"z":10},"block":"a","states":{"1":true,"b":1.5}},{"type":"command","command":"é"}]"#
+    assert operations_text(plain) == plain
+    let odd = r#"[{"states":{"b":1.50,"1":true},"block":"\u0061","position":{"z":1e1,"y":1.0,"x":-0},"type":"set"},{"command":"\u00e9","type":"command"}]"#
+    assert operations_text(odd) == plain
+}
+
+test "operations keep to the world and to 4,096 blocks" {
+    let fill = r#"[{"type":"fill","from":{"x":15,"y":15,"z":15},"to":{"x":0,"y":0,"z":0},"block":"a"}]"#
+    assert operations_text(fill) == fill
+    assert operations_text(fill.replace("\"x\":15", "\"x\":16")) == "operations.0.Split fills into at most 4096 blocks"
+    assert operations_text(fill.replace("\"y\":15", "\"y\":320")).starts_with("operations.0.y: Too big")
+    assert operations_text(r#"[{"type":"set","position":{"x":0,"y":0,"z":0},"block":"a","states":{"b":null}}]"#).starts_with("operations.0.states.b: Invalid")
+    let long = "x".repeat(8193)
+    assert operations_text("[{\"type\":\"command\",\"command\":\"$long\"}]").contains("<=8192")
+}
+
+test "a request names its owner and the hash of its operations" {
+    let r = JobRequest { action: "append", key: JOB_KEY, more: ",\"sequence\":0", operations: "[]" }
+    assert r.task() == "\"type\":\"jobOp\",\"scope\":\"admin:admin\",\"input\":{\"action\":\"append\",$JOB_KEY,\"sequence\":0,\"operations\":[]},\"hash\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\""
+    let got = Answer { failed: false, message: "", data: "{\"a\":1}", raw: "{\"data\":{\"a\":1}}" }
+    assert r.told_data(got, true)? == r#"{"a":1,"completion_events":true}"# && r.told_data(got, false)? == "{\"a\":1}"
+    assert JobRequest { action: "capabilities" }.told_data(got, true)? == "{\"a\":1}"
+}
+
+test "only the ends of this bridge's own jobs count" {
+    let s = State.new("secret", "run")
+    s.connected = true
+    s.features = Features { job_events: true }
+    s.job_world = "g"
+    apply_agent_events(mut s, r#"{"generation":"g","changes":[],"jobs":[{"id":"a","scope":"admin:admin"},{"id":"b","scope":"agent:x"}]}"#)?
+    apply_agent_events(mut s, r#"{"generation":"old","changes":[],"jobs":[{"id":"c","scope":"admin:admin"}]}"#)?
+    assert s.ended_jobs == ["a"]
+}

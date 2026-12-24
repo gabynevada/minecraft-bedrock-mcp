@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:net";
 import { ReadInbox } from "../../../behavior-pack/src/task-results.js";
 import { JobEngine } from "../../../src/jobs/engine.js";
+import type { JobOperation } from "../../../src/jobs/protocol.js";
 import type { Task, TaskResult } from "../../../src/transport/pack-bridge.js";
 import {
   PACK_CAPABILITIES,
@@ -56,16 +57,40 @@ export interface Setup {
   legacy?: boolean;
   /** A pack that cannot take a whole batch in one task. */
   noSubmit?: boolean;
+  /** Runs the jobs before each request about one, so that what it finds does not depend on time. */
+  promptJobs?: boolean;
   /** How long the pack stays away after a dropped connection. */
   away?: number;
 }
 
-const GENERATION = "parity-world";
+export const GENERATION = "parity-world";
 const PLAYERS = ["Gaby", "Ann Lee", 'a"b\\c', "José 😀"];
+
+/** What an operation of a job does, as a task. Its ID marks it as part of a job. */
+function jobTask(op: JobOperation): Task {
+  const id = "job";
+  if (op.type === "command") return { type: "cmd", id, cmd: op.command };
+  assert(op.type === "set" || op.type === "fill");
+  const what = {
+    blockId: op.block,
+    ...(op.states ? { blockStates: op.states } : {}),
+  };
+  return op.type === "set"
+    ? { type: "blockWriteOp", id, op: "set", location: op.position, ...what }
+    : {
+        type: "blockWriteOp",
+        id,
+        op: "fill",
+        from: op.from,
+        to: op.to,
+        ...what,
+      };
+}
 
 export class ScriptedWorld extends FakeWorld {
   script: Script | undefined;
   noSubmit = false;
+  promptJobs = false;
   readonly endedJobs: Array<{ id: string; scope: string }> = [];
   private counts = new Map<string, number>();
   private total = 0;
@@ -74,19 +99,41 @@ export class ScriptedWorld extends FakeWorld {
     acquire: () => undefined,
     release: () => {},
     completed: (id, scope) => void this.endedJobs.push({ id, scope }),
-    start: (op) => ({
-      poll: () => {
-        assert(op.type === "command");
-        const { statusCode, statusMessage } = this.perform({
-          type: "cmd",
-          id: "job",
-          cmd: op.command,
-        });
-        return { success: statusCode >= 0, message: statusMessage };
-      },
-      cancel: () => {},
-    }),
+    start: (op) => {
+      // The command "hold 300" keeps its job busy for 300 ms.
+      const hold = op.type === "command" && /^hold (\d+)$/.exec(op.command);
+      const until = hold ? Date.now() + Number(hold[1]) : 0;
+      return {
+        poll: () => {
+          if (Date.now() < until) return undefined;
+          const { statusCode, statusMessage } = this.perform(jobTask(op));
+          return { success: statusCode >= 0, message: statusMessage };
+        },
+        cancel: () => {},
+      };
+    },
   });
+
+  /** Runs the jobs until whatever is left has to wait. */
+  finishJobs(): void {
+    let left = -1;
+    for (let calm = 0; calm < 3;) {
+      this.jobs.tick();
+      const now = this.jobs.workload().bufferedOperations;
+      calm = now === left ? calm + 1 : 0;
+      left = now;
+    }
+  }
+
+  /** Every block, entity and command, in the order in which they came. */
+  contents(): string[] {
+    const { blocks } = this as unknown as { blocks: Map<string, unknown> };
+    return [
+      ...[...blocks].map(([at, block]) => `${at} ${JSON.stringify(block)}`),
+      ...this.entities.map((e) => `${e.typeId} ${JSON.stringify(e.location)}`),
+      ...this.commandLog,
+    ];
+  }
 
   begin(script: Script | undefined): void {
     this.script = script;
@@ -99,6 +146,7 @@ export class ScriptedWorld extends FakeWorld {
     const same = this.counts.get(kind) ?? 0;
     this.counts.set(kind, same + 1);
     const nth = kind === "job" ? -1 : this.total++;
+    if (this.promptJobs && task.type === "jobOp") this.finishJobs();
     const reply = this.script?.(task, nth, same);
     if (reply && reply.statusCode === undefined && !("data" in reply))
       return { ...this.executeTask(task), ...reply };
@@ -141,8 +189,14 @@ export class Pack {
     this.world.jobs.tick();
     if (!this.registered || !this.world.endedJobs.length) return;
     const jobs = this.world.endedJobs.splice(0);
-    if (!this.setup.legacy)
-      void this.post("/api/agent-events", { changes: [], jobs });
+    const { legacy, capabilities } = this.setup;
+    if (!legacy && capabilities?.jobEvents !== false)
+      void this.reportEnds(jobs);
+  }
+
+  /** Tells the bridge that jobs have ended. */
+  async reportEnds(jobs: Array<{ id: string; scope: string }>): Promise<void> {
+    await this.post("/api/agent-events", { changes: [], jobs });
   }
 
   private headers(): Record<string, string> {
@@ -330,6 +384,7 @@ export function newWorld(setup: Setup): ScriptedWorld {
     players: (setup.players ?? PLAYERS).map((name) => makePlayer(name)),
   });
   world.noSubmit = setup.noSubmit ?? false;
+  world.promptJobs = setup.promptJobs ?? false;
   world.time = { absoluteTime: 54321, timeOfDay: 6321, day: 2 };
   world.setBlockDirect(3, 70, 4, "minecraft:oak_log", { pillar_axis: "x" });
   world.setBlockDirect(0, 64, 0, "minecraft:stone");
@@ -467,6 +522,116 @@ export async function rpc(
   const reply = JSON.parse(line) as { result?: Json };
   assert(reply.result, `${side.name}: ${line.slice(0, 300)}`);
   return reply.result;
+}
+
+/**
+ * Blood keeps no operation receipts and cannot name one, so it words a missing answer differently.
+ * Makes both wordings the same, except for the outcome and for how the answer was lost.
+ */
+export function hideReceipts(ts: JsonObject, blood: JsonObject): JsonObject[] {
+  const receipt = String.raw`\. Reconcile receipt: minecraft://operations/[\w-]+`;
+  const change = (value: JsonObject, rules: Array<[RegExp, string]>) => {
+    let text = JSON.stringify(value);
+    for (const [from, to] of rules) text = text.replace(from, to);
+    return JSON.parse(text) as JsonObject;
+  };
+  const time = "The pack did not answer in time";
+  return [
+    change(ts, [
+      [/PackTaskError: /g, ""],
+      [
+        new RegExp(
+          String.raw`Task timed out \(10000ms\); outcome (\w+): \w+${receipt}`,
+          "g"
+        ),
+        "<timeout $1>",
+      ],
+      [
+        new RegExp(String.raw`Pack disconnected: [\w ]+${receipt}`, "g"),
+        "<disconnected>",
+      ],
+      [new RegExp(receipt, "g"), ""],
+    ]),
+    change(blood, [
+      [/PackTaskError: /g, ""],
+      [
+        new RegExp(`${time}\\. The effect is unknown\\.`, "g"),
+        "<timeout unknown>",
+      ],
+      [
+        new RegExp(`${time}\\. It had not started the task\\.`, "g"),
+        "<timeout not_started>",
+      ],
+      [
+        /The pack disconnected\. (?:The effect is unknown|It had not started the task)\./g,
+        "<disconnected>",
+      ],
+    ]),
+  ];
+}
+
+/** What a comparison knows about one call. */
+interface Compared {
+  envelope?: JsonObject;
+  tasks: JsonObject[];
+}
+const stepsOf = ({ envelope }: Compared): JsonObject[] => {
+  const { results } = (envelope?.["data"] ?? {}) as { results?: Json };
+  return Array.isArray(results) ? (results as JsonObject[]) : [];
+};
+/** Whether the last step of a sequence is a spawn whose result became a cancellation. */
+const endsHidden = (ts: Compared): boolean => {
+  const last = stepsOf(ts).at(-1);
+  return (
+    last?.["tool"] === "entities" && last["message"] === "Sequence cancelled"
+  );
+};
+
+/** An accepted difference that the calls of several scripts can show. */
+export const hiddenOutcome = {
+  reason:
+    "A TypeScript bug: when the connection is lost during a free spawn, TypeScript throws away what it knows and reports an exception without an outcome, or a cancelled step. Blood reports the outcome, as both do for `batch`.",
+  applies: (ts: Compared): boolean =>
+    ts.envelope?.["message"] ===
+      "Tool execution exception: World connection changed" || endsHidden(ts),
+  settle: (ts: Compared, blood: Compared): void => {
+    let told = blood.envelope!;
+    if (endsHidden(ts)) {
+      const [theirs, ours] = [stepsOf(ts), stepsOf(blood)];
+      told = ours.at(-1)!;
+      assert.equal(ours.length, theirs.length);
+      assert.deepEqual(ours.slice(0, -1), theirs.slice(0, -1));
+      assert.equal(
+        (blood.envelope!["data"] as JsonObject)["cancelled"],
+        true,
+        "Blood did not notice the lost connection"
+      );
+      assert.match(told["outcome"] as string, /^(?:unknown|not_started)$/);
+    } else {
+      assert.deepEqual(ts.envelope, {
+        success: false,
+        message: "Tool execution exception: World connection changed",
+        code: "TOOL_EXCEPTION",
+        retryable: false,
+      });
+      // Only without a request about its job is it certain that nothing was summoned.
+      const asked = blood.tasks.some((task) => task["type"] === "jobOp");
+      assert.equal(told["outcome"], asked ? "unknown" : "not_started");
+    }
+    assert.equal(told["success"], false);
+    assert.equal(told["retryable"], false);
+    ts.envelope = structuredClone(blood.envelope!);
+  },
+};
+
+/** A small seeded generator (mulberry32), so that a seed always gives the same calls. */
+export function random(seed: number): () => number {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 /** A result that the TypeScript bridge kept as a resource, with every picture. */
