@@ -117,30 +117,33 @@ fn read_registration(body: [u8]) -> Registration fails { std.json.Bad } {
 }
 
 /// Files every result in `body` and returns the IDs a caller was waiting for. A body is an array,
-/// or `{"generation":..,"results":[..]}` on revision 2.
-fn file_results(mut s: State, body: [u8]) -> Vec<str> fails { std.json.Bad } {
+/// or `{"generation":..,"results":[..]}` on revision 2. A result of the offer that the pack has `seen`
+/// closes it.
+fn file_results(mut s: State, body: [u8], seen: str) -> Vec<str> fails { std.json.Bad } {
     let root = std.json.Cursor.new(body)
     let list = if root.kind()? is .Array { root } else { root.field("results")? }
     let filed: Vec<str> = []
     while list.next_elem()? is .Some(item) {
         let id = item.field("id")?.as_str()?
         let raw = std.text.from_utf8_lossy(item.raw()?)
+        if s.offer is .Some(o) && o.id == seen && o.tasks.any({ t => t.id == id }) { let _ = s.confirm_offer(seen) }
         if s.complete(id, move raw) { filed.push(id) }
     }
     filed
 }
 
 /// Applies a join, leave or update. Chat and other events are not used.
-fn apply_event(mut s: State, body: [u8]) fails { std.json.Bad } {
+fn apply_event(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
     let event = std.json.Cursor.new(body)
     let kind = event.field("type")?.as_str()?
     if kind != "playerJoin" && kind != "playerLeave" && kind != "playerUpdate" { return }
     let name = event.field("playerName")?.as_str()?
     let player = match member(event, "player") {
         .Some(p) => read_player(p)?,
-        .None => Player { name, id: "" },
+        .None => Player { name: name.clone(), id: "" },
     }
-    s.player_changed(move player, kind != "playerLeave", roster_of(event))
+    let known = s.player_changed(move player, kind != "playerLeave", roster_of(event))
+    if known && kind == "playerJoin" && name.len() > 0 { s.greet("§b[MCP Server] §fWelcome, $name! The AI assistant is available.", now) }
 }
 
 /// On revision 2, metrics carry the full player list, which repairs any missed event.
@@ -206,9 +209,7 @@ fn take_results(hub: Shared<Mutex<State>>, body: [u8], seen: str, wants_more: bo
     let started = std.sys.Clock.now()
     let filed = Shared.with_mutex(hub, { mut s =>
         s.last_poll_ns = started
-        let ids = file_results(mut s, body)?
-        if ids.len() > 0 { let _ = s.confirm_offer(seen) }
-        ids
+        file_results(mut s, body, seen)?
     })
     if !wants_more || filed.len() == 0 { return "{\"ok\":true}" }
     let parent = filed[filed.len() - 1].clone()
@@ -327,7 +328,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
                 Shared.with_mutex(hub, { mut s =>
                     if route == 7 { s.last_poll_ns = now }
                     match route {
-                        6 => apply_event(mut s, req.body_bytes())?,
+                        6 => apply_event(mut s, req.body_bytes(), now)?,
                         7 => apply_metrics(mut s, req.body_bytes(), now)?,
                         _ => apply_agent_events(mut s, req.body_bytes())?,
                     }

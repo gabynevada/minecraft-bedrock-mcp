@@ -21,27 +21,41 @@ struct ActiveCall {
     reading: u64 = 0
 }
 
-/// Starts the work on a request. False when its client has already hung up.
-fn State.begin_call(mut s: State, request: u64, owner: str, now: u64) -> bool {
+/// Starts the work on a request, unless its client has already hung up or there is no room.
+fn State.begin_call(mut s: State, request: u64, owner: str, profile: str, now: u64) -> Admission {
     if s.early_hang_ups.find_index({ r => r == request }) is .Some(i) {
         let _ = s.early_hang_ups.swap_remove(i) ?? 0
-        return false
+        return .Gone
     }
     s.expire(now)
+    let answer = s.admit(owner, profile, now)
+    if !(answer is .Welcome) {
+        s.answered.push(request)
+        return answer
+    }
     s.calls.push(ActiveCall { thread: std.perf.thread_id(), request, owner: owner.clone(), link: Link { epoch: s.epoch, connected: s.connected } })
-    true
+    .Welcome
 }
 
-/// Ends it. The server says later that the reply is out, unless the client has already gone.
-fn State.end_call(mut s: State, request: u64) {
+/// Ends it. The server says later that the reply is out, unless the client has already gone. A reply
+/// may open a stream, which goes on without the worker.
+fn State.end_call(mut s: State, request: u64, reply: Reply, now: u64) {
     let i = s.calls.find_index({ c => c.request == request }) ?? return
-    if !s.calls[i].gone { s.answered.push(request) }
-    let _ = s.calls.swap_remove(i) ?? return
+    let call = s.calls.swap_remove(i) ?? return
+    s.touch(call.owner, now)
+    if call.gone { return }
+    s.answered.push(request)
+    if reply.stream is .Open(id) { s.listeners.push(Listener { request, owner: call.owner, id: id.clone(), first: reply.body.clone(), last_ns: now }) }
 }
 
 /// The server is done with a request: the reply is out, or the client hung up. One that the full queue
 /// `refused` never had a worker.
-fn State.close_request(mut s: State, request: u64, refused: bool) {
+fn State.close_request(mut s: State, request: u64, refused: bool, now: u64) {
+    if s.listeners.find_index({ l => l.request == request }) is .Some(i) {
+        let owner = s.listeners[i].owner.clone()
+        s.listeners.retain({ l => l.request != request })
+        s.touch(owner, now)
+    }
     if s.answered.find_index({ r => r == request }) is .Some(i) {
         let _ = s.answered.swap_remove(i) ?? 0
     } else if s.calls.find_index({ c => c.request == request }) is .Some(i) {
@@ -53,9 +67,9 @@ fn State.close_request(mut s: State, request: u64, refused: bool) {
     }
 }
 
-/// The call of this thread, if it works for one.
+/// The call of this thread, if it works for one, or the one that the thread acts for.
 fn State.this_call(s: State) -> Option<u64> {
-    let thread = std.perf.thread_id()
+    let thread = if s.acting_for > 0 { s.acting_for } else { std.perf.thread_id() }
     .Some(s.calls.find_index({ c => c.thread == thread }) ?? return .None)
 }
 

@@ -73,12 +73,16 @@ fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { s
         fail failed("No player online to look through. Pass x, y, z (the camera's eye position) and aim with yaw/pitch or look_at_x/y/z.")
     }
     let name: str = std.json.encode(found)
-    let data = try { need_data(ask_ok(hub, "", "\"type\":\"playerOp\",\"op\":\"query\",\"playerName\":$name")?, "")? } catch {
-        Outcome { message, .. } => fail look_failed(message),
+    // Older packs only know where a player stands, or say so apart from the rest.
+    let data = try { need_data(ask_ok(hub, "", "\"type\":\"playerOp\",\"op\":\"query\",\"playerName\":$name")?, "")? } catch { Outcome { .. } => "{}" }
+    let known = if member(std.json.Cursor.new(data), "location") is .Some(at) { (at.kind() ?? std.json.Kind.Null) != .Null } else { false }
+    let place = if known { data.clone() } else {
+        try { "{\"location\":${need_data(ask_ok(hub, "", "\"type\":\"playerOp\",\"op\":\"getLocation\",\"playerName\":$name")?, "")?}}" } catch {
+            Outcome { message, .. } => fail look_failed(message),
+        }
     }
     try {
-        let pose = std.json.Cursor.new(data)
-        let feet = pose.field("location")?
+        let feet = std.json.Cursor.new(place).field("location")?
         Pose {
             eye: bridge.render.Vec3 {
                 x: feet.field("x")?.as_f64()?

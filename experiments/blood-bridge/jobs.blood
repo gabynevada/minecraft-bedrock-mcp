@@ -52,8 +52,11 @@ fn JobRequest.send(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outc
         lost => {
             let told = lost.clone()
             // As in TypeScript, which names the class of its error here.
-            if lost.outcome.len() > 0 && lost.message.starts_with(JOB_ERROR) {
-                told.message = "${JOB_ERROR}PackTaskError: ${lost.message[JOB_ERROR.len()..]}"
+            if lost.message.starts_with(JOB_ERROR) {
+                let why = lost.message[JOB_ERROR.len()..].clone()
+                if lost.outcome.len() > 0 { told.message = "${JOB_ERROR}PackTaskError: $why" } else if why == BACKPRESSURE || why == TASK_TOO_LARGE {
+                    told.message = "${JOB_ERROR}Error: $why"
+                }
             }
             told.data = "{${r.key}}"
             return told

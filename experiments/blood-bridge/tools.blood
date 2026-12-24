@@ -130,7 +130,7 @@ fn too_busy(label: str) -> Outcome { failed("$label$BACKPRESSURE") }
 
 fn unanswered(label: str, how: NoAnswer) -> Outcome {
     let message = "$label${how.why}"
-    if how.why == TASK_TOO_LARGE { return failed(message) }
+    if how.why == TASK_TOO_LARGE || how.why == BACKPRESSURE { return failed(message) }
     if !how.sent { return not_started(message, how.code, how.code != "WORLD_CHANGED") }
     Outcome { success: false, message, code: how.code.clone(), outcome: "unknown", retryable: .Some(false) }
 }

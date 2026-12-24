@@ -14,7 +14,7 @@ priv fn State.collect(mut s: State, id: str) -> Option<str> {
 }
 
 priv fn rpc(method: str, params: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
 }
 
 test "a task goes to the pack once and its answer comes back once" {
@@ -56,8 +56,8 @@ test "results arrive as an array or inside a generation" {
     let s = connected()
     let a = s.enqueue("", 0)?
     let b = s.enqueue("", 0)?
-    let _ = file_results(mut s, r#"[{"id":"run-1","statusCode":0}]"#)?
-    let _ = file_results(mut s, r#"{"generation":"g","results":[{"id":"run-2","statusCode":-1}]}"#)?
+    let _ = file_results(mut s, r#"[{"id":"run-1","statusCode":0}]"#, "")?
+    let _ = file_results(mut s, r#"{"generation":"g","results":[{"id":"run-2","statusCode":-1}]}"#, "")?
     assert s.collect(a) == .Some(r#"{"id":"run-1","statusCode":0}"#)
     assert s.collect(b) == .Some(r#"{"id":"run-2","statusCode":-1}"#)
 }
@@ -164,8 +164,8 @@ test "revision 2 needs matching limits, and old player lists are ignored" {
     assert read_registration(hello.replace("8388608", "1"))?.generation is .None
     let s = modern()
     s.register(read_registration(hello)?, 0, std.time.Timestamp { ns: 0 })
-    apply_event(mut s, r#"{"type":"playerJoin","playerName":"Ada","rosterRevision":5}"#)?
-    apply_event(mut s, r#"{"type":"playerLeave","playerName":"Ada","rosterRevision":5}"#)?
+    apply_event(mut s, r#"{"type":"playerJoin","playerName":"Ada","rosterRevision":5}"#, 0)?
+    apply_event(mut s, r#"{"type":"playerLeave","playerName":"Ada","rosterRevision":5}"#, 0)?
     apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#, 0)?
     assert s.players.len() == 1
     apply_metrics(mut s, r#"{"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#, 0)?
@@ -183,11 +183,11 @@ test "a player keeps every detail that the pack sends" {
 test "the usual player stays until they leave, even outside the list" {
     let s = connected()
     s.local = .Some(Player { name: "Lone", id: "" })
-    s.player_changed(Player { name: "Ada", id: "" }, true, -1)
+    let _ = s.player_changed(Player { name: "Ada", id: "" }, true, -1)
     assert s.local_name() == "Lone"
-    s.player_changed(Player { name: "Lone", id: "" }, false, -1)
+    let _ = s.player_changed(Player { name: "Lone", id: "" }, false, -1)
     assert s.local_name() == "Ada"
-    s.player_changed(Player { name: "Ada", id: "" }, false, -1)
+    let _ = s.player_changed(Player { name: "Ada", id: "" }, false, -1)
     assert s.local is .None
 }
 

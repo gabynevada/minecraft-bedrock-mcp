@@ -359,10 +359,14 @@ fn spawn_owned(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.s
         let area = AreaBox.around(points).hold(hub, link)?
         defer area.release(hub)
         need_owned_groups(hub, ENTITIES_SPAWN_ERROR)?
-        s.outcome(ask_on(hub, link, ENTITIES_SPAWN_ERROR, task)?, group)?
+        let got = ask_on(hub, link, ENTITIES_SPAWN_ERROR, task) catch {
+            // As in TypeScript, where the end of the connection hides that nothing was spawned.
+            lost => fail if lost.outcome != "unknown" && link.is_over(hub) { failed("$ENTITIES_SPAWN_ERROR$WORLD_CHANGED") } else { lost.clone() },
+        }
+        s.outcome(got, group)?
     } catch {
         std.json.Bad { .. } => failed("$ENTITIES_SPAWN_ERROR$BAD_RESULT"),
-        WorldChanged {} => failed("$ENTITIES_SPAWN_ERROR$WORLD_CHANGED"),
+        WorldChanged {} => not_started("$ENTITIES_SPAWN_ERROR$WORLD_CHANGED", "WORLD_CHANGED", false),
         lost => lost,
     }
     if result.data.len() == 0 {

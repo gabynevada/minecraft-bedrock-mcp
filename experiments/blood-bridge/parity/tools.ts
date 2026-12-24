@@ -210,7 +210,6 @@ const KNOWN_DIFFERENCES = {
 
 /** Differences outside the results of calls. */
 const OTHER_DIFFERENCES = [
-  "TypeScript greets the world when a pack connects, and each player who joins. The script waits for the greetings before it compares calls.",
   "Tool descriptions leave out what Blood does not support; DESCRIPTION_EDITS lists the changes.",
   "The advertised result schema leaves out `error` and `delivery`, which Blood never sends.",
   "Ticking-area names differ. The script checks that each bridge adds and removes the same name.",
@@ -513,9 +512,10 @@ async function call(side: Side, c: Case): Promise<Outcome> {
     structuredContent?: JsonObject;
     content: Array<{ text: string }>;
   };
-  const tasks = side.pack.tasksSeen.map(
-    (task) => structuredClone(task) as unknown as JsonObject
-  );
+  const tasks = side.pack.tasksSeen
+    .map((task) => structuredClone(task) as unknown as JsonObject)
+    // A bridge greets packs and players when it likes. transport.ts compares what it says.
+    .filter(({ cmd }) => typeof cmd !== "string" || !cmd.startsWith("say §"));
   const ids = tasks.map((task) => task["id"]);
   for (const task of tasks) delete task["id"];
   hideAreaNames(tasks);

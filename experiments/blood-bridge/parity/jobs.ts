@@ -191,7 +191,6 @@ const KNOWN: Record<
 /** Differences outside single results. */
 const OTHER_DIFFERENCES = [
   "The IDs of the jobs that spawns make, and the names of ticking areas, differ. The script checks that each is used throughout.",
-  "TypeScript refuses more than 8 MiB of tasks that wait at once. Blood limits their number only.",
   "tools.ts compares the schemas and descriptions, sequence.ts what `batch` does with its jobs.",
 ];
 

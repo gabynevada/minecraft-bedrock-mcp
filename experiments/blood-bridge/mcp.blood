@@ -6,8 +6,22 @@ const SERVER_INFO: str = r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name
 const OUTPUT_SCHEMA: str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"success":{"type":"boolean"},"message":{"type":"string"},"data":{},"error":{"type":"string"},"code":{"type":"string"},"outcome":{"type":"string","enum":["completed","not_started","partial","unknown","cancelled"]},"retryable":{"type":"boolean"},"delivery":{"type":"object","properties":{"data":{"type":"string","enum":["inline","resource","unavailable"]},"imagesReturned":{"type":"integer","minimum":0,"maximum":9007199254740991},"imagesTotal":{"type":"integer","minimum":0,"maximum":9007199254740991},"uri":{"type":"string"},"expiresAt":{"type":"number"},"reason":{"type":"string"}},"required":["data","imagesReturned","imagesTotal"],"additionalProperties":false}},"required":["success"],"additionalProperties":false}"#
 const COMMAND_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"command":{"type":"string","description":"Minecraft command to execute"}},"required":["command"]}"#
 
+/// Whether a reply is a stream of events instead of JSON.
+pub enum ReplyStream {
+    No
+    /// All its events are in the body.
+    Ended
+    /// More may follow the body. Names the request as JSON text.
+    Open(str)
+}
+
 /// An HTTP status with a JSON body.
-pub struct Reply { pub status: u16, pub body: str }
+pub struct Reply { pub status: u16, pub body: str, pub stream: ReplyStream = ReplyStream.No, pub type_name: str = "application/json" }
+
+/// The type of replies that no tool or list had a part in, as the TypeScript bridge names it.
+const REFUSAL_TYPE: str = "application/json;charset=utf-8"
+
+fn refusal_json(status: u16, body: str) -> http.Response { reply_json(status, body.clone()).with_content_type(REFUSAL_TYPE) }
 
 fn tool_entry(name: str, description: str, schema: str, read_only: bool) -> str {
     let about: str = std.json.encode(description)
@@ -104,26 +118,27 @@ fn read_answer_for(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor) 
 }
 
 /// Answers one JSON-RPC request body. `caller` names the controller that sent it.
-pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: str) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
-    let id: str = "null"
+pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: str, head: RpcHead = RpcHead {}) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
+    let asked = match read_message(head, body) {
+        .Refused(reply) => return reply.clone(),
+        .Call(asked) => asked.clone(),
+    }
+    let id = asked.id.clone()
+    let params = std.json.Cursor.new(asked.params.text(body))
+    let problems = param_problems(asked.method, asked.params.text(body))
+    if problems.len() > 0 {
+        let what = if asked.method == "tools/call" { "Invalid tools/call request" } else { "Invalid params for ${asked.method}" }
+        return rpc_error(200, id, -32602, "$what: $problems")
+    }
     try {
-        let root = std.json.Cursor.new(body)
-        if root.kind()? != .Object { return rpc_error(400, "null", -32600, "Invalid request") }
-        let method = root.field("method")?.as_str()?
-        if member(root, "id") is .Some(given) { id = std.text.from_utf8_lossy(given.raw()?) }
-        // Large, so it is only read once.
-        let params = root.field("params")?
-        let meta = params.field("_meta")?
-        if meta.field("io.modelcontextprotocol/protocolVersion")?.as_str()? != PROTOCOL {
-            return rpc_error(400, id, -32022, "Unsupported protocol version")
-        }
-        match method {
-            "server/discover" => rpc_result(id, "\"supportedVersions\":[\"$PROTOCOL\"],\"capabilities\":{\"tools\":{},\"resources\":{}},\"ttlMs\":0,\"cacheScope\":\"private\""),
+        match asked.method {
+            "server/discover" => rpc_result(id, "\"supportedVersions\":[\"$PROTOCOL\"],\"capabilities\":{\"tools\":{\"listChanged\":true},\"resources\":{\"listChanged\":true}},\"ttlMs\":0,\"cacheScope\":\"private\""),
             "tools/list" => rpc_result(id, "\"tools\":${tool_list()},\"ttlMs\":0,\"cacheScope\":\"private\""),
             "tools/call" => call(hub, id, params, caller)?,
             "resources/list" => rpc_result(id, "\"resources\":$RESOURCE_LIST,\"ttlMs\":0,\"cacheScope\":\"private\""),
             "resources/templates/list" => rpc_result(id, "\"resourceTemplates\":$RESOURCE_TEMPLATES,\"ttlMs\":0,\"cacheScope\":\"private\""),
             "resources/read" => read_answer_for(hub, id, params),
+            "subscriptions/listen" => listen(id, asked.params.text(body)),
             _ => rpc_error(404, id, -32601, "Method not found"),
         }
     } catch {
@@ -146,17 +161,18 @@ fn Access.allows_host(a: Access, host: str) -> bool {
 fn Access.refusal(a: Access, req: http.Request) -> Option<http.Response> {
     let host = req.header("host") ?? ""
     if !a.allows_host(host) {
-        return .Some(reply_json(403, "{\"error\":${std.json.encode("Invalid Host header: $host")}}"))
+        return .Some(refusal_json(403, "{\"error\":${std.json.encode("Invalid Host header: $host")}}"))
     }
     if req.header("origin") is .Some(origin) {
-        if !(origin.starts_with("http://") && a.allows_host(origin[7..])) {
-            return .Some(reply_json(403, "{\"error\":\"Invalid Origin header\"}"))
+        let from: str = if origin.starts_with("https://") { origin[8..].clone() } else if origin.starts_with("http://") { origin[7..].clone() } else { "" }
+        if !a.allows_host(from) {
+            return .Some(refusal_json(403, "{\"error\":\"Invalid Origin header\"}"))
         }
     }
     let given = req.bearer() ?? ""
     if std.crypto.ct_eq(given, a.token) { return .None }
     let why = if (req.header("authorization") ?? "").len() > 0 { "invalid_token" } else { "invalid_request" }
-    .Some(reply_json(401, "{\"error\":\"Unauthorized\"}")
+    .Some(refusal_json(401, "{\"error\":\"Unauthorized\"}")
         .with_header("WWW-Authenticate", "Bearer realm=\"minecraft-bedrock-mcp\", error=\"$why\""))
 }
 
@@ -170,33 +186,76 @@ fn is_controller(name: str) -> bool {
 }
 
 /// Sends every MCP request to a worker, because a tool call waits for the game.
-layer McpRoutes(hub: Shared<Mutex<State>>): http.Exchange {
+layer McpRoutes(hub: Shared<Mutex<State>>, access: Access): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "/mcp", 1, http.BodyPlan.Worker {})?
     }
 
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    /// Refuses what may not connect or is too large before its body arrives.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !(meta.body_plan is .Worker { .. }) { return .Proceed }
+        let refused = access.refusal(req) ?? {
+            if (std.num.parse_u64(req.header("content-length") ?? "0") ?? 0) <= MCP_BODY_LIMIT { return .Proceed }
+            let reply = rpc_error(413, "null", -32000, "Payload Too Large: Request body must not exceed $MCP_BODY_LIMIT bytes")
+            refusal_json(reply.status, reply.body)
+        }
+        // The end of this request says nothing about a worker.
+        Shared.with_mutex(hub, { mut s => s.answered.push(meta.request_id) })
+        .Reply(refused)
+    }
+
+    /// Writes the events of a `subscriptions/listen` stream.
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(hub, { mut s => s.speak(meta.request_id, now, mut out) })
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 405 && access.refusal(req) is .Some(refused) { return http.Outcome.Reply(refused.clone()) }
         http.Outcome.Reply(if meta.match_status == 405 {
-            reply_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
+            refusal_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
         } else {
-            reply_json(404, "{\"error\":\"Not found\"}")
+            refusal_json(404, "{\"error\":\"Not found\"}")
         })
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        if meta.body_plan is .Worker { .. } { Shared.with_mutex(hub, { mut s => s.close_request(meta.request_id, reason is .Overflow) }) }
+        if !(meta.body_plan is .Worker { .. }) { return }
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(hub, { mut s => s.close_request(meta.request_id, reason is .Overflow, now) })
     }
 }
 
 layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if access.refusal(req) is .Some(refused) { return end_early(hub, meta.request_id, refused) }
         let caller = req.header("x-mcp-controller-id") ?? "default"
+        let profile = req.header("x-mcp-agent-id") ?? "default"
+        if !is_controller(caller) || !is_controller(profile) {
+            return end_early(hub, meta.request_id, refusal_json(400, "{\"error\":\"Invalid controller or profile identity\"}"))
+        }
         let now = std.sys.Clock.now()
-        if !Shared.with_mutex(hub, { mut s => s.begin_call(meta.request_id, caller, now) }) { return http.Outcome.Abort }
-        defer Shared.with_mutex(hub, { mut s => s.end_call(meta.request_id) })
-        if access.refusal(req) is .Some(refused) { return http.Outcome.Reply(refused.clone()) }
-        if !is_controller(caller) { return http.Outcome.Reply(reply_json(400, "{\"error\":\"Invalid controller or profile identity\"}")) }
-        let done = answer(hub, req.body_bytes(), caller)
-        http.Outcome.Reply(reply_json(done.status, done.body.clone()))
+        match Shared.with_mutex(hub, { mut s => s.begin_call(meta.request_id, caller, profile, now) }) {
+            .Welcome => {},
+            .Gone => return http.Outcome.Abort,
+            .Full => return http.Outcome.Reply(refusal_json(503, "{\"error\":\"MCP capacity reached; retry later\"}").with_header("Retry-After", "5")),
+            .Taken => return http.Outcome.Reply(refusal_json(409, "{\"error\":\"Controller profile cannot change while active\"}")),
+        }
+        let done = answer(hub, req.body_bytes(), caller, RpcHead.of(req))
+        let ended = std.sys.Clock.now()
+        Shared.with_mutex(hub, { mut s => s.end_call(meta.request_id, done, ended) })
+        match done.stream {
+            .No => http.Outcome.Reply(if done.status == 202 { http.Response.empty(202) } else { reply_json(done.status, done.body.clone()).with_content_type(done.type_name) }),
+            .Ended => http.Outcome.Reply(http.Response.text(200, done.body.clone()).with_content_type("text/event-stream").with_header("Cache-Control", "no-cache, no-transform")),
+            .Open(_) => http.Outcome.Pull { head: stream_head() },
+        }
     }
+}
+
+/// Replies to a request that never counted as a call.
+fn end_early(hub: Shared<Mutex<State>>, request: u64, reply: http.Response) -> http.Outcome {
+    Shared.with_mutex(hub, { mut s =>
+        if s.early_hang_ups.contains(request) { s.early_hang_ups.retain({ r => r != request }) } else { s.answered.push(request) }
+    })
+    http.Outcome.Reply(reply.clone())
 }

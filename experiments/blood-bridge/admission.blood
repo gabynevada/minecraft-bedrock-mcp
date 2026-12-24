@@ -1,0 +1,67 @@
+/// How many requests and controllers the bridge serves at once: `src/transport/mcp-http-config.ts`.
+namespace bridge
+
+/// A client that names itself, which it may do for as long as it keeps asking.
+struct Controller { name: str, profile: str, last_ns: u64 }
+
+@derive(Copy)
+struct Limits {
+    in_flight: u64 = 128
+    controllers: u64 = 32
+    idle_ms: u64 = 60_000
+    keep_alive_ms: u64 = KEEP_ALIVE_MS
+}
+
+/// Reads the limits from the environment, or says which one is not valid.
+fn read_limits() -> Result<Limits, str> needs { std.sys.Env } {
+    let l = Limits {}
+    for name in ["MCP_CONTROLLER_IDLE_MS", "MCP_SSE_KEEP_ALIVE_MS", "MCP_MAX_IN_FLIGHT", "MCP_MAX_CONTROLLERS"] {
+        let text = (std.sys.Env.var(name) ?? "").trim()
+        if text.len() == 0 { continue }
+        let n = std.num.parse_u64(text) ?? 0
+        let most: u64 = if name.ends_with("_MS") { 2_147_483_647 } else { 4096 }
+        if n < 1 || n > most { return .Err("$name must be a whole number from 1 to $most") }
+        match name {
+            "MCP_CONTROLLER_IDLE_MS" => l.idle_ms = n,
+            "MCP_SSE_KEEP_ALIVE_MS" => l.keep_alive_ms = n,
+            "MCP_MAX_IN_FLIGHT" => l.in_flight = n,
+            _ => l.controllers = n,
+        }
+    }
+    .Ok(l)
+}
+
+@derive(Copy)
+enum Admission {
+    Welcome
+    /// The client has already hung up.
+    Gone
+    Full
+    /// The controller works under another profile.
+    Taken
+}
+
+fn State.is_active(s: State, controller: str) -> bool {
+    s.calls.any({ c => c.owner == controller && !c.gone }) || s.listeners.any({ l => l.owner == controller })
+}
+
+/// Whether there is room for a request of this controller. If so, it counts as active now.
+fn State.admit(mut s: State, controller: str, profile: str, now: u64) -> Admission {
+    let idle_ns = s.limits.idle_ms * 1_000_000
+    let kept: Vec<Controller> = []
+    for c in std.mem.replace(mut s.controllers, []) { if now <= c.last_ns + idle_ns || s.is_active(c.name) { kept.push(c.clone()) } }
+    s.controllers = move kept
+    let i = s.controllers.find_index({ c => c.name == controller })
+    if i is .Some(at) && s.controllers[at].profile != profile { return .Taken }
+    let busy = s.calls.fold(0u64, { n, c => if c.gone { n } else { n + 1 } }) + s.listeners.len()
+    if busy >= s.limits.in_flight || (i is .None && s.controllers.len() >= s.limits.controllers) { return .Full }
+    if i is .Some(at) { s.controllers[at].last_ns = now } else {
+        s.controllers.push(Controller { name: controller.clone(), profile: profile.clone(), last_ns: now })
+    }
+    .Welcome
+}
+
+/// Notes that a request of this controller has ended.
+fn State.touch(mut s: State, controller: str, now: u64) {
+    if s.controllers.find_index({ c => c.name == controller }) is .Some(i) { s.controllers[i].last_ns = now }
+}

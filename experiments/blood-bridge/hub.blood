@@ -179,10 +179,15 @@ pub struct State {
     pub pack_port: u16 = 0
     /// The requests that workers answer.
     calls: Vec<ActiveCall> = []
+    /// The thread whose task this one queues, or 0. See [[State.send_admitted]].
+    acting_for: u64 = 0
     /// Requests whose client hung up before a worker took them.
     early_hang_ups: Vec<u64> = []
     /// Requests whose reply is not out yet.
     answered: Vec<u64> = []
+    limits: Limits = Limits {}
+    controllers: Vec<Controller> = []
+    listeners: Vec<Listener> = []
     /// Who got the last read of a poll. See [[State.pick]].
     last_owner: str = ""
     pace: Pace = Pace {}
@@ -192,6 +197,7 @@ pub struct State {
     small_scans: ReadPool = ReadPool { capacity: SMALL_SCANS, free: SMALL_SCANS }
     large_scans: ReadPool = ReadPool { capacity: LARGE_SCANS, free: LARGE_SCANS }
     permits: ReadPool = ReadPool { capacity: PERMITS, free: PERMITS }
+    permit_reads: Vec<PermitRead> = []
 }
 
 pub fn State.new(move token: str, move run: str) -> State { State { token, run } }
@@ -255,9 +261,14 @@ pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.ti
     s.roster = r.roster
     s.generation = r.generation.clone()
     s.job_world = r.job_world.clone()
+    if !returned { return }
     // Reads that the lost connection interrupted could not clean up.
-    if returned { s.remove_areas(now) }
+    s.remove_areas(now)
+    s.greet("§a[MCP Server] Connected! AI tools are now available.", now)
 }
+
+/// Says something in the chat of the game. Nobody waits for the answer.
+fn State.greet(mut s: State, text: str, now: u64) { let _ = s.push_task(command_task("say $text"), 1, now) }
 
 /// Whether `token` is current. A pack without one is accepted only on the plain protocol.
 pub fn State.knows(s: State, token: Option<str>) -> bool {
@@ -280,14 +291,14 @@ pub fn State.see_players(mut s: State, move players: Vec<Player>, roster: i64) {
 /// The name of the player that tools use when no name is given, or empty.
 pub fn State.local_name(s: State) -> str { if s.local is .Some(p) { p.name.clone() } else { "" } }
 
-/// Applies one join or leave. An event older than the current list is ignored.
-pub fn State.player_changed(mut s: State, move player: Player, present: bool, roster: i64) {
+/// Applies one join or leave, and says whether it did. An event older than the current list is ignored.
+pub fn State.player_changed(mut s: State, move player: Player, present: bool, roster: i64) -> bool {
     if roster >= 0 {
-        if roster <= s.roster { return }
+        if roster <= s.roster { return false }
         s.roster = roster
     } else if s.generation is .Some(_) {
         // Revision 2 numbers every change.
-        return
+        return false
     }
     let usual = s.local_name() == player.name
     s.players.retain({ p => p.name != player.name })
@@ -297,6 +308,7 @@ pub fn State.player_changed(mut s: State, move player: Player, present: bool, ro
     } else if usual {
         s.local = s.players.get_cloned(0)
     }
+    true
 }
 
 /// Which world a receipt is for. An older pack only names it for its simulated players.

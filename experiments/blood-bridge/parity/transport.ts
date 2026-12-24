@@ -1,0 +1,1748 @@
+/**
+ * Compares how both bridges treat requests, waiting calls and the queue for the pack, without
+ * Minecraft: headers and odd messages, streams, clients that hang up at every stage, turns between
+ * controllers, limits, reads that calls share and calls that would go on in another world.
+ *
+ *     blood build -o bridge && bun parity/transport.ts [path/to/bridge] [--part=NAME] [--seed=1]
+ *
+ * The parts are independent. Without `--part` they run side by side, in processes of their own.
+ * Every accepted difference is in KNOWN with its reason, and one that no longer shows up fails its
+ * part.
+ */
+import assert from "node:assert/strict";
+import { connect } from "node:net";
+import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import type { Task } from "../../../src/transport/pack-bridge.js";
+import { difference } from "./delivery.js";
+import { option } from "./harness.js";
+import {
+  type Json,
+  type JsonObject,
+  type Pair,
+  random,
+  type Reply,
+  type Setup,
+  type Side,
+  startPair,
+} from "./two-bridges.js";
+
+const PARTS = [
+  "requests",
+  "streams",
+  "hangups",
+  "hangups2",
+  "turns",
+  "limits",
+  "worlds",
+] as const;
+type Part = (typeof PARTS)[number];
+
+const KNOWN: Record<string, { part: Part; reason: string }> = {
+  cameraLeft: {
+    part: "hangups2",
+    reason:
+      "When a client leaves a camera call for several players, TypeScript clears only the camera of the first. Blood clears all of them.",
+  },
+  emptyType: {
+    part: "requests",
+    reason:
+      "A reply without a body, to a message that wants no answer, names a media type on Blood. Its HTTP library always writes one.",
+  },
+};
+const seen = new Set<string>();
+
+const seed = option("seed", 1);
+let failures = 0;
+let checks = 0;
+/** Compares two values. A mismatch is reported at once and does not stop the part. */
+function same(what: string, ts: unknown, blood: unknown): boolean {
+  checks++;
+  if (isDeepStrictEqual(ts, blood)) return true;
+  failures++;
+  console.log(`MISMATCH ${what}${difference(ts, blood)}`);
+  return false;
+}
+
+const both = <T>({ ts, blood }: Pair, work: (side: Side) => Promise<T>) =>
+  Promise.all([work(ts), work(blood)]);
+
+// ── Requests ───────────────────────────────────────────────────────────────
+
+const VERSION = "2026-07-28";
+const VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_KEY = "io.modelcontextprotocol/clientCapabilities";
+const META: JsonObject = {
+  [VERSION_KEY]: VERSION,
+  "io.modelcontextprotocol/clientInfo": { name: "parity", version: "1" },
+  [CLIENT_KEY]: {},
+};
+
+type Headers = Record<string, string | undefined>;
+const headersOf = (side: Side, method: string, name?: string): Headers => ({
+  "Content-Type": "application/json",
+  Accept: "application/json, text/event-stream",
+  Authorization: `Bearer ${side.token}`,
+  "MCP-Protocol-Version": VERSION,
+  "Mcp-Method": method,
+  ...(name === undefined ? {} : { "Mcp-Name": name }),
+});
+
+const message = (
+  method: string,
+  params: JsonObject = {},
+  more: JsonObject = {}
+): JsonObject => ({
+  jsonrpc: "2.0",
+  id: 1,
+  method,
+  params: { ...params, _meta: META },
+  ...more,
+});
+
+interface Answer {
+  status: number;
+  type: string | null;
+  headers: Record<string, string | null>;
+  body: Json;
+}
+
+/** The parts of a response that must be equal, without the names of the bridges. */
+async function read(response: Response): Promise<Answer> {
+  const text = await response.text();
+  let body: Json = text;
+  try {
+    body = JSON.parse(text) as Json;
+  } catch {
+    // Compared as text.
+  }
+  const hidden = JSON.stringify(body).replace(
+    /"io\.modelcontextprotocol\/serverInfo":\{[^}]*\}/g,
+    '"server":0'
+  );
+  const pick = ["www-authenticate", "allow", "retry-after", "cache-control"];
+  return {
+    status: response.status,
+    type: response.headers.get("content-type"),
+    headers: Object.fromEntries(pick.map((h) => [h, response.headers.get(h)])),
+    body: JSON.parse(hidden) as Json,
+  };
+}
+
+async function post(
+  side: Side,
+  body: string,
+  headers: Headers,
+  method = "POST",
+  path = "/mcp"
+): Promise<Answer> {
+  const given = Object.entries(headers).filter(([, v]) => v !== undefined);
+  return read(
+    await fetch(side.url.replace(/\/mcp$/, path), {
+      method,
+      headers: Object.fromEntries(given) as Record<string, string>,
+      signal: AbortSignal.timeout(20_000),
+      ...(method === "GET" || method === "HEAD" ? {} : { body }),
+    })
+  );
+}
+
+const EMPTY_TYPE = "text/plain; charset=utf-8";
+const base64 = (text: string) =>
+  `=?base64?${Buffer.from(text).toString("base64")}?=`;
+
+async function requests(pair: Pair): Promise<void> {
+  const cases: Array<{
+    what: string;
+    body: string;
+    headers?: Headers;
+    method?: string;
+    path?: string;
+  }> = [];
+  const add = (
+    what: string,
+    body: Json | string,
+    headers?: Headers,
+    more: { method?: string; path?: string } = {}
+  ) =>
+    void cases.push({
+      what,
+      body: typeof body === "string" ? body : JSON.stringify(body),
+      ...(headers ? { headers } : {}),
+      ...more,
+    });
+  const list = message("tools/list");
+  const call = message("tools/call", {
+    name: "world",
+    arguments: { action: "get_time" },
+  });
+  const named = { "Mcp-Method": "tools/call", "Mcp-Name": "world" };
+  const plain = { "Mcp-Method": "tools/list" };
+  const none = { "Mcp-Method": undefined, "Mcp-Name": undefined };
+
+  // Who may connect.
+  for (const [what, headers] of Object.entries<Headers>({
+    "no token": { Authorization: undefined },
+    "wrong token": { Authorization: "Bearer nope" },
+    "token without a scheme": { Authorization: "nope" },
+    "basic token": { Authorization: "Basic abc" },
+    "strange host": { Host: "example.com" },
+    "strange origin": { Origin: "http://example.com" },
+    "https origin": { Origin: "https://localhost" },
+    "null origin": { Origin: "null" },
+    "local origin": { Origin: "http://127.0.0.1" },
+    "bad controller": { "X-MCP-Controller-Id": "a b" },
+    "long controller": { "X-MCP-Controller-Id": "x".repeat(65) },
+    "bad profile": { "X-MCP-Agent-Id": "a/b" },
+  })) {
+    add(what, call, { ...named, ...headers });
+    add(`${what}, bad body`, "{", { ...named, ...headers });
+    add(`${what}, GET`, "", { ...plain, ...headers }, { method: "GET" });
+    add(`${what}, elsewhere`, call, headers, { path: "/other" });
+  }
+  for (const method of ["GET", "PUT", "DELETE", "PATCH"])
+    add(method, list, plain, { method });
+  // The media type.
+  for (const type of [
+    undefined,
+    "text/plain",
+    "application/json; charset=utf-8",
+    "Application/JSON",
+    "application/jsonx",
+    " application/json ;x=y",
+    "application/json-rpc",
+  ])
+    add(`type ${type}`, list, { ...plain, "Content-Type": type });
+  // Bodies that are no message.
+  for (const body of [
+    "",
+    " ",
+    "{",
+    "null",
+    "1",
+    '"a"',
+    "true",
+    "[]",
+    "{}",
+    "{} x",
+    '{"a":1,}',
+    "[1]",
+    "[{}]",
+    "[null]",
+    JSON.stringify([list]),
+    JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "ping" }]),
+    JSON.stringify([{ jsonrpc: "2.0", method: "ping" }, 5]),
+    JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: 1, message: "" } }),
+    JSON.stringify({ jsonrpc: "2.0", error: { code: 1, message: "a" } }),
+  ])
+    add(`body ${body.slice(0, 60)}`, body, plain);
+  // The members of a message.
+  for (const [name, values] of Object.entries<Json[]>({
+    jsonrpc: ["1.0", 2, null],
+    id: [null, 1.5, "a", "", 'é"\\', -3, 0, 9007199254740991, 1e300, [], {}],
+    method: ["", 5, null, "nope", "ping", "tools/lists"],
+    params: [null, [], 5, "a", {}],
+    extra: [1, null],
+  }))
+    for (const value of values) {
+      add(`${name} ${JSON.stringify(value)}`, { ...list, [name]: value }, none);
+      add(
+        `${name} ${JSON.stringify(value)}, with headers`,
+        { ...call, [name]: value },
+        named
+      );
+    }
+  for (const name of ["jsonrpc", "id", "method", "params"]) {
+    const { [name]: _gone, ...rest } = list;
+    add(`no ${name}`, rest, plain);
+    add(`no ${name}, no headers`, rest, {
+      ...none,
+      "MCP-Protocol-Version": undefined,
+    });
+  }
+  add(
+    "the last of two members counts",
+    JSON.stringify(list).replace('"id":1', '"id":7,"id":8'),
+    plain
+  );
+  // What a message says about itself.
+  const metas: Record<string, Json> = {
+    "no meta": undefined as never,
+    "null meta": null,
+    "list meta": [],
+    "empty meta": {},
+    "only a version": { [VERSION_KEY]: VERSION },
+    "only abilities": { [CLIENT_KEY]: {} },
+    "number as version": { ...META, [VERSION_KEY]: 5 },
+    "null version": { ...META, [VERSION_KEY]: null },
+    "old version": { ...META, [VERSION_KEY]: "2025-11-25" },
+    "new version": { ...META, [VERSION_KEY]: "2027-01-01" },
+    "strange version": { ...META, [VERSION_KEY]: "zzz" },
+    "abilities as text": { ...META, [CLIENT_KEY]: "a" },
+    "abilities as a list": { ...META, [CLIENT_KEY]: [] },
+    "client as text": { ...META, "io.modelcontextprotocol/clientInfo": "a" },
+    "nameless client": { ...META, "io.modelcontextprotocol/clientInfo": {} },
+    "client without a version": {
+      ...META,
+      "io.modelcontextprotocol/clientInfo": { name: "a" },
+    },
+    "progress token": { ...META, progressToken: 5 },
+    "bad progress token": { ...META, progressToken: {} },
+    "half a progress token": { ...META, progressToken: 1.5 },
+    "bad related task": { ...META, "io.modelcontextprotocol/related-task": {} },
+    more: { ...META, other: 1 },
+  };
+  for (const [what, _meta] of Object.entries(metas))
+    for (const method of ["tools/list", "initialize", "nope"])
+      for (const version of [undefined, VERSION, "2025-11-25", "2027-01-01"]) {
+        const params = _meta === undefined ? {} : { _meta };
+        add(
+          `${what}, ${method}, header ${version}`,
+          { jsonrpc: "2.0", id: 1, method, params },
+          { "Mcp-Method": method, "MCP-Protocol-Version": version }
+        );
+      }
+  add(
+    "initialize with a version",
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18" },
+    },
+    { "Mcp-Method": "initialize", "MCP-Protocol-Version": undefined }
+  );
+  // Headers that repeat the body.
+  for (const method of [undefined, "", "tools/list", " tools/call ", "nope"])
+    add(`Mcp-Method ${method}`, call, { ...named, "Mcp-Method": method });
+  for (const name of [
+    undefined,
+    "",
+    "world",
+    " world ",
+    "World",
+    "scan",
+    base64("world"),
+    base64("scan"),
+    base64("é"),
+    "=?base64??=",
+    "=?base64?=",
+    "=?base64?d29ybGQ?=",
+    "=?base64?****?=",
+    "=?base64?/w==?=",
+    "=?base64?d29ybGQ=",
+  ]) {
+    add(`Mcp-Name ${name}`, call, { ...named, "Mcp-Name": name });
+    add(`Mcp-Name ${name}, for a list`, list, { ...plain, "Mcp-Name": name });
+    add(
+      `Mcp-Name ${name}, for a resource`,
+      message("resources/read", { uri: "world" }),
+      { "Mcp-Method": "resources/read", "Mcp-Name": name }
+    );
+    add(
+      `Mcp-Name ${name}, for a nameless call`,
+      message("tools/call", { arguments: {} }),
+      { ...named, "Mcp-Name": name }
+    );
+  }
+  for (const [method, field] of [
+    ["prompts/get", "name"],
+    ["tasks/get", "taskId"],
+    ["tasks/cancel", "taskId"],
+    ["events/poll", "name"],
+  ] as const)
+    for (const name of [undefined, "a", "b"])
+      add(`${method} ${name}`, message(method, { [field]: "a" }), {
+        "Mcp-Method": method,
+        "Mcp-Name": name,
+      });
+  // Messages that want no answer.
+  for (const method of ["notifications/cancelled", "notifications/x", "ping"])
+    for (const _meta of [undefined, META, { [VERSION_KEY]: 5 }, {}])
+      for (const headers of [{ "Mcp-Method": method }, plain, none])
+        for (const version of [VERSION, undefined, "2025-11-25", "2027-01-01"])
+          add(
+            `notice ${method} ${JSON.stringify(_meta)} ${JSON.stringify(headers)} ${version}`,
+            {
+              jsonrpc: "2.0",
+              method,
+              ...(_meta ? { params: { _meta } } : {}),
+            },
+            { ...headers, "MCP-Protocol-Version": version }
+          );
+  // Parameters of the wrong kind.
+  for (const [method, params] of [
+    ...[undefined, 5, null, "nope"].flatMap((name) =>
+      [undefined, 5, null, [], {}].map((args) => [
+        "tools/call",
+        { name, arguments: args },
+      ])
+    ),
+    ...["tools/list", "resources/list", "resources/templates/list"].flatMap(
+      (list) => [5, null, "a", {}].map((cursor) => [list, { cursor }])
+    ),
+    ...[undefined, 5, null].map((uri) => ["resources/read", { uri }]),
+    ["server/discover", { a: 1 }],
+  ] as Array<[string, JsonObject]>)
+    add(`${method} ${JSON.stringify(params)}`, message(method, params), {
+      "Mcp-Method": method,
+      "Mcp-Name": params["name"] as string,
+    });
+  // Size.
+  const pad = (bytes: number) => {
+    const text = JSON.stringify(message("nope", { a: "" }));
+    return text.replace('"a":""', `"a":"${"x".repeat(bytes - text.length)}"`);
+  };
+  const LIMIT = 4 * 1024 * 1024;
+  for (const bytes of [LIMIT, LIMIT + 1, LIMIT + 100_000])
+    add(`${bytes} bytes`, pad(bytes), { "Mcp-Method": "nope" });
+
+  for (const c of cases) {
+    const [a, b] = await both(pair, async (side) => {
+      const headers = Object.fromEntries(
+        Object.entries({
+          ...headersOf(side, "tools/list"),
+          ...c.headers,
+        }).filter(([, v]) => typeof v === "string")
+      );
+      try {
+        const got = await post(side, c.body, headers, c.method, c.path);
+        // tools.ts compares the list.
+        const { result } = (got.body ?? {}) as { result?: JsonObject };
+        for (const key of ["tools", "resources"])
+          if (result?.[key]) result[key] = [];
+        if (got.status === 202 && side.name === "Blood") {
+          assert.deepEqual([got.type, got.body], [EMPTY_TYPE, ""]);
+          got.type = null;
+          seen.add("emptyType");
+        }
+        const text = JSON.stringify(got);
+        return JSON.parse(text.replace(/("timestamp\\*":)\d+/g, "$10")) as Json;
+      } catch (error) {
+        return String(error);
+      }
+    });
+    same(c.what, a, b);
+  }
+  await profiles(pair);
+}
+
+/** A controller keeps its profile for as long as it is active. */
+async function profiles(pair: Pair): Promise<void> {
+  const ask = (side: Side, controller: string, profile?: string) =>
+    post(side, JSON.stringify(message("nope")), {
+      ...headersOf(side, "nope"),
+      "X-MCP-Controller-Id": controller,
+      "X-MCP-Agent-Id": profile,
+    });
+  for (const [controller, profile] of [
+    ["one", undefined],
+    ["one", "default"],
+    ["one", "other"],
+    ["two", "other"],
+    ["two", undefined],
+    ["one", undefined],
+  ] as const) {
+    const [a, b] = await both(pair, (side) => ask(side, controller, profile));
+    same(`profile ${controller} ${profile}`, a, b);
+  }
+}
+
+// ── Streams ────────────────────────────────────────────────────────────────
+
+const KEEP_ALIVE = 300;
+
+interface Stream {
+  status: number;
+  type: string | null;
+  text: () => string;
+  ended: () => boolean;
+  close: () => void;
+}
+
+async function listen(side: Side, params: JsonObject): Promise<Stream> {
+  const gone = new AbortController();
+  const method = "subscriptions/listen";
+  const response = await fetch(side.url, {
+    method: "POST",
+    headers: headersOf(side, method) as Record<string, string>,
+    body: JSON.stringify(message(method, params, { id: "s-1" })),
+    signal: gone.signal,
+  });
+  let text = "";
+  let ended = false;
+  void (async () => {
+    const decoder = new TextDecoder();
+    try {
+      for await (const part of response.body!)
+        text += decoder.decode(part as Uint8Array, { stream: true });
+      ended = true;
+    } catch {
+      // Closed by this script.
+    }
+  })();
+  return {
+    status: response.status,
+    type: response.headers.get("content-type"),
+    text: () =>
+      text.replace(
+        /"io\.modelcontextprotocol\/serverInfo":\{[^}]*\}/g,
+        '"server":0'
+      ),
+    ended: () => ended,
+    close: () => gone.abort(),
+  };
+}
+
+const events = (text: string) => text.replaceAll(": keepalive\n\n", "");
+
+async function streams(pair: Pair): Promise<void> {
+  const all: JsonObject = {
+    toolsListChanged: true,
+    promptsListChanged: true,
+    resourcesListChanged: true,
+    resourceSubscriptions: ["minecraft://blocks/stone"],
+  };
+  const filters: Json[] = [
+    all,
+    { toolsListChanged: true },
+    { resourcesListChanged: true, toolsListChanged: false },
+    { promptsListChanged: true },
+    { resourceSubscriptions: ["a"] },
+    { other: 1 },
+    { toolsListChanged: 1 },
+    { promptsListChanged: null },
+    { resourceSubscriptions: "a" },
+    { resourceSubscriptions: [1] },
+    {},
+    [],
+    null,
+    "a",
+  ];
+  await Promise.all(
+    [undefined, ...filters].map(async (notifications) => {
+      const params = notifications === undefined ? {} : { notifications };
+      const found = await both(pair, async (side) => {
+        const stream = await listen(side, params);
+        await Bun.sleep(1100);
+        const beats = stream.text().split(": keepalive\n\n").length - 1;
+        const result = {
+          status: stream.status,
+          type: stream.type,
+          ended: stream.ended(),
+          text:
+            stream.type === "text/event-stream"
+              ? events(stream.text())
+              : (JSON.parse(stream.text()) as Json),
+        };
+        stream.close();
+        return { result, beats };
+      });
+      const what = `stream ${JSON.stringify(notifications)}`;
+      same(what, found[0].result, found[1].result);
+      const [a, b] = found.map((f) => f.beats);
+      checks++;
+      if (Math.abs(a! - b!) > 1 || (a === 0) !== (b === 0)) {
+        failures++;
+        console.log(`MISMATCH ${what}: ${a} and ${b} signs of life`);
+      }
+    })
+  );
+  // A bridge that stops says goodbye.
+  const last = await both(pair, (side) => listen(side, { notifications: all }));
+  await Bun.sleep(100);
+  await pair.stop();
+  await Bun.sleep(100);
+  const [a, b] = last.map((s) => [s.ended(), events(s.text())]);
+  same("the end of a stream", a, b);
+}
+
+// ── Calls ──────────────────────────────────────────────────────────────────
+
+interface Call {
+  tool: string;
+  args: JsonObject;
+  /** How long it has effects after its result, in milliseconds. */
+  echo?: number;
+}
+
+const VOLATILE = new Set([
+  "timestamp",
+  "startedAt",
+  "completedAt",
+  "server_time",
+  "durationMs",
+  "expires_at",
+  "expiresAt",
+  "elapsed_ms",
+  "createdAt",
+  "connectedAt",
+]);
+
+/** Hides what is random or a time. */
+function calm(value: Json, side: Side): Json {
+  const port = new URL(side.packUrl).port;
+  const text = JSON.stringify(value, (key, v: Json) =>
+    VOLATILE.has(key) && v !== null ? 0 : v
+  )
+    .replace(/minecraft:\/\/operations\/[\w-]+/g, "RECEIPT")
+    .replace(/minecraft:\/\/results\/[\w-]+/g, "RESULT")
+    .replace(/mcp(?:ld|rd)_[a-z0-9]+_[a-z0-9]+/g, "AREA")
+    .replace(/\d{13}_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "JOB")
+    .replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-\d+)?/g, "UUID")
+    .replace(/Captured [\d.:TZ-]+ to [\d.:TZ-]+\./g, "Captured NOW.")
+    .replaceAll(`port ${port}.`, "port PACK.");
+  return JSON.parse(text) as Json;
+}
+
+/** Calls a tool. Resolves with "hung up" when `signal` ends the request. */
+async function callTool(
+  side: Side,
+  c: Call,
+  signal?: AbortSignal,
+  controller = "default"
+): Promise<Json> {
+  try {
+    const answer = await post2(side, c, controller, signal);
+    const { result, error } = answer.body as JsonObject;
+    if (error) return { status: answer.status, error };
+    const { structuredContent, content } = result as {
+      structuredContent?: JsonObject;
+      content: Array<{ type: string; text?: string }>;
+    };
+    // Every call of this script is a valid one.
+    assert(structuredContent, `${c.tool}: ${content[0]!.text!.slice(0, 300)}`);
+    return calm(
+      {
+        ...structuredContent,
+        pictures: content.filter(({ type }) => type === "image").length,
+      },
+      side
+    );
+  } catch (error) {
+    if (signal?.aborted) return "hung up";
+    throw error;
+  }
+}
+
+async function post2(
+  side: Side,
+  c: Call,
+  controller: string,
+  signal?: AbortSignal
+): Promise<{ status: number; body: Json }> {
+  const response = await fetch(side.url, {
+    method: "POST",
+    headers: {
+      ...(headersOf(side, "tools/call", c.tool) as Record<string, string>),
+      "X-MCP-Controller-Id": controller,
+    },
+    body: JSON.stringify(
+      message("tools/call", { name: c.tool, arguments: c.args })
+    ),
+    ...(signal ? { signal } : {}),
+  });
+  return { status: response.status, body: (await response.json()) as Json };
+}
+
+/** A task without its ID. */
+function plainTask(task: Task, side: Side): Json {
+  const {
+    id: _id,
+    hash: _hash,
+    ...rest
+  } = structuredClone(task) as unknown as {
+    id: string;
+    hash?: string;
+  };
+  return calm(rest as JsonObject, side);
+}
+
+async function receipt(side: Side, id: string): Promise<Json> {
+  const uri = `minecraft://operations/${id}`;
+  const response = await fetch(side.url, {
+    method: "POST",
+    headers: headersOf(side, "resources/read", uri) as Record<string, string>,
+    body: JSON.stringify(message("resources/read", { uri })),
+  });
+  const { result, error } = (await response.json()) as {
+    result?: { contents: Array<{ text: string }> };
+    error?: Json;
+  };
+  if (!result) return { error: error !== undefined };
+  const { outcome } = JSON.parse(result.contents[0]!.text) as JsonObject;
+  return outcome!;
+}
+
+async function statusOf(side: Side): Promise<Record<string, number>> {
+  return (await (await fetch(`${side.packUrl}/api/status`)).json()) as Record<
+    string,
+    number
+  >;
+}
+
+/** Waits until nothing is queued or owed. */
+async function idle(side: Side): Promise<void> {
+  for (let quiet = 0, i = 0; quiet < 3; i++) {
+    const s = await statusOf(side);
+    quiet = s["pendingCount"] || s["queueDepth"] ? 0 : quiet + 1;
+    assert(i < 3000, `${side.name} still waits: ${JSON.stringify(s)}`);
+    await Bun.sleep(4);
+  }
+}
+
+const box = (n: number, at = 0): JsonObject => ({
+  min: { x: at, y: 0, z: 0 },
+  max: { x: at + n - 1, y: n - 1, z: n - 1 },
+});
+
+/** Calls with one task or several, of every kind that waits for something. */
+const CALLS: Record<string, Call> = {
+  command: { tool: "execute_command", args: { command: "say hi" } },
+  time: { tool: "world", args: { action: "get_time" } },
+  location: {
+    tool: "player",
+    args: { action: "get_location", player_name: "Gaby" },
+  },
+  info: { tool: "player", args: { action: "get_info", player_name: "Gaby" } },
+  block: { tool: "block_query", args: { op: "get", x: 1, y: 2, z: 3 } },
+  blocks: {
+    tool: "block_query",
+    args: { op: "get_many", locations: [{ x: 1, y: 2, z: 3 }] },
+  },
+  structure: { tool: "block_query", args: { op: "read", bounds: box(20) } },
+  capture: { tool: "schematic", args: { action: "capture", bounds: box(9) } },
+  scan: {
+    tool: "scan",
+    args: { action: "inspect", bounds: box(24), render: { format: "text" } },
+  },
+  picture: { tool: "scan", args: { action: "inspect", bounds: box(12) } },
+  survey: {
+    tool: "scan",
+    args: {
+      action: "survey",
+      bounds: { min: { x: 0, z: 0 }, max: { x: 40, z: 40 } },
+    },
+  },
+  set: {
+    tool: "blocks",
+    args: { action: "set_block", x: 1, y: 70, z: 3, block_id: "stone" },
+  },
+  fill: {
+    tool: "blocks",
+    args: {
+      action: "fill_area",
+      x: 1,
+      y: 70,
+      z: 3,
+      x2: 4,
+      y2: 72,
+      z2: 5,
+      block_id: "stone",
+    },
+  },
+  sphere: {
+    tool: "build_shape",
+    args: {
+      shape: "sphere",
+      params: {
+        centerX: 0,
+        centerY: 90,
+        centerZ: 0,
+        radius: 12,
+        material: "stone",
+      },
+    },
+  },
+  batch: {
+    tool: "batch",
+    args: { commands: ["setblock 1 70 1 stone", "hold 200", "say b"] },
+  },
+  loose: { tool: "batch", args: { commands: ["hold 200", "say b"] } },
+  spawn: {
+    tool: "entities",
+    args: {
+      op: "spawn",
+      entityType: "pig",
+      count: 3,
+      x: 5,
+      y: 70,
+      z: 5,
+      seed: 3,
+    },
+  },
+  owned: {
+    tool: "entities",
+    args: {
+      op: "spawn",
+      entityType: "pig",
+      count: 3,
+      x: 5,
+      y: 70,
+      z: 5,
+      seed: 3,
+      owned: true,
+    },
+  },
+  look: { tool: "look", args: { x: 0, y: 80, z: 0, yaw: 0, quality: "low" } },
+  eyes: { tool: "look", args: { player_name: "Gaby", quality: "low" } },
+  camera: {
+    tool: "camera",
+    args: {
+      action: "sequence",
+      player_name: "Gaby",
+      shots: [
+        { type: "fade" },
+        { type: "wait", wait_time: 0.1 },
+        { type: "reset" },
+      ],
+    },
+  },
+  move: {
+    tool: "camera",
+    args: {
+      action: "smooth_move",
+      players: ["Gaby", "Ann Lee"],
+      x: 1,
+      y: 2,
+      z: 3,
+      duration: 0.2,
+    },
+    echo: 750,
+  },
+  title: {
+    tool: "system",
+    args: {
+      category: "screen",
+      action: "show_title",
+      title: "a",
+      player_name: "Gaby",
+    },
+  },
+  scores: {
+    tool: "system",
+    args: { category: "scoreboard", action: "list_objectives" },
+  },
+  steps: {
+    tool: "sequence",
+    args: {
+      steps: [
+        { tool: "execute_command", arguments: { command: "say 1" } },
+        { type: "wait", wait_time: 0.05 },
+        {
+          tool: "execute_command",
+          arguments: { command: "say 2" },
+          wait_time: 0.05,
+        },
+        { tool: "execute_command", arguments: { command: "say 3" } },
+      ],
+    },
+  },
+  own: {
+    tool: "blocks",
+    args: {
+      action: "sequence",
+      steps: [
+        { type: "set_block", x: 1, y: 70, z: 3, block_id: "stone" },
+        { type: "set_block", x: 2, y: 70, z: 3, block_id: "dirt" },
+      ],
+    },
+  },
+  job: { tool: "jobs", args: { action: "capabilities" } },
+};
+
+// ── Hanging up ─────────────────────────────────────────────────────────────
+
+const CLEAR = /^camera "Ann Lee" clear$/;
+
+/**
+ * Checks and removes what Blood does more when a client leaves a call that moves several cameras:
+ * it clears the camera of the second player, too.
+ */
+function settleCameras(ts: Trace, blood: Trace): void {
+  const cleared = ({ tasks }: Trace) =>
+    tasks.findIndex((t) => CLEAR.test(String((t as JsonObject)["cmd"])));
+  const i = cleared(blood);
+  if (i < 0 || cleared(ts) >= 0) return;
+  assert.equal(blood.fates[i], "completed");
+  blood.tasks.splice(i, 1);
+  blood.fates.splice(i, 1);
+  seen.add("cameraLeft");
+}
+
+/** What a pack saw of a call whose client hung up, and what became of it. */
+interface Trace {
+  result: Json;
+  tasks: Json[];
+  fates: Json[];
+  world: string[];
+}
+
+/**
+ * Calls a tool and hangs up: when the task `stage` arrives, or `later` milliseconds after its
+ * answer. Stage -1 means before the pack asks for anything.
+ */
+async function hangUp(
+  side: Side,
+  c: Call,
+  stage: number,
+  later?: number
+): Promise<Trace> {
+  const { pack } = side;
+  const client = new AbortController();
+  pack.seen.length = 0;
+  pack.world.commandLog.length = 0;
+  // Cameras are cleared by hand, so that the time of day does not matter.
+  pack.world.begin((_task, nth): Reply | undefined => {
+    if (nth !== stage) return undefined;
+    if (later !== undefined) {
+      // The pack rests meanwhile, so that what the call queues next stays there.
+      setTimeout(() => client.abort(), later);
+      return { pause: later + 40 };
+    }
+    return {
+      before: async () => {
+        client.abort();
+        await Bun.sleep(40);
+      },
+    };
+  });
+  if (stage < 0) await pack.rest();
+  const pending = callTool(side, c, client.signal);
+  if (stage < 0) {
+    await Bun.sleep(later ?? 25);
+    client.abort();
+    await Bun.sleep(40);
+    pack.wake();
+  }
+  const result = await pending;
+  await Bun.sleep(c.echo ?? 60);
+  await idle(side);
+  await pack.settle();
+  const tasks = pack.seen.splice(0).map(({ task }) => task);
+  pack.world.begin(undefined);
+  pack.world.finishJobs();
+  const fates: Json[] = [];
+  for (const { id } of tasks) fates.push(await receipt(side, id));
+  return {
+    result,
+    tasks: tasks.map((task) => plainTask(task, side)),
+    fates,
+    world: pack.world
+      .contents()
+      .map((line) => calm(line, side) as string)
+      // Two bridges may hand over the same commands at slightly different times.
+      .filter((line) => !line.startsWith("camera")),
+  };
+}
+
+async function hangups(pair: Pair, half: number): Promise<void> {
+  const names = Object.keys(CALLS).filter((_, i) => i % 2 === half);
+  for (const name of names) {
+    const c = CALLS[name]!;
+    for (let stage = -1; ; stage++) {
+      const [a, b] = await both(pair, (side) => hangUp(side, c, stage));
+      if (name === "move") settleCameras(a, b);
+      same(`${name}, hang-up at task ${stage}`, a, b);
+      if (stage >= 0 && a.result !== "hung up") break;
+      // After the answer, in the time in which most calls think or wait.
+      if (stage >= 0 && stage < 6) {
+        const [d, e] = await both(pair, (side) => hangUp(side, c, stage, 20));
+        // Whether the reply was out before that is a matter of speed.
+        d.result = e.result = null;
+        same(`${name}, hang-up after answer ${stage}`, d, e);
+      }
+      if (stage > 12) break;
+    }
+  }
+}
+
+/** Speaks HTTP by hand, to leave at any byte. */
+async function rawRequest(
+  side: Side,
+  text: string,
+  until: (got: string) => boolean,
+  endAfter?: number
+): Promise<string> {
+  const { hostname, port } = new URL(side.url);
+  return new Promise((done, fail) => {
+    const socket = connect(Number(port), hostname);
+    let got = "";
+    const timer = setTimeout(() => socket.destroy(), 3000);
+    socket.on("connect", () => {
+      socket.write(text);
+      if (endAfter !== undefined) setTimeout(() => socket.destroy(), endAfter);
+    });
+    socket.on("data", (part) => {
+      got += part.toString();
+      if (until(got)) socket.destroy();
+    });
+    socket.on("error", fail);
+    socket.on("close", () => {
+      clearTimeout(timer);
+      done(got);
+    });
+  });
+}
+
+function rawPost(side: Side, body: string, more = ""): string {
+  const headers = headersOf(side, "tools/call", "execute_command");
+  const lines = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);
+  return `POST /mcp HTTP/1.1\r\nHost: ${new URL(side.url).host}\r\n${lines.join("\r\n")}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n${more}\r\n${body}`;
+}
+
+/** Clients that leave before their request is complete, or that send several at once. */
+async function rawClients(pair: Pair): Promise<void> {
+  const body = (command: string) =>
+    JSON.stringify(
+      message("tools/call", { name: "execute_command", arguments: { command } })
+    );
+  const run = async (side: Side) => {
+    side.pack.seen.length = 0;
+    const whole = rawPost(side, body("say whole"));
+    for (const share of [0.1, 0.5, 0.95])
+      await rawRequest(
+        side,
+        whole.slice(0, Math.floor(whole.length * share)),
+        () => false,
+        20
+      );
+    await Bun.sleep(50);
+    await idle(side);
+    const before = side.pack.seen.length;
+    // Two requests in one packet are answered in order.
+    const two = await rawRequest(
+      side,
+      rawPost(side, body("say one")) + rawPost(side, body("say two")),
+      (got) => got.split("HTTP/1.1 200").length === 3 && /say two/.test(got)
+    );
+    await idle(side);
+    return {
+      before,
+      replies: two.split("HTTP/1.1 200").length - 1,
+      tasks: side.pack.seen.splice(0).map(({ task }) => plainTask(task, side)),
+    };
+  };
+  const [a, b] = await both(pair, run);
+  same("requests by hand", a, b);
+}
+
+/** Many clients that hang up at once must not leave anything behind. */
+async function crowd(pair: Pair): Promise<void> {
+  const next = random(seed * 7919);
+  const plan = Array.from({ length: 160 }, () => ({
+    name: Object.keys(CALLS)[Math.floor(next() * Object.keys(CALLS).length)]!,
+    after: Math.floor(next() * 120),
+  }));
+  const [a, b] = await both(pair, async (side) => {
+    const results = await Promise.all(
+      plan.map(async ({ name, after }, i) => {
+        const client = new AbortController();
+        setTimeout(() => client.abort(), after);
+        await Bun.sleep(i % 20);
+        return callTool(side, CALLS[name]!, client.signal, `c${i % 8}`).catch(
+          () => "hung up"
+        );
+      })
+    );
+    await Bun.sleep(300);
+    await idle(side);
+    // Everything still works.
+    const after = await callTool(side, CALLS["command"]!);
+    const left = side.pack.world
+      .contents()
+      .filter((line) => /tickingarea (?:add|remove)/.test(line));
+    const areas = new Set<string>();
+    for (const line of left) {
+      const name = /mcp\w+$/.exec(line)![0];
+      if (line.includes("tickingarea add")) areas.add(name);
+      else areas.delete(name);
+    }
+    return { calls: results.length, after, areas: areas.size };
+  });
+  same(`${plan.length} clients that hang up`, a, b);
+}
+
+// ── Turns ──────────────────────────────────────────────────────────────────
+
+/** Asks for tasks and answers them only when told to. */
+class Hand {
+  readonly batches: Json[] = [];
+  private held: Task[][] = [];
+  private accepted = "";
+  constructor(readonly side: Side) {}
+
+  private get token(): string {
+    return (this.side.pack as unknown as { token: string }).token;
+  }
+  private get generation(): string {
+    return "parity-world";
+  }
+
+  private take(
+    reply: { tasks?: Task[]; dispatch?: { dispatchId: string; tasks: Task[] } },
+    how: string
+  ): void {
+    let tasks = reply.tasks ?? [];
+    let kind = how;
+    if (reply.dispatch && reply.dispatch.dispatchId !== this.accepted) {
+      this.accepted = reply.dispatch.dispatchId;
+      tasks = reply.dispatch.tasks;
+      kind += ", offered";
+    }
+    this.batches.push([kind, ...tasks.map((t) => plainTask(t, this.side))]);
+    if (tasks.length) this.held.push(tasks);
+  }
+
+  async poll(): Promise<number> {
+    const response = await fetch(`${this.side.packUrl}/api/poll`, {
+      headers: { "X-MCP-Poll": this.token, "X-MCP-Dispatch": this.accepted },
+    });
+    const before = this.held.length;
+    this.take((await response.json()) as { tasks: Task[] }, "poll");
+    return this.held.length - before;
+  }
+
+  /** Answers the oldest batch, and may ask for more with it. */
+  async answer(more: boolean): Promise<boolean> {
+    const tasks = this.held.shift();
+    if (!tasks) return false;
+    // One at a time: when several calls can go on at once, the order of their next tasks is open.
+    for (const task of tasks.slice(0, -1)) {
+      await this.send([task], false);
+      await this.still();
+    }
+    await this.send(tasks.slice(-1), more);
+    return true;
+  }
+
+  private async send(tasks: Task[], more: boolean): Promise<void> {
+    const { world } = this.side.pack;
+    const results = tasks.map((task) => world.executeTask(task));
+    const response = await fetch(`${this.side.packUrl}/api/results`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${this.token}`,
+        "X-MCP-Dispatch": this.accepted,
+        ...(more ? { "X-MCP-Next": this.token } : {}),
+      },
+      body: JSON.stringify({ generation: this.generation, results }),
+    });
+    const reply = (await response.json()) as { dispatch?: never };
+    if (more) this.take(reply, "answer");
+  }
+
+  async report(ticks: number[]): Promise<void> {
+    await fetch(`${this.side.packUrl}/api/metrics`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${this.token}`,
+      },
+      body: JSON.stringify({
+        generation: this.generation,
+        tickIntervalsMs: ticks,
+      }),
+    });
+  }
+
+  /** Waits until the calls have queued what they can. */
+  async still(): Promise<void> {
+    let last = "";
+    for (let quiet = 0; quiet < 3;) {
+      const s = await statusOf(this.side);
+      const now = `${s["queueDepth"]} ${s["pendingCount"]}`;
+      quiet = now === last ? quiet + 1 : 0;
+      last = now;
+      await Bun.sleep(3);
+    }
+  }
+
+  async drain(): Promise<void> {
+    for (let empty = 0; empty < 2;) {
+      while (await this.answer(false)) await this.still();
+      empty = (await this.poll()) ? 0 : empty + 1;
+      await this.still();
+    }
+  }
+}
+
+type Act =
+  | { do: "call"; call: Call; controller: string }
+  | { do: "poll" }
+  | { do: "answer"; more: boolean }
+  | { do: "hang up"; index: number }
+  | { do: "ticks"; ms: number }
+  | { do: "sleep"; ms: number };
+
+/** Plays the same acts on both sides, each only when the one before has settled. */
+async function play(pair: Pair, what: string, acts: Act[]): Promise<void> {
+  const found = await both(pair, async (side) => {
+    side.pack.world.begin(undefined);
+    await side.pack.rest();
+    const hand = new Hand(side);
+    const calls: Array<{ client: AbortController; result: Promise<Json> }> = [];
+    for (const act of acts) {
+      switch (act.do) {
+        case "call": {
+          const client = new AbortController();
+          calls.push({
+            client,
+            result: callTool(side, act.call, client.signal, act.controller),
+          });
+          break;
+        }
+        case "poll":
+          await hand.poll();
+          break;
+        case "answer":
+          await hand.answer(act.more);
+          break;
+        case "hang up":
+          calls[act.index % Math.max(1, calls.length)]?.client.abort();
+          await Bun.sleep(25);
+          break;
+        case "ticks":
+          await hand.report(
+            Array.from({ length: 100 }, (_, i) => (i % 4 ? 50 : act.ms))
+          );
+          break;
+        case "sleep":
+          await Bun.sleep(act.ms);
+          break;
+      }
+      await hand.still();
+    }
+    await hand.drain();
+    const results = await Promise.all(calls.map(({ result }) => result));
+    side.pack.wake();
+    await idle(side);
+    return { batches: hand.batches, results };
+  });
+  const [a, b] = found;
+  if (same(`${what}: batches`, a.batches, b.batches))
+    same(`${what}: results`, a.results, b.results);
+  else {
+    console.log(`  acts: ${acts.map(shortAct).join("; ")}`);
+    const first = a.batches.findIndex(
+      (batch, i) => !isDeepStrictEqual(batch, b.batches[i])
+    );
+    for (const side of [a, b])
+      for (const [i, batch] of side.batches.slice(0, first + 2).entries())
+        console.log(
+          `  ${side === a ? "TS   " : "Blood"} ${i}: ${shortBatch(batch)}`
+        );
+  }
+}
+
+function shortAct(act: Act): string {
+  if (act.do !== "call") return JSON.stringify(act).replace(/[{}"]|do:/g, "");
+  return `${act.controller} ${act.call.tool} ${JSON.stringify(act.call.args)}`;
+}
+
+function shortBatch(batch: Json): string {
+  const [how, ...tasks] = batch as [string, ...JsonObject[]];
+  const names = tasks.map(({ op, cmd, type, from, offset, count, x }) =>
+    [op ?? cmd ?? type, (from as JsonObject)?.["x"] ?? x, offset, count]
+      .filter((v) => v !== undefined)
+      .join(" ")
+  );
+  return `${how}: ${names.join(", ")}`;
+}
+
+const at = (n: number): Call => ({
+  tool: "block_query",
+  args: { op: "get", x: n, y: 2, z: 3 },
+});
+const inspect = (size: number, x = 0): Call => ({
+  tool: "scan",
+  args: {
+    action: "inspect",
+    bounds: box(size, x),
+    render: { format: "text" },
+  },
+});
+const structure = (size: number, x = 0): Call => ({
+  tool: "block_query",
+  args: { op: "read", bounds: box(size, x), format: "rle" },
+});
+const say = (text: string): Call => ({
+  tool: "execute_command",
+  args: { command: `say ${text}` },
+});
+const by = (controller: string, ...calls: Call[]): Act[] =>
+  calls.map((call) => ({ do: "call", call, controller }));
+const poll: Act = { do: "poll" };
+const answer: Act = { do: "answer", more: false };
+const answerMore: Act = { do: "answer", more: true };
+
+const FIND: Call = {
+  tool: "block_query",
+  args: {
+    op: "find",
+    from: { x: 0, y: 0, z: 0 },
+    to: { x: 15, y: 15, z: 15 },
+    blockType: "stone",
+  },
+};
+const MANY = Array.from({ length: 26 }, (_, i) => at(i));
+
+const WRITTEN: Record<string, Act[]> = {
+  "one block": [...by("a", at(1)), poll, answer],
+  "a full poll": [...by("a", ...MANY), poll, poll],
+  "an answer that asks for more": [...by("a", ...MANY), poll, answerMore],
+  "controllers take turns": [
+    ...by("a", at(1), at(2), at(3), at(4)),
+    ...by("b", at(11), at(12)),
+    ...by("c", at(21)),
+    ...by("a", ...MANY.slice(5)),
+    poll,
+    poll,
+  ],
+  "a scan and small reads": [
+    ...by("a", inspect(24), inspect(24, 100)),
+    ...by("b", at(1), at(2)),
+    poll,
+    answer,
+    poll,
+  ],
+  "cheap reads go first": [
+    ...by("a", FIND, CALLS["blocks"]!, at(1), CALLS["scores"]!),
+    poll,
+  ],
+  "a command is a barrier": [
+    ...by("a", at(1), at(2)),
+    ...by("b", say("x")),
+    ...by("a", at(3)),
+    ...by("c", at(4)),
+    poll,
+    poll,
+    answer,
+    poll,
+  ],
+  "offers stop at other tasks": [
+    ...by("a", at(1), at(2), CALLS["time"]!, at(3)),
+    poll,
+    poll,
+  ],
+  "an old read goes first": [
+    ...by("a", FIND, FIND),
+    ...by("b", at(9)),
+    { do: "sleep", ms: 1100 },
+    ...by("c", at(1), at(2)),
+    poll,
+    poll,
+  ],
+  "a slow game gets less": [
+    { do: "ticks", ms: 90 },
+    ...by("a", inspect(24)),
+    poll,
+    answer,
+    { do: "ticks", ms: 90 },
+    ...by("a", inspect(24, 64)),
+    poll,
+    answer,
+    { do: "ticks", ms: 50 },
+    { do: "ticks", ms: 50 },
+    ...by("a", inspect(24, 128)),
+    poll,
+  ],
+  "many scans at once": [
+    ...by("a", inspect(32), inspect(32, 100), inspect(32, 200)),
+    ...by("b", inspect(32, 300), inspect(10), inspect(12, 400)),
+    ...by("a", inspect(32, 500), inspect(8, 600)),
+    poll,
+    answer,
+    poll,
+    answer,
+    poll,
+  ],
+  "equal structures are read once": [
+    ...by("a", structure(20), structure(20)),
+    ...by("b", structure(20)),
+    poll,
+    ...by("c", structure(20)),
+    answer,
+  ],
+  "equal structures around a write": [
+    ...by("a", structure(9)),
+    ...by("b", say("x")),
+    ...by("c", structure(9)),
+    poll,
+  ],
+  "the first of two equal reads leaves": [
+    ...by("a", structure(20)),
+    ...by("b", structure(20)),
+    { do: "hang up", index: 0 },
+    poll,
+    answer,
+  ],
+  "both of two equal reads leave": [
+    ...by("a", structure(20)),
+    ...by("b", structure(20)),
+    { do: "hang up", index: 0 },
+    { do: "hang up", index: 1 },
+    ...by("c", structure(20)),
+    poll,
+    answer,
+  ],
+  "equal scans are not shared": [
+    ...by("a", inspect(20), inspect(20)),
+    poll,
+    answer,
+  ],
+  "views take turns with scans": [
+    ...by("a", CALLS["eyes"]!),
+    ...by("b", inspect(24)),
+    poll,
+    answer,
+    poll,
+  ],
+  "searches for a biome": [
+    ...by("a", {
+      tool: "biome",
+      args: { op: "locate", biome: "plains", x: 0, z: 0 },
+    }),
+    ...by("b", { tool: "biome", args: { op: "get", x: 0, y: 64, z: 0 } }),
+    poll,
+    answer,
+    poll,
+  ],
+};
+
+function randomActs(next: () => number): Act[] {
+  const pick = <T>(list: readonly T[]): T =>
+    list[Math.floor(next() * list.length)]!;
+  const kinds: Array<() => Call> = [
+    () => at(Math.floor(next() * 40)),
+    () => at(Math.floor(next() * 40)),
+    () => inspect(pick([6, 13, 17, 24, 32]), Math.floor(next() * 3) * 50),
+    () => structure(pick([7, 16, 20]), Math.floor(next() * 2) * 40),
+    () => say(String(Math.floor(next() * 100))),
+    () => FIND,
+    () => CALLS["time"]!,
+    () => CALLS["blocks"]!,
+    () => CALLS["scores"]!,
+    () => CALLS["survey"]!,
+  ];
+  return Array.from({ length: 6 + Math.floor(next() * 8) }, (): Act => {
+    const dice = next();
+    if (dice < 0.55)
+      return {
+        do: "call",
+        call: pick(kinds)(),
+        controller: pick(["a", "b", "c"]),
+      };
+    if (dice < 0.72) return poll;
+    if (dice < 0.9) return { do: "answer", more: next() < 0.5 };
+    if (dice < 0.97) return { do: "hang up", index: Math.floor(next() * 12) };
+    return { do: "ticks", ms: pick([50, 90]) };
+  });
+}
+
+async function turns(pair: Pair): Promise<void> {
+  for (const [what, acts] of Object.entries(WRITTEN))
+    await play(pair, what, acts);
+}
+
+async function randomTurns(pair: Pair, lane: number): Promise<void> {
+  const next = random(seed * 1000 + lane);
+  for (let i = 0; i < 12; i++)
+    await play(pair, `random turns ${lane}.${i}`, randomActs(next));
+}
+
+// ── Limits ─────────────────────────────────────────────────────────────────
+
+/** Tasks that are too large, and too much that waits. */
+async function bytes(pair: Pair): Promise<void> {
+  const LIMIT = 2 * 1024 * 1024;
+  const frame = JSON.stringify({
+    type: "cmd",
+    id: "0".repeat(36),
+    cmd: "",
+  }).length;
+  const command = (size: number): Call => ({
+    tool: "execute_command",
+    args: { command: "x".repeat(size - frame) },
+  });
+  const pair2 = await both(pair, async (side) => {
+    const out: Json[] = [];
+    const told = async (c: Call) => {
+      const result = (await callTool(side, c)) as JsonObject;
+      const { success, message: text, code, retryable, outcome } = result;
+      if (typeof text !== "string") return result;
+      return {
+        success: success ?? null,
+        text: text.slice(0, 200),
+        code: code ?? null,
+        retryable: retryable ?? null,
+        outcome: outcome ?? null,
+      };
+    };
+    out.push(await told(command(LIMIT)), await told(command(LIMIT + 1)));
+    out.push(
+      await told({
+        tool: "sequence",
+        args: {
+          steps: [
+            { tool: "execute_command", arguments: command(LIMIT + 1).args },
+          ],
+        },
+      })
+    );
+    await side.pack.rest();
+    const waiting: Array<Promise<Json>> = [];
+    for (let i = 0; i < 4; i++) {
+      waiting.push(told(command(i < 3 ? LIMIT : LIMIT - 100)));
+      while ((await statusOf(side))["queueDepth"] !== i + 1) await Bun.sleep(3);
+    }
+    // 100 bytes are left.
+    out.push(await told(command(101)));
+    waiting.push(told(command(100)));
+    while ((await statusOf(side))["queueDepth"] !== 5) await Bun.sleep(3);
+    for (const name of [
+      "command",
+      "time",
+      "location",
+      "block",
+      "blocks",
+      "structure",
+      "scan",
+      "survey",
+      "set",
+      "sphere",
+      "spawn",
+      "loose",
+      "eyes",
+      "scores",
+      "title",
+      "job",
+      "steps",
+    ])
+      out.push([name, await told(CALLS[name]!)]);
+    side.pack.wake();
+    out.push(...(await Promise.all(waiting)));
+    out.push(await told(CALLS["command"]!));
+    side.pack.seen.length = 0;
+    return out;
+  });
+  for (const [i, a] of pair2[0].entries())
+    same(`waiting bytes ${i}`, a, pair2[1][i]);
+}
+
+const ROOM = { inFlight: 6, controllers: 3, idle: 700 };
+
+/** How many requests and controllers there may be at once. */
+async function room(pair: Pair): Promise<void> {
+  const found = await both(pair, async (side) => {
+    const out: Json[] = [];
+    const ask = async (controller: string) => {
+      const answer = await post(side, JSON.stringify(message("nope")), {
+        ...headersOf(side, "nope"),
+        "X-MCP-Controller-Id": controller,
+      });
+      return [answer.status, answer.headers["retry-after"]!, answer.body];
+    };
+    // The harness of the TypeScript bridge has a client of its own, which has to go first.
+    await Bun.sleep(ROOM.idle + 150);
+    for (const name of ["a", "b", "c", "d", "a"]) out.push(await ask(name));
+    await Bun.sleep(ROOM.idle + 150);
+    for (const name of ["d", "e", "f", "a"]) out.push(await ask(name));
+    await Bun.sleep(ROOM.idle + 150);
+    // Calls and streams count for as long as they last.
+    await side.pack.rest();
+    const clients = Array.from({ length: 4 }, () => new AbortController());
+    const calls = clients.map((client, i) =>
+      callTool(side, say(`${i}`), client.signal, "a")
+    );
+    const open = [
+      await listen(side, { notifications: { toolsListChanged: true } }),
+      await listen(side, { notifications: { toolsListChanged: true } }),
+    ];
+    await Bun.sleep(60);
+    out.push(await ask("a"), await ask("b"));
+    clients[0]!.abort();
+    await Bun.sleep(60);
+    out.push(await ask("a"));
+    open[0]!.close();
+    await Bun.sleep(60);
+    const third = callTool(side, say("late"), undefined, "a");
+    await Bun.sleep(60);
+    out.push(await ask("a"));
+    side.pack.wake();
+    out.push(...(await Promise.all([...calls, third])));
+    open[1]!.close();
+    await Bun.sleep(60);
+    out.push(await ask("a"));
+    return out;
+  });
+  for (const [i, a] of found[0].entries()) same(`room ${i}`, a, found[1][i]);
+}
+
+// ── Other worlds ───────────────────────────────────────────────────────────
+
+/** What the bridges say on their own when a pack or a player comes. */
+async function greetings(pair: Pair): Promise<void> {
+  const [a, b] = await both(pair, async (side) => {
+    const { pack } = side;
+    const tell = (body: JsonObject) =>
+      fetch(`${side.packUrl}/api/event`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${(pack as unknown as { token: string }).token}`,
+        },
+        body: JSON.stringify({ generation: "parity-world", ...body }),
+      }).then((r) => r.status);
+    const join = { type: "playerJoin", playerName: 'Bo "B"' };
+    const statuses = [
+      await tell({ ...join, rosterRevision: 5 }),
+      await tell({ ...join, rosterRevision: 5 }),
+      await tell({ ...join, type: "playerUpdate", rosterRevision: 6 }),
+      await tell({ ...join, type: "playerLeave", rosterRevision: 7 }),
+      await tell(join),
+      await tell({ ...join, generation: "other", rosterRevision: 8 }),
+    ];
+    await idle(side);
+    await pack.settle();
+    await pack.drop();
+    await Bun.sleep(100);
+    await pack.settle();
+    return { statuses, said: pack.greetings };
+  });
+  same("greetings", a, b);
+}
+
+/** Drops the connection around each task of each call. The pack is back at once. */
+async function worlds(pair: Pair, half: number): Promise<void> {
+  const names = Object.keys(CALLS).filter((_, i) => i % 2 === half);
+  for (const name of names) {
+    const c = CALLS[name]!;
+    for (let stage = 0; stage < 6; stage++) {
+      let reached = false;
+      // Without an answer, or once the call has queued its next task or waits for something else.
+      for (const how of [
+        { drop: true },
+        { dropAfter: 40, pause: 60 },
+      ] as Reply[]) {
+        const [a, b] = await both(pair, async (side) => {
+          const { pack } = side;
+          pack.seen.length = 0;
+          pack.world.begin((_task, nth) => {
+            if (nth !== stage) return undefined;
+            reached = true;
+            return how;
+          });
+          const result = await callTool(side, c);
+          await Bun.sleep(c.echo ?? 30);
+          await idle(side);
+          await pack.settle();
+          pack.world.begin(undefined);
+          const tasks = pack.seen
+            .splice(0)
+            .map(({ task }) => plainTask(task, side));
+          return { result, tasks };
+        });
+        same(`${name}, ${Object.keys(how)[0]} at task ${stage}`, a, b);
+      }
+      if (!reached) break;
+    }
+  }
+}
+
+// ── Main ───────────────────────────────────────────────────────────────────
+
+type Work = { setup?: Setup; run: (pair: Pair) => Promise<void>; ends?: true };
+const WORK: Record<Part, Work[]> = {
+  requests: [{ run: requests }],
+  streams: [{ run: streams, ends: true }],
+  hangups: [
+    { run: (pair) => hangups(pair, 0) },
+    { run: rawClients },
+    { run: crowd },
+  ],
+  hangups2: [{ run: (pair) => hangups(pair, 1) }],
+  turns: [
+    { run: turns },
+    ...[0, 1, 2].map((lane): Work => ({
+      run: (pair) => randomTurns(pair, lane),
+    })),
+  ],
+  limits: [{ run: room }, { run: bytes }],
+  worlds: [
+    ...[0, 1].map((half): Work => ({
+      setup: { away: 12 },
+      run: (pair) => worlds(pair, half),
+    })),
+    { run: greetings },
+  ],
+};
+
+const executable = resolve(
+  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
+    resolve(import.meta.dir, "../bridge")
+);
+const chosen = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
+if (chosen) {
+  const name = PARTS.find((p) => p === chosen);
+  assert(name, `no part ${chosen}`);
+  const { error } = console;
+  console.error = () => {}; // The TypeScript bridge logs every connection.
+  if (name === "streams")
+    process.env["MCP_SSE_KEEP_ALIVE_MS"] = String(KEEP_ALIVE);
+  const pairs: Pair[] = [];
+  for (const [i, { setup }] of WORK[name].entries()) {
+    const small = name === "limits" && i === 0;
+    const limits = {
+      MCP_MAX_IN_FLIGHT: String(ROOM.inFlight),
+      MCP_MAX_CONTROLLERS: String(ROOM.controllers),
+      MCP_CONTROLLER_IDLE_MS: String(ROOM.idle),
+    };
+    for (const [key, value] of Object.entries(limits))
+      if (small) process.env[key] = value;
+      else delete process.env[key];
+    pairs.push(await startPair(executable, setup ?? {}));
+  }
+  await Promise.all(
+    WORK[name].map(async ({ run, ends }, i) => {
+      await run(pairs[i]!);
+      if (!ends) await pairs[i]!.stop();
+    })
+  );
+  console.error = error;
+  for (const [key, { part, reason }] of Object.entries(KNOWN)) {
+    if (part !== name) continue;
+    console.log(`accepted: ${key}: ${reason}`);
+    if (seen.has(key)) continue;
+    failures++;
+    console.log(`MISMATCH the difference ${key} no longer occurs`);
+  }
+  console.log(
+    `${name}, seed ${seed}: ${checks} checks, ${failures} mismatches`
+  );
+  process.exit(failures ? 1 : 0);
+}
+const codes = await Promise.all(
+  PARTS.map(async (name) => {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        import.meta.path,
+        executable,
+        `--part=${name}`,
+        `--seed=${seed}`,
+      ],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    const [out, err, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    console.log(`${out}${err}`.trimEnd());
+    return code;
+  })
+);
+process.exit(codes.every((code) => code === 0) ? 0 : 1);

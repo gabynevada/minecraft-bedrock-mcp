@@ -145,9 +145,7 @@ const KNOWN: Record<
 
 /** Differences outside single results. */
 const OTHER_DIFFERENCES = [
-  "TypeScript greets the world when a pack connects. The simulated pack answers that itself.",
   "Task, job and ticking-area names differ. The script checks that each is used throughout.",
-  "TypeScript ends a sequence when its caller hangs up. Blood does not notice that.",
   "tools.ts compares the schemas and descriptions, scan.ts and first-person.ts the pictures.",
 ];
 
