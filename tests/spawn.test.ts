@@ -1,5 +1,6 @@
 import { expect, test, describe } from "bun:test";
 import type { World } from "../src/types/minecraft.js";
+import { PackTaskError } from "../src/transport/pack-errors.js";
 import { SpawnTool } from "../src/tools/core/spawn.js";
 import { BlocksTool } from "../src/tools/core/blocks.js";
 import type { ToolCallResult } from "../src/types.js";
@@ -133,6 +134,25 @@ describe("a connection that is lost around a change of the world", () => {
       success: false,
       outcome: "unknown",
       data: { entity: "pig", requested: 4 },
+    });
+  });
+
+  test("a placement that never left the bridge says so", async () => {
+    const { world, change } = losing("during");
+    world.setBlock = async () => {
+      change();
+      throw new PackTaskError(
+        "Pack disconnected",
+        "not_started",
+        "PACK_DISCONNECTED"
+      );
+    };
+    const tool = new BlocksTool();
+    tool.setWorld(world);
+    expect(await tool.execute(block)).toMatchObject({
+      success: false,
+      outcome: "not_started",
+      code: "PACK_DISCONNECTED",
     });
   });
 

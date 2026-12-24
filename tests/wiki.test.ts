@@ -86,3 +86,29 @@ test("wiki sequences preserve extracts in their short summaries", async () => {
   expect(JSON.stringify(r.data)).toContain("Actual article content");
   expect(JSON.stringify(r.data)).not.toContain("undefined...");
 });
+
+test("redirects are followed over https only", async () => {
+  const urls: string[] = [];
+  const places = [
+    "https://www.minecraft.wiki/api.php",
+    "http://minecraft.wiki/api.php",
+  ];
+  stub = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        expect(init?.redirect).toBe("manual");
+        urls.push(input instanceof Request ? input.url : input.toString());
+        return new Response(null, {
+          status: 302,
+          headers: { Location: places.shift()! },
+        });
+      },
+      { preconnect: fetch.preconnect }
+    )
+  );
+  const r = await tool.execute({ action: "get_page", page_title: "Stone" });
+  expect(r.success).toBe(false);
+  expect(r.message).toContain("is not safe");
+  expect(urls).toHaveLength(2);
+  expect(urls.every((url) => url.startsWith("https://"))).toBe(true);
+});

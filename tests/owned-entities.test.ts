@@ -197,3 +197,22 @@ test("older packs reject owned operations before dispatch", async () => {
   });
   expect(calls).toBe(0);
 });
+
+test("an owned spawn that was still queued when the connection ended did not start", async () => {
+  const connection = new AbortController();
+  const tool = new EntitiesTool();
+  tool.setWorld({
+    connectionSignal: connection.signal,
+    runCommand: async () => ({ statusCode: 0, statusMessage: "" }),
+    entityOp: async () => {
+      connection.abort(new Error("World connection changed"));
+      throw new PackTaskError(
+        "Pack disconnected",
+        "not_started",
+        "PACK_DISCONNECTED"
+      );
+    },
+  } as unknown as World);
+  const result = await asAdmin(() => tool.execute(ownedSpawn));
+  expect(result).toMatchObject({ success: false, outcome: "not_started" });
+});
