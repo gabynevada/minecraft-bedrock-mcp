@@ -862,7 +862,10 @@ const CLEAR = /^camera "Ann Lee" clear$/;
  */
 function settleCameras(ts: Trace, blood: Trace): void {
   const cleared = ({ tasks }: Trace) =>
-    tasks.findIndex((t) => CLEAR.test(String((t as JsonObject)["cmd"])));
+    tasks.findIndex((t) => {
+      const cmd = (t as JsonObject)["cmd"];
+      return typeof cmd === "string" && CLEAR.test(cmd);
+    });
   const i = cleared(blood);
   if (i < 0 || cleared(ts) >= 0) return;
   assert.equal(blood.fates[i], "completed");
@@ -1247,6 +1250,7 @@ function shortBatch(batch: Json): string {
   const names = tasks.map(({ op, cmd, type, from, offset, count, x }) =>
     [op ?? cmd ?? type, (from as JsonObject)?.["x"] ?? x, offset, count]
       .filter((v) => v !== undefined)
+      .map((v) => (typeof v === "string" ? v : JSON.stringify(v)))
       .join(" ")
   );
   return `${how}: ${names.join(", ")}`;
