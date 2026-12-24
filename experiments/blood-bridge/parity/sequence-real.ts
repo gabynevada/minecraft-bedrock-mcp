@@ -80,7 +80,7 @@ const calls: [string, Args][] = [
   score("add_score", { ...parity, player_name: "bot", score: -7 }),
   score("remove_score", { ...parity, player_name: "bot", score: 1.5 }),
   score("remove_score", { ...parity, player_name: "bot", score: 1 }),
-  // Neither bridge quotes these names, so the game refuses them.
+  // Names that a command needs in quotes.
   score("set_score", { ...parity, player_name: "Ann Lee", score: 5 }),
   score("create_objective", {
     objective_id: "quoted",
@@ -227,6 +227,7 @@ await command("tickingarea add 0 -64 0 15 -45 15 parity");
 await Bun.sleep(1500);
 await command("fill 0 -60 0 15 -45 15 air");
 await command("scoreboard objectives remove parity");
+await command("scoreboard objectives remove quoted");
 // Where a batch places a block relative to its own position.
 await command("setblock ~ ~ ~ air");
 for (const [x, z] of [

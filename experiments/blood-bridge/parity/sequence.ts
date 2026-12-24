@@ -1792,9 +1792,13 @@ const droppedCases: Case[] = [
     )
   ),
   ...[0, 1, 3].map((n) =>
-    fails("sequence", seq(step("batch", { commands: ["setblock 1 2 3 stone"] }), run("b")), {
-      script: nthTask(n, { drop: true }),
-    })
+    fails(
+      "sequence",
+      seq(step("batch", { commands: ["setblock 1 2 3 stone"] }), run("b")),
+      {
+        script: nthTask(n, { drop: true }),
+      }
+    )
   ),
   fails("sequence", seq(step("batch", { commands: ["say a"] }), run("b")), {
     script: nthTask(1, { drop: true }),
