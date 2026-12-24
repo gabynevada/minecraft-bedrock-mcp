@@ -106,10 +106,11 @@ fn edit_not_started() -> Outcome { not_started("$BLOCKS_ERROR$WORLD_CHANGED", "W
 
 /// Writes while the area is held. New chunks can take seconds to come up, so a write that the pack
 /// refused is tried again. One with an unknown effect never is, and neither is one without an area.
+/// When the connection ends meanwhile, the last refusal says best what became of the write.
 fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>, link: Link, held: bool) -> f64 needs { std.sys.Clock } fails { Outcome } {
     let last = failed("")
     for wait_s in [0.0f64, 0.8, 1.5, 2.5, 4.0] {
-        if !link.sleep(hub, wait_s) { fail if wait_s == 0.0 { edit_not_started() } else { failed("$BLOCKS_ERROR$WORLD_CHANGED") } }
+        if !link.sleep(hub, wait_s) { fail if wait_s == 0.0 { edit_not_started() } else { last } }
         try { return e.write(hub, link)? } catch { refused => last = refused }
         if !held || last.outcome == "unknown" { break }
     }

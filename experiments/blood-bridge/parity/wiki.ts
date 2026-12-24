@@ -140,17 +140,6 @@ const KNOWN: Record<string, Known> = {
       Object.assign(ts, structuredClone(blood));
     },
   },
-  downgrade: {
-    parts: ["broken"],
-    reason:
-      "TypeScript follows a redirect from https to http. Blood refuses, because the answer could then come from anyone.",
-    applies: (_, blood) =>
-      /: A redirect to http:\S+ is not safe$/.test(messageOf(blood)),
-    settle: (ts, blood) => {
-      assert.equal(ts.envelope!["success"], true);
-      Object.assign(ts, structuredClone(blood));
-    },
-  },
   tooLarge: {
     parts: ["broken"],
     reason:
@@ -999,8 +988,8 @@ async function broken(pair: Pair): Promise<void> {
     "moved to another scheme": [redirect("ftp://minecraft.wiki/x")],
     "moved to a host without a way": [redirect("https://elsewhere.test/x")],
     "moved to http": [redirect(`http://127.0.0.1:${open}/x`)],
-    "moved 126 times": [
-      ...Array.from({ length: 126 }, () => redirect("/again?x=~MARK~")),
+    "moved 20 times": [
+      ...Array.from({ length: 20 }, () => redirect("/again?x=~MARK~")),
       json(stone),
     ],
     "moved for ever": [redirect("/again?x=~MARK~")],

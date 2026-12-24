@@ -45,11 +45,6 @@ const KNOWN: Record<string, { part: Part; reason: string }> = {
     reason:
       "Both refuse a Host header with a slash, TypeScript with 403 and the HTTP library of Blood with 400.",
   },
-  cameraLeft: {
-    part: "hangups2",
-    reason:
-      "When a client leaves a camera call for several players, TypeScript clears only the camera of the first. Blood clears all of them.",
-  },
   emptyType: {
     part: "requests",
     reason:
@@ -860,26 +855,6 @@ const CALLS: Record<string, Call> = {
 
 // ── Hanging up ─────────────────────────────────────────────────────────────
 
-const CLEAR = /^camera "Ann Lee" clear$/;
-
-/**
- * Checks and removes what Blood does more when a client leaves a call that moves several cameras:
- * it clears the camera of the second player, too.
- */
-function settleCameras(ts: Trace, blood: Trace): void {
-  const cleared = ({ tasks }: Trace) =>
-    tasks.findIndex((t) => {
-      const cmd = (t as JsonObject)["cmd"];
-      return typeof cmd === "string" && CLEAR.test(cmd);
-    });
-  const i = cleared(blood);
-  if (i < 0 || cleared(ts) >= 0) return;
-  assert.equal(blood.fates[i], "completed");
-  blood.tasks.splice(i, 1);
-  blood.fates.splice(i, 1);
-  seen.add("cameraLeft");
-}
-
 /** What a pack saw of a call whose client hung up, and what became of it. */
 interface Trace {
   result: Json;
@@ -952,7 +927,6 @@ async function hangups(pair: Pair, half: number): Promise<void> {
     const c = CALLS[name]!;
     for (let stage = -1; ; stage++) {
       const [a, b] = await both(pair, (side) => hangUp(side, c, stage));
-      if (name === "move") settleCameras(a, b);
       same(`${name}, hang-up at task ${stage}`, a, b);
       if (stage >= 0 && a.result !== "hung up") break;
       // After the answer, in the time in which most calls think or wait.

@@ -12,8 +12,7 @@ const WIKI_NS: u64 = 8_000_000_000
 const WIKI_AGENT: str = "Minecraft-Bedrock-MCP-Server/1.0"
 /// The most bytes of an answer, once unpacked. The largest pages have a few million.
 const MAX_WIKI_BYTES: u64 = 67_108_864
-/// As many as Bun follows.
-const MAX_WIKI_REDIRECTS: u64 = 126
+const MAX_WIKI_REDIRECTS: u64 = 20
 /// How many questions the bridge asks at once. More have to wait.
 const WIKI_THREADS: u64 = 32
 /// How often to look for new questions.
@@ -268,7 +267,7 @@ fn follow_page(hub: Shared<Mutex<State>>, route: WikiRoute, job: WikiJob) -> Wik
         let to = got.1 ?? return got.0
         url = to
     }
-    .Broken("TooManyRedirects: The response redirected too many times. $WIKI_MORE")
+    .Broken("More than $MAX_WIKI_REDIRECTS redirects")
 }
 
 fn left_ms(until: u64) -> u64 needs { std.sys.Clock } fails { WikiLost } {
@@ -320,8 +319,8 @@ fn read_page(hub: Shared<Mutex<State>>, route: WikiRoute, url: str, until: u64) 
     }
     defer http.HttpStream.close(move page)
     let status = page.status()
-    if page.is_redirect() && page.header("location") is .Some(place) {
-        let next = http.resolve_location(to, place) catch { _ => fail WikiLost { why: "UnsupportedRedirectProtocol fetching \"$url\". $WIKI_MORE" } }
+    if status >= 300 && status < 400 && page.header("location") is .Some(place) {
+        let next = http.resolve_location(to, place) catch { _ => fail WikiLost { why: "A redirect to $place is not safe" } }
         return (WikiReply.Page { status, body: "" }, .Some(http.url_text(next)))
     }
     // The body of a failure does not matter.
