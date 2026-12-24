@@ -11,7 +11,6 @@
  * shows up fails the part that should show it.
  */
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
 import type { Task, TaskResult } from "../../../src/transport/pack-bridge.js";
 import { normalizeBlockId } from "../../../tests/helpers/fake-world.js";
 import {
@@ -30,7 +29,7 @@ import {
   startPair,
 } from "./bridges.js";
 import { randomFrom } from "./build-geometry.js";
-import { option } from "./harness.js";
+import { bridgeExecutable, option } from "./harness.js";
 
 type States = Record<string, string | number | boolean>;
 
@@ -2092,9 +2091,8 @@ const PARTS: Record<string, () => Lane[]> = {
 
 const wanted = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 assert(!wanted || PARTS[wanted], `no part ${wanted}`);
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 const only = process.argv.find((a) => a.startsWith("--only="))?.slice(7) ?? "";
 const parts = wanted ? [wanted] : Object.keys(PARTS);

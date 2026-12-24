@@ -1,9 +1,16 @@
 /** What the parity checks for whole pictures share: a wire format, a build and PNG reading. */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { crc32, inflateSync } from "node:zlib";
 import type { RGB } from "../../../src/utils/render/canvas.js";
 import type {
@@ -247,6 +254,34 @@ export function decodePng(file: Uint8Array): Picture {
 }
 
 // --- Running Blood ---------------------------------------------------------
+
+/** Files of the bridge itself. Its unit tests and the drivers of `parity/` are not in it. */
+const isPartOfBridge = (file: string) =>
+  /\.(?:blood|lock)$/.test(file) && !file.endsWith("_tests.blood");
+
+/**
+ * The bridge that a script compares: the path that it was given, or `bridge` beside the sources. The
+ * latter must not be older than any source, because differences from an old bridge say nothing.
+ * Otherwise the script ends here.
+ */
+export function bridgeExecutable(given: string | undefined): string {
+  const usual = join(PROJECT, "bridge");
+  const path = given === undefined ? usual : resolve(given);
+  const stop = (why: string): never => {
+    process.stderr.write(
+      `${path} ${why}\nBuild it first, in ${PROJECT}:\n    blood build -o bridge\n`
+    );
+    process.exit(1);
+  };
+  if (!existsSync(path)) return stop("does not exist.");
+  if (path !== usual) return path;
+  const built = statSync(path).mtimeMs;
+  const newer = readdirSync(PROJECT).find(
+    (file) =>
+      isPartOfBridge(file) && statSync(join(PROJECT, file)).mtimeMs > built
+  );
+  return newer ? stop(`is older than ${newer}.`) : path;
+}
 
 async function run(command: string[], cwd: string, input?: Uint8Array) {
   const child = Bun.spawn(command, {

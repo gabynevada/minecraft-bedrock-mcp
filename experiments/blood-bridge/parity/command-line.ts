@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { bridgeExecutable } from "./harness.js";
 import { ADMIN, type Side, startPair } from "./agent-bridges.js";
 import { difference } from "./delivery.js";
 import { PlayerWorld, randomScene } from "./player-world.js";
@@ -16,9 +17,8 @@ import { freePorts } from "./ports.js";
 import { type JsonObject, random } from "./two-bridges.js";
 
 const CLI = resolve(import.meta.dir, "../../../src/cli.ts");
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 
 /** The accepted difference. The script fails when it no longer occurs. */

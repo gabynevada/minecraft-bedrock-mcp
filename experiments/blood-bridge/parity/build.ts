@@ -12,7 +12,6 @@
  * KNOWN with its reason, and one that no longer shows up fails the run too.
  */
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
 import type { TaskResult } from "../../../src/transport/pack-bridge.js";
 import {
   call,
@@ -32,7 +31,7 @@ import {
   GEOMETRY_PARTS,
   randomFrom,
 } from "./build-geometry.js";
-import { option } from "./harness.js";
+import { bridgeExecutable, option } from "./harness.js";
 
 interface Case {
   args: JsonObject | string;
@@ -1040,9 +1039,8 @@ async function compareTool(executable: string): Promise<boolean> {
 const part = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 const cases = option("cases", 400);
 const seed = option("seed", 1);
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 
 /** Runs the shapes in processes of their own, a few at a time. */

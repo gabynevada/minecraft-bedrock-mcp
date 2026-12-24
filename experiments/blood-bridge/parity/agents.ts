@@ -14,7 +14,6 @@
  * Every accepted difference is in KNOWN with its reason. One that no longer shows up fails its part.
  */
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { MinecraftPackMCPServer } from "../../../src/server-pack.js";
 import type { Task } from "../../../src/transport/pack-bridge.js";
@@ -37,7 +36,7 @@ import {
   type Who,
 } from "./agent-bridges.js";
 import { difference, hideReceipts, keptResult } from "./delivery.js";
-import { decodePng, option, withDriver } from "./harness.js";
+import { bridgeExecutable, decodePng, option, withDriver } from "./harness.js";
 import { asTaken, isTaken, onFreePorts, servers } from "./ports.js";
 import {
   defensiveMobs,
@@ -3252,9 +3251,8 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
   return failures === 0;
 }
 
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 const chosen = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 if (chosen) {

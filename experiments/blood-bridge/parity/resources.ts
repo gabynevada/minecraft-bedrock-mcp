@@ -9,12 +9,11 @@
  * reason, and one that no longer shows up fails its part.
  */
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Task } from "../../../src/transport/pack-bridge.js";
 import { randomFrom } from "./build-geometry.js";
 import { difference } from "./delivery.js";
-import { option } from "./harness.js";
+import { bridgeExecutable, option } from "./harness.js";
 import {
   type Json,
   type JsonObject,
@@ -1079,9 +1078,8 @@ const WORK: Record<Part, Array<(pair: Pair) => Promise<void>>> = {
   room: [room],
 };
 
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 const chosen = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 if (chosen) {
