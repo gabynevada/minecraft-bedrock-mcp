@@ -240,35 +240,37 @@ describe("helix-calculator", () => {
     }
   });
 
-  test("grows either way and turns either way", () => {
+  test("is a right- or left-handed screw on every axis, either way", () => {
     const o = { x: 0, y: 0, z: 0 };
-    for (const axis of ["x", "y", "z"] as const) {
-      const helix = (side: "positive" | "negative", mirrored: boolean) =>
-        calculateHelixPositions(o, 12, 4, 2, axis, side, mirrored);
-      const right = helix("positive", false);
-      expect(right).toEqual(calculateHelixPositions(o, 12, 4, 2, axis));
-      // The second coordinate of the circle is the one that the sine moves.
-      const side = axis === "z" ? "y" : "z";
-      const flip = (ps: Position[], ...names: Array<"x" | "y" | "z">) =>
-        toSet(
-          ps.map((p) => {
-            const q = { ...p };
-            for (const name of names) q[name] = 0 - q[name];
-            return q;
-          })
-        );
-      expect(toSet(helix("positive", true))).not.toEqual(toSet(right));
-      // Rounding of exact halves may move single blocks, so compare most.
-      const alike = (a: Set<string>, b: Set<string>) =>
-        [...a].filter((k) => b.has(k)).length / Math.max(a.size, b.size);
-      expect(
-        alike(toSet(helix("positive", true)), flip(right, side))
-      ).toBeGreaterThan(0.85);
-      // Two flips keep the handedness.
-      expect(
-        alike(toSet(helix("negative", false)), flip(right, side, axis))
-      ).toBeGreaterThan(0.85);
-    }
+    for (const [axis, u, v] of [
+      ["x", "y", "z"],
+      ["y", "z", "x"],
+      ["z", "x", "y"],
+    ] as const)
+      for (const side of ["positive", "negative"] as const)
+        for (const hand of ["right", "left"] as const) {
+          const ps = calculateHelixPositions(o, 24, 8, 2, axis, side, hand);
+          let turned = 0;
+          for (const [i, b] of ps.slice(1).entries()) {
+            const a = ps[i]!;
+            turned += Math.atan2(
+              a[u] * b[v] - a[v] * b[u],
+              a[u] * b[u] + a[v] * b[v]
+            );
+          }
+          const grown = ps[ps.length - 1]![axis];
+          expect(grown).toBe(side === "positive" ? 24 : -24);
+          // A right-handed screw turns by the right-hand rule as it advances.
+          const expected = (hand === "right" ? 1 : -1) * Math.sign(grown);
+          expect(turned / (4 * Math.PI)).toBeCloseTo(expected, 1);
+        }
+  });
+
+  test("turns clockwise seen from above unless told otherwise", () => {
+    const ps = calculateHelixPositions({ x: 0, y: 0, z: 0 }, 8, 5, 1);
+    // From east to south.
+    expect(ps[0]).toEqual({ x: 5, y: 0, z: 0 });
+    expect(ps[3]!.z).toBeGreaterThan(0);
   });
 
   test("contains no duplicate coordinates", () => {

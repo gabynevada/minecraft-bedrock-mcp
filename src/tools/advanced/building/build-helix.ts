@@ -40,7 +40,7 @@ const inputFields = {
   clockwise: z
     .boolean()
     .describe(
-      "Turning direction: true=clockwise seen from above for an upright helix (default), false=its mirror image. Same as chirality right/left, which wins when both are given"
+      "Turning direction seen from the end it grows towards, which is from above for an upright helix: true=clockwise (default), false=counter-clockwise. chirality wins when both are given"
     )
     .optional(),
   axis: z
@@ -58,7 +58,7 @@ const inputFields = {
   chirality: z
     .enum(["right", "left"])
     .describe(
-      "Helix handedness: right (default) or left, its mirror image. Growing in the negative direction keeps the handedness"
+      "Screw handedness: right (counter-clockwise; an ordinary screw, DNA) or left (clockwise). Defaults to what clockwise says"
     )
     .optional(),
 };
@@ -184,7 +184,7 @@ export class BuildHelixTool extends BuildingTool {
         axis = "y",
         direction = "positive",
         // Both name the handedness; the more exact one decides.
-        chirality = clockwise === false ? "left" : "right",
+        chirality = clockwise === false ? "right" : "left",
       } = args;
 
       // Support the action parameter (currently only 'build')
@@ -236,7 +236,7 @@ export class BuildHelixTool extends BuildingTool {
         turns,
         axis,
         direction,
-        chirality === "left"
+        chirality
       );
 
       // Execute optimized build (limit check + optimized placement)
@@ -251,7 +251,7 @@ export class BuildHelixTool extends BuildingTool {
           height: heightInt,
           turns: turns,
           material: blockId,
-          clockwise: chirality === "right",
+          clockwise: chirality === "left",
           axis: axis,
           direction: direction,
           chirality: chirality,

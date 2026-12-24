@@ -9,6 +9,8 @@ import {
 } from "../src/utils/block-optimizer.js";
 import { applyDirectionalTransform } from "../src/utils/integration/rotation-transformer.js";
 import { isBenignZeroFill } from "../src/utils/integration/ensure-loaded.js";
+import { executeBuildWithOptimization } from "../src/utils/integration/build-executor.js";
+import { agentContext } from "../src/agent/context.js";
 import { PackBridge } from "../src/transport/pack-bridge.js";
 
 test("direct cube plans match ordered optimized fills for solids, shells, thin boxes and all directions", async () => {
@@ -202,13 +204,13 @@ test("the options of a shape reach its blocks", async () => {
     expect(result.success).toBe(true);
     return sent;
   };
-  const right = await blocks("helix", helix);
-  const left = await blocks("helix", { ...helix, chirality: "left" });
+  const left = await blocks("helix", helix);
+  const right = await blocks("helix", { ...helix, chirality: "right" });
   expect(left).not.toEqual(right);
-  expect(await blocks("helix", { ...helix, clockwise: false })).toEqual(left);
-  expect(await blocks("helix", { ...helix, clockwise: true })).toEqual(right);
+  expect(await blocks("helix", { ...helix, clockwise: false })).toEqual(right);
+  expect(await blocks("helix", { ...helix, clockwise: true })).toEqual(left);
   expect(
-    await blocks("helix", { ...helix, clockwise: false, chirality: "right" })
+    await blocks("helix", { ...helix, clockwise: true, chirality: "right" })
   ).toEqual(right);
   const height = (ops: BlockWriteOperation[]) => [
     Math.min(...ops.map((op) => op.from.y)),
@@ -254,6 +256,63 @@ test("a line keeps its unknown outcome, and a lost connection does not hide one"
       retryable: false,
       data: { blocksPlaced: 0, requestedBlocks: 10, placementUncertain: true },
     });
+  }
+});
+
+test("shapes stop at the highest block, 319", async () => {
+  const at = (centerY: number) => ({ centerX: 0, centerY, centerZ: 0 });
+  for (const [shape, top, params] of [
+    ["sphere", 316, { radius: 3.5 }],
+    ["cylinder", 316, { radius: 3, height: 4 }],
+    ["ellipsoid", 316, { radiusX: 2, radiusY: 3, radiusZ: 2 }],
+    ["torus", 318, { majorRadius: 4, minorRadius: 1 }],
+    ["helix", 315, { radius: 3, height: 4, turns: 1 }],
+    ["paraboloid", 316, { radius: 3, height: 4 }],
+    ["hyperboloid", 316, { baseRadius: 3, waistRadius: 1, height: 4 }],
+  ] as const) {
+    const highest = await built(shape, { ...at(top), ...params });
+    expect(highest.result.success).toBe(true);
+    expect(Math.max(...highest.sent.map((op) => op.to.y))).toBe(319);
+    const above = await built(shape, { ...at(top + 1), ...params });
+    expect(above.result.success).toBe(false);
+    expect(above.sent).toEqual([]);
+  }
+  const line = { x1: 0, z1: 0, x2: 3, z2: 0, y1: 318 };
+  expect((await built("line", { ...line, y2: 319 })).result.success).toBe(true);
+  expect((await built("line", { ...line, y2: 320 })).sent).toEqual([]);
+});
+
+test("a connection lost between batches does not hide confirmed blocks", async () => {
+  // Separate blocks, so that they take two batches of up to 64.
+  const positions = Array.from({ length: 100 }, (_, i) => ({
+    x: i * 2,
+    y: 70,
+    z: 0,
+  }));
+  for (const [lostAfter, placed] of [
+    [1, 64],
+    [2, 100],
+  ] as const) {
+    const connection = new AbortController();
+    let batches = 0;
+    const world = {
+      connectionSignal: connection.signal,
+      runCommand: async () => ({ statusCode: 0, statusMessage: "" }),
+      writeBlocks: async (ops: BlockWriteOperation[]) => {
+        if (++batches === lostAfter)
+          connection.abort(Error("World connection changed"));
+        return ops.map(() => ({ success: true, placed: 1 }));
+      },
+    } as Partial<World> as World;
+    const r = await agentContext.run(
+      { signal: connection.signal } as Parameters<typeof agentContext.run>[0],
+      () => executeBuildWithOptimization(world, positions, "minecraft:stone")
+    );
+    expect(r).toMatchObject({
+      success: placed === 100,
+      data: { blocksPlaced: placed, requestedBlocks: 100 },
+    });
+    if (placed < 100) expect(r.message).toContain("World connection changed");
   }
 });
 

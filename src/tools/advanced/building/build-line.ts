@@ -150,10 +150,10 @@ export class BuildLineTool extends BaseTool {
       };
 
       // Validate Y coordinates
-      if (start.y < -64 || start.y > 320 || end.y < -64 || end.y > 320) {
+      if (start.y < -64 || start.y > 319 || end.y < -64 || end.y > 319) {
         return {
           success: false,
-          message: "Y coordinates must be between -64 and 320",
+          message: "Y coordinates must be between -64 and 319",
         };
       }
 
