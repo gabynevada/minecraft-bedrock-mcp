@@ -1125,7 +1125,11 @@ async function slow(pair: Pair): Promise<void> {
     console.log(`MISMATCH ${name} took ${a.took} and ${b.took} ms`);
   };
   // Blood reads the certificates of the system for the first question, which takes a while.
-  await time("the first", get("get_page"), [json(stone)]);
+  await runCase(pair, {
+    name: "the first",
+    args: get("get_page"),
+    answers: [json(stone)],
+  });
   const speed = await both(pair, async (side) => {
     const times: number[] = [];
     for (let i = 0; i < 21; i++) {

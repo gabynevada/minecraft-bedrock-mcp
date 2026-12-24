@@ -156,21 +156,27 @@ It differs from the TypeScript bridge in these points:
 
 ## Measurements
 
-Taken on 2026-12-23 on Apple Silicon against the native TypeScript bridge. That
+Taken on 2026-12-23 and 24 on Apple Silicon against the native TypeScript bridge. That
 bridge does much more, so size, memory and startup are not a like-for-like
 comparison of the languages.
 
 |                                   | Blood  | TypeScript |
 | --------------------------------- | ------ | ---------- |
-| Executable                        | 3.2 MB | 71 MB      |
+| Executable                        | 4.5 MB | 75 MB      |
 | Startup                           | 3 ms   | 30 ms      |
-| Memory after the run below        | 13 MB  | 58 MB      |
-| One block read, Bedrock 1.26.71.1 | 101 ms | 104 ms     |
-| Eight block reads at once         | 99 ms  | 101 ms     |
-| One command                       | 202 ms | 200 ms     |
+| Memory after the run below        | 35 MB  | 59 MB      |
+| One block read, Bedrock 1.26.71.1 | 101 ms | 101 ms     |
+| Eight block reads at once         | 101 ms | 101 ms     |
+| One command                       | 199 ms | 202 ms     |
 | Scan of 16x16x16 blocks           | 401 ms | 400 ms     |
 | Scan of 32x32x32, the most        | 2.2 s  | 2.3 s      |
 | Scan of 32x32x32 blocks of air    | 300 ms | 301 ms     |
+
+Most of Blood's memory goes to 136 threads, one for each call that may run at once and eight more. It
+was 13 MB with room for 32 calls, and `MCP_MAX_IN_FLIGHT` sets the number. The first question for the
+wiki adds some 15 MB, and holds up other new requests for a quarter of a second, because macOS reads its
+certificates on the main thread. Later ones take 5.6 ms on this machine, against 2.8 ms for TypeScript,
+plus the time of the wiki.
 
 The scans are medians of a noisy, shared machine; the large ones varied by 0.5 s on both
 sides. The game's 50 ms ticks and its block reads set the last six rows, not the language. Repeat them with:
