@@ -34,7 +34,10 @@ fn Camera.task(c: Camera, basis: bridge.render.Basis, from: i64, to: i64) -> str
 /// many empty pixels; anything else starts the six numbers of one ray.
 fn read_rows(mut frame: bridge.render.ViewFrame, reply: str, from: i64, to: i64) fails { ViewFailed, std.json.Bad } {
     let root = std.json.Cursor.new(reply)
-    if root.field("statusCode")?.as_f64()? < 0.0 { fail ViewFailed { why: root.field("statusMessage")?.as_str()? } }
+    if root.field("statusCode")?.as_f64()? < 0.0 {
+        let why = root.field("statusMessage")?.as_str()?
+        fail ViewFailed { why: if why.len() > 0 { why } else { "view raycast failed" } }
+    }
     let data = root.field("data")?
     let slots: Vec<i32> = []
     let names = data.field("palette")?
@@ -69,8 +72,8 @@ fn read_rows(mut frame: bridge.render.ViewFrame, reply: str, from: i64, to: i64)
 }
 
 /// Casts the whole frame. Every task is queued before the first reply is awaited, so the game
-/// can start on the next one at once.
-pub fn cast_view(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.ViewFrame
+/// can start on the next one at once. The tasks belong to `owner`.
+pub fn cast_view(hub: Shared<Mutex<State>>, camera: Camera, owner: str) -> bridge.render.ViewFrame
     needs { std.sys.Clock }
     fails { ViewFailed, NotConnected, Busy, NoAnswer, std.json.Bad }
 {
@@ -83,12 +86,13 @@ pub fn cast_view(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.Vie
     // Whatever goes wrong, no queued task may outlive this call.
     errdefer forget_all(hub, ids)
     while from < camera.height {
-        ids.push(start_task(hub, camera.task(basis, from, std.num.min(from + rows, camera.height)))?)
+        ids.push(start_task_as(hub, owner, camera.task(basis, from, std.num.min(from + rows, camera.height)))?)
         from += rows
     }
     for i in 0..ids.len() {
         let start = i.to_i64() * rows
         let reply = wait_task(hub, ids[i])?
+        let _ = read_answer("", reply) catch { Outcome { message, .. } => fail ViewFailed { why: message } }
         read_rows(mut frame, reply, start, std.num.min(start + rows, camera.height))?
     }
     frame

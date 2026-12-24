@@ -12,7 +12,7 @@ priv fn refusal(tool: str, text: str) -> str {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
-        try { let _ = call_tool(hub, tool, std.json.Cursor.new(text), "")?; "" } catch { BadArgs { why } => why }
+        try { let _ = call_tool(hub, tool, std.json.Cursor.new(text), Caller {})?; "" } catch { BadArgs { why } => why }
     }
 }
 

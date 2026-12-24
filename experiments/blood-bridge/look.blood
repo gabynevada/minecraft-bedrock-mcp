@@ -1,8 +1,48 @@
 /// The `look` tool: what a player standing at the camera would see.
 namespace bridge
 
-const LOOK_DESCRIPTION: str = "See the world FIRST-PERSON, as a player standing there would: returns an image from the camera's eye (real block shapes, edges outlined, distant blocks fogged, rays see through glass so you can look into rooms through windows) plus what's under the crosshair, which blocks fill the view, and which mobs are visible or hidden behind blocks. Camera defaults to a player's eyes and facing; or pass x,y,z (EYE position) and aim with yaw/pitch or look_at_x/y/z."
-const LOOK_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"player_name":{"type":"string","description":"Look through this player's eyes (default: the first player)"},"x":{"type":"number","description":"Camera EYE X (overrides the player's position)"},"y":{"type":"number","description":"Camera EYE Y — standing on a floor at Y=f, eyes are at f+2.62 (feet f+1 plus 1.62)"},"z":{"type":"number","description":"Camera EYE Z"},"yaw":{"type":"number","description":"Facing in degrees, Minecraft convention: 0=south(+Z), 90=west, 180=north, -90=east"},"pitch":{"type":"number","minimum":-89,"maximum":89,"description":"Degrees; positive looks down, negative up (-89..89)"},"look_at_x":{"type":"number","description":"Aim at this point instead of yaw/pitch (X)"},"look_at_y":{"type":"number","description":"Aim point Y"},"look_at_z":{"type":"number","description":"Aim point Z"},"fov":{"type":"number","minimum":30,"maximum":120,"description":"Horizontal field of view in degrees (default 80)"},"distance":{"type":"number","minimum":8,"maximum":128,"description":"How far rays travel, in blocks (default 64)"},"quality":{"type":"string","enum":["low","medium","high"],"description":"Ray grid: low 96×54 (fastest), medium 160×90 (default), high 240×135"}},"dependentRequired":{"x":["y","z"],"y":["x","z"],"z":["x","y"],"look_at_x":["look_at_y","look_at_z"],"look_at_y":["look_at_x","look_at_z"],"look_at_z":["look_at_x","look_at_y"]},"additionalProperties":false}"#
+const LOOK_DESCRIPTION: str = "See the world FIRST-PERSON, as a player standing there would: returns an image from the camera's eye (real block shapes, edges outlined, distant blocks fogged, rays see through glass so you can look into rooms through windows) plus what's under the crosshair, which blocks fill the view, and which mobs are visible or hidden behind blocks. Camera defaults to a player's eyes and facing; or pass x,y,z (EYE position) and aim with yaw/pitch or look_at_x/y/z. Use it to check a room from inside, a view from a window, or how a build looks from where someone will stand. For overhead/plan/elevation views use `scan`."
+const LOOK_POSITION: [(str, str); 3] = [("x", "Camera EYE X (overrides the player's position)"), ("y", "Camera EYE Y — standing on a floor at Y=f, eyes are at f+2.62 (feet f+1 plus 1.62)"), ("z", "Camera EYE Z")]
+const LOOK_TARGET: [(str, str); 3] = [("look_at_x", "Aim at this point instead of yaw/pitch (X)"), ("look_at_y", "Aim point Y"), ("look_at_z", "Aim point Z")]
+const LOOK_TURN: [(str, str); 2] = [
+    ("yaw", r#"{"type":"number","description":"Facing in degrees, Minecraft convention: 0=south(+Z), 90=west, 180=north, -90=east"}"#)
+    ("pitch", r#"{"type":"number","minimum":-89,"maximum":89,"description":"Degrees; positive looks down, negative up (-89..89)"}"#)
+]
+const LOOK_LENS: [(str, str); 3] = [
+    ("fov?", r#"{"type":"number","minimum":30,"maximum":120,"description":"Horizontal field of view in degrees (default 80)"}"#)
+    ("distance?", r#"{"type":"number","minimum":8,"maximum":128,"description":"How far rays travel, in blocks (default 64)"}"#)
+    ("quality?", r#"{"type":"string","enum":["low","medium","high"],"description":"Ray grid: low 96×54 (fastest), medium 160×90 (default), high 240×135"}"#)
+]
+const PLAYER_EYES_SCHEMA: str = r#"{"type":"string","description":"Look through this player's eyes (default: the local/first player)"}"#
+
+/// One branch for each way to call the tool: with or without a position and a target, for no managed
+/// player or for one by name or by ID, which leaves no room for a camera of one's own.
+fn look_schema() -> str {
+    let branches: Vec<str> = []
+    for placed in [false, true] {
+        for aimed in [false, true] {
+            for who in 0..3u64 {
+                let own = who == 0
+                let selected: Vec<(str, str)> = match who {
+                    0 => [("agent?", NEVER_SCHEMA), ("agent_id?", NEVER_SCHEMA), ("player_name?", PLAYER_EYES_SCHEMA)],
+                    1 => [("agent", ANY_TEXT_SCHEMA), ("agent_id?", NEVER_SCHEMA), ("player_name?", NEVER_SCHEMA)],
+                    _ => [("agent?", NEVER_SCHEMA), ("agent_id", ANY_TEXT_SCHEMA), ("player_name?", NEVER_SCHEMA)],
+                }
+                let members: Vec<(str, str)> = selected
+                for (name, about) in LOOK_POSITION { members.push(look_coordinate(name, about, placed && own)) }
+                for (name, schema) in LOOK_TURN { members.push(("$name?", if own { schema.clone() } else { NEVER_SCHEMA })) }
+                for (name, about) in LOOK_TARGET { members.push(look_coordinate(name, about, aimed && own)) }
+                for (name, schema) in LOOK_LENS { members.push((name.clone(), schema.clone())) }
+                branches.push(object_schema(members))
+            }
+        }
+    }
+    "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(branches, ",")}]}"
+}
+
+fn look_coordinate(name: str, about: str, given: bool) -> (str, str) {
+    if given { (name.clone(), "{\"type\":\"number\",\"description\":${quoted(about)}}") } else { ("$name?", NEVER_SCHEMA) }
+}
 
 const LOOK_ERROR: str = "Look error: "
 /// How far a player's eyes are above their feet.
@@ -13,6 +53,8 @@ const LOAD_RADIUS: f64 = 48.0
 /// A checked `look` call.
 struct LookArgs {
     player: Option<str>
+    /// The managed player whose eyes to use, by `agent` or `agent_id`, or no members.
+    managed: Fields
     eye: Option<bridge.render.Vec3>
     target: Option<bridge.render.Vec3>
     yaw: Option<f64>
@@ -33,7 +75,7 @@ fn read_point(args: Fields, x: str, y: str, z: str) -> Option<bridge.render.Vec3
 }
 
 fn LookArgs.read(args: Fields) -> LookArgs fails { BadArgs } {
-    args.only(["player_name", "x", "y", "z", "yaw", "pitch", "look_at_x", "look_at_y", "look_at_z", "fov", "distance", "quality"])?
+    args.only(["agent", "agent_id", "player_name", "x", "y", "z", "yaw", "pitch", "look_at_x", "look_at_y", "look_at_z", "fov", "distance", "quality"])?
     let quality = args.word("quality", ["low", "medium", "high"])? ?? "medium"
     let (width, height): (i64, i64) = match quality {
         "low" => (96, 54),
@@ -42,6 +84,7 @@ fn LookArgs.read(args: Fields) -> LookArgs fails { BadArgs } {
     }
     LookArgs {
         player: args.text("player_name")?
+        managed: managed_selector(args, ["x", "y", "z", "yaw", "pitch", "look_at_x", "look_at_y", "look_at_z"])?
         eye: read_point(args, "x", "y", "z")?
         target: read_point(args, "look_at_x", "look_at_y", "look_at_z")?
         yaw: args.number("yaw", -std.f64.MAX, std.f64.MAX)?
@@ -53,11 +96,39 @@ fn LookArgs.read(args: Fields) -> LookArgs fails { BadArgs } {
     }
 }
 
+/// The managed player that a call of `look` or `player` is for: `agent` or `agent_id`, or neither. Such
+/// a call can name no other player, and has none of `others`.
+fn managed_selector(args: Fields, others: [str]) -> Fields fails { BadArgs } {
+    let out = Fields {}
+    for name in ["agent", "agent_id"] { if args.raw(name) is .Some(_) { out.set_str(name, args.filled(name)?) } }
+    if out.names.len() == 0 { return out }
+    if out.names.len() > 1 || args.raw("player_name") is .Some(_) || args.has_any(others) {
+        fail BadArgs { why: "agent, agent_id and player_name exclude each other and a camera: Invalid input: expected never" }
+    }
+    out
+}
+
 /// Where a camera stands and faces, and whose eyes it uses.
 struct Pose { eye: bridge.render.Vec3, yaw: f64 = 0.0, pitch: f64 = 0.0, player: str = "" }
 
 /// A failure on the way to a picture. Unlike other tools, this one does not say whether to try again.
 fn look_failed(why: str) -> Outcome { Outcome { success: false, message: "$LOOK_ERROR$why", code: "TOOL_ERROR" } }
+
+/// The eyes of a managed player, which its own state gives.
+fn managed_pose(hub: Shared<Mutex<State>>, state: AgentState) -> Pose needs { std.sys.Clock } fails { Outcome } {
+    if state.dimension != "minecraft:overworld" { fail agent_refused("UNSUPPORTED_VIEW_DIMENSION: look currently renders the overworld") }
+    if state.head is .Some(eye) && state.facing is .Some((yaw, pitch)) && Shared.with_mutex(hub, { s => s.players.any({ p => p.name == state.player }) }) {
+        return Pose { eye, yaw, pitch, player: state.player.clone() }
+    }
+    // An older pack, or a player that is gone.
+    let pose = player_pose(hub, .Some(state.player.clone()))?
+    if state.head is .Some(eye) { pose.eye = eye }
+    if state.facing is .Some((yaw, pitch)) {
+        pose.yaw = yaw
+        pose.pitch = pitch
+    }
+    pose
+}
 
 fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { std.sys.Clock } fails { Outcome } {
     let found = Shared.with_mutex(hub, { s =>
@@ -91,12 +162,13 @@ fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { s
 }
 
 /// Casts the rays, and says plainly what went wrong if that fails.
-fn cast_or_fail(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.ViewFrame needs { std.sys.Clock } fails { Outcome } {
-    cast_view(hub, camera) catch {
+fn cast_or_fail(hub: Shared<Mutex<State>>, camera: Camera, owner: str) -> bridge.render.ViewFrame needs { std.sys.Clock } fails { Outcome } {
+    cast_view(hub, camera, owner) catch {
         ViewFailed { why } => fail look_failed(why),
-        NotConnected {} => fail look_failed("Pack not connected"),
+        // The call began with a connection.
+        NotConnected {} => fail look_failed(WORLD_CHANGED),
         Busy {} => fail look_failed("Too many tasks are waiting for the pack. Retry later."),
-        NoAnswer { why, .. } => fail look_failed(why),
+        NoAnswer { why, lost, .. } => fail look_failed(if lost { WORLD_CHANGED } else { why }),
         std.json.Bad { .. } => fail look_failed(BAD_RESULT),
     }
 }
@@ -117,9 +189,9 @@ fn cast_anywhere(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.Vie
     }
     let link = current_link(hub)
     let ground = AreaBox.between(low, high)
-    if ground.is_loaded(hub, link) { return cast_or_fail(hub, camera)? }
+    if ground.is_loaded(hub, link) { return cast_or_fail(hub, camera, ADMIN_OWNER)? }
     let area = ground.hold(hub, link) catch { WorldChanged {} => fail look_failed(WORLD_CHANGED) }
-    let cast = try { Result<bridge.render.ViewFrame, Outcome>.Ok(cast_or_fail(hub, camera)?) } catch { why => .Err(why) }
+    let cast = try { Result<bridge.render.ViewFrame, Outcome>.Ok(cast_or_fail(hub, camera, ADMIN_OWNER)?) } catch { why => .Err(why) }
     area.release(hub)
     match move cast {
         .Ok(frame) => frame,
@@ -132,11 +204,24 @@ fn tenth(x: f64) -> str { js_number(bridge.render.js_round(x * 10.0) / 10.0) }
 
 fn short_id(id: str) -> str { if id.starts_with("minecraft:") { id[10..].clone() } else { id.clone() } }
 
-fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn look(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let asked = LookArgs.read(args)?
+    if asked.managed.names.len() > 0 { return look_as(hub, asked, caller, agent_state(hub, caller, asked.managed)?, false)? }
     need_world(hub, .None)?
     // A position wins over a player.
     let pose = if asked.eye is .Some(eye) { Pose { eye } } else { player_pose(hub, asked.player)? }
+    look_from(hub, asked, pose, ADMIN_OWNER, .None)?
+}
+
+/// Looks through a managed player's eyes. `strictly` shows nothing that the player itself cannot see.
+fn look_as(hub: Shared<Mutex<State>>, asked: LookArgs, caller: Caller, state: AgentState, strictly: bool) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+    let pose = managed_pose(hub, state)?
+    look_from(hub, asked, pose, caller.owner(), if strictly { .Some((caller.clone(), state.clone())) } else { .None })?
+}
+
+/// Draws what a camera sees. With `viewer`, a caller and its player, only entities in that player's
+/// sight count.
+fn look_from(hub: Shared<Mutex<State>>, asked: LookArgs, pose: Pose, owner: str, viewer: Option<(Caller, AgentState)>) -> Outcome needs { std.sys.Clock } fails { Outcome } {
     let (yaw, tilt): (f64, f64) = if asked.target is .Some(at) { bridge.render.look_angles(pose.eye, at) } else {
         (asked.yaw ?? pose.yaw, asked.pitch ?? pose.pitch)
     }
@@ -152,12 +237,12 @@ fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Cloc
         height: asked.height
         max_distance: asked.distance
     }
-    let frame = if pose.player.len() > 0 { cast_or_fail(hub, camera)? } else { cast_anywhere(hub, camera)? }
+    let frame = if pose.player.len() > 0 { cast_or_fail(hub, camera, owner)? } else { cast_anywhere(hub, camera)? }
     let heading = bridge.render.facing_name(yaw)
     let lean = bridge.render.js_round(pitch)
     let title = "FIRST-PERSON  FACING $heading"
     if lean != 0.0 { title.push(if lean > 0.0 { "  LOOKING DOWN ${js_number(lean)}" } else { "  LOOKING UP ${js_number(-lean)}" }) }
-    let crowd = nearby(hub, pose, asked.distance)
+    let crowd = if viewer is .Some((caller, state)) { agent_crowd(hub, caller, state)? } else { nearby(hub, pose, asked.distance) }
     let input = bridge.render.ViewInput {
         eye: pose.eye
         yaw
@@ -170,6 +255,7 @@ fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Cloc
         title: title.clone()
     }
     let view = bridge.render.render_first_person(input)
+    if viewer is .Some(_) { view.hidden = [] }
     let text = look_message(asked, pose, input, view, heading)
     let data = Fields {}
     data.set("camera", "{\"eye\":{\"x\":${tenth(pose.eye.x)},\"y\":${tenth(pose.eye.y)},\"z\":${tenth(pose.eye.z)}},\"yaw\":${tenth(yaw)},\"pitch\":${tenth(pitch)},\"fov\":${js_number(asked.fov)},\"maxDistance\":${js_number(asked.distance)},\"splitBatches\":0}")

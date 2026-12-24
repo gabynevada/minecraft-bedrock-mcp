@@ -1,0 +1,137 @@
+/// What restricted callers may ask of a player: ported from the policies in `src/agent/protocol.ts`.
+/// The schemas refuse most of it before, and the pack checks it again.
+namespace bridge
+
+const GAMEPLAY_ACTIONS: [str; 22] = [
+    "behavior", "create", "release", "list", "join", "rename", "appearance", "status", "inventory", "navigate", "move"
+    "turn", "jump", "equip", "mine", "place", "interact", "use", "attack", "stop", "respawn", "batch"
+]
+/// Actions that a batch cannot hold.
+const LONE_ACTIONS: [str; 8] = ["create", "release", "list", "join", "status", "inventory", "stop", "batch"]
+const DEFENSIVE_MOBS: [str; 7] = ["husk", "zombie", "zombie_villager", "drowned", "skeleton", "stray", "bogged"]
+const PLAYER_RECIPES: [str; 4] = ["oak_planks", "stick", "crafting_table", "torch"]
+const PLAYER_DENIED: str = "PLAYER_ACTION_FORBIDDEN"
+/// Characters that a message may not hold: control and format characters, and the one that starts a
+/// color code.
+const HIDDEN_CHARACTERS: [(u32, u32); 24] = [
+    (0x0, 0x1f), (0x7f, 0x9f), (0xa7, 0xa7), (0xad, 0xad), (0x600, 0x605), (0x61c, 0x61c), (0x6dd, 0x6dd), (0x70f, 0x70f)
+    (0x890, 0x891), (0x8e2, 0x8e2), (0x180e, 0x180e), (0x200b, 0x200f), (0x2028, 0x202e), (0x2060, 0x2064), (0x2066, 0x206f), (0xfeff, 0xfeff)
+    (0xfff9, 0xfffb), (0x110bd, 0x110bd), (0x110cd, 0x110cd), (0x13430, 0x1343f), (0x1bca0, 0x1bca3), (0x1d173, 0x1d17a), (0xe0001, 0xe0001), (0xe0020, 0xe007f)
+]
+
+/// A text member, or empty when it is absent or something else.
+fn text_of_member(f: Fields, name: str) -> str { (f.text(name) catch { BadArgs { .. } => return "" }) ?? "" }
+
+/// The steps of a batch, or `None` when they are not a list of objects.
+fn action_steps(input: Fields) -> Option<Vec<Fields>> {
+    let raw = input.raw("steps") ?? return .None
+    let out: Vec<Fields> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { return .None }
+        while list.next_elem()? is .Some(item) { out.push(read_args(item.raw()?, "step")?) }
+    } catch { std.json.Bad { .. } => return .None, BadArgs { .. } => return .None }
+    .Some(out)
+}
+
+/// Why a restricted caller may not send an action, or empty.
+fn gameplay_refusal(input: Fields) -> str {
+    let action = text_of_member(input, "action")
+    if !is_among(GAMEPLAY_ACTIONS, action) { return "FORBIDDEN_ACTION" }
+    if input.raw("spawn") is .Some(_) { return "SPAWN_OVERRIDE_FORBIDDEN" }
+    if action != "batch" { return "" }
+    let steps = action_steps(input) ?? return "INVALID_BATCH"
+    if steps.len() == 0 || steps.len() > MAX_BATCH_ACTIONS { return "INVALID_BATCH" }
+    for step in steps {
+        if is_among(LONE_ACTIONS, text_of_member(step, "action")) || step.has_any(["agent", "agent_id", "request_id"]) { return "INVALID_BATCH" }
+        let why = gameplay_refusal(step)
+        if why.len() > 0 { return why }
+    }
+    ""
+}
+
+/// Why the holder of one player's token may not send a task about it, or empty.
+fn player_refusal(input: Fields, player: str, op: str) -> str {
+    let own = player.len() > 0 && input.text_is("agent_id", player)
+    let is_upkeep = is_among(["lease", "cancel", "release", "perception", "observe"], op) && input.text_is("action", "status")
+    if own && (op == "command" || is_upkeep) && is_player_action(input, false) { "" } else { PLAYER_DENIED }
+}
+
+fn Fields.text_is(f: Fields, name: str, value: str) -> bool { f.raw(name) is .Some(_) && text_of_member(f, name) == value }
+
+/// Whether an action has no members but `extra` and the common ones, which a step of a batch lacks.
+fn has_only(input: Fields, extra: [str], step: bool) -> bool {
+    for name in input.names {
+        let common = !step && is_among(["request_id", "wait_ms", "agent_id"], name)
+        if name != "action" && !common && !is_among(extra, name) { return false }
+    }
+    true
+}
+
+fn is_between(input: Fields, name: str, low: f64, high: f64) -> bool { (input.number(name, low, high) catch { BadArgs { .. } => return false }) is .Some(_) }
+
+fn is_whole_between(input: Fields, name: str, low: i64, high: i64) -> bool { (input.whole(name, low, high) catch { BadArgs { .. } => return false }) is .Some(_) }
+
+fn is_flag_or_absent(input: Fields, name: str) -> bool {
+    let _ = input.flag(name) catch { BadArgs { .. } => return false }
+    true
+}
+
+/// 1 to 80 small letters, digits and `_`.
+fn is_type_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_') { return false }
+    }
+    text.len() > 0 && text.len() <= 80
+}
+
+/// Whether a player may click on whatever is under its crosshair, on a block or on a creature.
+fn is_player_click(input: Fields, step: bool) -> bool {
+    if has_only(input, [], step) { return true }
+    if !has_only(input, ["if_block", "if_entity", "if_open"], step) { return false }
+    let (block, creature) = (text_of_member(input, "if_block"), text_of_member(input, "if_entity"))
+    if block.starts_with("minecraft:") && is_type_name(block[10..]) {
+        return input.raw("if_entity") is .None && is_flag_or_absent(input, "if_open")
+    }
+    is_type_name(creature) && creature != "player" && !input.has_any(["if_block", "if_open"])
+}
+
+/// Whether other players may read a message.
+fn is_plain_message(text: str) -> bool {
+    if utf16_len(text) > 160 { return false }
+    let says_something = false
+    for c in text.chars() {
+        for (low, high) in HIDDEN_CHARACTERS { if c >= low && c <= high { return false } }
+        if says_something || is_js_space(c) { continue }
+        // The first slash would start a command.
+        if c == '/' { return false }
+        says_something = true
+    }
+    says_something
+}
+
+fn is_player_action(input: Fields, step: bool) -> bool {
+    match text_of_member(input, "action") {
+        "status" => !step && has_only(input, ["action_id"], step),
+        "stop" | "respawn" => !step && has_only(input, [], step),
+        "place" => has_only(input, ["jump"], step) && is_flag_or_absent(input, "jump"),
+        "jump" | "mine" | "shoot" => has_only(input, [], step),
+        "interact" => is_player_click(input, step),
+        "attack" => has_only(input, ["if_mob"], step) && (input.raw("if_mob") is .None || is_among(DEFENSIVE_MOBS, text_of_member(input, "if_mob"))),
+        "block" | "use" => has_only(input, ["duration_ms"], step) && is_whole_between(input, "duration_ms", 50, 5000),
+        "turn" => has_only(input, ["yaw", "pitch"], step) && is_between(input, "yaw", -180.0, 180.0) && is_between(input, "pitch", -180.0, 180.0),
+        "move" => has_only(input, ["forward", "strafe", "duration_ms", "gait"], step) && is_whole_between(input, "duration_ms", 50, 3000)
+            && is_between(input, "forward", -1.0, 1.0) && is_between(input, "strafe", -1.0, 1.0) && is_among(["walk", "sprint", "sneak"], text_of_member(input, "gait")),
+        "equip" => has_only(input, ["slot", "hotbar_slot"], step) && is_whole_between(input, "slot", 0, 35) && is_whole_between(input, "hotbar_slot", 0, 8),
+        "wait" => !step && has_only(input, ["duration_ms", "after"], step) && is_whole_between(input, "duration_ms", 50, 10_000)
+            && (input.raw("after") is .None || is_whole_between(input, "after", 0, SAFE_INT)),
+        "craft" => has_only(input, ["recipe"], step) && is_among(PLAYER_RECIPES, text_of_member(input, "recipe")),
+        "chat" => !step && has_only(input, ["message"], step) && is_plain_message(text_of_member(input, "message")),
+        "batch" => {
+            let steps = action_steps(input) ?? return false
+            !step && has_only(input, ["steps"], step) && steps.len() > 0 && steps.len() <= 6 && !steps.any({ one => !is_player_action(one, true) })
+        },
+        _ => false,
+    }
+}

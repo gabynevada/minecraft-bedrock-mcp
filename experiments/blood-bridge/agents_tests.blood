@@ -1,0 +1,232 @@
+/// Unit tests of managed players without a pack: who may do what, whose lease is whose, and the tasks
+/// that a goal inside the bridge would send. `parity/agents.ts` compares the rest with TypeScript.
+namespace bridge
+
+const TEAM_TOKENS: str = r#"{"team":{"token":"t1","max_agents":2,"spawn":{"x":1.50,"y":2,"z":-0}},"other":{"token":"t2"}}"#
+
+priv fn doors() -> Access fails { BadSetting } {
+    Access.read("secret", 8060, AccessSettings { agents: TEAM_TOKENS, players: r#"{"agent_a1_b2":{"token":"p1"}}"#, hosts: "a.example, 10.0.0.0/24" })?
+}
+
+priv fn refused_setting(settings: AccessSettings) -> str {
+    try {
+        let _ = Access.read("secret", 1, settings)?
+        ""
+    } catch { BadSetting { name, .. } => name }
+}
+
+/// A world with managed players and one controller, `me`, that owns `a1`.
+priv fn owned_world() -> State {
+    let s = State.new("secret", "run")
+    s.connected = true
+    s.features = Features { agent_events: true, job_events: true }
+    s.job_world = "g"
+    s.settings.usual.mode = "manual"
+    s.open_controller(Caller { controller: "me" })
+    s.track_lease("me", "a1", "g")
+    s
+}
+
+priv fn args_text(text: str, restricted: bool) -> str {
+    try { read_agent_args(read_args(text, "arguments")?, restricted)?.json() } catch { BadArgs { why } => why }
+}
+
+test "a token opens one door, and only as it is" {
+    let a = doors()?
+    let who = a.identify("/mcp/agent", "Bearer t1") ?? Caller {}
+    assert who.principal == "team" && who.role == .Agent && who.access() == r#"{"role":"agent","principal":"team","maxAgents":2,"spawn":{"x":1.5,"y":2,"z":0}}"#
+    assert (a.identify("/mcp/player", "Bearer p1") ?? Caller {}).access() == r#"{"role":"agent","principal":"player:agent_a1_b2","playerId":"agent_a1_b2"}"#
+    assert (a.identify("/mcp", "Bearer secret") ?? who).role == .Admin
+    for (path, header) in [("/mcp", "Bearer t1"), ("/mcp/agent", "Bearer secret"), ("/mcp/agent", "Bearer p1"), ("/mcp/player", "Bearer t1"), ("/mcp", "secret"), ("/mcp", "bearer secret"), ("/mcp", ""), ("/x", "Bearer secret")] {
+        assert a.identify(path, header) is .None
+    }
+    assert a.allows_host("a.example:8060") && a.allows_host("10.0.0.254") && !a.allows_host("10.0.0.255") && !a.allows_host("10.0.0.0")
+}
+
+test "wrong settings are named without what they hold" {
+    assert refused_setting(AccessSettings { agents: TEAM_TOKENS }) == ""
+    for bad in ["x", "[]", r#"{"a":{"token":" "}}"#, r#"{"a":{"token":"secret"}}"#, r#"{"a":{"token":"s","role":"admin"}}"#, r#"{"a b":{"token":"s"}}"#, r#"{"a":{"token":"s","max_agents":65}}"#] {
+        let name = refused_setting(AccessSettings { agents: bad.clone() })
+        assert name == AGENT_TOKENS || name == "MCP credentials"
+    }
+    for id in ["Pip", "agent_a", "agent_A_b", "agent_a_b_c", "agent__b"] { assert refused_setting(AccessSettings { players: "{\"$id\":{\"token\":\"s\"}}" }) == PLAYER_TOKENS }
+}
+
+test "each role has its own tools and resources" {
+    let team = Caller { role: Role.Agent, principal: "team" }
+    let player = Caller { role: Role.Player, principal: "player:a", player: "a" }
+    for tool in ["agent", "jobs"] { assert Caller {}.may_use(tool) && team.may_use(tool) && !player.may_use(tool) }
+    assert team.may_use("observe") && !Caller {}.may_use("observe") && !team.may_use("execute_command") && !team.may_use("sequence")
+    assert team.may_read("minecraft://operations/a") && !team.may_read("minecraft://blocks/a") && !team.may_read("minecraft://diagnostics/tools")
+    assert player.may_read("minecraft://results/a/b") && !player.may_read("minecraft://operations/a")
+    assert resource_templates(player).contains("tool-result") && !resource_templates(player).contains("operations") && resource_list(team) == "[]"
+}
+
+test "receipts and kept results are for their owner" {
+    let s = owned_world()
+    let id = s.enqueue_as("[\"agent\",\"team\"]", "\"type\":\"cmd\"", 1, 0)?
+    assert s.receipts.read(id, "[\"agent\",\"team\"]", 0) is .Some(_) && s.receipts.read(id, ADMIN_OWNER, 0) is .None && s.receipts.read(id, "[\"agent\",\"other\"]", 0) is .None
+    for i in 0..18 { s.keep_result(KeptResult { id: "$i", owner: if i == 1 { "you" } else { "me" }, text: UnitText.of("x"), images: [], bytes: 1, expires_ms: 9 }, 0) }
+    // The first ones of the busy owner are gone, but not the only one of the other.
+    assert s.results.len() == KEPT_RESULTS && s.results[0].id == "1" && s.results[1].id == "3"
+    assert try { let _ = s.read_result("me", "1", "index", 0)?; false } catch { NoResource { .. } => true }
+}
+
+test "an action has one text, however it was written" {
+    let odd = r#"{"agent":"Ann","guard":{"max_age_ticks":4.0e1,"tick":0,"agent_id":"a","generation":"g"},"strafe":-0.50,"duration_ms":5e1,"forward":1,"action":"move","request_id":"\u0061"}"#
+    assert args_text(odd, true) == r#"{"action":"move","request_id":"a","guard":{"generation":"g","agent_id":"a","tick":0,"max_age_ticks":40},"forward":1,"strafe":-0.5,"duration_ms":50,"agent":"Ann"}"#
+    assert args_text(r#"{"action":"move","agent_id":"a","forward":0,"duration_ms":50}"#, false) == r#"{"action":"move","forward":0,"strafe":0,"duration_ms":50,"agent_id":"a"}"#
+    assert args_text(r#"{"action":"join","agent":"A","spawn":{"x":1,"y":2,"z":3}}"#, true).starts_with("Unrecognized key")
+    assert args_text(r#"{"action":"remove","agent":"A"}"#, true).starts_with("action: Invalid option")
+    assert args_text(r#"{"action":"jump","agent":"A","agent_id":"a"}"#, false).starts_with("Unrecognized key")
+}
+
+test "a restricted caller cannot smuggle anything into a batch" {
+    let refusals: [(str, str); 5] = [
+        (r#"{"action":"jump"}"#, "")
+        (r#"{"action":"jump","agent":"B"}"#, "INVALID_BATCH")
+        (r#"{"action":"create","name":"B"}"#, "INVALID_BATCH")
+        (r#"{"action":"leave"}"#, "FORBIDDEN_ACTION")
+        (r#"{"action":"jump","spawn":{}}"#, "SPAWN_OVERRIDE_FORBIDDEN")
+    ]
+    for (step, why) in refusals { assert gameplay_refusal(read_args("{\"action\":\"batch\",\"steps\":[$step]}", "a")?) == why }
+    assert gameplay_refusal(read_args(r#"{"action":"batch","steps":[]}"#, "a")?) == "INVALID_BATCH" && gameplay_refusal(read_args(r#"{"action":"remove"}"#, "a")?) == "FORBIDDEN_ACTION"
+}
+
+test "a player token moves its own player and nothing else" {
+    let own = read_args(r#"{"action":"turn","agent_id":"p","yaw":1,"pitch":-180}"#, "a")?
+    assert player_refusal(own, "p", "command") == "" && player_refusal(own, "q", "command") == PLAYER_DENIED && player_refusal(own, "p", "observe") == PLAYER_DENIED
+    for bad in [r#"{"action":"turn","agent_id":"p","yaw":1,"pitch":1,"guard":{}}"#, r#"{"action":"navigate","agent_id":"p"}"#, r#"{"action":"chat","agent_id":"p","message":" /op me"}"#, r#"{"action":"batch","agent_id":"p","steps":[{"action":"jump","agent_id":"q"}]}"#] {
+        assert player_refusal(read_args(bad, "a")?, "p", "command") == PLAYER_DENIED
+    }
+}
+
+test "leases are renewed, and lost when the pack says so" {
+    let s = owned_world()
+    s.last_poll_ns = 1
+    s.renew_leases(1)
+    s.renew_leases(2)
+    let tasks = s.take_tasks()
+    // Not again before the answer.
+    assert tasks.split("\"op\":\"lease\"").len() == 2 && s.errands.len() == 1
+    let first = s.errands[0].task.clone()
+    let _ = s.complete(first, r#"{"statusCode":-1,"statusMessage":"REQUEST_EXPIRED"}"#)
+    assert s.leases_of("me").len() == 1 && s.errands.len() == 0
+    s.renew_leases(3)
+    let second = s.errands[0].task.clone()
+    let _ = s.complete(second, r#"{"statusCode":-1,"statusMessage":"CONTROL_IN_USE"}"#)
+    assert s.leases_of("me").len() == 0
+}
+
+test "a late refusal does not end a newer lease" {
+    let s = owned_world()
+    let before = s.leases_of("me")
+    s.track_lease("me", "a1", "g")
+    s.hand_over("me", before, "a1", "g")
+    assert s.leases_of("me").len() == 1
+    s.hand_over("me", s.leases_of("me"), "a1", "g")
+    assert s.leases_of("me").len() == 0
+    s.track_lease("me", "a1", "older world")
+    assert s.leases_of("me").len() == 0
+}
+
+test "a controller that closes gives its players back" {
+    let s = owned_world()
+    s.track_lease("me", "a2", "g")
+    let tasks = s.close_controller("me", 1)
+    let sent = s.take_tasks()
+    assert tasks.len() == 2 && sent.split("\"op\":\"release\"").len() == 3 && sent.contains(r#""input":{"action":"status","agent_id":"a2"}"#)
+    assert !s.has_controller(Caller { controller: "me" }) && s.close_controller("me", 1).len() == 0
+    // An answer that never comes is given up.
+    s.drop_errands(TASK_TIMEOUT_NS + 1)
+    assert s.errands.len() == 0
+}
+
+test "clients share controllers by name, and there is a limit" {
+    let s = State.new("secret", "run")
+    s.settings.max_controllers = 2
+    s.settings.idle_ns = 10
+    let team = Caller { role: Role.Agent, principal: "team" }
+    let one = s.admit(team, "a", "default", "k1", 0)?
+    let again = s.admit(team, "a", "default", "k2", 1)?
+    let other = s.admit(Caller { role: Role.Agent, principal: "other" }, "a", "default", "k3", 1)?
+    assert one.controller == "k1" && again.controller == "k1" && other.controller == "k3"
+    let refusals: Vec<str> = []
+    for (name, profile) in [("b", "default"), ("a", "x")] {
+        refusals.push(try { s.admit(team, name, profile, "k4", 1)?.controller.clone() } catch { Unadmitted.Full => "full", Unadmitted.ProfileChanged => "profile" })
+    }
+    assert refusals == ["full", "profile"]
+    s.end_request(one, 5)
+    s.end_request(again, 5)
+    // The one with an open request stays, however long it takes.
+    let next = s.admit(team, "a", "x", "k5", 100)?
+    assert next.controller == "k5" && s.has_controller(other) && s.requests == 2
+}
+
+test "reports count once, for their controller only" {
+    let s = owned_world()
+    apply_agent_events(mut s, r#"{"changes":[{"agent":"a1","owner":"me","kind":"action","actionId":"r"},{"agent":"a1","owner":"me","kind":"threat"}]}"#)?
+    assert s.changes.last(player_key("a1", "me", "r")) == 2 && s.changes.last(player_key("a1", "me", "")) == 3
+    assert s.changes.fights.get_cloned(player_key("a1", "me", "")) == .Some(3) && s.changes.last(player_key("a1", "you", "")) == 0
+    for bad in [r#"{}"#, r#"{"changes":[{"agent":"a","owner":"b","kind":"other"}]}"#, r#"{"changes":[],"jobs":[{"id":"a"}]}"#] {
+        assert try { apply_agent_events(mut s, bad)?; false } catch { std.json.Bad { .. } => true, BadReport {} => true }
+    }
+    s.disconnect("test")
+    assert s.changes.last(player_key("a1", "me", "")) == 0
+}
+
+test "a goal takes a player over, gives orders and waits" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let hub = Shared.new_mutex<State>(owned_world())
+        defer Shared.release_mutex(move hub)
+        let me = Caller { controller: "me" }
+        let goal = Caller { controller: "goal" }
+        // Nobody answers, and the clock stands still, so a cancelled ticket ends each call.
+        let ticket = Shared.with_mutex(hub, { mut s =>
+            s.open_controller(goal)
+            let id = s.open_ticket(0)
+            cancel_ticket(mut s, id)
+            id
+        })
+        let link = Link { epoch: 0, connected: true, ticket, roams: true }
+        me.link = .Some(link)
+        goal.link = .Some(link)
+        let lost = try { let _ = agent_delegate(hub, me, selector_of("agent_id", "a1"), goal)?; "" } catch { AgentLost { code, .. } => code }
+        assert lost == "REQUEST_CANCELLED"
+        // Its lease is known even so, because the pack may have handed the player over.
+        assert Shared.with_mutex(hub, { s => s.leases_of("goal").len() }) == 1
+        let order = Shared.with_mutex(hub, { s => s.agent_task(goal, "protect", status_input(selector_of("agent_id", "a1")), ",\"protection\":null", 0) })
+        assert order.contains(r#""identity":"a1","owner":"goal""#) && order.ends_with(r#""op":"protect","profile":{"mode":"manual","name":"Agent","spawn":{"x":0,"y":64,"z":0},"dimension":"overworld","gamemode":"survival"},"input":{"action":"status","agent_id":"a1"},"protection":null"#)
+        let assigned = try { let _ = agent_assign(hub, goal, "a1", "hunt", "{}")?; "" } catch { AgentLost { code, .. } => code }
+        assert assigned == "REQUEST_CANCELLED"
+        // A report that came before the wait ends it at once.
+        Shared.with_mutex(hub, { mut s => s.changes.note(player_key("a1", "goal", ""), true) })
+        wait_for_change(hub, goal, "a1", 0, 1000, "")
+        assert last_change(hub, goal, "a1", true) == 1 && last_change(hub, me, "a2", false) == 0
+        assert agent_observe(hub, goal, selector_of("agent_id", "a1"), "combat").message == REQUEST_CANCELLED
+        close_controller(hub, "nobody")
+    }
+}
+
+test "only plain reasons leave the bridge" {
+    assert observation_failure("", "NOT_JOINED") == "NOT_JOINED" && observation_failure("PACK_TASK_TIMEOUT", "Task timed out") == "PACK_TASK_TIMEOUT"
+    for hidden in ["", "A", "Not ready", "1ABC", "A-B", "x".repeat(81)] { assert observation_failure("", hidden) == "OBSERVATION_UNAVAILABLE" }
+}
+
+test "a small picture is only drawn from rays that make sense" {
+    let start = r#"{"camera":{"eye":{"x":0,"y":0,"z":0},"yaw":0,"pitch":0},"visible":[]"#
+    let sky = "[${"0,".repeat(48 * 27 * 6 - 1)}0]"
+    assert draw_glance("$start,\"glance\":{\"stride\":6,\"palette\":[],\"rays\":$sky}}") is .Some(_)
+    // A block that the palette does not have, too few rays, another format, and none at all.
+    assert draw_glance("$start,\"glance\":{\"stride\":6,\"palette\":[],\"rays\":[1${sky[2..]}}}") is .None
+    assert draw_glance("$start,\"glance\":{\"stride\":6,\"palette\":[],\"rays\":[0]}}") is .None && draw_glance("$start,\"glance\":{\"stride\":5}}") is .None && draw_glance("$start}") is .None
+}
+
+test "a restricted caller is offered its own tools only" {
+    let tools = std.json.Cursor.new(tool_list(Caller { role: Role.Agent, principal: "team" }))
+    let names: Vec<str> = []
+    while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
+    assert names == ["agent", "observe", "jobs"] && tool_list(Caller { role: Role.Player }) == "[]"
+    let schema = agent_schema(true)
+    assert !schema.contains("\"spawn\"") && !schema.contains("\"leave\"") && !schema.contains("\"remove\"") && !jobs_schema(true).contains("\"commands\"")
+}

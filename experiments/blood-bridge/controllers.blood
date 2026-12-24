@@ -1,0 +1,312 @@
+/// The controllers that own managed players: who has which lease, and how leases are renewed and
+/// given back. Ported from `src/agent/service.ts` and from the controllers of `src/transport/mcp-http.ts`.
+///
+/// The pack gives a player to one controller at a time and takes it back after 15 seconds without a
+/// renewal. A controller is a client's, or one that the bridge opens for itself: a goal, for example.
+namespace bridge
+
+const RENEW_EVERY_NS: u64 = 3_000_000_000
+const SWEEP_EVERY_NS: u64 = 5_000_000_000
+/// The most renewals that wait for an answer at once.
+const MAX_RENEWALS: u64 = 32
+/// How long the pack may take a task about a player after it was made.
+const AGENT_TASK_MS: i64 = 9000
+
+/// Marks a lease that the pack no longer knows.
+const LOST_LEASE: str = "lost"
+
+/// One controller's right to one player.
+struct Lease {
+    /// Tells this lease from an earlier one for the same player.
+    serial: u64
+    agent: str
+    /// The world that gave it.
+    generation: str
+    /// The task that renews it, or empty.
+    renewal: str = ""
+    /// When it was last renewed, in turns.
+    turn: u64 = 0
+}
+
+struct Controller {
+    /// Its key is `caller.controller`.
+    caller: Caller
+    leases: Vec<Lease> = []
+    /// Which client it belongs to, or empty for one of the bridge itself.
+    client: str = ""
+    /// Its unfinished requests, and when the last one began or ended.
+    active: u64 = 0
+    last_ns: u64 = 0
+}
+
+/// A task that no call waits for.
+struct Errand { task: str, sent: bool = false, until_ns: u64 }
+
+/// A call whose client may hang up, or whose maker may cancel it.
+@derive(Copy)
+struct Ticket { id: u64, http: u64 = 0, over: bool = false }
+
+/// Why a request cannot begin.
+@derive(Copy)
+enum Unadmitted { ProfileChanged, Full }
+
+// ── Tickets ────────────────────────────────────────────────────────────────
+
+/// Makes a ticket, which [[State.close_ticket]] must close. `http` is the client's request, or 0.
+fn State.open_ticket(mut s: State, http: u64) -> u64 {
+    s.next_id += 1
+    // The client may have left while its request waited for a thread.
+    s.tickets.push(Ticket { id: s.next_id, http, over: http > 0 && s.left.contains(http) })
+    s.next_id
+}
+
+fn State.close_ticket(mut s: State, id: u64) { s.tickets.retain({ t => t.id != id }) }
+
+/// Ends every wait of a call.
+priv fn cancel_ticket(mut s: State, id: u64) { for t in mut s.tickets { if t.id == id { t.over = true } } }
+
+fn State.is_over(s: State, ticket: u64) -> bool { ticket > 0 && s.tickets.any({ t => t.id == ticket && t.over }) }
+
+/// Notes that a connection is over, whether its request was answered or not.
+fn State.hang_up(mut s: State, http: u64) {
+    for t in mut s.tickets { if t.http == http { t.over = true } }
+    if s.left.len() == MAX_PENDING { s.left.drop_front(1) }
+    s.left.push(http)
+}
+
+// ── Opening and closing ────────────────────────────────────────────────────
+
+fn State.find_controller(s: State, key: str) -> Option<u64> {
+    if key.len() == 0 { return .None }
+    s.controllers.find_index({ c => c.caller.controller == key })
+}
+
+fn State.has_controller(s: State, caller: Caller) -> bool { s.find_controller(caller.controller).is_some() }
+
+/// Lets `caller` own players from now on. Its `controller` must be a new, secret name.
+fn State.open_controller(mut s: State, caller: Caller) {
+    s.controllers.retain({ c => c.caller.controller != caller.controller })
+    let kept = caller.clone()
+    // Leases outlive the call that got them.
+    kept.link = .None
+    kept.step = ""
+    s.controllers.push(Controller { caller: move kept })
+}
+
+/// Closes a controller and gives its players back. Returns the tasks that do so.
+fn State.close_controller(mut s: State, key: str, now: u64) -> Vec<str> {
+    let i = s.find_controller(key) ?? return []
+    let gone = s.controllers.try_remove(i) ?? return []
+    let tasks: Vec<str> = []
+    for lease in gone.leases {
+        if lease.generation != s.job_world { continue }
+        if s.send_errand(gone.caller, "release", lease.agent, now) is .Some(task) { tasks.push(task.clone()) }
+    }
+    tasks
+}
+
+/// Sends a task about a player that no call waits for, if the pack can take it.
+fn State.send_errand(mut s: State, caller: Caller, op: str, agent: str, now: u64) -> Option<str> {
+    let input = Fields {}
+    input.set_str("action", "status")
+    input.set_str("agent_id", agent)
+    s.send_errand_with(caller, op, input, now)
+}
+
+fn State.send_errand_with(mut s: State, caller: Caller, op: str, input: Fields, now: u64) -> Option<str> {
+    s.expire(now)
+    if !s.connected || s.job_world.len() == 0 || s.pending.len() + s.errands.len() >= MAX_PENDING { return .None }
+    let task = s.push_task(ADMIN_OWNER, s.agent_task(caller, op, input, "", now), 1, now)
+    s.errands.push(Errand { task: task.clone(), until_ns: now + TASK_TIMEOUT_NS })
+    .Some(task)
+}
+
+/// Waits until errands are done or lost.
+fn wait_errands(hub: Shared<Mutex<State>>, tasks: Vec<str>) needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let left = Shared.with_mutex(hub, { mut s =>
+            s.expire(now)
+            s.drop_errands(now)
+            s.errands.any({ e => tasks.contains(e.task) })
+        })
+        if !left { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Gives back everything that a controller owns, and waits until the pack has done so. A client's
+/// next request opens a new controller. One of the bridge stays open.
+fn release_controller(hub: Shared<Mutex<State>>, caller: Caller) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let tasks = Shared.with_mutex(hub, { mut s =>
+        let i = s.find_controller(caller.controller) ?? return []
+        let own = s.controllers[i].client.len() == 0
+        let sent = s.close_controller(caller.controller, now)
+        if own { s.open_controller(caller) }
+        sent
+    })
+    wait_errands(hub, tasks)
+}
+
+/// Closes a controller of the bridge itself, and waits until its players are free.
+priv fn close_controller(hub: Shared<Mutex<State>>, key: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    wait_errands(hub, Shared.with_mutex(hub, { mut s => s.close_controller(key, now) }))
+}
+
+/// Closes every controller, for a shutdown.
+fn close_controllers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let tasks = Shared.with_mutex(hub, { mut s =>
+        let sent: Vec<str> = []
+        for key in s.controllers.map({ c => c.caller.controller.clone() }) { sent.append_cloned(s.close_controller(key, now)) }
+        sent
+    })
+    wait_errands(hub, tasks)
+}
+
+// ── Leases ─────────────────────────────────────────────────────────────────
+
+/// Notes that the pack gave a player to a controller.
+fn State.track_lease(mut s: State, key: str, agent: str, generation: str) {
+    let i = s.find_controller(key) ?? return
+    if generation != s.job_world { return }
+    s.next_id += 1
+    let lease = Lease { serial: s.next_id, agent: agent.clone(), generation: generation.clone() }
+    if s.controllers[i].leases.find_index({ l => l.agent == agent }) is .Some(at) {
+        s.controllers[i].leases[at] = move lease
+    } else { s.controllers[i].leases.push(move lease) }
+}
+
+fn State.drop_lease(mut s: State, key: str, agent: str) {
+    let i = s.find_controller(key) ?? return
+    let kept = s.controllers[i].leases.filter({ l => l.agent != agent })
+    s.controllers[i].leases = kept
+}
+
+fn State.leases_of(s: State, key: str) -> Vec<Lease> {
+    if s.find_controller(key) is .Some(i) { s.controllers[i].leases.clone() } else { [] }
+}
+
+/// Drops the lease that `before` has for a player, now that the pack gave it to another owner. A
+/// newer lease stays, because a late answer says nothing about it.
+fn State.hand_over(mut s: State, key: str, before: Vec<Lease>, agent: str, generation: str) {
+    let old = before.find_index({ l => l.agent == agent && l.generation == generation }) ?? return
+    let serial = before[old].serial
+    let i = s.find_controller(key) ?? return
+    let kept = s.controllers[i].leases.filter({ l => l.serial != serial })
+    s.controllers[i].leases = kept
+}
+
+/// Renews every lease that is not being renewed already, those that waited longest first.
+fn State.renew_leases(mut s: State, now: u64) {
+    s.expire(now)
+    if !s.connected { return }
+    let due: Vec<(u64, u64, u64)> = []
+    let running: u64 = 0
+    let world = s.job_world.clone()
+    for i in 0..s.controllers.len() {
+        let kept = s.controllers[i].leases.filter({ l => l.generation == world })
+        s.controllers[i].leases = kept
+        for l in s.controllers[i].leases { if l.renewal.len() == 0 { due.push((l.turn, i, l.serial)) } else { running += 1 } }
+    }
+    due.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, i, serial) in due {
+        if running >= MAX_RENEWALS { return }
+        let at = s.controllers[i].leases.find_index({ l => l.serial == serial }) ?? continue
+        let (caller, agent) = (s.controllers[i].caller.clone(), s.controllers[i].leases[at].agent.clone())
+        s.next_id += 1
+        s.controllers[i].leases[at].turn = s.next_id
+        let task = s.send_errand(caller, "lease", agent, now) ?? continue
+        s.controllers[i].leases[at].renewal = task.clone()
+        running += 1
+    }
+}
+
+/// Ends an errand. `why` is the pack's refusal, or empty. Some refusals say that a lease is lost.
+fn State.end_errand(mut s: State, task: str, why: str) {
+    let lost = why == "CONTROL_IN_USE" || why == "AGENT_NOT_FOUND" || why == "AGENT_ACCESS_DENIED"
+    for c in mut s.controllers { for l in mut c.leases { if l.renewal == task { l.renewal = if lost { LOST_LEASE } else { "" } } } }
+    // A lease of another world ends with the next round of renewals.
+    for i in 0..s.controllers.len() {
+        if !s.controllers[i].leases.any({ l => l.renewal == LOST_LEASE }) { continue }
+        let kept = s.controllers[i].leases.filter({ l => l.renewal != LOST_LEASE })
+        s.controllers[i].leases = kept
+    }
+    s.errands.retain({ e => e.task != task })
+}
+
+/// Files the answer to an errand, if `task` is one.
+fn State.finish_errand(mut s: State, task: str, answer: str) {
+    if !s.errands.any({ e => e.task == task }) { return }
+    let why: str = if succeeded(answer) { "" } else { text_member(std.json.Cursor.new(answer), "statusMessage") ?? "" }
+    s.end_errand(task, why)
+}
+
+/// Ends every errand, because the connection is lost.
+fn State.lose_errands(mut s: State) {
+    for e in s.errands { s.receipts.settle(e.task, if e.sent { .Unknown } else { .NotStarted }) }
+    s.errands = []
+    for c in mut s.controllers { for l in mut c.leases { l.renewal = "" } }
+}
+
+/// Gives up errands that the pack did not answer in time.
+fn State.drop_errands(mut s: State, now: u64) {
+    for e in s.errands.clone() {
+        if now < e.until_ns { continue }
+        s.receipts.settle(e.task, if e.sent { .Unknown } else { .NotStarted })
+        s.queue.retain({ t => t.id != e.task })
+        s.end_errand(e.task, "")
+    }
+}
+
+// ── Requests of clients ────────────────────────────────────────────────────
+
+/// Closes the controllers of clients that sent nothing for a while.
+fn State.sweep_controllers(mut s: State, now: u64) {
+    let idle = s.settings.idle_ns
+    for c in s.controllers.clone() {
+        if c.client.len() > 0 && c.active == 0 && now > c.last_ns + idle { let _ = s.close_controller(c.caller.controller, now) }
+    }
+}
+
+/// Finds or opens the controller of a client's request and counts the request. `fresh` names a new
+/// controller. The caller must end the request with [[State.end_request]].
+fn State.admit(mut s: State, who: Caller, name: str, profile: str, fresh: str, now: u64) -> Caller fails { Unadmitted } {
+    s.sweep_controllers(now)
+    let client = change_key([who.role.name(), who.principal.clone(), name.clone()])
+    let found = s.controllers.find_index({ c => c.client == client })
+    if found is .Some(i) && s.controllers[i].caller.profile != profile { fail Unadmitted.ProfileChanged }
+    let clients = s.controllers.filter({ c => c.client.len() > 0 }).len()
+    if s.requests >= s.settings.max_requests || (found.is_none() && clients >= s.settings.max_controllers) { fail Unadmitted.Full }
+    let i = found ?? s.controllers.len()
+    if found.is_none() {
+        s.open_controller(Caller { controller: fresh.clone(), profile: profile.clone(), ..who.clone() })
+        s.controllers[i].client = client
+    }
+    s.requests += 1
+    s.controllers[i].active += 1
+    s.controllers[i].last_ns = now
+    s.controllers[i].caller.clone()
+}
+
+fn State.end_request(mut s: State, caller: Caller, now: u64) {
+    s.requests -= 1
+    let i = s.find_controller(caller.controller) ?? return
+    s.controllers[i].active -= std.num.min(1, s.controllers[i].active)
+    s.controllers[i].last_ns = now
+}
+
+/// What must happen now and then, whether or not anyone calls.
+fn State.keep_house(mut s: State, now: u64) {
+    s.drop_errands(now)
+    if now >= s.renew_at_ns {
+        s.renew_at_ns = now + RENEW_EVERY_NS
+        s.renew_leases(now)
+    }
+    if now >= s.sweep_at_ns {
+        s.sweep_at_ns = now + SWEEP_EVERY_NS
+        s.sweep_controllers(now)
+    }
+}

@@ -3,7 +3,7 @@
 namespace bridge
 
 priv fn kept(id: str, text: str, expires_ms: i64) -> KeptResult {
-    KeptResult { id: id.clone(), text: UnitText.of(text.clone()), images: [], bytes: text.len(), expires_ms }
+    KeptResult { id: id.clone(), owner: ADMIN_OWNER, text: UnitText.of(text.clone()), images: [], bytes: text.len(), expires_ms }
 }
 
 /// The JSON text inside a resource.
@@ -21,15 +21,15 @@ test "places in a text count as in JavaScript, even within a character" {
 test "a page never splits a character and says where the next one begins" {
     let s = State.new("secret", "run")
     s.keep_result(kept("r", "a${"😀".repeat(9000)}", 100), 0)
-    let first = inner(s.read_result("r", "data-0", 0)?)
+    let first = inner(s.read_result(ADMIN_OWNER, "r", "data-0", 0)?)
     // 16,383 of them take too many bytes, so the page has half as many.
     assert first.ends_with("\"next\":\"minecraft://results/r/data-8191\"}")
     for part in ["data-99999", "data-01", "image-0", "x"] {
-        assert try { let _ = s.read_result("r", part, 0)?; false } catch { NoResource { .. } => true }
+        assert try { let _ = s.read_result(ADMIN_OWNER, "r", part, 0)?; false } catch { NoResource { .. } => true }
     }
     // It is gone once its time is over.
-    assert s.read_result("r", "index", 99)?.contains("json-text-pages")
-    assert try { let _ = s.read_result("r", "index", 100)?; false } catch { NoResource { .. } => true }
+    assert s.read_result(ADMIN_OWNER, "r", "index", 99)?.contains("json-text-pages")
+    assert try { let _ = s.read_result(ADMIN_OWNER, "r", "index", 100)?; false } catch { NoResource { .. } => true }
 }
 
 test "old results make room for new ones" {
@@ -46,35 +46,35 @@ test "a result that is too large to keep says so and has no address" {
     provide { std.sys.Clock.Fixed } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
-        let d = deliver(hub, Outcome { success: true, message: "m", data: "\"${"x".repeat(KEPT_BYTES)}\"", outcome: "completed" })
+        let d = deliver(hub, Outcome { success: true, message: "m", data: "\"${"x".repeat(KEPT_BYTES)}\"", outcome: "completed" }, ADMIN_OWNER)
         assert d.uri == "" && d.envelope.contains("\"delivery\":{\"data\":\"unavailable\",\"imagesReturned\":0,\"imagesTotal\":0,\"reason\":\"Result exceeds")
         assert d.envelope.starts_with(r#"{"success":true,"message":"m","outcome":"completed""#)
-        let few = deliver(hub, Outcome { success: true, message: "m", images: ["AA", "AA", "AA", "AA", "AA"] })
+        let few = deliver(hub, Outcome { success: true, message: "m", images: ["AA", "AA", "AA", "AA", "AA"] }, ADMIN_OWNER)
         assert few.images.len() == 4 && few.envelope.contains("\"data\":\"inline\",\"imagesReturned\":4,\"imagesTotal\":5,\"uri\"")
     }
 }
 
 test "a receipt follows its task to the end, however late" {
     let r = Receipts {}
-    r.start("t", .Some("g"), false, 5)
+    r.start("t", "me", .Some("g"), false, 5)
     r.settle("t", .Unknown)
-    assert (r.read("t", 5) ?? "") == r#"{"id":"t","generation":"g","outcome":"unknown","createdAt":5,"expiresAt":300005}"#
+    assert (r.read("t", "me", 5) ?? "") == r#"{"id":"t","generation":"g","outcome":"unknown","createdAt":5,"expiresAt":300005}"#
     r.complete("t", .Some("other"), r#"{"id":"t","statusCode":0}"#)
     r.complete("t", .Some("g"), r#"{"id":"t","statusCode":0}"#)
     r.settle("t", .Unknown)
-    assert (r.read("t", 300_004) ?? "").ends_with(r#""outcome":"completed","createdAt":5,"expiresAt":300005,"result":{"id":"t","statusCode":0}}"#)
-    assert r.read("t", 300_005) is .None && r.bytes == 0
+    assert (r.read("t", "me", 300_004) ?? "").ends_with(r#""outcome":"completed","createdAt":5,"expiresAt":300005,"result":{"id":"t","statusCode":0}}"#)
+    assert r.read("t", "me", 300_005) is .None && r.bytes == 0
 }
 
 test "reads give up their receipts first, and changes in doubt last" {
     let r = Receipts {}
-    r.start("doubt", .None, false, 0)
+    r.start("doubt", "me", .None, false, 0)
     r.settle("doubt", .Unknown)
-    r.start("change", .None, false, 0)
-    r.start("read", .None, true, 0)
-    for i in 0..MAX_RECEIPTS - 2 { r.start("$i", .None, false, 0) }
+    r.start("change", "me", .None, false, 0)
+    r.start("read", "me", .None, true, 0)
+    for i in 0..MAX_RECEIPTS - 2 { r.start("$i", "me", .None, false, 0) }
     assert r.find("read") is .None && r.find("change") is .Some(_)
-    r.start("more", .None, false, 0)
+    r.start("more", "me", .None, false, 0)
     assert r.find("change") is .None && r.find("doubt") is .Some(0) && r.kept.len() == MAX_RECEIPTS
 }
 

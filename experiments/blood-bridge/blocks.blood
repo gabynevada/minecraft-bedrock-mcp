@@ -138,7 +138,7 @@ fn blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
     if action == "sequence" {
         let steps = own_steps("blocks", args, [])?
         need_world(hub, .Some(false))?
-        return run_steps(hub, steps, "")
+        return run_steps(hub, steps, Caller {})
     }
     if action == "get_top_solid_block" { return top_block(hub, args)? }
     let edit = Edit.read(args, action == "fill_area")?

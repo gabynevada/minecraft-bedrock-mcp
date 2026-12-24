@@ -1,0 +1,322 @@
+/// Who may call the bridge: tokens, roles and allowed hosts. Ported from `src/transport/mcp-http.ts`,
+/// `src/transport/mcp-http-config.ts` and the profiles of `src/agent/service.ts`.
+namespace bridge
+
+/// What a token allows. An `Agent` controls its own players, and a `Player` is one of them.
+@derive(Copy, std.Eq)
+enum Role { Admin, Agent, Player }
+
+/// The names that receipts, results and tasks use for the role. A player is an agent to the pack.
+fn Role.name(r: Role) -> str { if r == .Admin { "admin" } else { "agent" } }
+
+/// Who makes a call. It comes from the token and the headers, never from the arguments of a tool.
+struct Caller {
+    role: Role = Role.Admin
+    /// Whose jobs, players, kept results and receipts it may use.
+    principal: str = "admin"
+    /// The only player that it may be, or empty.
+    player: str = ""
+    max_agents: u64 = 4
+    /// Where its new players appear, as JSON text, or empty.
+    spawn: str = ""
+    /// The controller, whose lease on a player no other one may use. Clients never see this name.
+    controller: str = ""
+    /// The name under which the client chose its profile.
+    profile: str = "default"
+    /// The connection and the client that the call depends on, if any.
+    link: Option<Link> = .None
+    /// The request ID for the players' action in this step of a sequence, or empty outside of one.
+    step: str = ""
+}
+
+/// Who may read what the caller leaves behind. Controllers of the same principal share it.
+fn Caller.owner(c: Caller) -> str { "[\"${c.role.name()}\",${quoted(c.principal)}]" }
+
+/// The owner of everything that no caller asked for.
+const ADMIN_OWNER: str = "[\"admin\",\"admin\"]"
+
+/// The owner that the pack knows a job by.
+fn Caller.scope(c: Caller) -> str { "${c.role.name()}:${c.principal}" }
+
+/// The caller's rights as the pack checks them again.
+fn Caller.access(c: Caller) -> str {
+    let out = Fields {}
+    out.set_str("role", c.role.name())
+    out.set_str("principal", c.principal)
+    match c.role {
+        .Admin => {},
+        .Agent => {
+            out.set("maxAgents", "${c.max_agents}")
+            if c.spawn.len() > 0 { out.set("spawn", c.spawn) }
+        },
+        .Player => out.set_str("playerId", c.player),
+    }
+    out.json()
+}
+
+/// Whether the caller can see and use a tool. To others the tool does not exist.
+fn Caller.may_use(c: Caller, tool: str) -> bool {
+    match c.role {
+        .Admin => tool != "observe",
+        .Agent => tool == "agent" || tool == "observe" || tool == "jobs",
+        // The tools of `src/tools/core/player-mode.ts` are missing.
+        .Player => false,
+    }
+}
+
+fn Caller.own_link(c: Caller, hub: Shared<Mutex<State>>) -> Link needs { std.sys.Clock } {
+    if c.link is .Some(link) { link } else { current_link(hub) }
+}
+
+// ── Tokens ─────────────────────────────────────────────────────────────────
+
+/// A token and whom it stands for.
+struct Credential { token: str, who: Caller }
+
+/// Who may connect, and from where. Tokens are compared in constant time.
+pub struct Access {
+    admin: str
+    agents: Vec<Credential> = []
+    players: Vec<Credential> = []
+    hosts: Vec<str> = []
+    origins: Vec<str> = []
+}
+
+/// The settings are wrong. `name` says which one, and never what it holds.
+struct BadSetting { name: str, why: str }
+
+const AGENT_TOKENS: str = "MCP_AGENT_CREDENTIALS"
+const PLAYER_TOKENS: str = "MCP_PLAYER_CREDENTIALS"
+
+/// The members of a setting that holds a JSON object, or none when it is not set.
+fn setting_fields(name: str, text: str) -> Fields fails { BadSetting } {
+    read_args(if text.len() > 0 { text } else { "{}" }, name) catch { BadArgs { .. } => fail BadSetting { name: name.clone(), why: "is not a JSON object" } }
+}
+
+fn read_agent_credential(principal: str, raw: str) -> Credential fails { BadArgs } {
+    let given = read_args(raw, "credential")?
+    given.only(["token", "max_agents", "spawn"])?
+    if !is_plain_name(principal, 64) { fail BadArgs { why: "name" } }
+    let most = given.whole("max_agents", 1, 64)? ?? 4
+    let spawn: str = if given.raw("spawn") is .Some(place) { read_place_of(place, "spawn", false)? } else { "" }
+    Credential {
+        token: given.filled("token")?
+        who: Caller { role: Role.Agent, principal: principal.clone(), max_agents: most.to_u64(), spawn }
+    }
+}
+
+fn read_player_credential(id: str, raw: str) -> Credential fails { BadArgs } {
+    let given = read_args(raw, "credential")?
+    given.only(["token"])?
+    if !is_player_id(id) { fail BadArgs { why: "ID" } }
+    Credential {
+        token: given.filled("token")?
+        // A pack that does not know player credentials sees a principal that owns no player.
+        who: Caller { role: Role.Player, principal: "player:$id", player: id.clone() }
+    }
+}
+
+/// `agent_`, a part, `_` and a part, both of small letters and digits: at most 80 characters.
+fn is_player_id(id: str) -> bool {
+    if !id.starts_with("agent_") || id.len() > 80 { return false }
+    let rest: str = id[6..].clone()
+    let parts = rest.split("_")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        for i in 0..part.len() { if !(std.text.is_ascii_lower(part.byte(i)) || std.text.is_ascii_digit(part.byte(i))) { return false } }
+        if part.len() == 0 { return false }
+    }
+    true
+}
+
+/// The settings about access as the environment holds them. An empty one is absent.
+struct AccessSettings { agents: str = "", players: str = "", hosts: str = "", origins: str = "" }
+
+/// Reads the settings about tokens and hosts. Each token must stand for one caller only.
+fn Access.read(token: str, port: u16, settings: AccessSettings) -> Access fails { BadSetting } {
+    let access = Access { admin: token.clone() }
+    let given = setting_fields(AGENT_TOKENS, settings.agents)?
+    for name in given.names {
+        // JavaScript cannot hold a member of this name, so the TypeScript bridge drops it too.
+        if name == "__proto__" { continue }
+        access.agents.push(read_agent_credential(name, given.raw(name) ?? "null") catch {
+            BadArgs { .. } => fail BadSetting { name: AGENT_TOKENS, why: "has an invalid entry" },
+        })
+    }
+    let own = setting_fields(PLAYER_TOKENS, settings.players)?
+    for id in own.names {
+        if id == "__proto__" { continue }
+        access.players.push(read_player_credential(id, own.raw(id) ?? "null") catch {
+            BadArgs { .. } => fail BadSetting { name: PLAYER_TOKENS, why: "has an invalid entry" },
+        })
+    }
+    let tokens: Vec<str> = [token.clone()]
+    for c in access.agents { tokens.push(c.token.clone()) }
+    for c in access.players { tokens.push(c.token.clone()) }
+    for i in 0..tokens.len() {
+        if tokens[i].trim().len() == 0 || tokens[..i].any({ other => other == tokens[i] }) {
+            fail BadSetting { name: "MCP credentials", why: "must be nonempty and distinct" }
+        }
+    }
+    let named: Vec<str> = ["localhost", "127.0.0.1"]
+    for host in listed_setting(settings.hosts) { named.push(host.clone()) }
+    for host in named { for name in host_names(host, port) { if !access.hosts.contains(name) { access.hosts.push(name.clone()) } } }
+    access.origins = listed_setting(settings.origins)
+    if access.origins.len() == 0 {
+        for host in access.hosts {
+            access.origins.push("http://$host")
+            access.origins.push("https://$host")
+        }
+    }
+    access
+}
+
+/// The entries of a setting that separates them by commas.
+fn listed_setting(text: str) -> Vec<str> { text.split(",").map({ part => part.trim() }).filter({ part => part.len() > 0 }) }
+
+fn is_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    text.len() > 0
+}
+
+/// The `Host` headers that an allowed host stands for. `10.0.0.0/24` and `10.0.0.*` stand for 254.
+fn host_names(host: str, port: u16) -> Vec<str> {
+    let start: str = if host.ends_with(".0/24") { host[..host.len() - 5].clone() } else if host.ends_with(".*") { host[..host.len() - 2].clone() } else { "" }
+    let octets = start.split(".")
+    if octets.len() == 3 && !octets.any({ o => o.len() > 3 || !is_digits(o) }) {
+        let out: Vec<str> = []
+        let numbers = octets.map({ o => std.num.parse_u64(o) ?? 256 })
+        if numbers.any({ n => n > 255 }) { return out }
+        for i in 1..255u64 {
+            let address = "${numbers[0]}.${numbers[1]}.${numbers[2]}.$i"
+            out.push("$address:$port")
+            out.push(address)
+        }
+        return out
+    }
+    if host.contains(":") { [host.clone()] } else { [host.clone(), "$host:$port"] }
+}
+
+/// Whom an `Authorization` header stands for at one of the endpoints. Every token of the endpoint is
+/// compared, so the time says nothing about which one matched.
+fn Access.identify(a: Access, path: str, header: str) -> Option<Caller> {
+    let found: Option<Caller> = .None
+    match path {
+        "/mcp" => if std.crypto.ct_eq(header, "Bearer ${a.admin}") { found = .Some(Caller {}) },
+        "/mcp/agent" => for c in a.agents { if std.crypto.ct_eq(header, "Bearer ${c.token}") { found = .Some(c.who.clone()) } },
+        "/mcp/player" => for c in a.players { if std.crypto.ct_eq(header, "Bearer ${c.token}") { found = .Some(c.who.clone()) } },
+        _ => {},
+    }
+    found
+}
+
+fn Access.allows_host(a: Access, host: str) -> bool { a.hosts.contains(host) }
+
+/// The answer for a request that may not connect, or the caller that it comes from.
+fn Access.check(a: Access, req: http.Request) -> Caller fails { http.Response } {
+    let host = req.header("host") ?? ""
+    if !a.allows_host(host) { fail reply_json(403, "{\"error\":${quoted("Invalid Host header: $host")}}") }
+    if req.header("origin") is .Some(origin) && !a.origins.contains(origin) {
+        fail reply_json(403, "{\"error\":\"Invalid Origin header\"}")
+    }
+    let header = req.header("authorization") ?? ""
+    let path: str = std.text.from_utf8_lossy(req.path())
+    if a.identify(path, header) is .Some(who) { return who.clone() }
+    let why = if header.len() > 0 { "invalid_token" } else { "invalid_request" }
+    fail reply_json(401, "{\"error\":\"Unauthorized\"}")
+        .with_header("WWW-Authenticate", "Bearer realm=\"minecraft-bedrock-mcp\", error=\"$why\"")
+}
+
+/// Whether a text has 1 to `most` letters, digits, `_` and `-`.
+fn is_plain_name(name: str, most: u64) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false }
+    }
+    name.len() > 0 && name.len() <= most
+}
+
+// ── Profiles ───────────────────────────────────────────────────────────────
+
+/// How new players of a profile begin.
+struct AgentProfile {
+    /// `off` or `manual`.
+    mode: str = "off"
+    name: str = "Agent"
+    /// JSON text.
+    spawn: str = "{\"x\":0,\"y\":64,\"z\":0}"
+    dimension: str = "overworld"
+    gamemode: str = "survival"
+}
+
+/// Everything about managed players that the server's owner sets.
+struct AgentSettings {
+    usual: AgentProfile = AgentProfile {}
+    /// Other profiles by name. An administrator chooses one with `X-MCP-Agent-Id`.
+    named: Vec<(str, AgentProfile)> = []
+    /// How long a controller may do nothing before its players are released.
+    idle_ns: u64 = 60_000_000_000
+    max_requests: u64 = 128
+    max_controllers: u64 = 32
+}
+
+fn AgentProfile.json(p: AgentProfile) -> str {
+    "{\"mode\":\"${p.mode}\",\"name\":\"${p.name}\",\"spawn\":${p.spawn},\"dimension\":\"${p.dimension}\",\"gamemode\":\"${p.gamemode}\"}"
+}
+
+fn read_profile(raw: str) -> AgentProfile fails { BadArgs } {
+    let given = read_args(raw, "profile")?
+    given.only(["mode", "name", "spawn", "dimension", "gamemode"])?
+    let name = given.text("name")? ?? "Agent"
+    if !is_plain_name(name, 32) { fail BadArgs { why: "name" } }
+    AgentProfile {
+        mode: given.word("mode", ["off", "manual"])? ?? "manual"
+        name
+        spawn: read_place_of(need(given.raw("spawn"), "spawn")?, "spawn", false)?
+        dimension: given.word("dimension", ["overworld", "nether", "the_end"])? ?? "overworld"
+        gamemode: given.word("gamemode", ["survival", "creative", "adventure"])? ?? "survival"
+    }
+}
+
+/// Reads the settings about players. An empty text means that the setting is absent.
+fn AgentSettings.read(mode: str, spawn: str, profiles: str) -> AgentSettings fails { BadSetting } {
+    let settings = AgentSettings {}
+    if mode.len() > 0 {
+        if mode != "off" && mode != "manual" { fail BadSetting { name: "MCP_AGENT_MODE", why: "must be off or manual" } }
+        settings.usual.mode = mode.clone()
+    }
+    if spawn.len() > 0 {
+        settings.usual.spawn = read_place_of(spawn, "spawn", false) catch { BadArgs { .. } => fail BadSetting { name: "MCP_AGENT_SPAWN", why: "must be {\"x\":..,\"y\":..,\"z\":..}" } }
+    }
+    let given = setting_fields("MCP_AGENT_PROFILES", profiles)?
+    for name in given.names {
+        if name == "__proto__" { continue }
+        let profile = read_profile(given.raw(name) ?? "null") catch { BadArgs { .. } => fail BadSetting { name: "MCP_AGENT_PROFILES", why: "has an invalid entry" } }
+        settings.named.push((name.clone(), move profile))
+    }
+    settings
+}
+
+/// A whole number from the environment, or `usual` when it is absent.
+fn whole_setting(name: str, text: str, most: u64, usual: u64) -> u64 fails { BadSetting } {
+    let digits = text.trim()
+    if digits.len() == 0 { return usual }
+    if !is_digits(digits) { fail BadSetting { name: name.clone(), why: "must be an integer" } }
+    let value = std.num.parse_u64(digits) ?? 0
+    if value < 1 || value > most { fail BadSetting { name: name.clone(), why: "must be from 1 to $most" } }
+    value
+}
+
+/// The profile of the caller's players. A restricted caller always gets normal survival.
+fn AgentSettings.profile(s: AgentSettings, c: Caller) -> AgentProfile {
+    if c.role != .Admin {
+        return AgentProfile {
+            gamemode: "survival"
+            dimension: "overworld"
+            spawn: if c.spawn.len() > 0 { c.spawn.clone() } else { s.usual.spawn.clone() }
+            ..s.usual.clone()
+        }
+    }
+    for (name, profile) in s.named { if name == c.profile { return profile.clone() } }
+    s.usual.clone()
+}

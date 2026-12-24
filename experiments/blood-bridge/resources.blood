@@ -144,6 +144,30 @@ fn uri_parts(uri: str, start: str, count: u64) -> Option<Vec<str>> {
 
 // ── Reading ────────────────────────────────────────────────────────────────
 
+/// The resources that a caller can list.
+fn resource_list(caller: Caller) -> str { if caller.role == .Admin { RESOURCE_LIST } else { "[]" } }
+
+/// Whether a caller can see the resources that begin like this. Others do not exist for it.
+fn Caller.may_read(c: Caller, uri: str) -> bool {
+    match c.role {
+        .Admin => true,
+        .Agent => uri.starts_with("minecraft://results/") || uri.starts_with("minecraft://operations/"),
+        .Player => uri.starts_with("minecraft://results/"),
+    }
+}
+
+/// The templates of resources that a caller can read.
+fn resource_templates(caller: Caller) -> str {
+    let out: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(RESOURCE_TEMPLATES)
+        while list.next_elem()? is .Some(item) {
+            if caller.may_read(item.field("uriTemplate")?.as_str()?) { out.push(std.text.from_utf8_lossy(item.raw()?)) }
+        }
+        json_list(out)
+    } catch { std.json.Bad { .. } => "[]" }
+}
+
 /// Asks the pack about blocks and returns its data as a resource.
 fn ask_blocks(hub: Shared<Mutex<State>>, uri: str, fields: str) -> str needs { std.sys.Clock } fails { ResourceFailed } {
     let got = ask(hub, "", "\"type\":\"blockQueryOp\",$fields") catch { Outcome { message, .. } => fail ResourceFailed { why: message } }
@@ -161,20 +185,21 @@ fn is_catalog_prefix(prefix: str) -> bool {
     prefix.len() <= 128
 }
 
-/// Reads the resource at `uri`, as given by the caller, and returns one element of `contents`.
-fn read_resource(hub: Shared<Mutex<State>>, given: str) -> str needs { std.sys.Clock } fails { BadUri, NoResource, ResourceFailed } {
+/// Reads the resource at `uri`, as given by `caller`, and returns one element of `contents`.
+fn read_resource(hub: Shared<Mutex<State>>, given: str, caller: Caller) -> str needs { std.sys.Clock } fails { BadUri, NoResource, ResourceFailed } {
     let uri = normal_uri(given) ?? fail BadUri {}
     let now_ms = wall_ms()
+    if !caller.may_read(uri) { fail NoResource { what: given.clone() } }
     if uri == "minecraft://diagnostics/tools" {
         return resource_json(uri, "application/json", Shared.with_mutex(hub, { s => s.timings_json() }))
     }
     if uri_parts(uri, "minecraft://operations/", 1) is .Some(parts) {
-        let receipt = Shared.with_mutex(hub, { mut s => s.receipts.read(parts[0], now_ms) })
+        let receipt = Shared.with_mutex(hub, { mut s => s.receipts.read(parts[0], caller.owner(), now_ms) })
         let found = receipt ?? fail NoResource { what: "Operation receipt unavailable or expired; do not infer nonexecution" }
         return resource_json(uri, "application/json", found)
     }
     if uri_parts(uri, "minecraft://results/", 2) is .Some(parts) {
-        return Shared.with_mutex(hub, { mut s => s.read_result(parts[0], parts[1], now_ms)? })
+        return Shared.with_mutex(hub, { mut s => s.read_result(caller.owner(), parts[0], parts[1], now_ms)? })
     }
     if uri_parts(uri, "minecraft://blocks/", 1) is .Some(parts) {
         if !is_block_id(parts[0], false) || parts[0].len() > 128 { fail ResourceFailed { why: "Invalid block ID" } }
