@@ -11,7 +11,7 @@ const LARGE_SCANS: u64 = MAX_VOLUME_CELLS * 4
 const WINDOW: u64 = 4
 const PERMITS: u64 = 8
 
-struct PoolWaiter { ticket: u64, owner: str, cost: u64 }
+struct PoolWaiter { ticket: u64, owner: str, cost: u64, since_ns: u64 = 0 }
 
 /// Room for work of different sizes. Controllers take turns, and one that needs much keeps its turn
 /// until there is enough.
@@ -24,11 +24,14 @@ struct ReadPool {
     turns: Vec<str> = []
     /// Who has room, and how much, in the order in which they got it.
     held: Vec<(u64, u64)> = []
+    /// How long others waited, and how many gave up.
+    wait_ms: Samples = Samples {}
+    cancelled: u64 = 0
 }
 
 fn ReadPool.enter(mut p: ReadPool, ticket: u64, owner: str, cost: u64) {
     if !p.turns.contains(owner) { p.turns.push(owner.clone()) }
-    p.waiting.push(PoolWaiter { ticket, owner: owner.clone(), cost })
+    p.waiting.push(PoolWaiter { ticket, owner: owner.clone(), cost, since_ns: std.perf.now_ns() })
     p.admit()
 }
 
@@ -39,6 +42,7 @@ fn ReadPool.admit(mut p: ReadPool) {
         if p.waiting[i].cost > p.free { return }
         let .Some(next) = p.waiting.try_remove(i) else { return }
         p.free -= next.cost
+        p.wait_ms.add((std.perf.now_ns() - next.since_ns).to_f64() / 1.0e6)
         p.held.push((next.ticket, next.cost))
         p.turns.drop_front(1)
         if p.waiting.any({ w => w.owner == owner }) { p.turns.push(owner) }
@@ -55,6 +59,7 @@ fn ReadPool.leave(mut p: ReadPool, ticket: u64) {
     } else if p.waiting.find_index({ w => w.ticket == ticket }) is .Some(i) {
         let owner = p.waiting[i].owner.clone()
         let _ = p.waiting.try_remove(i)
+        p.cancelled += 1
         if !p.waiting.any({ w => w.owner == owner }) { p.turns.retain({ o => o != owner }) }
     }
     p.admit()

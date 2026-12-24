@@ -272,6 +272,7 @@ fn State.drop_errands(mut s: State, now: u64) {
         if now < e.until_ns { continue }
         s.receipts.settle(e.task, if e.sent { .Unknown } else { .NotStarted })
         s.queue.retain({ t => t.id != e.task })
+        s.meter.gave_up(e.task, .TimedOut)
         s.end_errand(e.task, "")
     }
 }

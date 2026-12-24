@@ -110,10 +110,11 @@ fn Pace.observe(mut p: Pace, ticks: Vec<f64>, now: u64) {
     if p.healthy >= 2 { p.reduced = false }
 }
 
-/// The tick times in a report, or none.
-fn read_ticks(metrics: std.json.Cursor) -> Vec<f64> {
+/// The tick times in a report.
+fn read_ticks(metrics: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
     let out: Vec<f64> = []
-    let list = member(metrics, "tickIntervalsMs") ?? return out
-    try { while list.next_elem()? is .Some(ms) { out.push(ms.as_f64()?) } } catch { std.json.Bad { .. } => return [] }
+    let list = metrics.field("tickIntervalsMs")?
+    while list.next_elem()? is .Some(ms) { out.push(ms.as_f64()?) }
+    if out.len() > SAMPLE_WINDOW || out.any({ ms => ms < 0.0 }) { fail std.json.Bad { at: 0, field: .Some("tickIntervalsMs"), expected: "at most $SAMPLE_WINDOW times", found: .Missing } }
     out
 }

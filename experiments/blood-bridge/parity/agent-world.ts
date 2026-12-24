@@ -163,6 +163,28 @@ export class AgentWorld extends ScriptedWorld {
     this.jobs = this.newJobs();
   }
 
+  /** Has a player in the world that nobody controls, without any call. `principal` made it. */
+  add(identity: string, name: string, principal?: string): void {
+    this.agents.set(identity, {
+      identity,
+      name,
+      playerName: name,
+      lifecycle: "alive",
+      owner: "",
+      principal,
+      gamemode: "survival",
+      renewed: Date.now(),
+      history: new Map(),
+      queue: [],
+      clock: 0,
+      waits: new Map(),
+      yaw: 45,
+      createId: undefined,
+      createSignature: "",
+      appearance: undefined,
+    });
+  }
+
   /** Forgets everything that ran, and everybody who was there. */
   restart(generation: string): void {
     for (const m of this.agents.values()) {

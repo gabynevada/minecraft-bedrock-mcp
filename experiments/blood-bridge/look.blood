@@ -326,7 +326,7 @@ struct Crowd { entities: Vec<bridge.render.SceneEntity>, visuals: Vec<str> }
 /// Finds entities within range, except the player whose eyes are used. A picture without
 /// entities is better than none, so a failure here only leaves them out.
 fn nearby(hub: Shared<Mutex<State>>, pose: Pose, distance: f64) -> Crowd needs { std.sys.Clock } {
-    let task = "\"type\":\"entityOp\",\"op\":\"query\",\"location\":${vec_json(pose.eye)},\"maxDistance\":${js_number(distance.ceil())}"
+    let task = "\"type\":\"entityOp\",\"op\":\"query\",\"location\":${point_json(pose.eye)},\"maxDistance\":${js_number(distance.ceil())}"
     let found = Crowd { entities: [], visuals: [] }
     try {
         let got = ask_ok(hub, "", task)?

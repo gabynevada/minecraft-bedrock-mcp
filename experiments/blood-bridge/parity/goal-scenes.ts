@@ -280,7 +280,8 @@ export const simple: Scene[] = [
                 elapsed_ticks: 0,
                 evidence: {},
               },
-              until: FOREVER,
+              due: FOREVER,
+              looks: 0,
               reason: null,
               ticks: 1,
             };

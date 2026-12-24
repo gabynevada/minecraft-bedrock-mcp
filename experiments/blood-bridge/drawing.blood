@@ -1,0 +1,54 @@
+/// Whose turn it is to draw a large picture of blocks: `src/utils/render/voxel-pool.ts`. A few are
+/// drawn at once and a few may wait. Any further one is refused, so that pictures cannot pile up.
+namespace bridge
+
+/// How many large pictures are drawn at once, and how many may wait.
+const DRAWINGS: u64 = 2
+const WAITING_DRAWINGS: u64 = 8
+/// Smaller ones are drawn at once: cells times tilted views.
+const LARGE_DRAWING: u64 = 8192
+
+/// A call that draws, or waits for its turn.
+struct Drawing { ticket: u64, key: str, runs: bool = false }
+
+/// The different pictures among some calls. Calls for the same picture share one turn.
+fn count_pictures(drawings: Vec<Drawing>, running: bool) -> u64 {
+    let keys: Vec<str> = []
+    for d in drawings { if d.runs == running && !keys.contains(d.key) { keys.push(d.key.clone()) } }
+    keys.len()
+}
+
+fn State.next_drawings(mut s: State) {
+    while count_pictures(s.drawings, true) < DRAWINGS {
+        let i = s.drawings.find_index({ d => !d.runs }) ?? return
+        let key = s.drawings[i].key.clone()
+        for d in mut s.drawings { if d.key == key { d.runs = true } }
+    }
+}
+
+/// Waits for the turn to draw the picture `key`, and returns a ticket for [[leave_drawing]].
+fn enter_drawing(hub: Shared<Mutex<State>>, key: str) -> u64 needs { std.sys.Clock } fails { Halted } {
+    let ticket = Shared.with_mutex(hub, { mut s =>
+        let twin = s.drawings.find_index({ d => d.key == key })
+        if twin is .None && count_pictures(s.drawings, false) >= WAITING_DRAWINGS { fail Halted { why: "Render queue full. Retry the scan after another render finishes." } }
+        s.next_id += 1
+        let runs = if twin is .Some(i) { s.drawings[i].runs } else { false }
+        s.drawings.push(Drawing { ticket: s.next_id, key: key.clone(), runs })
+        s.next_drawings()
+        s.next_id
+    })
+    errdefer leave_drawing(hub, ticket)
+    loop {
+        let (runs, ends) = Shared.with_mutex(hub, { s => (s.drawings.any({ d => d.ticket == ticket && d.runs }), s.stopping || s.is_abandoned()) })
+        if runs { return ticket }
+        if ends { fail Halted { why: CALLER_GONE } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+fn leave_drawing(hub: Shared<Mutex<State>>, ticket: u64) {
+    Shared.with_mutex(hub, { mut s =>
+        s.drawings.retain({ d => d.ticket != ticket })
+        s.next_drawings()
+    })
+}

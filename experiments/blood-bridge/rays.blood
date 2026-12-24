@@ -25,17 +25,15 @@ pub struct Camera {
 /// Why a view could not be cast.
 pub struct ViewFailed { pub why: str }
 
-fn vec_json(v: bridge.render.Vec3) -> str { "{\"x\":${v.x},\"y\":${v.y},\"z\":${v.z}}" }
-
 /// The task that casts rows `from` up to `to`.
 fn Camera.task(c: Camera, basis: bridge.render.Basis, from: i64, to: i64) -> str {
-    let eye = vec_json(c.eye)
-    let forward = vec_json(basis.forward)
-    let right = vec_json(basis.right)
-    let up = vec_json(basis.up)
+    let eye = point_json(c.eye)
+    let forward = point_json(basis.forward)
+    let right = point_json(basis.right)
+    let up = point_json(basis.up)
     let guard: str = if c.guard.len() > 0 { "\"guard\":{${c.guard}}," } else { "" }
     let compact: str = if c.compact { "\"compact\":true," } else { "" }
-    "\"type\":\"blockQueryOp\",\"op\":\"view\",$guard$compact\"eye\":$eye,\"forward\":$forward,\"right\":$right,\"up\":$up,\"tanX\":${c.tan_x},\"tanY\":${c.tan_y},\"width\":${c.width},\"height\":${c.height},\"rowStart\":$from,\"rowEnd\":$to,\"maxDistance\":${c.max_distance}"
+    "\"type\":\"blockQueryOp\",\"op\":\"view\",$guard$compact\"eye\":$eye,\"forward\":$forward,\"right\":$right,\"up\":$up,\"tanX\":${json_number(c.tan_x)},\"tanY\":${json_number(c.tan_y)},\"width\":${c.width},\"height\":${c.height},\"rowStart\":$from,\"rowEnd\":$to,\"maxDistance\":${c.max_distance}"
 }
 
 /// Copies one reply into rows `from` up to `to` of `frame`. A negative number stands for that

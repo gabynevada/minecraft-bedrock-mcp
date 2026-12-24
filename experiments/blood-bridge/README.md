@@ -89,6 +89,19 @@ the result as JSON. The status is 0 whenever there is a result, even one that sa
 - `MCP_CONTROLLER_ID`: a name for the controller. Without it, each call has a random one. Either way the
   controller gives its players back when the call ends.
 
+`bridge controller NAME GOAL` takes a character of a running bridge and pursues one goal with it:
+
+```sh
+MCP_AGENT_TOKEN=... TYPESAFE_API_KEY=... ./bridge controller Tim '{"type":"follow","entity_id":"..."}'
+```
+
+GOAL is a `follow`, `farm` or `retreat` goal of `agent_goal`. The decision service chooses every step, for
+at most 64 actions and one minute. The result is one line of JSON. The status is 0 if the goal was
+reached, 1 if not, and 2 for a wrong number of arguments. SIGINT and SIGTERM end the run, which stops the
+character, prints its result and gives the character back. A second one ends the program at once. It
+reads `MCP_CONTROLLER_URL`, which must end in `/mcp/agent`, `MCP_AGENT_TOKEN`, `TYPESAFE_API_KEY` and
+`TYPESAFE_MODEL`.
+
 ## Resources
 
 These resources match the TypeScript bridge:
@@ -123,6 +136,10 @@ A sequence checks every step before it runs the first.
 - `player_binding.blood`: the same tools for a player that the bridge itself plays, as `embodied_agent`
   needs them. Nothing uses it yet.
 - `command_line.blood`: `bridge call`.
+- `session_client.blood`: a client that keeps one controller open over many calls and can end a call early.
+- `controller_command.blood`: `bridge controller`.
+- `performance.blood`: the counters of `/api/status`.
+- `drawing.blood`: whose turn it is to draw a large picture.
 - `wiki.blood`: the `minecraft_wiki` tool.
 - `wiki_http.blood`: asks the wiki, on threads of its own.
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
@@ -209,7 +226,8 @@ copies can use up the outgoing ports of a Mac. Calls then fail with `EADDRNOTAVA
 `bun parity/transport.ts` compares what surrounds a call: headers and odd messages, streams, clients
 that hang up at every task of a call, turns between controllers, limits, and calls whose world changes.
 It also checks for every role how many controllers there may be, when they go, and that nobody can read
-what others leave behind. That is about 1,700 checks in 40 seconds. `bun parity/wiki.ts` compares `minecraft_wiki` against a
+what others leave behind, and the counters of `/api/status` after every kind of call. That is about 2,200
+checks in 40 seconds. `bun parity/wiki.ts` compares `minecraft_wiki` against a
 wiki on this machine, with 1,490 checks in half a minute: odd, broken, slow, large and redirected
 answers, bad certificates, and clients that hang up. It needs `openssl` 3.4. Both scripts take
 `--part=NAME` and `--seed=N`.
@@ -242,6 +260,13 @@ server. Its first lines show how to start it.
 claims, cancelled looks, closing at bad moments and lost worlds. It needs `blood` in the `PATH`.
 `bun parity/command-line.ts` runs both clients against both bridges and against servers that answer
 badly, 77 calls in 6 seconds, and compares what they send, print and return.
+
+`bun parity/controller.ts` runs `bridge controller` and `src/controller/cli.ts` against the same bridges
+with a fake decision service: 290 runs of both in about a minute. A proxy between them sends signals,
+drops connections and breaks answers at every message. It compares the messages, the tasks, the
+questions, stdout and the exit status. `--only=TEXT` runs the cases with that name. It needs `blood` in
+the `PATH`. `parity/controller-real.ts` runs nine goals with both programs on a real server. Its first
+lines show how.
 
 `bun parity/goals.ts` runs the same goals on both bridges, some 300 in a minute, and compares every task,
 every question to the decision service, every result and the last state, in order and character by
@@ -476,20 +501,20 @@ service.
 - `bridge call` does not follow redirects, because they could take the token elsewhere.
 - Half of a surrogate pair in an intent, a name or a chat message becomes U+FFFD. JavaScript keeps it.
 - `MemoryFile.owned`, for a client with a player's token, wants the address as `new URL(address).href` has
-  it. The client itself, `src/controller/embodied/cli.ts`, has no counterpart.
+  it.
 - Every call has a thread. On a small machine that allows fewer than `MCP_MAX_IN_FLIGHT`, further calls
   wait for one.
-- When one answer lets several calls go on, the order of their next tasks is open.
-- The TypeScript bridge refuses the eleventh large picture that waits to be drawn. This one draws it.
-- `/api/status` leaves out `performance`, which only measurements of the TypeScript bridge use.
-- JSON may have 128 levels. TypeScript reads deeper requests.
-- A reply without a body names a media type, because the HTTP library always writes one.
+- When one answer lets several calls go on, the order of their next tasks is open. JavaScript runs them
+  one after the other on its only thread. Here each has its own, and keeping an order would have every
+  call wait for the slowest computation of another.
+- JSON may have 128 levels. TypeScript reads deeper requests, which matters only for a value that
+  `persistent_data` stores. `std.json.Cursor`, which reads all JSON here, has this limit built in. Only
+  `std.json.Doc` can be told another one.
+- A reply without a body names a media type. The HTTP library always writes one into a plain reply. A
+  streamed reply has none, but the library then closes the connection, which costs more.
 - The decision service must speak TLS 1.3 and answer with at most 8 MiB. A name lookup cannot be
   interrupted, and neither can the reading of the certificates in the first second.
-- `src/controller/cli.ts` and `src/controller/embodied/cli.ts`, clients that pursue one goal or plan
-  from a terminal, have no counterpart. Both need a client that keeps one controller open over many
-  calls and can cancel a look, which `command_line.blood` could grow into, and signals that stop them.
-  The first also needs the loops of `goal_fights.blood` to act through that client, and the second the
-  controller of `embodied_agent` with its memory on disk.
+- `src/controller/embodied/cli.ts`, a client that pursues a plan from a terminal, has no counterpart. Its
+  calls can go through `session_client.blood`, and its signals through `watch_signals`.
 - When the bridge stops, actions of goals end at once. The TypeScript bridge lets them finish first.
 - State names that are not ASCII may come in another order. Minecraft has none.

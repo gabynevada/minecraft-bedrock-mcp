@@ -1,0 +1,226 @@
+/// What `/api/status` tells under `performance`: how many tasks of each kind ended how, how long they
+/// took, how fast the game ticks, and how much of the bridge's room is in use. Ported from
+/// `src/transport/task-performance.ts` and `src/utils/samples.ts`. Holds no task and no name.
+namespace bridge
+
+/// Percentiles count the latest ones only.
+const SAMPLE_WINDOW: u64 = 256
+/// How many kinds of tasks are told apart.
+const MAX_TASK_KINDS: u64 = 64
+/// The limits of this bridge, as the TypeScript bridge names them.
+const WORK_LIMITS: str = r#"{"permits":8,"concurrentBatches":4,"scansPerPool":4,"costPerPermit":10,"groupedWriteCost":40,"maxTasksPerPoll":20,"maxPending":512,"maxTaskBytes":2097152,"maxPendingBytes":8388608,"agePriorityMs":1000}"#
+/// The limits of the pack's jobs.
+const PACK_JOB_LIMITS: str = r#"{"active":8,"perTick":64,"tickBudgetMs":3}"#
+
+/// Totals of all values, and the latest ones.
+struct Samples { latest: Vec<f64> = [], count: u64 = 0, total: f64 = 0.0, most: f64 = 0.0 }
+
+fn Samples.add(mut s: Samples, value: f64) {
+    if !std.f64.is_finite(value) || value < 0.0 { return }
+    if s.latest.len() == SAMPLE_WINDOW { s.latest.drop_front(1) }
+    s.latest.push(value)
+    s.count += 1
+    s.total += value
+    s.most = std.f64.max(s.most, value)
+}
+
+/// The smallest of the sorted values that at least a share `p` of them does not exceed.
+fn sample_at(sorted: Vec<f64>, p: f64) -> str {
+    let i = (sorted.len().to_f64() * p).ceil().to_u64()
+    if sorted.len() == 0 { "0" } else { json_number(sorted[if i > 0 { i - 1 } else { 0 }]) }
+}
+
+fn Samples.json(s: Samples) -> str {
+    let sorted = s.latest.clone()
+    sorted.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let mean = if s.count > 0 { s.total / s.count.to_f64() } else { 0.0 }
+    "{\"count\":${s.count},\"mean\":${json_number(mean)},\"max\":${json_number(s.most)},\"p50\":${sample_at(sorted, 0.5)},\"p95\":${sample_at(sorted, 0.95)},\"p99\":${sample_at(sorted, 0.99)},\"recentSamples\":${sorted.len()}}"
+}
+
+/// How a task ended.
+@derive(Copy)
+enum TaskEnd { Completed, Failed, Cancelled, TimedOut }
+
+/// A task that has not ended.
+struct RunningTask {
+    id: str
+    kind: str
+    bytes: u64
+    /// How much it asks for: cells, columns, rays, blocks or operations.
+    units: f64
+    /// The cells of its whole box, if an answer about all of them at once is possible.
+    whole: f64 = 0.0
+    sparse: bool = false
+    /// Whether a view may come back undone because its chunks are not there.
+    guarded: bool = false
+    queued_ns: u64
+    sent_ns: u64 = 0
+}
+
+/// All tasks of one kind that have ended.
+struct TaskStats {
+    kind: str
+    /// Completed, failed, cancelled and timed out.
+    ends: [u64; 4] = [0, 0, 0, 0]
+    bytes: u64 = 0
+    units: f64 = 0.0
+    queue_ms: Samples = Samples {}
+    trip_ms: Samples = Samples {}
+    run_ms: Samples = Samples {}
+}
+
+struct Meter {
+    running: Vec<RunningTask> = []
+    kinds: Vec<TaskStats> = []
+    ticks: Samples = Samples {}
+    slow_ticks: u64 = 0
+    /// What the pack said last about its jobs, as JSON.
+    pack: str = "null"
+}
+
+/// Notes a new task. `fields` are its members but the ID.
+fn Meter.begin(mut m: Meter, id: str, fields: str) {
+    let task = std.json.Cursor.new("{$fields}")
+    let kind = text_member(task, "type") ?? ""
+    let op = text_member(task, "op")
+    let t = RunningTask { id: id.clone(), kind: if op is .Some(name) { "$kind.$name" } else { kind.clone() }, bytes: fields.len() + TASK_ID_BYTES, units: 1.0, queued_ns: std.perf.now_ns() }
+    if kind == "blockWriteBatchOp" { t.units = count_items(task, "operations") ?? 0.0 }
+    if kind == "blockQueryOp" { t.measure(task, op ?? "") }
+    m.running.push(move t)
+}
+
+fn count_items(c: std.json.Cursor, name: str) -> Option<f64> {
+    let list = member(c, name) ?? return .None
+    let n: u64 = 0
+    try { while list.next_elem()? is .Some(_) { n += 1 } } catch { std.json.Bad { .. } => return .None }
+    .Some(n.to_f64())
+}
+
+fn number_at(c: std.json.Cursor, name: str) -> Option<f64> {
+    let value = member(c, name) ?? return .None
+    try { Option.Some(value.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The cells between two corners.
+fn box_cells(c: std.json.Cursor) -> Option<f64> {
+    let (from, to) = (member(c, "from") ?? return .None, member(c, "to") ?? return .None)
+    let cells = 1.0
+    for axis in ["x", "y", "z"] { cells *= ((number_at(to, axis) ?? return .None) - (number_at(from, axis) ?? return .None)).abs() + 1.0 }
+    .Some(cells)
+}
+
+fn RunningTask.measure(mut t: RunningTask, task: std.json.Cursor, op: str) {
+    let count = number_at(task, "count") ?? 0.0
+    match op {
+        "scan_region" => {
+            t.units = count
+            if member(task, "ranges") is .Some(ranges) {
+                t.units = 0.0
+                try { while ranges.next_elem()? is .Some(range) { let _ = range.next_elem()?; if range.next_elem()? is .Some(length) { t.units += length.as_f64()? } } } catch { std.json.Bad { .. } => return }
+            }
+            if is_set(task, "probeUniform") { t.whole = box_cells(task) ?? 0.0 }
+            t.sparse = is_set(task, "probeSparse")
+        },
+        "defaults" => t.units = count_items(task, "blockTypes") ?? 0.0,
+        _ => {
+            t.guarded = op == "view" && member(task, "guard") is .Some(_)
+            let rays = (number_at(task, "width") ?? 0.0) * ((number_at(task, "rowEnd") ?? 0.0) - (number_at(task, "rowStart") ?? 0.0))
+            t.units = count_items(task, "locations") ?? count_items(task, "columns") ?? if op == "heightmap" { count } else if op == "view" { rays } else { box_cells(task) ?? 1.0 }
+        },
+    }
+}
+
+/// Whether a member is there and not null.
+fn is_there(c: std.json.Cursor, name: str) -> bool { if member(c, name) is .Some(value) { (value.kind() ?? .Null) != .Null } else { false } }
+
+/// Corrects the units by what the answer says: nothing was done, or everything at once.
+fn RunningTask.settle(mut t: RunningTask, answer: std.json.Cursor) {
+    let data = member(answer, "data") ?? return
+    if t.guarded && is_set(data, "notReady") { t.units = 0.0 }
+    if t.whole == 0.0 || number_at(data, "offset") != .Some(0.0) || number_at(data, "count") != .Some(t.whole) { return }
+    if is_there(data, "uniform") || (t.sparse && is_there(data, "base")) { t.units = t.whole }
+}
+
+fn Meter.sent(mut m: Meter, tasks: Vec<Task>) {
+    let now = std.perf.now_ns()
+    for t in mut m.running { if tasks.any({ other => other.id == t.id }) { t.sent_ns = now } }
+}
+
+/// Files the answer to a task.
+fn Meter.answered(mut m: Meter, id: str, answer: str) {
+    let i = m.running.find_index({ t => t.id == id }) ?? return
+    let c = std.json.Cursor.new(answer)
+    m.running[i].settle(c)
+    let fails = !succeeded(answer)
+    // A batch of writes counts as failed when one of them did.
+    if !fails && m.running[i].kind == "blockWriteBatchOp" && member(c, "data") is .Some(data) && member(data, "receipts") is .Some(receipts) {
+        try { while receipts.next_elem()? is .Some(one) { if !is_true(one, "success") { fails = true } } } catch { std.json.Bad { .. } => fails = false }
+    }
+    m.end(i, if fails { .Failed } else { .Completed }, number_at(c, "executionMs"))
+}
+
+fn is_true(c: std.json.Cursor, name: str) -> bool {
+    let value = member(c, name) ?? return false
+    value.as_bool() ?? false
+}
+
+/// Notes that nobody waits for a task any more.
+fn Meter.gave_up(mut m: Meter, id: str, how: TaskEnd) { if m.running.find_index({ t => t.id == id }) is .Some(i) { m.end(i, how, .None) } }
+
+/// Notes that the pack is gone.
+fn Meter.lost_all(mut m: Meter) {
+    while m.running.len() > 0 { m.end(0, .Failed, .None) }
+    m.pack = "null"
+}
+
+fn whole_ms(from: u64, until: u64) -> f64 { ((until - from) / 1_000_000).to_f64() }
+
+fn Meter.end(mut m: Meter, i: u64, how: TaskEnd, run_ms: Option<f64>) {
+    let t = m.running.try_remove(i) ?? return
+    let at = m.kinds.find_index({ k => k.kind == t.kind }) ?? m.kinds.len()
+    if at == m.kinds.len() {
+        if at >= MAX_TASK_KINDS { return }
+        m.kinds.push(TaskStats { kind: t.kind.clone() })
+    }
+    let now = std.perf.now_ns()
+    let end: u64 = match how { .Completed => 0, .Failed => 1, .Cancelled => 2, .TimedOut => 3 }
+    m.kinds[at].ends[end] += 1
+    m.kinds[at].bytes += t.bytes
+    m.kinds[at].units += t.units
+    m.kinds[at].queue_ms.add(whole_ms(t.queued_ns, if t.sent_ns > 0 { t.sent_ns } else { now }))
+    m.kinds[at].trip_ms.add(whole_ms(t.queued_ns, now))
+    if run_ms is .Some(x) { m.kinds[at].run_ms.add(x) }
+}
+
+/// Notes how long the last ticks took, and what the pack says about its jobs.
+fn Meter.observe(mut m: Meter, ticks: Vec<f64>, metrics: std.json.Cursor) {
+    for ms in ticks {
+        m.ticks.add(ms)
+        if ms > SLOW_TICK { m.slow_ticks += 1 }
+    }
+    if ticks.len() < 100 { return }
+    let work = member(metrics, "work") ?? return
+    let out = Fields {}
+    for name in ["activeJobs", "bufferedOperations", "bufferedBytes", "yields", "compactedReceipts", "expiredReceipts"] {
+        let n = number_at(work, name) ?? -1.0
+        if n >= 0.0 && n <= MAX_SAFE && n.floor() == n { out.set(name, json_number(n)) } else if out.names.len() < 4 { return }
+    }
+    m.pack = out.json()
+}
+
+fn TaskStats.json(t: TaskStats) -> str {
+    "{\"completed\":${t.ends[0]},\"failed\":${t.ends[1]},\"cancelled\":${t.ends[2]},\"timedOut\":${t.ends[3]},\"inputBytes\":${t.bytes},\"workUnits\":${json_number(t.units)},\"queueMs\":${t.queue_ms.json()},\"roundTripMs\":${t.trip_ms.json()},\"executionMs\":${t.run_ms.json()}}"
+}
+
+fn ReadPool.json(p: ReadPool) -> str {
+    "{\"capacity\":${p.capacity},\"inUse\":${p.capacity - p.free},\"waiting\":${p.waiting.len()},\"cancelled\":${p.cancelled},\"waitMs\":${p.wait_ms.json()}}"
+}
+
+fn State.performance_json(mut s: State, now: u64) -> str {
+    let budget = s.pace.budget(now)
+    // What the pack said long ago says nothing about now.
+    if now > s.pace.seen_ns + PACE_NS { s.meter.pack = "null" }
+    let kinds = Fields {}
+    for k in s.meter.kinds { kinds.set(k.kind, k.json()) }
+    "{\"sampleWindow\":$SAMPLE_WINDOW,\"tasks\":${kinds.json()},\"tickIntervalsMs\":${s.meter.ticks.json()},\"tickIntervalsOver75Ms\":${s.meter.slow_ticks},\"dispatch\":{\"budget\":$budget,\"normalBudget\":$POLL_BUDGET,\"pack\":${s.meter.pack},\"limits\":$WORK_LIMITS,\"jobLimits\":$PACK_JOB_LIMITS},\"readAdmission\":{\"smallScans\":${s.small_scans.json()},\"largeScans\":${s.large_scans.json()},\"permits\":${s.permits.json()}}}"
+}

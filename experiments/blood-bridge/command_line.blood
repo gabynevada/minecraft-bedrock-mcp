@@ -42,19 +42,20 @@ struct Question {
     /// JSON text.
     id: str
     method: str
-    /// The name of the tool to call, if any.
+    /// The name of the tool to call, or the address of the resource to read, if any.
     tool: str = ""
     /// The members before [[CLIENT_META]], each with a comma after it.
     params: str = ""
 }
 
-/// Sends one message and returns the `result` of its answer as JSON text.
-fn Remote.ask(r: Remote, q: Question) -> str needs { http.Client } fails { CallFailed } {
+/// Sends one message and returns the `result` of its answer as JSON text. The answer may take `ms`.
+fn Remote.ask(r: Remote, q: Question, ms: u64 = CALL_LIMIT_MS) -> str needs { http.Client } fails { CallFailed } {
     let (id, method, tool, params) = (q.id.clone(), q.method.clone(), q.tool.clone(), q.params.clone())
     let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":{$params$CLIENT_META}}"
     let answer = try {
-        let limit = http.ClientTimeout { connect_ms: CALL_LIMIT_MS, headers_ms: CALL_LIMIT_MS, total_ms: CALL_LIMIT_MS, idle_ms: CALL_LIMIT_MS }
-        let plain = http.ClientRequest.post(r.url).with_bearer(r.token)?
+        let limit = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+        let plain = http.ClientRequest.post(r.url)
+            .with_header("Authorization", if r.token.len() > 0 { "Bearer ${r.token}" } else { "Bearer" })?
             .with_header("Content-Type", "application/json")?
             .with_header("Accept", "application/json, text/event-stream")?
             .with_header("MCP-Protocol-Version", PROTOCOL)?

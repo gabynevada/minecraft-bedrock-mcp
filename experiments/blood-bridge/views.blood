@@ -5,7 +5,7 @@
 ///   glass shows what is behind it.
 namespace bridge.render
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum ViewName { Top, Iso, IsoSe, IsoSw, IsoNe, IsoNw, North, South, East, West }
 
 /// Reads the names that the tools take, such as `iso_se`.

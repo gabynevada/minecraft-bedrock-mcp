@@ -196,27 +196,6 @@ export class PlayerWorld extends AgentWorld {
     return list;
   }
 
-  /** Has a player in the world that nobody controls, without any call. */
-  add(identity: string, name: string): void {
-    this.agents.set(identity, {
-      identity,
-      name,
-      playerName: name,
-      lifecycle: "alive",
-      owner: "",
-      gamemode: "survival",
-      renewed: Date.now(),
-      history: new Map(),
-      queue: [],
-      clock: 0,
-      waits: new Map(),
-      yaw: 45,
-      createId: undefined,
-      createSignature: "",
-      appearance: undefined,
-    });
-  }
-
   override restart(generation: string): void {
     super.restart(generation);
     this.inboxes.clear();

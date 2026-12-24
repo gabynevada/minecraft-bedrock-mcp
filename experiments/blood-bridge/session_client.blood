@@ -1,0 +1,142 @@
+/// A client that keeps one controller of a bridge over many calls, as a program that plays a character
+/// needs it. Ported from `src/client/minecraft-client.ts`, `src/client/mcp-result.ts` and the calls of
+/// `src/controller/mcp.ts`.
+///
+/// Each call has a time limit and ends early when its caller says so. A result that the bridge kept is
+/// read in pages, so the tool never runs twice. Nothing here depends on the endpoint: `/mcp/agent` and
+/// `/mcp/player` differ only in the tools that the caller names.
+namespace bridge
+
+/// How often a waiting call looks whether it was stopped.
+const CALL_CHECK_NS: u64 = 2_000_000
+const MAX_KEPT_RESULT: f64 = 33_554_432.0
+
+/// An open session. Only one thread may use it.
+struct Session {
+    remote: Remote
+    /// The ID of the next message.
+    next: u64 = 0
+}
+
+/// What a tool said. `data` is JSON text, or empty when there is none.
+struct Told {
+    success: bool
+    /// Empty when there is none, which no tool means to say.
+    message: str = ""
+    data: str = ""
+    outcome: str = ""
+    /// Pictures in base64.
+    images: Vec<str> = []
+}
+
+/// Opens a session with a bridge that speaks this version of MCP and takes the token.
+fn Session.open(remote: Remote) -> Session needs { http.Client } fails { CallFailed } {
+    remote.greet()?
+    Session { remote: remote.clone() }
+}
+
+/// Sends one message, and gives up after `ms` or as soon as `stopped` says so. The bridge then sees
+/// that the client is gone.
+fn Session.ask(mut s: Session, method: str, name: str, params: str, ms: u64, stopped: () -> bool) -> str
+    needs { http.Client, std.tasks.Tasks } fails { CallFailed }
+{
+    if stopped() { fail CallFailed { why: "the call was stopped" } }
+    let q = Question { id: "${s.next}", method: method.clone(), tool: name.clone(), params: params.clone() }
+    s.next += 1
+    let remote = s.remote.clone()
+    let ended = std.sync.WaitFlag.new()
+    let answer = scope {
+        let task = fork {
+            let r: Result<str, CallFailed> = try { remote.ask(q, ms)? }
+            ended.notify_all()
+            r
+        }
+        let is_stopped = false
+        while !is_stopped && !ended.wait_timeout(CALL_CHECK_NS) { is_stopped = stopped() }
+        if is_stopped {
+            task.cancel()
+            Result<str, CallFailed>.Err(CallFailed { why: "the call was stopped" })
+        } else { task.join_ok() }
+    }
+    ended.close()
+    answer?
+}
+
+/// Calls a tool. `args` is JSON text. Fails when no proper result came.
+fn Session.call(mut s: Session, tool: str, args: str, ms: u64, stopped: () -> bool) -> Told
+    needs { http.Client, std.tasks.Tasks } fails { CallFailed }
+{
+    let result = s.ask("tools/call", tool, "\"name\":${quoted(tool)},\"arguments\":$args,", ms, stopped)?
+    let broken = CallFailed { why: "$tool: the result is malformed" }
+    try {
+        let doc = std.json.Doc.parse(result)?
+        let envelope = bridge.goal.tidy_part(need_part(doc.root(), "structuredContent")?)
+        let f = read_envelope(envelope)?
+        if f.raw("delivery") is .Some(raw) {
+            let delivery = std.json.Cursor.new(raw)
+            let how = delivery.field("data")?.as_str()?
+            if how == "unavailable" { fail CallFailed { why: "$tool: exact result unavailable: ${text_member(delivery, "reason") ?? "retention limit"}" } }
+            if how == "resource" { f = read_envelope(s.read_kept(tool, text_member(delivery, "uri") ?? "", ms, stopped)?)? }
+        }
+        let c = std.json.Cursor.new(f.json())
+        let told = Told { success: c.field("success")?.as_bool()? && !is_yes(doc.root(), "isError"), message: text_member(c, "message") ?? "", data: f.raw("data") ?? "", outcome: text_member(c, "outcome") ?? "" }
+        if part_of(doc.root(), "content") is .Some(content) { for one in items_of(content) { if text_from(one, "type") == "image" { told.images.push(text_from(one, "data")) } } }
+        told
+    } catch {
+        std.json.Bad { .. } => fail broken,
+        CallFailed { why } => fail CallFailed { why },
+    }
+}
+
+/// The members of a result object, if they are the known ones with the right types.
+fn read_envelope(text: str) -> Fields fails { std.json.Bad } {
+    let f = Fields {}
+    f.merge(text)?
+    let c = std.json.Cursor.new(text)
+    let _ = c.field("success")?.as_bool()?
+    for name in f.names {
+        if !is_among(["success", "message", "data", "error", "code", "outcome", "retryable", "delivery"], name) { fail std.json.Bad { at: 0, field: .Some(name.clone()), expected: "no such member", found: .Missing } }
+        if is_among(["message", "error", "code", "outcome"], name) { let _ = c.field(name)?.as_str()? }
+        if name == "retryable" { let _ = c.field(name)?.as_bool()? }
+    }
+    f
+}
+
+/// Reads a result that the bridge kept, page by page, and checks that nothing is missing.
+fn Session.read_kept(mut s: Session, tool: str, index: str, ms: u64, stopped: () -> bool) -> str
+    needs { http.Client, std.tasks.Tasks } fails { CallFailed, std.json.Bad }
+{
+    let start = "minecraft://results/"
+    if !index.starts_with(start) || !index.ends_with("/index") || index.split("/").len() != 5 || index.len() <= start.len() + 6 { fail CallFailed { why: "$tool: missing or invalid result index" } }
+    let prefix: str = index[..index.len() - 5].clone()
+    let about = std.json.Cursor.new(s.read_page(index, ms, stopped)?)
+    let size = about.field("characters")?.as_f64()?
+    if text_member(about, "format") != .Some("json-text-pages") || size < 1.0 || size > MAX_KEPT_RESULT { fail CallFailed { why: "$tool: invalid result index length/format" } }
+    let text: str = ""
+    let length: u64 = 0
+    let next = text_member(about, "first")
+    let seen: Vec<str> = []
+    while next is .Some(uri) {
+        if !uri.starts_with("${prefix}data-") || !is_digits(uri[prefix.len() + 5..]) || seen.contains(uri) { fail CallFailed { why: "$tool: invalid/cyclic result pagination" } }
+        let page = std.json.Cursor.new(s.read_page(uri, ms, stopped)?)
+        seen.push(uri.clone())
+        let chunk = page.field("chunk")?.as_str()?
+        if page.field("offset")?.as_f64()? != length.to_f64() || chunk.len() == 0 { fail CallFailed { why: "$tool: invalid result page offset/chunk" } }
+        text.push(chunk)
+        length += utf16_len(chunk)
+        if length.to_f64() > size { fail CallFailed { why: "$tool: oversized result pages" } }
+        next = text_member(page, "next")
+    }
+    if length.to_f64() != size { fail CallFailed { why: "$tool: truncated result pages" } }
+    text
+}
+
+/// The text of one resource.
+fn Session.read_page(mut s: Session, uri: str, ms: u64, stopped: () -> bool) -> str
+    needs { http.Client, std.tasks.Tasks } fails { CallFailed, std.json.Bad }
+{
+    let answer = s.ask("resources/read", uri, "\"uri\":${quoted(uri)},", ms, stopped) catch { CallFailed { .. } => fail CallFailed { why: "Cannot retrieve $uri. Do not replay the operation." } }
+    let doc = std.json.Doc.parse(answer)?
+    for one in items_of(need_part(doc.root(), "contents")?) { if text_from(one, "uri") == uri { return text_from(one, "text") } }
+    fail CallFailed { why: "missing result resource text" }
+}
