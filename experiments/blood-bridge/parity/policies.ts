@@ -424,7 +424,7 @@ async function compareClient(): Promise<boolean> {
           if (refused && r.heard[1].heard.length)
             problem = "it got the request";
           if (name === "none" && refused) problem = "a good one was refused";
-          if (name !== "none" && !refused) problem = "it was accepted";
+          if (name !== "none" && !refused) problem = `not refused: ${y}`;
           report.add("certificates", problem && `${name}: ${problem}`);
         };
         for (const flaw of FLAWS)
@@ -446,9 +446,11 @@ async function compareClient(): Promise<boolean> {
           const said = await blood(base, "live", one);
           report.add(
             "only secure and public addresses",
-            said[0]![0]![0] === "JEV_TRANSPORT_ERROR" && !local.heard.length
-              ? null
-              : "it asked a local address"
+            local.heard.length
+              ? "it asked a local address"
+              : said[0]![0]![0] === "JEV_TRANSPORT_ERROR"
+                ? null
+                : `it said ${JSON.stringify(said[0]![0])}`
           );
         }
         local.stop();

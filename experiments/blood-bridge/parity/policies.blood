@@ -161,7 +161,7 @@ fn simple(a: Vec<str>) -> str fails { std.json.Bad, bridge.BadArgs } {
     let blocks: str = if c.plan.choices.len() > 0 { c.plan.choices[0].blocks.clone() } else { "" }
     out.push(bridge.goal.guarded(input, view, "request", 3000.0, blocks).json())
     let receipt = bridge.goal.Receipt.read(a[5])?
-    let done = try { "${own.record(c.goal, input, receipt)?}" } catch { bridge.goal.Fault { .. } => "\"error\"" }
+    let done = "${own.record(c.goal, input, receipt)}"
     out.push(done)
     out.push(own.json())
     joined(out)

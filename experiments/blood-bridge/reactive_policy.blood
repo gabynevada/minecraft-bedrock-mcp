@@ -228,9 +228,8 @@ pub fn conducted_plan(goal: SimpleGoal, v: Observation, memory: Memory, conduct:
     Conducted { goal: goal.clone(), plan }
 }
 
-/// Takes a receipt into account, and says whether the goal is done. It fails when a block before or
-/// after the action is `null`, where TypeScript has an error too.
-pub fn Memory.record(mut m: Memory, goal: SimpleGoal, input: Order, receipt: Receipt) -> bool fails { Fault } {
+/// Takes a receipt into account, and says whether the goal is done.
+pub fn Memory.record(mut m: Memory, goal: SimpleGoal, input: Order, receipt: Receipt) -> bool {
     if receipt.state != "completed" {
         m.failures += 1
         return false
@@ -238,22 +237,20 @@ pub fn Memory.record(mut m: Memory, goal: SimpleGoal, input: Order, receipt: Rec
     if input.action == "turn" { m.searches += 1 } else { m.searches = 0 }
     if !(goal is .Farm(_)) { return false }
     if input.action == "mine" {
-        let (before, grown) = block_in(receipt, "before")?
-        if before == "minecraft:wheat" && grown == .Some(7.0) && block_in(receipt, "after")?.0 == "minecraft:air" { m.harvested = true }
+        let (before, grown) = block_in(receipt, "before")
+        if before == "minecraft:wheat" && grown == .Some(7.0) && block_in(receipt, "after").0 == "minecraft:air" { m.harvested = true }
     }
     if !m.harvested || input.action != "place" { return false }
-    let (after, growth) = block_in(receipt, "after")?
+    let (after, growth) = block_in(receipt, "after")
     after == "minecraft:wheat" && growth == .Some(0.0)
 }
 
 /// The type and the growth of the block that a member of the receipt describes, as JSON in a string.
-fn block_in(receipt: Receipt, name: str) -> (str, Option<f64>) fails { Fault } {
+/// Without such a block both are missing.
+fn block_in(receipt: Receipt, name: str) -> (str, Option<f64>) {
     let nothing: (str, Option<f64>) = ("", .None)
-    let raw = receipt.evidence.view(name) ?? return nothing
-    if raw == "null" { fail fault("CONTROLLER_UNAVAILABLE") }
     let text = receipt.text(name) ?? return nothing
     let whole = tidy(text) ?? return nothing
-    if whole == "null" { fail fault("CONTROLLER_UNAVAILABLE") }
     let block = bridge.Fields {}
     block.merge(whole) ?? return nothing
     let states = bridge.Fields {}
