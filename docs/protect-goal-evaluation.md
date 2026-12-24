@@ -11,7 +11,8 @@ The full chronological experiment log remains in
 
 - Native damage evidence authorizes retaliation against a witnessed attacker of
   the ward or guardian. Proximity, entity type, hidden damage sources, and threat
-  forecasts do not grant attack permission. Player retaliation requires opt-in.
+  forecasts do not grant attack permission. Player retaliation is on by default
+  and can be switched off.
 - Jev selects eligible action/item bundles from actual inventory. The pack
   rechecks ownership, evidence freshness, visibility, geometry, leash, and items
   before strikes or bow releases. Receipts distinguish strikes, released arrows,
