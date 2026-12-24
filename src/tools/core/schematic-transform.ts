@@ -11,9 +11,9 @@ function isDoor(block: string): boolean {
   return block.endsWith("_door") && !block.endsWith("_trapdoor");
 }
 
-/** New runtimes expose cardinal and legacy direction as aliases. Their default
- * pair anchors the numeric encoding; incrementing direction turns clockwise. */
-function doorDirections(states: States): string[] | undefined {
+/** What each `direction` of a block means. New runtimes also give a cardinal
+ * direction, and any valid pair anchors the numbers: one more turns clockwise. */
+function directionNames(states: States): string[] | undefined {
   const direction = states.direction;
   const cardinal = states["minecraft:cardinal_direction"];
   if (
@@ -32,6 +32,53 @@ function doorDirections(states: States): string[] | undefined {
   );
 }
 
+/** Two names for one state, with the values that belong together. */
+interface Alias {
+  legacy: string;
+  modern: string;
+  values: Array<readonly [string | number | boolean, string]>;
+}
+const facings = ["down", "up", "north", "south", "west", "east"];
+
+/** The pack refuses a block whose two names disagree. Slabs, chests, furnaces,
+ * observers, gates, pumpkins, repeaters and doors have such pairs. */
+function aliasesOf(defaults: States): Alias[] {
+  const facing = facings.map((name, index) => [index, name] as const);
+  const candidates: Alias[] = [
+    {
+      legacy: "top_slot_bit",
+      modern: "minecraft:vertical_half",
+      values: [
+        [false, "bottom"],
+        [true, "top"],
+      ],
+    },
+    {
+      legacy: "facing_direction",
+      modern: "minecraft:facing_direction",
+      values: facing,
+    },
+    {
+      legacy: "facing_direction",
+      modern: "minecraft:cardinal_direction",
+      values: facing.slice(2),
+    },
+    {
+      legacy: "direction",
+      modern: "minecraft:cardinal_direction",
+      values: (directionNames(defaults) ?? []).map((name, index) => [
+        index,
+        name,
+      ]),
+    },
+  ];
+  return candidates.filter(({ legacy, modern, values }) =>
+    values.some(
+      ([old, now]) => defaults[legacy] === old && defaults[modern] === now
+    )
+  );
+}
+
 /** An explicitly supplied alias overrides its default counterpart. Contradictory
  * explicitly supplied pairs fail before placement rather than relying on key order. */
 export function mergeRuntimeStates(
@@ -40,39 +87,37 @@ export function mergeRuntimeStates(
   supplied: States
 ): States {
   const merged = { ...defaults, ...supplied };
-  const directions = isDoor(block) ? doorDirections(defaults) : undefined;
-  if (!directions) return merged;
-  const direction = merged.direction;
-  const cardinal = merged["minecraft:cardinal_direction"];
-  if (
-    typeof direction !== "number" ||
-    !Number.isInteger(direction) ||
-    !directions[direction] ||
-    typeof cardinal !== "string" ||
-    !directions.includes(cardinal)
-  )
-    throw new Error(`Invalid door direction alias on ${block}`);
-  if (
-    "direction" in supplied &&
-    "minecraft:cardinal_direction" in supplied &&
-    directions[direction] !== cardinal
-  )
-    throw new Error(
-      `Conflicting direction and minecraft:cardinal_direction on ${block}`
+  for (const { legacy, modern, values } of aliasesOf(defaults)) {
+    const byModern = modern in supplied && !(legacy in supplied);
+    const pair = values.find(([old, now]) =>
+      byModern ? now === merged[modern] : old === merged[legacy]
     );
-  if ("minecraft:cardinal_direction" in supplied && !("direction" in supplied))
-    merged.direction = directions.indexOf(cardinal);
-  else merged["minecraft:cardinal_direction"] = directions[direction]!;
+    if (!pair)
+      throw new Error(
+        `Unsupported ${byModern ? modern : legacy} value on ${block}`
+      );
+    if (modern in supplied && pair[1] !== supplied[modern])
+      throw new Error(`Conflicting ${legacy} and ${modern} on ${block}`);
+    [merged[legacy], merged[modern]] = pair;
+  }
   return merged;
 }
-const cardinals: Record<string, Position> = {
-  east: { x: 1, y: 0, z: 0 },
-  west: { x: -1, y: 0, z: 0 },
-  south: { x: 0, y: 0, z: 1 },
-  north: { x: 0, y: 0, z: -1 },
-  up: { x: 0, y: 1, z: 0 },
-  down: { x: 0, y: -1, z: 0 },
-};
+const cardinals = new Map<string, Position>([
+  ["east", { x: 1, y: 0, z: 0 }],
+  ["west", { x: -1, y: 0, z: 0 }],
+  ["south", { x: 0, y: 0, z: 1 }],
+  ["north", { x: 0, y: 0, z: -1 }],
+  ["up", { x: 0, y: 1, z: 0 }],
+  ["down", { x: 0, y: -1, z: 0 }],
+]);
+/** Left and right as a mirror swaps them. */
+const mirroredCorners = new Map([
+  ["none", "none"],
+  ["inner_left", "inner_right"],
+  ["inner_right", "inner_left"],
+  ["outer_left", "outer_right"],
+  ["outer_right", "outer_left"],
+]);
 const fixedStates = new Set([
   "upside_down_bit",
   "upper_block_bit",
@@ -95,6 +140,15 @@ const fixedStates = new Set([
   "active_bit",
   "infiniburn_bit",
   "color",
+  "in_wall_bit",
+  "locked",
+  "repeater_delay",
+  "output_lit_bit",
+  "output_subtract_bit",
+  "end_portal_eye_bit",
+  "extinguished",
+  "sculk_sensor_phase",
+  "damage",
   "stone_slab_type",
   "stone_slab_type_2",
   "stone_slab_type_3",
@@ -185,22 +239,25 @@ export function transformStates(
   if (!block.startsWith("minecraft:"))
     throw new Error(`Transforms do not support custom block ${block}`);
   const rotateDirection = (direction: string): string => {
-    const source = cardinals[direction];
+    const source = cardinals.get(direction);
     if (!source)
       throw new Error(`Unsupported direction ${direction} on ${block}`);
     const result = vector(source, transform);
-    return Object.keys(cardinals).find((name) => {
-      const p = cardinals[name]!;
-      return p.x === result.x && p.y === result.y && p.z === result.z;
-    })!;
+    return [...cardinals].find(
+      ([, p]) => p.x === result.x && p.y === result.y && p.z === result.z
+    )![0];
   };
-  const numeric = (value: unknown, names: string[], key: string): number => {
-    if (typeof value !== "number" || !Number.isInteger(value) || !names[value])
+  const numeric = (value: unknown, meanings: string[], key: string): number => {
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      !meanings[value]
+    )
       throw new Error(`Unsupported ${key} value on ${block}`);
-    return names.indexOf(rotateDirection(names[value]!));
+    return meanings.indexOf(rotateDirection(meanings[value]!));
   };
   const result = { ...states };
-  const doorEncoding = isDoor(block) ? doorDirections(states) : undefined;
+  const names = directionNames(states);
   for (const [key, value] of Object.entries(states)) {
     if (key === "pillar_axis") {
       if (!["x", "y", "z"].includes(String(value)))
@@ -219,32 +276,22 @@ export function transformStates(
     ) {
       result[key] = rotateDirection(String(value));
     } else if (key === "facing_direction") {
-      result[key] = numeric(
-        value,
-        ["down", "up", "north", "south", "west", "east"],
-        key
-      );
+      result[key] = numeric(value, facings, key);
     } else if (key === "weirdo_direction" && block.endsWith("_stairs")) {
       result[key] = numeric(value, ["east", "west", "south", "north"], key);
     } else if (key === "minecraft:corner" && block.endsWith("_stairs")) {
-      const corners: Record<string, string> = {
-        none: "none",
-        inner_left: "inner_right",
-        inner_right: "inner_left",
-        outer_left: "outer_right",
-        outer_right: "outer_left",
-      };
-      if (typeof value !== "string" || !(value in corners))
+      const swapped = mirroredCorners.get(String(value));
+      if (!swapped)
         throw new Error(
           `Unsupported stair corner ${String(value)} on ${block}`
         );
       // Left/right are relative to facing: rotations preserve handedness,
       // while reflection reverses it for both inner and outer corners.
-      result[key] = transform.mirror ? corners[value]! : value;
-    } else if (key === "direction" && isDoor(block)) {
+      result[key] = transform.mirror ? swapped : value;
+    } else if (key === "direction" && (names || isDoor(block))) {
       result[key] = numeric(
         value,
-        doorEncoding ?? ["east", "south", "west", "north"],
+        names ?? ["east", "south", "west", "north"],
         key
       );
     } else if (key === "door_hinge_bit" && transform.mirror) {
