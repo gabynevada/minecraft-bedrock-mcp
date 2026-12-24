@@ -26,7 +26,7 @@ fn refusal_json(status: u16, body: str) -> http.Response { reply_json(status, bo
 fn tool_entry(name: str, description: str, schema: str, read_only: bool) -> str {
     let about: str = std.json.encode(description)
     // As in the TypeScript bridge, of the tools that both have.
-    let open_world = name == "sequence"
+    let open_world = name == "sequence" || name == "minecraft_wiki"
     "{\"name\":\"$name\",\"title\":\"$name\",\"description\":$about,\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"idempotentHint\":$read_only,\"openWorldHint\":$open_world},\"outputSchema\":$OUTPUT_SCHEMA}"
 }
 
@@ -39,6 +39,7 @@ fn tool_list() -> str {
         tool_entry("blocks", BLOCKS_DESCRIPTION, with_sequence(BLOCKS_SCHEMA), false),
         tool_entry("block_query", BLOCK_QUERY_DESCRIPTION, BLOCK_QUERY_SCHEMA, true),
         tool_entry("look", LOOK_DESCRIPTION, LOOK_SCHEMA, true),
+        tool_entry("minecraft_wiki", WIKI_DESCRIPTION, wiki_schema(), true),
         entry_for_scan(),
         tool_entry("entities", ENTITIES_DESCRIPTION, entities_schema(), false),
         tool_entry("biome", BIOME_DESCRIPTION, BIOME_SCHEMA, true),

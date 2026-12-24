@@ -21,7 +21,7 @@ const SUMMARY_UNITS: u64 = 4096
 /// Seconds between two attempts at a step.
 const RETRY_WAIT: f64 = 0.5
 /// Tools of the TypeScript bridge that this one lacks.
-const MISSING_TOOLS: [str; 3] = ["agent", "agent_goal", "minecraft_wiki"]
+const MISSING_TOOLS: [str; 2] = ["agent", "agent_goal"]
 
 // ── Schemas ────────────────────────────────────────────────────────────────
 
@@ -57,6 +57,8 @@ struct Step {
     on_error: str = "stop"
     /// How many more attempts `retry` makes.
     retries: i64 = 3
+    /// The number of a step whose result `minecraft_wiki` cuts down, or 0.
+    brief: u64 = 0
 }
 
 const CONTROL_NAMES: [str; 3] = ["wait_time", "on_error", "retry_count"]
@@ -150,7 +152,7 @@ enum TypeMember { Always(str), UnlessExecute(str), Unknown }
 fn type_member(tool: str) -> TypeMember {
     match tool {
         "effects" | "entities" | "block_query" | "biome" | "sounds" => .Always("op"),
-        "world" | "player" | "blocks" | "system" | "camera" | "scan" => .Always("action"),
+        "world" | "player" | "blocks" | "system" | "camera" | "scan" | "minecraft_wiki" => .Always("action"),
         "build_shape" | "schematic" => .UnlessExecute("action"),
         _ => .Unknown,
     }
@@ -269,7 +271,8 @@ fn Step.attempt(s: Step, hub: Shared<Mutex<State>>, link: Link, caller: str) -> 
         return Outcome { success: true, message: "Waited ${js_number(seconds)}s" }
     }
     // The checks ran before the first step.
-    (run_tool(hub, s.tool, s.args, caller) catch { BadArgs { why } => return failed(why) }) ?? failed("Invalid sequence step")
+    let result = (run_tool(hub, s.tool, s.args, caller) catch { BadArgs { why } => return failed(why) }) ?? failed("Invalid sequence step")
+    if s.brief > 0 { result.in_brief(s.args, s.brief) } else { result }
 }
 
 /// Runs a step, again if it may. Returns the last result and the number of attempts.

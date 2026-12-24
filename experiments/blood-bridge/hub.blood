@@ -186,6 +186,9 @@ pub struct State {
     /// Requests whose reply is not out yet.
     answered: Vec<u64> = []
     limits: Limits = Limits {}
+    /// Questions for the wiki, and whether anyone reads them. See [[serve_wiki]].
+    wiki: Vec<WikiAsk> = []
+    wiki_open: bool = false
     controllers: Vec<Controller> = []
     listeners: Vec<Listener> = []
     /// Who got the last read of a poll. See [[State.pick]].

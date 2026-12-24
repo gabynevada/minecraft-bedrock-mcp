@@ -104,7 +104,7 @@ const KNOWN: Record<
   },
   unsupported: {
     reason:
-      "Blood lacks some tools (agent, agent_goal, minecraft_wiki) and options (managed players). It refuses a sequence with such a step before anything runs.",
+      "Blood lacks some tools (agent, agent_goal) and options (managed players). It refuses a sequence with such a step before anything runs.",
     parts: ["steps"],
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts the arguments");
@@ -1366,7 +1366,6 @@ const refusedCases: Case[] = [
 const unsupportedCases: Case[] = [
   step("agent", { action: "list" }),
   step("agent_goal", { action: "list" }),
-  step("minecraft_wiki", { action: "search", query: "a" }),
   step("player", { action: "get_info", agent: "a" }),
   step("player", { action: "get_info", agent_id: "a" }),
 ].map((bad) => ({
@@ -1387,6 +1386,17 @@ unsupportedCases.push(
     known: ["unsupported"],
   }))
 );
+
+/** A step for the wiki, which nothing asks because the step before it fails. See `wiki.ts`. */
+const wikiCase: Case = {
+  tool: "sequence",
+  args: seq(
+    run("say a"),
+    step("minecraft_wiki", { action: "search", query: "a" })
+  ),
+  expect: "failure",
+  script: nthTask(0, refuse("no")),
+};
 
 /** Structures and exact reads as steps, given both ways. */
 const structure: JsonObject = {
@@ -2115,7 +2125,12 @@ const lanesOf: Record<Part, () => Lane[]> = {
   steps: () => [
     ...chunks("sequence", stepCases, 4),
     { groups: [["refused sequences", refusedCases]] },
-    { groups: [["not in Blood", unsupportedCases]] },
+    {
+      groups: [
+        ["not in Blood", unsupportedCases],
+        ["the wiki", [wikiCase]],
+      ],
+    },
     { groups: [["structures", structureCases]] },
     { groups: [["the tools' own sequences", ownCases]] },
   ],

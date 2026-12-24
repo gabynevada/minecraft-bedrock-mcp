@@ -110,7 +110,9 @@ fn remove_leftovers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
 }
 
 /// Serves until SIGINT or SIGTERM. Returns why serving stopped early, or nothing.
-fn run(token: str, limits: Limits) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded } {
+fn run(token: str, limits: Limits, route: WikiRoute) -> str
+    needs { http.Tls, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded }
+{
     let pack_port = port_arg("--port=", 8059)
     let mcp_port = port_arg("--mcp-port=", 8060)
     let hub = Shared.new_mutex<State>(State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
@@ -142,35 +144,46 @@ fn run(token: str, limits: Limits) -> str needs { std.sys.Host, std.tasks.Tasks 
     std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp)")
     scope {
         let pack = fork { serve_pack(hub, listener, pack_pool, stop) }
+        let wiki = fork { provide { PatientTls(hub) } { serve_wiki(hub, route, WIKI_THREADS, stop) } }
         let fault = serve_mcp(hub, move srv, handle, pool, signals, Access { token: token.clone(), port: mcp_port })
         remove_leftovers(hub)
         stop.store(true, .Release)
         let said = pack.join_ok()
+        wiki.join_ok()
         if fault.len() == 0 { said } else { fault }
     }
 }
 
+fn refuse_start(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("FATAL: $why")
+    1
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let token = std.sys.Env.var("MCP_BRIDGE_TOKEN") ?? ""
-    if token.trim().len() == 0 {
-        std.sys.Stdio.eprintln("FATAL: MCP_BRIDGE_TOKEN is not set.")
-        return 1
-    }
+    if token.trim().len() == 0 { return refuse_start("MCP_BRIDGE_TOKEN is not set.") }
     let limits = match read_limits() {
         .Ok(limits) => limits,
-        .Err(why) => {
-            std.sys.Stdio.eprintln("FATAL: $why")
-            return 1
-        },
+        .Err(why) => return refuse_start(why),
     }
-    provide { std.tasks.PoolTasks } {
-        let fault = try { run(token, limits)? } catch {
-            std.sys.IoError { path, kind } => "$kind $path",
-            std.os.Errno { .. } => "the system gave no random bytes",
-            http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
+    let route = match read_route() {
+        .Ok(route) => route,
+        .Err(why) => return refuse_start(why),
+    }
+    let roots = match read_roots() {
+        .Ok(roots) => roots,
+        .Err(why) => return refuse_start(why),
+    }
+    provide { std.tasks.PoolTasks, WikiRoots(roots) } {
+        provide { http.tls.Live } {
+            let fault = try { run(token, limits, route)? } catch {
+                std.sys.IoError { path, kind } => "$kind $path",
+                std.os.Errno { .. } => "the system gave no random bytes",
+                http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
+            }
+            if fault.len() == 0 { return 0 }
+            std.sys.Stdio.eprintln("Blood bridge: $fault")
+            1
         }
-        if fault.len() == 0 { return 0 }
-        std.sys.Stdio.eprintln("Blood bridge: $fault")
-        1
     }
 }

@@ -1,0 +1,470 @@
+/// The `minecraft_wiki` tool: `src/tools/core/minecraft-wiki.ts`. See [[fetch_page]] for the way to
+/// the wiki.
+namespace bridge
+
+const WIKI_DESCRIPTION: str = "Search Minecraft Wiki for Bedrock Edition and Education Edition commands, blocks, items, entities, and game mechanics. Excludes Java Edition-only features. Retrieves Minecraft Wiki reference content; check edition-specific details. Use sequence action for step-by-step information gathering: 1) search for topic, 2) get specific page, 3) get detailed section - reduces overwhelming responses."
+
+const WIKI_PAGE: str = r#""description":"Specific wiki page title to retrieve"}"#
+const WIKI_TITLE: str = r#""description":"Wiki page title (alternative parameter name for compatibility)"}"#
+const WIKI_SECTION: str = r#"{"type":"string","minLength":1,"description":"Specific section name within a page"}"#
+const WIKI_FOCUS: [str; 7] = ["commands", "blocks", "items", "entities", "mechanics", "bedrock_edition", "education_edition"]
+const WIKI_ACTIONS: [str; 4] = ["search", "get_page", "get_page_summary", "get_section"]
+
+const WIKI_API: str = "https://minecraft.wiki/api.php?format=json&origin=*"
+const WIKI_FAILED: str = "MediaWiki API call failed: "
+/// How much of a page without a word on Bedrock comes back, in JavaScript characters.
+const WIKI_START: u64 = 1000
+
+/// Words that show that a search result fits Bedrock, or that it does not.
+const WIKI_BEDROCK: [str; 12] = ["bedrock", "pocket edition", "mcpe", "behavior pack", "resource pack", "addon", "marketplace", "education edition", "minecraft education", "edu", "mcee", "classroom mode"]
+const WIKI_JAVA: [str; 12] = ["java edition only", "java exclusive", "not available in bedrock", "java edition exclusive", "pc edition only", "desktop only", "mod support", "forge", "fabric", "optifine", "not supported in bedrock", "bedrock does not support"]
+/// Words for whose sake lines of a page come back.
+const WIKI_TOPICS: [str; 5] = ["bedrock edition", "pocket edition", "behavior pack", "commands", "syntax"]
+
+// ── Schema ─────────────────────────────────────────────────────────────────
+
+/// The branch for one action on a page, which `title` or `page_title` names.
+fn wiki_branch(action: str, required: str) -> str {
+    let (page, title): (str, str) = if required == "page_title" { ("\"minLength\":1,", "") } else { ("", "\"minLength\":1,") }
+    let in_section = action == "get_section"
+    let section: str = if in_section { ",\"section\":$WIKI_SECTION" } else { "" }
+    let also: str = if in_section { ",\"section\"" } else { "" }
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"const\":\"$action\"},\"page_title\":{\"type\":\"string\",$page$WIKI_PAGE,\"title\":{\"type\":\"string\",$title$WIKI_TITLE$section},\"required\":[\"action\",\"$required\"$also],\"additionalProperties\":false}"
+}
+
+fn wiki_schema() -> str {
+    let words: Vec<str> = []
+    for word in WIKI_FOCUS { words.push(std.json.encode(word)) }
+    let focus = std.text.join(words, ",")
+    let search = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"const\":\"search\"},\"focus\":{\"type\":\"string\",\"enum\":[$focus],\"description\":\"Focus area for search results\"},\"query\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Search query (e.g., \\\"give command\\\", \\\"diamond sword\\\", \\\"teleport\\\", \\\"setblock\\\")\"}},\"required\":[\"action\",\"query\"],\"additionalProperties\":false}"
+    let branches: Vec<str> = [search]
+    for action in WIKI_ACTIONS[1..] {
+        branches.push(wiki_branch(action, "page_title"))
+        branches.push(wiki_branch(action, "title"))
+    }
+    let whole = with_sequence("{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(branches, ",")}]}")
+    // TypeScript nests the branch for `sequence` in a union of its own.
+    let own = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"const\":\"sequence\"}"
+    let at = whole.find(own) ?? 0
+    "${whole[..at]}{\"anyOf\":[${whole[at..whole.len() - 2]}]}]}"
+}
+
+// ── The call ───────────────────────────────────────────────────────────────
+
+/// A checked question.
+struct WikiCall {
+    action: str
+    query: str = ""
+    focus: str = ""
+    /// The title to look up, and the section of it.
+    page: str = ""
+    section: str = ""
+}
+
+fn WikiCall.read(args: Fields) -> WikiCall fails { BadArgs } {
+    let action = need(args.word("action", WIKI_ACTIONS)?, "action")?
+    if action == "search" {
+        args.only(["action", "focus", "query"])?
+        return WikiCall { query: args.filled("query")?, focus: args.word("focus", WIKI_FOCUS)? ?? "", action }
+    }
+    let in_section = action == "get_section"
+    let known: Vec<str> = ["action", "page_title", "title"]
+    if in_section { known.push("section") }
+    args.only(known)?
+    let page = args.text("page_title")? ?? ""
+    let title = args.text("title")? ?? ""
+    if page.len() == 0 { page = title }
+    if page.len() == 0 { fail BadArgs { why: "page_title: Invalid input: expected a title" } }
+    WikiCall { page, section: if in_section { args.filled("section")? } else { "" }, action }
+}
+
+/// Why there is no result.
+enum WikiTrouble { Api(str), Shape, NotFound, Told(str) }
+
+fn minecraft_wiki(hub: Shared<Mutex<State>>, args: Fields, caller: str) -> Outcome
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
+{
+    if is_text_member(args, "action", "sequence") {
+        let steps = own_steps("minecraft_wiki", args, [])?
+        for i in 0..steps.len() { steps[i].brief = i + 1 }
+        return run_steps(hub, steps, caller)
+    }
+    let call = WikiCall.read(args)?
+    let result = try { call.look_up(hub)? } catch {
+        WikiTrouble.NotFound => return failed("Wiki page or content not found"),
+        WikiTrouble.Told(why) => return failed(why),
+        WikiTrouble.Api(why) => return wiki_error(why),
+        WikiTrouble.Shape => return wiki_error("The wiki's answer has an unexpected form"),
+    }
+    let data = Fields {}
+    data.set_str("action", call.action)
+    data.set("result", result.json())
+    data.set("timestamp", "${wall_ms()}")
+    done(match call.action {
+        "search" => "Wiki search completed for: \"${call.query}\"",
+        "get_page" => "Retrieved wiki page: \"${call.page}\"",
+        "get_page_summary" => "Retrieved wiki page summary: \"${call.page}\"",
+        _ => "Retrieved section \"${call.section}\" from page \"${call.page}\"",
+    }, data)
+}
+
+/// A failed question. As in TypeScript, nothing says whether it may be asked again.
+fn wiki_error(why: str) -> Outcome {
+    Outcome { success: false, message: "Minecraft Wiki search error: $why", code: "TOOL_ERROR" }
+}
+
+fn WikiCall.look_up(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+    match c.action {
+        "search" => c.search(hub)?,
+        "get_section" => c.get_section(hub)?,
+        _ => c.get_page(hub)?,
+    }
+}
+
+/// Asks the wiki's API, and returns the members of its answer.
+fn ask_wiki(hub: Shared<Mutex<State>>, params: [(str, str)]) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+    let url: str = WIKI_API
+    for p in params {
+        url.push("&${p.0}=")
+        std.enc.push_percent(mut url, p.1, std.enc.PercentSet.Form)
+    }
+    read_wiki(fetch_page(hub, url))?
+}
+
+fn read_wiki(reply: WikiReply) -> Fields fails { WikiTrouble } {
+    let (status, body) = match reply {
+        .TimedOut => fail WikiTrouble.Api("MediaWiki API request timed out (8 seconds)"),
+        .Broken(why) => fail WikiTrouble.Api("$WIKI_FAILED$why"),
+        .Page { status, body } => (status, body.clone()),
+    }
+    if status < 200 || status > 299 { fail WikiTrouble.Api("${WIKI_FAILED}HTTP $status: ${reason_of(status)}") }
+    if status == 204 { fail WikiTrouble.Api("${WIKI_FAILED}Unexpected end of JSON input") }
+    let text: view str = if body.starts_with("\u{feff}") { body[3..] } else { body }
+    let empty = "${WIKI_FAILED}null is not an object (evaluating 'data.error')"
+    // Bun reads an empty body as `null`.
+    if text.len() == 0 { fail WikiTrouble.Api(empty) }
+    let plain = try {
+        let value = std.json.Cursor.new(text)
+        let start = std.json.skip_ws(text, 0)
+        let end = start + value.raw()?.len()
+        if std.json.skip_ws(text, end) != text.len() { fail WikiTrouble.Api("${WIKI_FAILED}JSON Parse error: Unable to parse JSON string") }
+        persist_json(value, true)?
+    } catch {
+        std.json.Bad { .. } => fail WikiTrouble.Api("${WIKI_FAILED}JSON Parse error: ${json_fault(text)}"),
+        told => fail told,
+    }
+    if plain == "null" { fail WikiTrouble.Api(empty) }
+    let data = members_of(plain)
+    let fault: str = data.raw("error") ?? ""
+    if is_wiki_truthy(fault) {
+        let error = members_of(fault)
+        let info: str = error.raw("info") ?? ""
+        fail WikiTrouble.Api("${WIKI_FAILED}MediaWiki API Error: ${js_text(if is_wiki_truthy(info) { info } else { error.raw("code") ?? "" })}")
+    }
+    data
+}
+
+/// The usual words for a status. The HTTP library keeps none that the server gave.
+fn reason_of(status: u16) -> str { if status == 300 { "Multiple Choices" } else { http.reason(status) } }
+
+/// Words the most likely fault, a page of HTML, as Bun does.
+fn json_fault(text: str) -> str {
+    let at = std.json.skip_ws(text, 0)
+    if at < text.len() && text.byte(at) == '<' { "Unrecognized token '<'" } else { "Unable to parse JSON string" }
+}
+
+// ── JavaScript values, as JSON text that is empty for `undefined` ──────────
+
+fn is_wiki_truthy(raw: str) -> bool { raw != "" && raw != "null" && raw != "false" && raw != "0" && raw != "\"\"" }
+
+/// The members of an object. Other values have none that matter here.
+fn members_of(raw: str) -> Fields {
+    if !raw.starts_with("{") { return Fields {} }
+    read_args(raw, "wiki") catch { BadArgs { .. } => Fields {} }
+}
+
+/// What a template string makes of a value.
+fn js_text(raw: str) -> str {
+    if raw == "" { return "undefined" }
+    if raw.starts_with("{") { return "[object Object]" }
+    if raw.starts_with("[") {
+        let parts = (elements_of(raw) catch { NotAList { .. } => return raw.clone() }).map({ e => if e == "null" { "" } else { js_text(e) } })
+        return std.text.join(parts, ",")
+    }
+    if raw.starts_with("\"") { json_text(raw) } else { raw.clone() }
+}
+
+/// The text of a JSON string. Half a surrogate pair has none, and becomes U+FFFD.
+fn json_text(raw: str) -> str {
+    if !raw.contains("\\") { return raw[1..raw.len() - 1].clone() }
+    let out: str = ""
+    let from: u64 = 1
+    let i: u64 = 1
+    while i < raw.len() - 1 {
+        if std.json.decode_escape_at(raw, i, .Replace) is .Some(found) {
+            out.push(raw[from..i])
+            out.push_scalar(found.cp)
+            i = found.next
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(raw[from..raw.len() - 1])
+    out
+}
+
+fn need_string(f: Fields, name: str) -> str fails { WikiTrouble } {
+    let raw: str = f.raw(name) ?? ""
+    if !raw.starts_with("\"") { fail WikiTrouble.Shape }
+    json_text(raw)
+}
+
+/// Copies a member under another name, if there is one.
+fn Fields.take_over(mut f: Fields, name: str, from: Fields, member: str) {
+    if from.raw(member) is .Some(raw) { f.set(name, raw) }
+}
+
+@derive(Copy)
+struct NotAList {}
+
+fn elements_of(raw: str) -> Vec<str> fails { NotAList } {
+    if !raw.starts_with("[") { fail NotAList {} }
+    let out: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        while list.next_elem()? is .Some(item) { out.push(std.text.from_utf8_lossy(item.raw()?)) }
+    } catch { std.json.Bad { .. } => fail NotAList {} }
+    out
+}
+
+fn need_list(raw: str) -> Vec<str> fails { WikiTrouble } {
+    elements_of(raw) catch { NotAList { .. } => fail WikiTrouble.Shape }
+}
+
+// ── Questions ──────────────────────────────────────────────────────────────
+
+fn WikiCall.search(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+    let more = match c.focus {
+        "bedrock_edition" | "commands" => " bedrock edition OR education edition",
+        "education_edition" => " education edition OR classroom mode",
+        _ => "",
+    }
+    let data = ask_wiki(hub, [
+        ("action", "query"), ("list", "search"), ("srsearch", "${c.query}$more"), ("srlimit", "5"),
+        ("srinfo", "totalhits|suggestion"), ("srprop", "size|wordcount|timestamp|snippet"),
+    ])?
+    found_pages(data)?
+}
+
+fn found_pages(data: Fields) -> Fields fails { WikiTrouble } {
+    let asked: str = data.raw("query") ?? ""
+    // A text has a method `search`.
+    if asked.starts_with("\"") { fail WikiTrouble.Shape }
+    let query = members_of(asked)
+    let list: str = query.raw("search") ?? ""
+    let info = members_of(query.raw("searchinfo") ?? "")
+    let pages: Vec<str> = []
+    let has_list = is_wiki_truthy(list)
+    if has_list {
+        for raw in need_list(list)? {
+            if raw == "null" { fail WikiTrouble.Shape }
+            let page = members_of(raw)
+            if !fits_bedrock("${js_text(page.raw("title") ?? "")} ${js_text(page.raw("snippet") ?? "")}") { continue }
+            let kept = Fields {}
+            kept.take_over("title", page, "title")
+            kept.set_str("snippet", clean_snippet(need_string(page, "snippet")?))
+            for name in ["size", "wordcount", "timestamp"] { kept.take_over(name, page, name) }
+            pages.push(kept.json())
+        }
+    }
+    let hits: str = info.raw("totalhits") ?? ""
+    let hint: str = info.raw("suggestion") ?? ""
+    let out = Fields {}
+    out.set("pages", "[${std.text.join(pages, ",")}]")
+    out.set("totalHits", if has_list && is_wiki_truthy(hits) { hits } else { "0" })
+    out.set("suggestion", if has_list && is_wiki_truthy(hint) { hint } else { "null" })
+    out
+}
+
+fn WikiCall.get_page(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+    let brief = c.action == "get_page_summary"
+    let params: Vec<(str, str)> = [("action", "query"), ("prop", "extracts|info"), ("titles", c.page.clone())]
+    if brief { params.push(("exintro", "true")) }
+    params.push(("explaintext", "true"))
+    params.push(if brief { ("exchars", "300") } else { ("exsectionformat", "wiki") })
+    params.push(("inprop", "url"))
+    page_content(ask_wiki(hub, params)?, c.page, brief)?
+}
+
+fn page_content(data: Fields, title: str, brief: bool) -> Fields fails { WikiTrouble } {
+    let pages: str = members_of(data.raw("query") ?? "").raw("pages") ?? ""
+    // JavaScript takes a text for a list of its characters.
+    let first: str = if pages.starts_with("\"") { pages.clone() } else if pages.starts_with("[") { need_list(pages)?.get_cloned(0) ?? "" } else {
+        let all = members_of(pages).listed()
+        if all.names.len() == 0 { "" } else { all.raw(all.names[0]) ?? "" }
+    }
+    if !is_wiki_truthy(first) { fail WikiTrouble.NotFound }
+    let page = members_of(first)
+    if (page.raw("missing") ?? "false") != "false" {
+        fail if brief { WikiTrouble.Told("Page \"$title\" not found") } else { WikiTrouble.NotFound }
+    }
+    let extract: str = page.raw("extract") ?? ""
+    let out = Fields {}
+    out.take_over("title", page, "title")
+    if brief {
+        out.set("summary", if is_wiki_truthy(extract) { bedrock_lines(need_string(page, "extract")?) } else { "\"\"" })
+    } else {
+        out.set("extract", if is_wiki_truthy(extract) { extract } else { "\"\"" })
+    }
+    out.take_over("url", page, "fullurl")
+    out.take_over("lastModified", page, "touched")
+    if brief { out.set("sections", "[]") }
+    out
+}
+
+fn WikiCall.get_section(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+    let data = ask_wiki(hub, [("action", "parse"), ("page", c.page.clone()), ("prop", "sections")])?
+    let list: str = members_of(data.raw("parse") ?? "").raw("sections") ?? ""
+    if !is_wiki_truthy(list) { fail WikiTrouble.NotFound }
+    let section = need_section(list, c.section, c.page)?
+    let answer = ask_wiki(hub, [
+        ("action", "parse"), ("page", c.page.clone()), ("section", js_text(section.raw("index") ?? "")),
+        ("prop", "text"), ("disablelimitreport", "true"),
+    ])?
+    let text = members_of(members_of(answer.raw("parse") ?? "").raw("text") ?? "")
+    if !is_wiki_truthy(text.raw("*") ?? "") { fail WikiTrouble.NotFound }
+    let out = Fields {}
+    out.take_over("title", section, "line")
+    out.take_over("level", section, "level")
+    out.set("content", bedrock_lines(need_string(text, "*")?))
+    out.take_over("anchor", section, "anchor")
+    out
+}
+
+/// The first section whose title or anchor contains `name`, whatever the case.
+fn need_section(list: str, name: str, title: str) -> Fields fails { WikiTrouble } {
+    let wanted = std.text.lower(name)
+    for raw in need_list(list)? {
+        let section = members_of(raw)
+        if std.text.lower(need_string(section, "line")?).contains(wanted) || std.text.lower(need_string(section, "anchor")?).contains(wanted) {
+            return section
+        }
+    }
+    fail WikiTrouble.Told("Section \"$name\" not found in page \"$title\"")
+}
+
+// ── Text ───────────────────────────────────────────────────────────────────
+
+fn fits_bedrock(text: str) -> bool {
+    let small = std.text.lower(text)
+    if WIKI_JAVA.any({ word => small.contains(word) }) { return false }
+    WIKI_BEDROCK.any({ word => small.contains(word) }) || !small.contains("java edition")
+}
+
+/// Replaces each stretch from `open` to the next `close` with something between them.
+fn cut_marks(text: str, open: u8, close: u8, put: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    // The first `close` at or after the place it was last looked for.
+    let end: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != open {
+            i += 1
+            continue
+        }
+        if end < i + 1 { end = i + 1 }
+        while end < text.len() && text.byte(end) != close { end += 1 }
+        if end >= text.len() { break }
+        if end == i + 1 {
+            i += 1
+            continue
+        }
+        out.push(text[from..i])
+        out.push(put)
+        i = end + 1
+        from = i
+    }
+    out.push(text[from..])
+    out
+}
+
+/// A piece of a search result without tags, entities and repeated space.
+fn clean_snippet(snippet: str) -> str {
+    let plain = cut_marks(cut_marks(snippet, '<', '>', ""), '&', ';', " ")
+    let out: str = ""
+    let gap = false
+    for c in plain.chars() {
+        if is_js_space(c) {
+            gap = true
+            continue
+        }
+        if gap && out.len() > 0 { out.push(" ") }
+        gap = false
+        out.push_scalar(c)
+    }
+    out
+}
+
+/// The lines around those that name Bedrock, commands or syntax, or else the start of the text.
+/// Returns JSON text, because the start may end within a character.
+fn bedrock_lines(content: str) -> str {
+    let plain = cut_marks(content, '<', '>', "")
+    let lines = plain.split("\n")
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let small = std.text.lower(lines[i])
+        if !WIKI_TOPICS.any({ word => small.contains(word) }) {
+            i += 1
+            continue
+        }
+        // Lines before this one may already be there. TypeScript repeats them, too.
+        let end = std.num.min(lines.len(), i + 5)
+        for at in (if i > 2 { i - 2 } else { 0 })..end { kept.push(lines[at].clone()) }
+        i = end
+    }
+    if kept.len() > 0 { std.json.encode(std.text.join(kept, "\n")) } else { json_start(plain, WIKI_START) }
+}
+
+// ── Steps of the tool's own sequence ───────────────────────────────────────
+
+/// The first `most` JavaScript characters of a text and three dots, as JSON text.
+fn wiki_start(text: str, most: u64) -> str {
+    let start = json_start(text, most)
+    "${start[..start.len() - 1]}...\""
+}
+
+/// A result cut down to what a step reports. `number` counts from 1.
+fn Outcome.in_brief(o: Outcome, args: Fields, number: u64) -> Outcome {
+    if !o.success { return o.clone() }
+    let action: str = json_text(args.raw("action") ?? "\"\"")
+    let result = members_of(o.detail("result"))
+    let title: str = result.raw("title") ?? ""
+    let is_named = title.starts_with("\"") && is_wiki_truthy(title)
+    let data = Fields {}
+    data.set_str("action", action)
+    let message = match action {
+        "search" => {
+            let pages = elements_of(result.raw("pages") ?? "") catch { NotAList { .. } => [] }
+            let titles: Vec<str> = []
+            for i in 0..std.num.min(pages.len(), 3) { titles.push(members_of(pages[i]).raw("title") ?? "null") }
+            data.set("count", "${pages.len()}")
+            data.set("titles", "[${std.text.join(titles, ",")}]")
+            "Found ${pages.len()} results for \"${js_text(args.raw("query") ?? "")}\""
+        },
+        "get_section" => {
+            let content = json_text(result.raw("content") ?? "\"\"")
+            data.set("section", if is_named { title } else { args.raw("section") ?? "\"\"" })
+            data.set("content", if content.len() > 0 { wiki_start(content, 200) } else { "\"Section content retrieved\"" })
+            "Retrieved section \"${js_text(if is_named { title } else { args.raw("section") ?? "" })}\" from page"
+        },
+        _ => {
+            if title.starts_with("\"") { data.set("title", title) }
+            data.set("summary", wiki_start(json_text(result.raw("summary") ?? result.raw("extract") ?? "\"\""), 150))
+            "Retrieved page \"${if is_named { js_text(title) } else { "unknown" }}\""
+        },
+    }
+    done("Step $number: $message", data)
+}
