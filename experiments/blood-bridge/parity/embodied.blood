@@ -1,0 +1,639 @@
+/// Runs the code of `embodied_agent` on what `embodied.ts` sends, for it to compare with the TypeScript
+/// originals. Not part of the bridge.
+///
+/// A request is a letter, a count and so many texts. The answer to each is one text.
+namespace bridge.parity.embodied
+
+fn quote(text: str) -> str { bridge.goal.quote(text) }
+
+fn listed(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn number(x: f64) -> str { bridge.json_number(x) }
+
+fn number_of(text: str) -> f64 { std.num.parse_f64(text) ?? std.f64.NAN }
+
+fn names_or_null(names: Option<Vec<str>>) -> str { if names is .Some(all) { listed([quote(n) for n in all]) } else { "null" } }
+
+fn bad(text: str) -> std.json.Bad { std.json.Bad { at: 0, expected: text.clone(), found: .Other } }
+
+fn plan_of(json: str) -> bridge.embodied.Plan fails { std.json.Bad } { bridge.embodied.Plan.read(json) catch { bridge.BadArgs { why } => fail bad(why) } }
+
+fn frame_of(json: str) -> bridge.embodied.Frame fails { std.json.Bad } {
+    bridge.embodied.Reply { success: true, data: json.clone() }.look() catch { bridge.goal.Fault { reason } => fail bad(reason) }
+}
+
+/// The JSON of a member, or empty.
+fn raw_at(n: std.json.DocNode, name: str) -> str { if n.get(name) is .Some(v) { std.text.from_utf8_lossy(v.raw_bytes()) } else { "" } }
+
+fn text_in(n: std.json.DocNode, name: str) -> str { if n.get(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+fn number_in(n: std.json.DocNode, name: str) -> f64 { if n.get(name) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 } }
+
+fn flag_in(n: std.json.DocNode, name: str) -> bool { if n.get(name) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+fn texts_in(n: std.json.DocNode, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = n.get(name) else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) { if item.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+fn has(n: std.json.DocNode, name: str) -> bool { if n.get(name) is .Some(v) { !v.is_null() } else { false } }
+
+fn social_of(n: std.json.DocNode) -> bridge.embodied.Social {
+    let s = bridge.embodied.Social {
+        scans: number_in(n, "scans").to_u64()
+        has_inspected: flag_in(n, "inspectedFooting")
+        is_stalled: flag_in(n, "stalled")
+        detour: number_in(n, "detour")
+    }
+    if has(n, "group") { s.group = .Some(texts_in(n, "group")) }
+    if n.get("bearing") is .Some(b) { s.bearing = .Some(bridge.embodied.Bearing { name: text_in(b, "name"), yaw: number_in(b, "yaw"), at: number_in(b, "at") }) }
+    if n.get("idle") is .Some(i) { s.idle = .Some(bridge.embodied.Idle { since: number_in(i, "since"), side: number_in(i, "side") }) }
+    if has(n, "returnYaw") { s.return_yaw = .Some(number_in(n, "returnYaw")) }
+    s
+}
+
+fn doings_of(json: str) -> bridge.embodied.Doings fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(json)?
+    let n = doc.root()
+    let p = bridge.embodied.Doings {
+        building: number_in(n, "building").to_u64()
+        last_chat: number_in(n, "lastChat")
+        answered: number_in(n, "answered")
+        last_warning: number_in(n, "lastWarning")
+        failed: number_in(n, "failed").to_u64()
+        retry_later: text_in(n, "retryAfterAlternative")
+        scans: texts_in(n, "scans")
+        checked_sides: texts_in(n, "checkedSides")
+    }
+    if n.get("social") is .Some(s) { p.social = social_of(s) }
+    if n.get("peek") is .Some(k) && !k.is_null() { p.peek = .Some(bridge.embodied.Peek { return_yaw: number_in(k, "returnYaw"), was_tried: flag_in(k, "attempted") }) }
+    if n.get("sweep") is .Some(s) && !s.is_null() { p.sweep = .Some(bridge.embodied.Sweep { yaw: number_in(s, "yaw"), goes_on: text_in(s, "next") == "check_flank" }) }
+    if n.get("failures") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(pair) {
+            let sides = pair.elems()
+            let name = if sides.next(pair) is .Some(x) { x.as_str() ?? "" } else { "" }
+            let count = if sides.next(pair) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+            p.failures.insert(name, count.to_u64())
+        }
+    }
+    p
+}
+
+fn social_json(s: bridge.embodied.Social) -> str {
+    let bearing: str = if s.bearing is .Some(b) { listed([quote(b.name), number(b.yaw), number(b.at)]) } else { "null" }
+    let idle: str = if s.idle is .Some(i) { listed([number(i.since), number(i.side)]) } else { "null" }
+    let back: str = if s.return_yaw is .Some(yaw) { number(yaw) } else { "null" }
+    listed([names_or_null(s.group), bearing, "${s.scans}", idle, "${s.has_inspected}", "${s.is_stalled}", number(s.detour), back])
+}
+
+fn doings_json(p: bridge.embodied.Doings) -> str {
+    let failures: Vec<str> = []
+    for name in p.failures.keys() { failures.push(listed([quote(name), "${p.failures.get(name) ?? 0}"])) }
+    failures.sort()
+    let sides = p.checked_sides.clone()
+    sides.sort()
+    let peek: str = if p.peek is .Some(k) { listed([number(k.return_yaw), "${k.was_tried}"]) } else { "null" }
+    let sweep: str = if p.sweep is .Some(s) { listed([number(s.yaw), quote(s.skill())]) } else { "null" }
+    listed(["${p.building}", number(p.last_chat), number(p.answered), number(p.last_warning), "${p.failed}", listed(failures), quote(p.retry_later), listed([quote(s) for s in p.scans]), peek, sweep, listed([quote(s) for s in sides])])
+}
+
+fn offer_json(s: bridge.embodied.Skill) -> str {
+    let passage: str = if s.passage is .Some(on) { "$on" } else { "null" }
+    listed([quote(s.id), quote(bridge.embodied.immediate_goal(s.id)), quote(s.description), s.command.json(), names_or_null(s.targets), passage])
+}
+
+fn scene(args: Vec<str>) -> str fails { std.json.Bad } {
+    let plan = plan_of(args[0])?
+    let f = frame_of(args[1])?
+    let p = doings_of(args[2])?
+    let memory = bridge.embodied.Memory.read(args[3])?
+    let out: Vec<str> = [listed([quote(e.name) for e in f.players()]), "${f.has_threat()}", "${f.is_clear(false)}", "${bridge.embodied.achieved(plan, f, p)}"]
+    match try { bridge.embodied.choices(plan, f, p, memory, number_of(args[4]), args[5] == "true")? } {
+        .Ok(offers) => {
+            out.push(listed([offer_json(s) for s in offers.list]))
+            out.push(listed([quote(t) for t in bridge.embodied.objectives(plan, f, p, offers)]))
+            out.push(quote(bridge.embodied.vision_reason(f, offers, p.social.is_stalled)))
+        },
+        .Err(_) => out.push("\"crash\""),
+    }
+    listed(out)
+}
+
+/// A command from its JSON.
+fn command_of(n: std.json.DocNode) -> bridge.embodied.Command fails { std.json.Bad } {
+    let .Some(a) = n.get("args") else {
+        return match text_in(n, "tool") {
+            "place" => .Place { jump: false },
+            "mine" => .Mine,
+            "use" => .Use,
+            _ => .Jump,
+        }
+    }
+    match text_in(n, "tool") {
+        "look" => .Look { yaw: number_in(a, "yaw"), pitch: number_in(a, "pitch") },
+        "move" => .Move { forward: number_in(a, "forward"), strafe: if has(a, "strafe") { .Some(number_in(a, "strafe")) } else { .None }, gait: text_in(a, "gait"), ms: number_in(a, "duration_ms") },
+        "craft" => .Craft(text_in(a, "recipe")),
+        "equip" => .Equip { slot: number_in(a, "slot"), hotbar: if has(a, "hotbar_slot") { .Some(number_in(a, "hotbar_slot")) } else { .None } },
+        "chat" => .Chat(text_in(a, "message")),
+        "wait" => .Wait { after: number_in(a, "after"), ms: number_in(a, "duration_ms") },
+        "place" => .Place { jump: flag_in(a, "jump") },
+        "attack" => .Attack(text_in(a, "if_mob")),
+        "block" => .Shield(number_in(a, "duration_ms")),
+        "interact" => if has(a, "if_block") { .Operate { block: text_in(a, "if_block"), closed: has(a, "if_open") } } else { .Meet(text_in(a, "if_entity")) },
+        other => fail bad(other),
+    }
+}
+
+fn defense(args: Vec<str>) -> str fails { std.json.Bad } {
+    let d = bridge.embodied.Defense.new(args[0] == "true")
+    let out: Vec<str> = []
+    let doc = std.json.Doc.parse(args[1])?
+    let beats = doc.root()
+    let it = beats.elems()
+    while it.next(beats) is .Some(b) {
+        match text_in(b, "do") {
+            "observe" => d.observe(frame_of(raw_at(b, "view"))?),
+            "next" => {
+                let f = frame_of(raw_at(b, "view"))?
+                let on = bridge.embodied.Footing { is_clear: f.is_clear(false), is_ready: !has(b, "ready") || flag_in(b, "ready"), has_room: !has(b, "room") || flag_in(b, "room") }
+                match try { d.next(f, on)? } {
+                    .Ok(found) => out.push(if found is .Some(r) { listed([quote(r.skill), quote(r.positioning), r.command.json()]) } else { "null" }),
+                    .Err(why) => out.push(quote(why.reason)),
+                }
+            },
+            "completed" => {
+                let command: bridge.embodied.Command = if b.get("command") is .Some(c) { command_of(c)? } else { .Jump }
+                d.completed(text_in(b, "skill"), command)
+            },
+            "failed" => d.failed(text_in(b, "skill")),
+            "recheck" => out.push("${d.rechecks_reach(frame_of(raw_at(b, "view"))?)}"),
+            "landing" => out.push("${d.awaits_landing(frame_of(raw_at(b, "view"))?)}"),
+            _ => {},
+        }
+    }
+    listed(out)
+}
+
+fn offers_of(n: std.json.DocNode) -> bridge.embodied.Offers fails { std.json.Bad } {
+    let out = bridge.embodied.Offers {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let s = bridge.embodied.Skill { id: std.text.from_utf8_lossy(f.key()), passage: if has(f.value, "passage") { .Some(flag_in(f.value, "passage")) } else { .None } }
+        if f.value.get("command") is .Some(c) { s.command = command_of(c)? }
+        out.list.push(move s)
+    }
+    out
+}
+
+fn role(args: Vec<str>) -> str fails { std.json.Bad } {
+    let plan = plan_of(args[0])?
+    let r = bridge.embodied.Role.new(plan)
+    let out: Vec<str> = []
+    let doc = std.json.Doc.parse(args[1])?
+    let beats = doc.root()
+    let it = beats.elems()
+    while it.next(beats) is .Some(b) {
+        match text_in(b, "do") {
+            "observe" => r.observe(frame_of(raw_at(b, "view"))?),
+            "changed" => out.push("${r.has_changed(frame_of(raw_at(b, "before"))?, frame_of(raw_at(b, "after"))?)}"),
+            "select" => r.select(text_in(b, "skill"), frame_of(raw_at(b, "view"))?, number_in(b, "now"), flag_in(b, "passage")),
+            "performed" => {
+                if flag_in(b, "local") { r.local_actions += 1 }
+                r.performed(text_in(b, "skill"), flag_in(b, "success"))
+            },
+            "invalidate" => r.invalidate(text_in(b, "reason")),
+            "next" => {
+                let f = frame_of(raw_at(b, "view"))?
+                let p = bridge.embodied.Doings {}
+                if b.get("social") is .Some(s) { p.social = social_of(s) }
+                let offers: bridge.embodied.Offers = if b.get("given") is .Some(given) { offers_of(given)? } else {
+                    bridge.embodied.choices(plan, f, p, bridge.embodied.Memory {}, number_in(b, "now"), true) catch {
+                        bridge.goal.Fault { .. } => {
+                            out.push("\"crash\"")
+                            continue
+                        },
+                    }
+                }
+                let hidden = texts_in(b, "offers")
+                offers.list.retain({ s => !hidden.contains(s.id) })
+                out.push(quote(r.next(f, p.social, offers, number_in(b, "now")) ?? ""))
+            },
+            _ => {},
+        }
+        out.push(r.json())
+    }
+    listed(out)
+}
+
+fn outcome(args: Vec<str>) -> str fails { std.json.Bad } {
+    let plan = plan_of(args[0])?
+    let (before, after) = (frame_of(args[1])?, frame_of(args[2])?)
+    let p = doings_of(args[3])?
+    let doc = std.json.Doc.parse(args[5])?
+    let command = command_of(doc.root())?
+    let targets: Option<Vec<str>> = .None
+    if args[8].len() > 0 {
+        let names = std.json.Doc.parse("{\"t\":${args[8]}}")?
+        targets = .Some(texts_in(names.root(), "t"))
+    }
+    let count = p.note(args[4], args[7] == "true")
+    if plan.intent.len() > 0 { p.social.update(args[4], command, before, targets, number_of(args[6]), plan) }
+    listed(["$count", "${bridge.embodied.is_verified(command, before, after)}", "${bridge.embodied.is_same_view(before, after)}", doings_json(p), social_json(p.social)])
+}
+
+fn memory(args: Vec<str>) -> str fails { std.json.Bad } {
+    let m = bridge.embodied.Memory {}
+    if args[0].len() > 0 { m = bridge.embodied.Memory.read(args[0]) catch { std.json.Bad { .. } => return "{\"fault\":\"PLAYER_MEMORY_UNREADABLE\"}" } }
+    let doc = std.json.Doc.parse(args[1])?
+    let steps = doc.root()
+    let it = steps.elems()
+    while it.next(steps) is .Some(s) {
+        let now = number_in(s, "now")
+        if has(s, "view") { m.remember(frame_of(raw_at(s, "view"))?, now) } else { m.record(text_in(s, "skill"), text_in(s, "result"), now) }
+    }
+    let saved = m.file_text() catch { bridge.goal.Fault { .. } => "crash" }
+    listed([m.history(true), m.history(false), quote(saved)])
+}
+
+fn reply_of(json: str) -> bridge.embodied.Reply fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(json)?
+    let n = doc.root()
+    let r = bridge.embodied.Reply { success: flag_in(n, "success"), message: text_in(n, "message"), is_unknown: text_in(n, "outcome") == "unknown", data: raw_at(n, "data") }
+    if n.get("images") is .Some(list) {
+        let it = list.elems()
+        if it.next(list) is .Some(first) { if text_in(first, "mimeType") == "image/png" { r.picture = text_in(first, "data") } }
+    }
+    r
+}
+
+fn reply(args: Vec<str>) -> str fails { std.json.Bad } {
+    let r = reply_of(args[0])?
+    if args[1] == "glance" {
+        let .Some(g) = r.glance() else { return "null" }
+        return listed([g.frame.json(), quote(bridge.embodied.usable(g.picture))])
+    }
+    if args[1].len() == 0 { return match try { r.look()? } {
+        .Ok(f) => f.json(),
+        .Err(why) => "{\"fault\":${quote(why.reason)}}",
+    } }
+    let doc = std.json.Doc.parse(args[1])?
+    match try { r.receipt(command_of(doc.root()) ?? .Jump)? } {
+        .Ok(receipt) => {
+            let seen: str = if receipt.view is .Some(f) { listed([f.json(), number(receipt.view_after_ms)]) } else { "null" }
+            listed([quote(receipt.result), seen])
+        },
+        .Err(why) => "{\"fault\":${quote(why.reason)}}",
+    }
+}
+
+fn request(args: Vec<str>) -> str {
+    match bridge.embodied.read_embodied_request(args[0]) catch { bridge.BadArgs { .. } => return "null" } {
+        .List => "[\"list\",\"\",\"\",\"\",null]",
+        .Create { name, request_id, plan } => listed(["\"create\"", "\"\"", quote(name), quote(request_id), plan.json.clone()]),
+        .Begin { action, agent_id, request_id, plan } => listed([quote(action), quote(agent_id), "\"\"", quote(request_id), plan.json.clone()]),
+        .About { action, agent_id } => listed([quote(action), quote(agent_id), "\"\"", "\"\"", "null"]),
+    }
+}
+
+fn pauses(letters: str) -> str {
+    let gate = bridge.embodied.RunPause {}
+    let out: Vec<str> = []
+    let asked: Vec<u64> = []
+    let parked: Option<u64> = .None
+    let stopped = false
+    for i in 0..letters.len() {
+        match letters.byte(i) {
+            'p' => asked.push(gate.pause()),
+            'r' => gate.resume(),
+            'w' => if parked is .None && gate.is_requested() { parked = .Some(gate.park()) },
+            's' => stopped = true,
+            'f' => gate.finish(),
+            _ => {},
+        }
+        if parked is .Some(id) { if gate.may_leave(id, stopped) { parked = .None } }
+        out.push(listed(["${gate.is_requested()}", "${gate.is_requested()}", listed(["${gate.has_parked(id)}" for id in asked]), "${parked is .None}"]))
+    }
+    listed(out)
+}
+
+// ── Letters ────────────────────────────────────────────────────────────────
+
+/// For each code point: whether it can be in a name, its small letters, and whether it ends a word.
+fn letters() -> str {
+    let out: str = ""
+    for c in 0..0x110000u32 {
+        if c >= 0xd800 && c < 0xe000 { continue }
+        let text: str = ""
+        let text = std.text.from_scalar(c)
+        let small = bridge.embodied.small_letters(text)
+        out.push(if bridge.embodied.is_letter_or_number(c) { "1" } else { "0" })
+        out.push(if bridge.embodied.mentions("a$text", "a") { "1" } else { "0" })
+        out.push(if bridge.embodied.trimmed(text).len() == 0 { "1" } else { "0" })
+        for one in small { if small.len() > 1 || one != c { out.push(" $one") } }
+        out.push("\n")
+    }
+    out
+}
+
+/// Two texts, held against each other in every way that names are: `text, name`.
+fn names(args: Vec<str>) -> str {
+    let order = match bridge.embodied.by_units(args[0], args[1]) {
+        .Less => "-1",
+        .Equal => "0",
+        .Greater => "1",
+    }
+    let small: Vec<str> = ["$c" for c in bridge.embodied.small_letters(args[0])]
+    listed(["${bridge.embodied.mentions(args[0], args[1])}", "${bridge.embodied.same_name(args[0], args[1])}", "${bridge.embodied.is_player_name(args[0])}", order, quote(bridge.embodied.trimmed(args[0])), listed(small)])
+}
+
+// ── Whole runs ─────────────────────────────────────────────────────────────
+
+/// What comes back after some time.
+struct Reaction { after: f64 = 0.0, sent: f64 = 0.0, body: str = "" }
+
+fn reactions_in(n: std.json.DocNode, name: str) -> Vec<Reaction> {
+    let out: Vec<Reaction> = []
+    let .Some(list) = n.get(name) else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) { out.push(Reaction { after: number_in(item, "after"), sent: number_in(item, "sent"), body: raw_at(item, "body") }) }
+    // The next one is taken from the end.
+    out.reverse()
+    out
+}
+
+/// A thing under way: when it is over, and what it brings.
+struct Flight { until: f64 = std.f64.INFINITY, body: str = "" }
+
+struct Driver {
+    run: bridge.embodied.Run
+    gate: bridge.embodied.RunPause = bridge.embodied.RunPause {}
+    outside: bridge.embodied.Outside = bridge.embodied.Outside {}
+    now: f64
+    base: f64
+    looks: Vec<Reaction>, glances: Vec<Reaction>, answers: Vec<Reaction>, acts: Vec<Reaction>, saves: Vec<Reaction>
+    /// What others do: when, and what.
+    calls: Vec<(f64, str)>
+    look: Flight = Flight {}, asked: Flight = Flight {}, act: Flight = Flight {}, save: Flight = Flight {}
+    is_glance: bool = false
+    ticket: u64 = 0
+    sent_at: f64 = std.f64.INFINITY
+    is_loading: bool = false
+    command: bridge.embodied.Command = .Jump
+    parked: Option<u64> = .None
+    log: Vec<str> = []
+    is_over: bool = false
+}
+
+fn Driver.note(mut d: Driver, what: str, more: Vec<str>, progress: bool) {
+    let parts: Vec<str> = [quote(what), number(d.now)]
+    for m in more { parts.push(m.clone()) }
+    parts.push(if progress { d.run.progress_json() } else { "null" })
+    d.log.push(listed(parts))
+}
+
+fn Driver.moment(d: Driver) -> bridge.goal.Moment { bridge.goal.Moment { wall: std.f64.floor(d.base + d.now), mono: d.now } }
+
+/// Starts something, and says when it is over.
+fn next_flight(mut list: Vec<Reaction>, now: f64) -> Flight {
+    let r = list.pop() catch { std.NotFound => return Flight {} }
+    Flight { until: now + r.after, body: r.body.clone() }
+}
+
+fn Driver.follow(mut d: Driver, move order: bridge.embodied.Order) {
+    match move order {
+        .Nothing => {},
+        .Load => {
+            d.note("load", [], true)
+            d.is_loading = true
+            d.save = next_flight(mut d.saves, d.now)
+        },
+        .Look => {
+            d.note("look", [], true)
+            d.look = next_flight(mut d.looks, d.now)
+        },
+        .Glance { ticket } => {
+            d.note("glance", [], true)
+            d.ticket = ticket
+            d.is_glance = true
+            d.asked = next_flight(mut d.glances, d.now)
+        },
+        .Ask { ticket, state, choices, context } => {
+            let options = [listed([quote(c.key), quote(c.description)]) for c in choices]
+            d.note("ask", [state, listed(options), quote(context.agent_id), number(context.deadline ?? 0.0), quote(context.first_person_png)], true)
+            d.ticket = ticket
+            d.is_glance = false
+            if d.answers.len() > 0 { d.sent_at = d.now + d.answers[d.answers.len() - 1].sent }
+            d.asked = next_flight(mut d.answers, d.now)
+        },
+        .Act(command) => {
+            let doc = std.json.Doc.parse(command.json()) catch { std.json.Bad { .. } => return }
+            let args = raw_at(doc.root(), "args")
+            if command.shows() { args = "${args[..args.len() - 1]},\"observe_after\":true}" }
+            d.note("act", [quote(command.tool()), if args.len() > 0 { args } else { "{}" }], true)
+            d.command = command
+            d.act = next_flight(mut d.acts, d.now)
+        },
+        .Save(text) => {
+            d.note("save", [quote(text)], true)
+            d.save = next_flight(mut d.saves, d.now)
+        },
+        .Park => {
+            d.note("park", [], true)
+            d.parked = .Some(d.gate.park())
+        },
+        .End(report) => {
+            d.note("end", [report], false)
+            d.is_over = true
+        },
+    }
+}
+
+fn earliest(times: Vec<f64>) -> f64 {
+    let first = std.f64.INFINITY
+    for t in times { first = std.f64.min(first, t) }
+    first
+}
+
+fn Driver.answered(mut d: Driver) -> bridge.embodied.Event fails { std.json.Bad } {
+    let body = d.asked.body.clone()
+    d.asked = Flight {}
+    if d.is_glance { return .Pictured { ticket: d.ticket, glance: reply_of(body)?.glance() } }
+    let doc = std.json.Doc.parse(body)?
+    let n = doc.root()
+    let refusal = text_in(n, "refusal")
+    if refusal.len() > 0 { return .Unanswered { ticket: d.ticket, reason: refusal } }
+    .Answered { ticket: d.ticket, decision: bridge.goal.Decision { choice: text_in(n, "choice"), confidence: number_in(n, "confidence"), model: text_in(n, "model"), input_tokens: if has(n, "inputTokens") { .Some(number_in(n, "inputTokens")) } else { .None } } }
+}
+
+fn Driver.loaded(mut d: Driver) -> bridge.embodied.Event fails { std.json.Bad } {
+    let body = d.save.body.clone()
+    d.save = Flight {}
+    if !d.is_loading { return if body == "true" { .Unsaved("") } else { .Saved } }
+    d.is_loading = false
+    if body == "null" { return .Loaded(bridge.embodied.Memory {}) }
+    let doc = std.json.Doc.parse("{\"t\":$body}")?
+    let m = bridge.embodied.Memory.read(text_in(doc.root(), "t")) catch { std.json.Bad { .. } => return .Unloadable("PLAYER_MEMORY_UNREADABLE") }
+    .Loaded(m)
+}
+
+/// Whether the run is parked and may go on.
+fn Driver.leaves(mut d: Driver) -> bool {
+    let .Some(id) = d.parked else { return false }
+    if !d.gate.may_leave(id, d.outside.is_stopped || d.now >= d.run.ends_mono()) { return false }
+    d.parked = .None
+    d.outside.is_paused = d.gate.is_requested()
+    true
+}
+
+/// Waits for whatever comes next, and says what it was.
+fn Driver.wait(mut d: Driver, wake_at: f64) -> bridge.embodied.Event fails { std.json.Bad } {
+    if d.leaves() { return .Resumed }
+    let called = if d.calls.len() > 0 { d.calls[d.calls.len() - 1].0 } else { std.f64.INFINITY }
+    // A look ends with the time of the run.
+    let cut = if d.look.until < std.f64.INFINITY || d.parked is .Some(_) { d.run.ends_mono() } else { std.f64.INFINITY }
+    let first = earliest([d.look.until, d.asked.until, d.sent_at, d.act.until, d.save.until, called, cut, wake_at])
+    if first == std.f64.INFINITY { fail bad("the run waits for nothing") }
+    d.now = first
+    if first == called {
+        let what = d.calls[d.calls.len() - 1].1.clone()
+        d.calls.truncate(d.calls.len() - 1)
+        match what {
+            "stop" => d.outside.is_stopped = true,
+            "pause" => {
+                let _ = d.gate.pause()
+            },
+            _ => d.gate.resume(),
+        }
+        d.outside.is_paused = d.gate.is_requested()
+    }
+    if d.leaves() { return .Resumed }
+    if d.look.until < std.f64.INFINITY && (d.outside.is_stopped || d.now >= d.run.ends_mono()) {
+        d.look = Flight {}
+        return .Unseen("ABORTED")
+    }
+    if first == d.sent_at {
+        d.sent_at = std.f64.INFINITY
+        let _ = d.run.dispatched()
+        return .Woke
+    }
+    if first == d.asked.until { return d.answered()? }
+    if first == d.look.until {
+        let r = reply_of(d.look.body)?
+        d.look = Flight {}
+        return match try { r.look()? } {
+            .Ok(f) => .Seen(f.clone()),
+            .Err(why) => .Unseen(why.reason.clone()),
+        }
+    }
+    if first == d.act.until {
+        let r = reply_of(d.act.body)?
+        d.act = Flight {}
+        return match try { r.receipt(d.command)? } {
+            .Ok(receipt) => .Acted(receipt.clone()),
+            .Err(why) => .Unacted(why.reason.clone()),
+        }
+    }
+    if first == d.save.until { return d.loaded()? }
+    .Woke
+}
+
+/// `plan, has store, can glance, calls, reactions, base, start`.
+fn whole(args: Vec<str>) -> str fails { std.json.Bad } {
+    let (base, now) = (number_of(args[5]), number_of(args[6]))
+    let doc = std.json.Doc.parse(args[4])?
+    let n = doc.root()
+    let said = std.json.Doc.parse(args[3])?
+    let list = said.root()
+    let calls: Vec<(f64, str)> = []
+    let it = list.elems()
+    while it.next(list) is .Some(c) { calls.push((now + number_in(c, "at"), text_in(c, "what"))) }
+    calls.sort_by({ a, b => bridge.goal.by_number(b.0, a.0) })
+    let at = bridge.goal.Moment { wall: std.f64.floor(base + now), mono: now }
+    let d = Driver {
+        run: bridge.embodied.Run.new(plan_of(args[0])?, bridge.embodied.Gear { has_store: args[1] == "true", can_glance: args[2] == "true" }, at)
+        now, base, calls
+        looks: reactions_in(n, "looks"), glances: reactions_in(n, "glances"), answers: reactions_in(n, "answers"), acts: reactions_in(n, "acts"), saves: reactions_in(n, "saves")
+    }
+    let event: bridge.embodied.Event = .Start
+    for _ in 0..100_000u64 {
+        let wish = d.run.next(move event, d.moment(), d.outside)
+        if wish.drops {
+            d.asked = Flight {}
+            d.sent_at = std.f64.INFINITY
+        }
+        let bridge.embodied.Wish { order, wake_at, .. } = move wish
+        d.follow(move order)
+        if d.is_over { return listed(d.log) }
+        event = d.wait(wake_at ?? std.f64.INFINITY)?
+    }
+    listed(d.log)
+}
+
+fn answer(op: u8, args: Vec<str>) -> str fails { std.json.Bad } {
+    match op {
+        'C' => scene(args)?,
+        'D' => defense(args)?,
+        'R' => role(args)?,
+        'O' => outcome(args)?,
+        'M' => memory(args)?,
+        'F' => reply(args)?,
+        'Q' => request(args),
+        'P' => pauses(args[0]),
+        'V' => "${bridge.embodied.is_usable_picture(args[0])}",
+        'N' => names(args),
+        'L' => letters(),
+        'W' => whole(args)?,
+        'G' => {
+            let png = bridge.draw_glance(args[0]) ?? ""
+            listed([quote(png), "${bridge.embodied.is_usable_picture(png)}"])
+        },
+        'S' => listed([quote(bridge.embodied.EMBODIED_DESCRIPTION), bridge.embodied.EMBODIED_SCHEMA]),
+        _ => "unknown",
+    }
+}
+
+/// Does something with a memory file: `directory, address or empty, what, memory`.
+fn file(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random } {
+    let f = if args[1].len() > 0 { bridge.embodied.MemoryFile.owned(args[0], args[1], "token") } else { bridge.embodied.MemoryFile.hosted(args[0], "agent_a_b") }
+    try {
+        match args[2] {
+            "load" => f.load()?.file_text()?,
+            "save" => {
+                f.save(args[3])?
+                "saved"
+            },
+            _ => {
+                f.remove()?
+                "removed"
+            },
+        }
+    } catch { bridge.goal.Fault { reason } => if reason.len() > 0 { reason } else { "failed" } }
+}
+
+fn run() needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let i = bridge.parity.Input { data }
+    let out = std.bytes.Bytes.new()
+    while i.at < i.data.len() {
+        let op = i.byte()
+        let args: Vec<str> = []
+        for _ in 0..i.word() { args.push(i.text()) }
+        bridge.parity.put_blob(mut out, if op == 'H' { file(args) } else { answer(op, args) catch { std.json.Bad { at, expected, .. } => "Blood cannot read this: $expected at $at" } })
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("parity: $kind $path")
+            return 1
+        },
+    }
+    0
+}

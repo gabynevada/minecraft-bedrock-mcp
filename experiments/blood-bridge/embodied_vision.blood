@@ -1,0 +1,73 @@
+/// Pictures from the player's eyes for the decision service: `src/controller/embodied/vision.ts`.
+namespace bridge.embodied
+
+/// When to look with a picture.
+@derive(Copy) pub struct Vision {
+    pub attempts: u64 = 0
+    pub sent: u64 = 0
+    pub is_disabled: bool = false
+    next_at: f64 = 0.0
+}
+
+/// Whether there is time for a picture before this time.
+fn Vision.is_ready(v: Vision, deadline: f64, now: f64) -> bool { !v.is_disabled && now >= v.next_at && deadline - now >= 500.0 }
+
+/// Begins a look with a picture and says how long it may take.
+fn Vision.begin(mut v: Vision, deadline: f64, now: f64) -> f64 {
+    v.next_at = now + 4000.0
+    v.attempts += 1
+    bridge.goal.least(600.0, bridge.goal.most(1.0, deadline - now - 100.0))
+}
+
+/// Why a picture would help with this question, or empty.
+pub fn vision_reason(f: Frame, offers: Offers, is_stuck: bool) -> str {
+    if f.has_threat() || f.on_ground != .Some(true) { return "" }
+    if is_stuck { return "recovery" }
+    if f.blocks.any({ b => b.distance < 4.0 && (b.kind.contains("door") || b.kind.contains("fence_gate")) }) { return "doorway" }
+    if offers.has("interact") || offers.has("aim_interaction") || offers.has("shelter") { return "interaction" }
+    if offers.has("follow_group") { return "" }
+    if offers.has("check_route") || (offers.has("inspect") && !offers.has("advance") && f.aimed is .None) { return "explore" }
+    ""
+}
+
+const MAX_PICTURE: u64 = 700_000
+
+fn sextet(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { .Some((c - 'A').to_u32()) } else if c >= 'a' && c <= 'z' { .Some((c - 'a').to_u32() + 26) } else if c >= '0' && c <= '9' { .Some((c - '0').to_u32() + 52) } else if c == '+' { .Some(62) } else if c == '/' { .Some(63) } else { .None }
+}
+
+/// One byte of what the base64 text says.
+fn byte_in(data: str, i: u64) -> u8 {
+    let at = i / 3 * 4
+    let bits = 0u32
+    for k in 0..4u64 { bits = (bits << 6) | (sextet(data.byte(at + k)) ?? 0) }
+    ((bits >> ((2 - i % 3) * 8).to_u32()) & 0xff).to_u8()
+}
+
+fn bytes_match(data: str, at: u64, known: [u8]) -> bool {
+    for i in 0..known.len { if byte_in(data, at + i) != known[i] { return false } }
+    true
+}
+
+/// Whether this is a whole PNG in base64 of a size that the decision service takes. `data` is only ever
+/// what the player's own eyes saw, and it is never stored.
+pub fn is_usable_picture(data: str) -> bool {
+    let size = data.len()
+    if size == 0 || size % 4 != 0 || size > MAX_PICTURE { return false }
+    let pads = if data.byte(size - 1) != '=' { 0 } else if data.byte(size - 2) != '=' { 1 } else { 2u64 }
+    for i in 0..size - pads { if sextet(data.byte(i)) is .None { return false } }
+    let count = size / 4 * 3 - pads
+    if count <= 57 { return false }
+    if !bytes_match(data, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]) { return false }
+    if !bytes_match(data, count - 12, [0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]) { return false }
+    for at in [16u64, 20] {
+        if byte_in(data, at) != 0 || byte_in(data, at + 1) != 0 { return false }
+        let side = byte_in(data, at + 2).to_u64() * 256 + byte_in(data, at + 3).to_u64()
+        if side < 280 || side > 1568 { return false }
+    }
+    true
+}
+
+/// Whether both frames show the same from the same pose. Only then does the picture of one fit the
+/// other.
+pub fn is_same_view(a: Frame, b: Frame) -> bool { a.scene == b.scene }
