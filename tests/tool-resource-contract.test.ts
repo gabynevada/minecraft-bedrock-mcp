@@ -109,3 +109,20 @@ test("oversized MCP result is retrievable as bounded resources and measured", as
     stub.mockRestore();
   }
 });
+
+test("a block resource without data from the pack is an error, not an empty resource", async () => {
+  const query = spyOn(h.world, "executeTask").mockImplementation((task) => ({
+    id: task.id,
+    statusCode: 0,
+    statusMessage: "",
+  }));
+  try {
+    for (const uri of [
+      "minecraft://blocks/minecraft:stone",
+      "minecraft://block-catalog/_/0",
+    ])
+      expect((await h.client.readResource(uri)).error).toBeDefined();
+  } finally {
+    query.mockRestore();
+  }
+});
