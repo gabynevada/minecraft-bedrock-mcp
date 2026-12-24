@@ -479,15 +479,10 @@ export class Tactics<M extends string = never, E = unknown> {
         { details: { attempt, profile } },
         null
       );
+      const left = this.o.expiresAt - Date.now();
+      const patience = Math.min(5000, 15000 - (started - recoveryStart));
       const timeout = AbortSignal.timeout(
-        Math.max(
-          1,
-          Math.min(
-            5000,
-            this.o.expiresAt - Date.now(),
-            15000 - (started - recoveryStart)
-          )
-        )
+        Math.max(1, Math.min(patience, left))
       );
       const signal = AbortSignal.any([this.o.signal, timeout]);
       let abort!: () => void;
@@ -523,6 +518,9 @@ export class Tactics<M extends string = never, E = unknown> {
           reason,
           elapsed_ms: performance.now() - started,
         });
+        // The goal's own time ran out, not the observation's.
+        if (reason === "OBSERVATION_TIMEOUT" && left <= patience)
+          throw new Error("CONTROL_LIMIT", { cause: error });
         if (
           !OBSERVATION_TRANSIENTS.has(reason) ||
           attempt >= 3 ||

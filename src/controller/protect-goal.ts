@@ -7,6 +7,7 @@ import {
   prepareCombatant,
   restockWanted,
   runSessions,
+  revoke,
 } from "./persistent.js";
 import {
   ProtectController,
@@ -87,7 +88,7 @@ function runProtect(goal: ProtectGoal, run: GoalRun): Promise<ControlResult> {
           }
         );
       } finally {
-        await run.agents.protection(status.agent_id, null);
+        await revoke(() => run.agents.protection(status.agent_id, null));
       }
     },
     recovering: (result) => {
