@@ -1,0 +1,116 @@
+/// Temporary ticking areas, which keep a box loaded so that a call works away from players. Matches
+/// `src/utils/integration/ensure-loaded.ts`.
+namespace bridge
+
+/// How long new chunks get to load when the pack cannot say that they are ready.
+const SETTLE_NS: u64 = 800_000_000
+
+/// A box between two corners, both included, of any size.
+@derive(Copy)
+struct AreaBox { low: bridge.render.Vec3, high: bridge.render.Vec3 }
+
+/// The smallest box around some points.
+fn AreaBox.around(points: Vec<bridge.render.Vec3>) -> AreaBox {
+    let low = points[0]
+    let high = points[0]
+    // Unlike `min` and `max`, these keep NaN, as in JavaScript.
+    for p in points {
+        low = bridge.render.Vec3 { x: std.f64.minimum(low.x, p.x), y: std.f64.minimum(low.y, p.y), z: std.f64.minimum(low.z, p.z) }
+        high = bridge.render.Vec3 { x: std.f64.maximum(high.x, p.x), y: std.f64.maximum(high.y, p.y), z: std.f64.maximum(high.z, p.z) }
+    }
+    AreaBox { low, high }
+}
+
+/// The box between two ordered corners.
+fn AreaBox.between(low: Cell, high: Cell) -> AreaBox {
+    AreaBox {
+        low: bridge.render.Vec3 { x: low.x.to_f64(), y: low.y.to_f64(), z: low.z.to_f64() }
+        high: bridge.render.Vec3 { x: high.x.to_f64(), y: high.y.to_f64(), z: high.z.to_f64() }
+    }
+}
+
+/// The corners as a command names them.
+fn AreaBox.corners(b: AreaBox) -> str {
+    let low = "${show_number(b.low.x)} ${show_number(b.low.y)} ${show_number(b.low.z)}"
+    "$low ${show_number(b.high.x)} ${show_number(b.high.y)} ${show_number(b.high.z)}"
+}
+
+/// Whether every chunk of the box is loaded. A pack that cannot tell counts as no.
+fn AreaBox.is_loaded(b: AreaBox, hub: Shared<Mutex<State>>, link: Link) -> bool needs { std.sys.Clock } {
+    if !Shared.with_mutex(hub, { s => s.features.readiness }) { return false }
+    let probe = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${point_json(b.low)},\"to\":${point_json(b.high)}"
+    try {
+        let got = ask_on(hub, link, "", probe)?
+        !got.failed && is_set(std.json.Cursor.new(got.data), "loaded")
+    } catch { Outcome { .. } => false }
+}
+
+/// A box that one call keeps loaded, if the game allowed that.
+struct HeldArea {
+    name: str
+    link: Link
+    held: bool
+    /// Whether the area may exist although nothing confirmed it.
+    unsure: bool
+}
+
+/// [[ask_on]] even when the client has hung up.
+fn ask_anyway(hub: Shared<Mutex<State>>, link: Link, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    raise_shield(hub)
+    defer lower_shield(hub)
+    ask_on(hub, link, "", task)?
+}
+
+/// A name for a ticking area that no other call uses, even one in the same millisecond.
+fn area_name(hub: Shared<Mutex<State>>) -> str needs { std.sys.Clock } {
+    let serial = Shared.with_mutex(hub, { mut s =>
+        s.next_id += 1
+        s.next_id
+    })
+    "mcpld_${base36(wall_ms().to_u64())}_${base36(serial)}"
+}
+
+fn base36(n: u64) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rest = n / 36
+    let last = (n % 36)
+    let out: str = if rest > 0 { base36(rest) } else { "" }
+    out.push(digits[last..last + 1])
+    out
+}
+
+/// Adds an area and waits until its chunks are loaded, or long enough that they should be. Without
+/// the area the caller's work still goes ahead. The area goes again when the client hangs up.
+fn AreaBox.hold(b: AreaBox, hub: Shared<Mutex<State>>, link: Link) -> HeldArea needs { std.sys.Clock } fails { WorldChanged } {
+    let name = area_name(hub)
+    // Listed first, so that it is removed when the same world comes back after a lost connection.
+    Shared.with_mutex(hub, { mut s => s.areas.push(name.clone()) })
+    let held = false
+    let unsure = false
+    let add = command_task("tickingarea add ${b.corners()} $name")
+    try { held = !ask_anyway(hub, link, add)?.failed } catch {
+        Outcome { .. } => unsure = true,
+    }
+    if !held && !unsure { Shared.with_mutex(hub, { mut s => s.forget_area(name) }) }
+    let area = HeldArea { name, link, held, unsure }
+    errdefer area.release(hub)
+    if link.is_over(hub) { fail WorldChanged {} }
+    if held {
+        let started = std.sys.Clock.now()
+        let ready = b.is_loaded(hub, link)
+        let spent = std.sys.Clock.now() - started
+        let rest = if ready || spent >= SETTLE_NS { 0.0 } else { (SETTLE_NS - spent).to_f64() / 1.0e9 }
+        if !link.sleep(hub, rest) { fail WorldChanged {} }
+    }
+    area
+}
+
+/// Removes the area. One that cannot be removed now stays listed, so that it goes when the same
+/// world comes back or the bridge shuts down.
+fn HeldArea.release(a: HeldArea, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+    // An unanswered add may still have worked, and removing a missing area does no harm.
+    if (!a.held && !a.unsure) || a.link.is_lost(hub) { return }
+    let remove = command_task("tickingarea remove ${a.name}")
+    let gone = try { !ask_anyway(hub, a.link, remove)?.failed } catch { Outcome { .. } => false }
+    if gone { Shared.with_mutex(hub, { mut s => s.forget_area(a.name) }) }
+}

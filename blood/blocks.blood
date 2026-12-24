@@ -1,0 +1,172 @@
+/// The `blocks` tool: typed block edits in the overworld, as in `src/tools/core/blocks.ts`.
+namespace bridge
+
+const BLOCKS_DESCRIPTION: str = "Edit overworld blocks: set_block(x,y,z,block_id,states?,mode?), fill_area(x,y,z,x2,y2,z2,block_id,states?,mode?), get_top_solid_block(x?,z?,y?). Coordinates are integers; Y -64..319, fills at most 32768 inclusive cells, either corner order. states is a typed map (string/number/boolean), never inline in block_id. keep preserves non-air; destroy drops replaced blocks; hollow clears the interior; outline preserves it. For reads use block_query or scan. sequence accepts 1-100 typed steps, preflighted before edits."
+const BLOCKS_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","oneOf":[{"type":"object","properties":{"action":{"type":"string","const":"set_block"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"block_id":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"},"states":{"type":"object","propertyNames":{"type":"string","minLength":1},"additionalProperties":{"type":["string","number","boolean"]}},"mode":{"type":"string","enum":["replace","keep","destroy"]}},"required":["action","x","y","z","block_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"fill_area"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"x2":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y2":{"type":"integer","minimum":-64,"maximum":319},"z2":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"block_id":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"},"states":{"type":"object","propertyNames":{"type":"string","minLength":1},"additionalProperties":{"type":["string","number","boolean"]}},"mode":{"type":"string","enum":["replace","keep","destroy","hollow","outline"]}},"required":["action","x","y","z","x2","y2","z2","block_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_top_solid_block"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["action"],"additionalProperties":false}]}"#
+
+const BLOCKS_ERROR: str = "Block operation error: "
+const MAX_FILL_VOLUME: f64 = 32768.0
+
+/// A checked write between two ordered corners.
+struct Edit {
+    fill: bool
+    from: Cell
+    to: Cell
+    block: str
+    /// JSON text, empty when the caller gave none.
+    states: str = ""
+    /// Empty when the caller gave none, which means `replace`.
+    mode: str = ""
+}
+
+fn Edit.read(args: Fields, fill: bool) -> Edit fails { BadArgs } {
+    if fill {
+        args.only(["action", "x", "y", "z", "x2", "y2", "z2", "block_id", "states", "mode"])?
+    } else {
+        args.only(["action", "x", "y", "z", "block_id", "states", "mode"])?
+    }
+    let a = read_cell(args, SAFE_INT)?
+    let b = a
+    if fill {
+        b = Cell {
+            x: need(args.whole("x2", -SAFE_INT, SAFE_INT)?, "x2")?
+            y: need(args.whole("y2", MIN_Y, MAX_Y)?, "y2")?
+            z: need(args.whole("z2", -SAFE_INT, SAFE_INT)?, "z2")?
+        }
+    }
+    let block = with_namespace(read_block_id(args, "block_id")?)
+    let states = if args.raw("states") is .Some(raw) { read_states(raw, "states")?.json() } else { "" }
+    let mode = if fill {
+        args.word("mode", ["replace", "keep", "destroy", "hollow", "outline"])? ?? ""
+    } else {
+        args.word("mode", ["replace", "keep", "destroy"])? ?? ""
+    }
+    let cells = volume(a, b)
+    if cells > MAX_FILL_VOLUME { fail BadArgs { why: "Area too large (${js_number(cells)} blocks). Maximum is 32768 blocks." } }
+    Edit {
+        fill
+        from: Cell { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+        to: Cell { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+        block
+        states
+        mode
+    }
+}
+
+fn Edit.task(e: Edit) -> str {
+    let task = Fields {}
+    task.set_str("type", "blockWriteOp")
+    task.set_str("op", if e.fill { "fill" } else { "set" })
+    task.set_str("blockId", e.block)
+    if e.fill {
+        task.set("from", e.from.json())
+        task.set("to", e.to.json())
+    } else {
+        task.set("location", e.from.json())
+    }
+    if e.states.len() > 0 { task.set("blockStates", e.states) }
+    if e.mode.len() > 0 { task.set_str("mode", e.mode) }
+    task_fields(task)
+}
+
+/// The result of a confirmed write. `placed` is only read for fills.
+fn Edit.outcome(e: Edit, placed: f64, now: i64) -> Outcome {
+    let mode = if e.mode.len() > 0 { e.mode.clone() } else { "replace" }
+    let data = Fields {}
+    data.set_str("action", if e.fill { "fill_area" } else { "set_block" })
+    if !e.fill {
+        data.set("timestamp", "$now")
+        let kept = if mode == "keep" { "; existing non-air blocks preserved" } else { "" }
+        return done("Processed ${e.block} at (${e.from.x}, ${e.from.y}, ${e.from.z}) with mode $mode$kept", data)
+    }
+    let count = js_number(placed)
+    data.set("result", count)
+    data.set("volume", count)
+    data.set("from", e.from.json())
+    data.set("to", e.to.json())
+    data.set("timestamp", "$now")
+    done("Filled $count cells with mode $mode", data)
+}
+
+/// Sends the write once and returns how many cells it placed.
+fn Edit.write(e: Edit, hub: Shared<Mutex<State>>, link: Link) -> f64 needs { std.sys.Clock } fails { Outcome } {
+    let modes = Shared.with_mutex(hub, { s => s.features.write_modes })
+    if !modes && e.mode.len() > 0 && e.mode != "replace" {
+        let why = "Connected behavior pack does not support block placement modes; rebuild and redeploy it."
+        fail not_started("$BLOCKS_ERROR$why", "BLOCK_MODES_UNSUPPORTED", true)
+    }
+    let got = ask_on(hub, link, BLOCKS_ERROR, e.task())?
+    if got.failed { fail failed("$BLOCKS_ERROR${got.message}") }
+    if !e.fill { return 1.0 }
+    number_in(need_data(got, BLOCKS_ERROR)?, "placed") ?? fail failed("$BLOCKS_ERROR$BAD_RESULT")
+}
+
+/// The connection was lost before anything was written.
+fn edit_not_started() -> Outcome { not_started("$BLOCKS_ERROR$WORLD_CHANGED", "WORLD_CHANGED", false) }
+
+/// Writes while the area is held. New chunks can take seconds to come up, so a write that the pack
+/// refused is tried again. One with an unknown effect never is, and neither is one without an area.
+/// When the connection ends meanwhile, the last refusal says best what became of the write.
+fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>, link: Link, held: bool) -> f64 needs { std.sys.Clock } fails { Outcome } {
+    let last = failed("")
+    for wait_s in [0.0f64, 0.8, 1.5, 2.5, 4.0] {
+        if !link.sleep(hub, wait_s) { fail if wait_s == 0.0 { edit_not_started() } else { last } }
+        try { return e.write(hub, link)? } catch { refused => last = refused }
+        if !held || last.outcome == "unknown" { break }
+    }
+    fail last
+}
+
+/// Writes with a temporary ticking area over the target, so that it works away from players.
+/// Without the area the write still goes ahead, once.
+fn Edit.run(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } fails { Outcome } {
+    let link = current_link(hub)
+    let area = AreaBox.between(e.from, e.to).hold(hub, link) catch { WorldChanged {} => fail edit_not_started() }
+    let result = try { Result<f64, Outcome>.Ok(e.write_held(hub, link, area.held)?) } catch {
+        why => .Err(why),
+    }
+    area.release(hub)
+    match move result {
+        .Ok(placed) => placed,
+        .Err(why) => fail why,
+    }
+}
+
+fn blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
+{
+    let action = need(args.word("action", ["set_block", "fill_area", "get_top_solid_block", "sequence"])?, "action")?
+    if action == "sequence" {
+        let steps = own_steps("blocks", args, [])?
+        need_world(hub, .Some(false))?
+        return run_steps(hub, steps, Caller {})
+    }
+    if action == "get_top_solid_block" { return top_block(hub, args)? }
+    let edit = Edit.read(args, action == "fill_area")?
+    need_world(hub, .Some(false))?
+    let placed = edit.run(hub)?
+    edit.outcome(placed, wall_ms())
+}
+
+/// The task that finds the highest solid block at x,z (0,0 by default) at or below y.
+fn top_task(args: Fields) -> str fails { BadArgs } {
+    args.only(["action", "x", "y", "z"])?
+    let x = args.whole("x", -SAFE_INT, SAFE_INT)?
+    let y = args.whole("y", MIN_Y, MAX_Y)?
+    let z = args.whole("z", -SAFE_INT, SAFE_INT)?
+    if x.is_some() != z.is_some() || (y.is_some() && x.is_none()) {
+        fail BadArgs { why: "Provide both x and z, with optional y, or omit all coordinates." }
+    }
+    "\"type\":\"dimQuery\",\"query\":\"getTopSolidBlock\",\"x\":${x ?? 0},\"z\":${z ?? 0},\"yMax\":${y ?? MAX_Y}"
+}
+
+fn top_block(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    let task = top_task(args)?
+    need_world(hub, .Some(false))?
+    let found = need_data(ask_ok(hub, BLOCKS_ERROR, task)?, BLOCKS_ERROR)?
+    let data = Fields {}
+    data.set_str("action", "get_top_solid_block")
+    data.set("result", found)
+    data.set("timestamp", "${wall_ms()}")
+    done("Top solid block query completed", data)
+}

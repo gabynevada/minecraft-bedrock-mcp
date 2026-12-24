@@ -1,0 +1,351 @@
+/// The HTTP API that the unmodified Minecraft behavior pack polls.
+namespace bridge
+
+const PACK_BODY_LIMIT: u64 = 8_388_608
+/// How long an idle poll is held open, so new work leaves at once instead of on the next tick.
+const POLL_HOLD_NS: u64 = 400_000_000
+
+/// How long the reply to a result waits for the caller's next read.
+const OFFER_WAIT_NS: u64 = 12_000_000
+/// After work arrives for a waiting pack, how long to gather more of the same burst.
+const BURST_MS: i64 = 4
+const REVISION: u64 = 2
+const LIMITS: str = r#"{"resultBytes":8388608,"results":512,"roster":256,"controlBytes":524288}"#
+
+/// Whether the pack's registration names exactly our revision and limits.
+fn speaks_revision(hello: std.json.Cursor) -> bool {
+    try {
+        let limits = hello.field("limits")?
+        hello.field("protocolRevision")?.as_u64()? == REVISION
+            && limits.field("resultBytes")?.as_u64()? == PACK_BODY_LIMIT
+            && limits.field("results")?.as_u64()? == 512
+            && limits.field("roster")?.as_u64()? == 256
+            && limits.field("controlBytes")?.as_u64()? == 524_288
+            && hello.field("capabilities")?.field("resultReceipts")?.as_bool()?
+            && hello.field("capabilities")?.field("readDispatch")?.as_bool()?
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn flag(capabilities: Option<std.json.Cursor>, key: str) -> bool {
+    let all = capabilities ?? return false
+    let given = member(all, key) ?? return false
+    given.as_bool() ?? false
+}
+
+/// What the pack says it can do. A feature without the one it builds on does not count.
+fn read_features(hello: std.json.Cursor) -> Features {
+    let c = member(hello, "capabilities")
+    let regions = flag(c, "regionReads")
+    let uniform = regions && flag(c, "uniformRegions")
+    let bulk_writes = flag(c, "bulkBlockWrites")
+    Features {
+        regions
+        uniform
+        ranges: regions && flag(c, "regionRanges")
+        sparse: uniform && flag(c, "sparseRegions")
+        readiness: flag(c, "regionReadiness")
+        compact: flag(c, "compactReads")
+        entity_groups: flag(c, "ownedEntityGroups")
+        biomes: flag(c, "biomes")
+        material_defaults: flag(c, "materialDefaults")
+        bulk_writes
+        small_batches: bulk_writes && flag(c, "smallWriteBatches")
+        guarded_writes: bulk_writes && flag(c, "guardedWrites")
+        write_modes: flag(c, "blockWriteModes")
+        agent_events: flag(c, "agentEvents")
+        job_events: flag(c, "agentEvents") && flag(c, "jobEvents")
+        first_offer: flag(c, "initialReadDispatch")
+        guarded_views: flag(c, "guardedViews") && flag(c, "compactReads") && flag(c, "regionReadiness")
+    }
+}
+
+/// A text member, or `None` when it is absent or `null`.
+fn text_member(c: std.json.Cursor, key: str) -> Option<str> {
+    let given = member(c, key) ?? return .None
+    try { Option.Some(given.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn read_player(p: std.json.Cursor) -> Player fails { std.json.Bad } {
+    Player {
+        name: p.field("name")?.as_str()?
+        id: text_member(p, "uniqueId") ?? ""
+        is_local: flag(.Some(p), "isLocalPlayer")
+        raw_name: text_member(p, "rawName") ?? ""
+        uuid: text_member(p, "uuid")
+        device_id: text_member(p, "deviceId")
+        xuid: text_member(p, "xuid")
+        is_valid: flag(.Some(p), "isValid")
+        is_loaded: flag(.Some(p), "isLoaded")
+    }
+}
+
+fn read_players(given: std.json.Cursor) -> Vec<Player> fails { std.json.Bad } {
+    let list = given
+    let out: Vec<Player> = []
+    while list.next_elem()? is .Some(p) { out.push(read_player(p)?) }
+    out
+}
+
+fn roster_of(body: std.json.Cursor) -> i64 {
+    match member(body, "rosterRevision") {
+        .Some(n) => n.as_i64() ?? -1,
+        .None => -1,
+    }
+}
+
+fn read_registration(body: [u8]) -> Registration fails { std.json.Bad } {
+    let hello = std.json.Cursor.new(body)
+    let local = match member(hello, "localPlayer") {
+        .Some(p) => if p.kind()? is .Object { Option.Some(read_player(p)?) } else { Option<Player>.None },
+        .None => Option<Player>.None,
+    }
+    let generation: Option<str> = if speaks_revision(hello) { .Some(hello.field("generation")?.as_str()?) } else { .None }
+    // Only a pack with managed players names its world for them, and an older one only for them.
+    let job_world = if flag(member(hello, "capabilities"), "simulatedPlayer") {
+        generation.clone() ?? text_member(hello, "agentGeneration") ?? ""
+    } else { "" }
+    Registration {
+        local
+        world: hello.field("worldName")?.as_str()?
+        players: read_players(hello.field("players")?)?
+        roster: roster_of(hello)
+        generation
+        features: read_features(hello)
+        job_world
+    }
+}
+
+/// Files every result in `body` and returns the IDs a caller was waiting for. A body is an array,
+/// or `{"generation":..,"results":[..]}` on revision 2. A result of the offer that the pack has `seen`
+/// closes it.
+fn file_results(mut s: State, body: [u8], seen: str) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let list = if root.kind()? is .Array { root } else { root.field("results")? }
+    let filed: Vec<str> = []
+    while list.next_elem()? is .Some(item) {
+        let id = item.field("id")?.as_str()?
+        let raw = std.text.from_utf8_lossy(item.raw()?)
+        if s.offer is .Some(o) && o.id == seen && o.tasks.any({ t => t.id == id }) { let _ = s.confirm_offer(seen) }
+        if s.complete(id, move raw) { filed.push(id) }
+    }
+    filed
+}
+
+/// Applies a join, leave or update. Chat and other events are not used.
+fn apply_event(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
+    let event = std.json.Cursor.new(body)
+    let kind = event.field("type")?.as_str()?
+    if kind != "playerJoin" && kind != "playerLeave" && kind != "playerUpdate" { return }
+    let name = event.field("playerName")?.as_str()?
+    let player = match member(event, "player") {
+        .Some(p) => read_player(p)?,
+        .None => Player { name: name.clone(), id: "" },
+    }
+    let known = s.player_changed(move player, kind != "playerLeave", roster_of(event))
+    if known && kind == "playerJoin" && name.len() > 0 { s.greet("§b[MCP Server] §fWelcome, $name! The AI assistant is available.", now) }
+}
+
+/// On revision 2, metrics carry the full player list, which repairs any missed event.
+fn apply_metrics(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
+    let metrics = std.json.Cursor.new(body)
+    let ticks = read_ticks(metrics)?
+    s.pace.observe(ticks, now)
+    s.meter.observe(ticks, metrics)
+    if s.generation is .None { return }
+    if member(metrics, "players") is .Some(list) { s.see_players(read_players(list)?, roster_of(metrics)) }
+}
+
+priv enum Turn { Stale, Wait, Body(str) }
+
+/// The reply to one poll. A pack that sends its token understands held polls and offers; any
+/// other gets an immediate answer.
+fn poll(hub: Shared<Mutex<State>>, token: Option<str>, seen: str) -> str needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let waited = false
+    loop {
+        let now = std.sys.Clock.now()
+        let hold = token is .Some(_) && now - started < POLL_HOLD_NS
+        if waited && hold && Shared.with_mutex(hub, { s => s.queued() > 0 }) {
+            std.sys.Clock.sleep(std.time.millis(BURST_MS))
+        }
+        let turn = Shared.with_mutex(hub, { mut s =>
+            if !s.knows(token) { return Turn.Stale }
+            s.last_poll_ns = now
+            s.clear_due_cameras(now)
+            let _ = s.confirm_offer(seen)
+            if s.open_offer() is .Some(repeat) {
+                return Turn.Body("{\"tasks\":[],\"connected\":true,\"dispatch\":$repeat}")
+            }
+            if hold && s.queued() == 0 { return Turn.Wait }
+            Turn.Body(s.answer_poll(now, token is .Some(_) && s.features.first_offer))
+        })
+        match turn {
+            .Stale => return "{\"tasks\":[],\"connected\":false}",
+            .Body(text) => return text.clone(),
+            .Wait => {
+                waited = true
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+        }
+    }
+}
+
+/// Files results. When the pack asked for more work, the reply may carry the next reads, which
+/// saves a trip through the game loop.
+fn take_results(hub: Shared<Mutex<State>>, body: [u8], seen: str, wants_more: bool) -> str
+    needs { std.sys.Clock } fails { std.json.Bad }
+{
+    let started = std.sys.Clock.now()
+    let filed = Shared.with_mutex(hub, { mut s =>
+        s.last_poll_ns = started
+        file_results(mut s, body, seen)?
+    })
+    if !wants_more || filed.len() == 0 { return "{\"ok\":true}" }
+    let parent = filed[filed.len() - 1].clone()
+    let waiting = false
+    loop {
+        let waited = std.sys.Clock.now() - started
+        if waiting && Shared.with_mutex(hub, { s => s.queued() > 0 }) { std.sys.Clock.sleep(std.time.millis(BURST_MS)) }
+        let offer = Shared.with_mutex(hub, { mut s =>
+            if s.open_offer() is .Some(repeat) {
+                // Only a repeat of the same result may see an offer again.
+                let mine = filed.contains(s.offer_parent())
+                return if mine { Option.Some(repeat.clone()) } else { Option<str>.Some("") }
+            }
+            if s.queued() > 0 { return Option.Some(s.make_offer(parent, started + waited) ?? "") }
+            Option<str>.None
+        })
+        if offer is .Some(text) {
+            return if text.len() > 0 { "{\"ok\":true,\"dispatch\":$text}" } else { "{\"ok\":true}" }
+        }
+        if waited >= OFFER_WAIT_NS { return "{\"ok\":true}" }
+        waiting = true
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+fn reply_json(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json")
+}
+
+/// Whether a request that changes state comes from the registered pack.
+fn from_pack(hub: Shared<Mutex<State>>, req: http.Request) -> bool {
+    let token = req.bearer()
+    let claimed = member(std.json.Cursor.new(req.body_bytes()), "generation")
+    Shared.with_mutex(hub, { s =>
+        if !s.knows(token) { return false }
+        match s.generation {
+            .Some(current) => if claimed is .Some(given) { (given.as_str() ?? "") == current } else { false },
+            .None => true,
+        }
+    })
+}
+
+/// Files what the pack reports about players and jobs. Unlike other requests, this one always needs
+/// the token.
+fn take_reports(hub: Shared<Mutex<State>>, req: http.Request) -> http.Response {
+    let (body, token) = (req.body_bytes(), req.bearer())
+    let world = text_member(std.json.Cursor.new(body), "generation")
+    Shared.with_mutex(hub, { mut s =>
+        if token is .None || !s.features.agent_events || !s.knows(token) { return reply_json(401, "{\"error\":\"unauthorized\"}") }
+        if body.len() > REPORT_BYTES { return reply_json(500, "{\"error\":\"Error: Request body too large\"}") }
+        if world is .None || world != s.receipt_world() { return reply_json(409, "{\"error\":\"stale generation\"}") }
+        try {
+            apply_agent_events(mut s, body)?
+            reply_json(200, "{\"ok\":true}")
+        } catch {
+            std.json.Bad { .. } => reply_json(400, "{\"error\":\"invalid agent events\"}"),
+            BadReport {} => reply_json(400, "{\"error\":\"invalid agent events\"}"),
+        }
+    })
+}
+
+fn stale_reply() -> http.Response { reply_json(409, "{\"error\":\"stale registration\"}") }
+
+/// The pack's requests. Workers answer them, because a held poll must not keep the end of a job, on
+/// another connection, waiting.
+layer PackRoutes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/api/hello", 1, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/api/poll", 2, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/results", 3, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/api/status", 4, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/disconnect", 5, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/event", 6, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/metrics", 7, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/api/agent-events", 8, http.BodyPlan.Worker {})?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(if meta.match_status == 405 {
+            reply_json(405, "{\"error\":\"method not allowed\"}")
+        } else {
+            reply_json(404, "{\"error\":\"not found\"}")
+        })
+    }
+}
+
+layer PackWorker(hub: Shared<Mutex<State>>): http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(answer_pack(hub, meta.route_id, req))
+    }
+}
+
+/// Answers one request of the pack.
+fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match route {
+        1 => {
+            let r = read_registration(req.body_bytes()) catch {
+                std.json.Bad { .. } => return reply_json(400, "{\"error\":\"unsupported registration\"}"),
+            }
+            let f = r.features
+            let extra: str = if r.generation is .Some(_) {
+                ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":${f.first_offer},\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"compactReads\":${f.compact},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"simulatedPlayer\":${r.job_world.len() > 0},\"agentEvents\":${f.agent_events},\"jobEvents\":${f.job_events}}"
+            } else { "" }
+            let wall = std.sys.Clock.wall()
+            let token = Shared.with_mutex(hub, { mut s =>
+                s.register(r.clone(), now, wall)
+                s.token.clone()
+            })
+            reply_json(200, "{\"ok\":true,\"agentEventToken\":\"$token\"$extra}")
+        },
+        2 => reply_json(200, poll(hub, req.header("x-mcp-poll"), req.header("x-mcp-dispatch") ?? "")),
+        3 => {
+            if !from_pack(hub, req) { return stale_reply() }
+            let next = req.header("x-mcp-next")
+            let current = if next is .Some(_) { Shared.with_mutex(hub, { s => s.knows(next) }) } else { false }
+            let done = take_results(hub, req.body_bytes(), req.header("x-mcp-dispatch") ?? "", current) catch {
+                std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid results\"}"),
+            }
+            reply_json(200, move done)
+        },
+        4 => Shared.with_mutex(hub, { mut s =>
+            let world: str = std.json.encode(s.world)
+            reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()},\"pendingBytes\":${s.waiting_bytes()},\"performance\":${s.performance_json(now)}}")
+        }),
+        5 => {
+            // A world that already has a successor must not disconnect it.
+            if !from_pack(hub, req) { return stale_reply() }
+            Shared.with_mutex(hub, { mut s => s.disconnect("pack signalled disconnect") })
+            reply_json(200, "{\"ok\":true}")
+        },
+        8 => take_reports(hub, req),
+        6 | 7 => {
+            if !from_pack(hub, req) { return stale_reply() }
+            try {
+                Shared.with_mutex(hub, { mut s =>
+                    if route == 7 { s.last_poll_ns = now }
+                    match route {
+                        6 => apply_event(mut s, req.body_bytes(), now)?,
+                        _ => apply_metrics(mut s, req.body_bytes(), now)?,
+                    }
+                })
+            } catch {
+                std.json.Bad { .. } => return reply_json(400, if route == 7 { "{\"error\":\"invalid metrics\"}" } else { "{\"error\":\"invalid event\"}" }),
+            }
+            reply_json(200, "{\"ok\":true}")
+        },
+        _ => reply_json(200, "{\"ok\":true}"),
+    }
+}

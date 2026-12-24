@@ -1,0 +1,148 @@
+/// Which call a thread works for, as `agentContext` does in the TypeScript bridge.
+///
+/// A worker answers one request at a time and tools queue their tasks on its thread, so the thread
+/// names the call. The queue then knows whose turn it is, a call never goes on in another world, and
+/// one whose client has hung up stops at its next task.
+namespace bridge
+
+/// A request that a worker answers.
+struct ActiveCall {
+    thread: u64
+    request: u64
+    /// Whose call it is. Its link holds the connection that the call began with, and its ticket.
+    caller: Caller
+    /// Whether the client has hung up.
+    gone: bool = false
+    /// Above zero while the call does something that must end even without its client.
+    shields: u64 = 0
+    /// The read that it does for others too, or 0. See [[SharedRead]].
+    reading: u64 = 0
+    /// The action of a player that it waits for.
+    acting: Option<Acting> = .None
+}
+
+/// An action that must stop when its client hangs up. `caller` asked for it with `request`.
+struct Acting { caller: Caller, request: Fields }
+
+/// Why no worker begins with a request.
+@derive(Copy)
+enum Unadmitted {
+    /// The client has already hung up.
+    Gone
+    ProfileChanged
+    Full
+}
+
+fn ActiveCall.link(c: ActiveCall) -> Link { c.caller.link ?? Link { epoch: 0, connected: false } }
+
+/// Starts the work on a request of `who`, unless its client has already hung up or there is no room.
+/// See [[State.admit]]. [[State.end_call]] ends it.
+fn State.begin_call(mut s: State, request: u64, who: Caller, name: str, profile: str, fresh: str, now: u64) -> Caller fails { Unadmitted } {
+    if s.early_hang_ups.find_index({ r => r == request }) is .Some(i) {
+        let _ = s.early_hang_ups.swap_remove(i) ?? 0
+        fail Unadmitted.Gone
+    }
+    s.expire(now)
+    let caller = s.admit(who, name, profile, fresh, now) catch {
+        why => {
+            s.answered.push(request)
+            fail why
+        },
+    }
+    caller.link = .Some(Link { epoch: s.epoch, connected: s.connected, ticket: s.open_ticket(request) })
+    s.calls.push(ActiveCall { thread: std.perf.thread_id(), request, caller: caller.clone() })
+    caller
+}
+
+/// Ends it. The server says later that the reply is out, unless the client has already gone. A reply
+/// may open a stream, which goes on without the worker.
+fn State.end_call(mut s: State, request: u64, reply: Reply, now: u64) {
+    let i = s.calls.find_index({ c => c.request == request }) ?? return
+    let call = s.calls.swap_remove(i) ?? return
+    s.close_ticket(call.link().ticket)
+    let owner = call.caller.controller.clone()
+    if !call.gone {
+        s.answered.push(request)
+        if reply.stream is .Open(id) { s.listeners.push(Listener { request, owner: owner.clone(), id: id.clone(), first: reply.body.clone(), last_ns: now }) }
+        s.touch(owner, now)
+    }
+    s.drop_unused(owner)
+}
+
+/// The server is done with a request: the reply is out, or the client hung up. One that the full queue
+/// `refused` never had a worker.
+fn State.close_request(mut s: State, request: u64, refused: bool, now: u64) {
+    if s.listeners.find_index({ l => l.request == request }) is .Some(i) {
+        let owner = s.listeners[i].owner.clone()
+        s.listeners.retain({ l => l.request != request })
+        s.touch(owner, now)
+    }
+    if s.answered.find_index({ r => r == request }) is .Some(i) {
+        let _ = s.answered.swap_remove(i) ?? 0
+    } else if s.calls.find_index({ c => c.request == request }) is .Some(i) {
+        s.calls[i].gone = true
+        s.hang_up(request)
+        s.touch(s.calls[i].caller.controller.clone(), now)
+        if s.calls[i].reading > 0 { s.quit_read(s.calls[i].reading) }
+        // Now, and not when the thread of the call wakes up: what the client asks next comes after this.
+        if s.calls[i].shields == 0 { s.cancel_acting(i, now) }
+    } else if !refused {
+        // No worker has taken it yet.
+        s.early_hang_ups.push(request)
+    }
+}
+
+/// How many requests of a controller, or of all when `key` is empty, still count.
+fn State.open_requests(s: State, key: str) -> u64 {
+    s.calls.fold(0u64, { n, c => if !c.gone && (key.len() == 0 || c.caller.controller == key) { n + 1 } else { n } })
+        + s.listeners.fold(0u64, { n, l => if key.len() == 0 || l.owner == key { n + 1 } else { n } })
+}
+
+/// The call of this thread, if it works for one, or the one that the thread acts for.
+fn State.this_call(s: State) -> Option<u64> {
+    let thread = if s.acting_for > 0 { s.acting_for } else { std.perf.thread_id() }
+    .Some(s.calls.find_index({ c => c.thread == thread }) ?? return .None)
+}
+
+/// The controller whose turn a read of this thread takes.
+fn State.this_controller(s: State) -> str { if s.this_call() is .Some(i) { s.calls[i].caller.controller.clone() } else { "" } }
+
+/// Who may read what this thread leaves behind.
+fn State.this_owner(s: State) -> str { if s.this_call() is .Some(i) { s.calls[i].caller.owner() } else { ADMIN_OWNER } }
+
+/// Whether the client of this thread's call has hung up, and nobody else waits for its work.
+fn State.is_abandoned(s: State) -> bool {
+    let i = s.this_call() ?? return false
+    let c = s.calls[i]
+    c.shields == 0 && if c.reading > 0 { s.is_read_abandoned(c.reading) } else { c.gone }
+}
+
+/// Asks the pack to stop the action that a call waits for, if there is one. Others in the queue go on.
+fn State.cancel_acting(mut s: State, i: u64, now: u64) {
+    let a = std.mem.replace(mut s.calls[i].acting, .None) ?? return
+    s.cancel_action(a.caller, a.request, now)
+}
+
+/// Takes the tasks of clients that have hung up out of the queue. The thread of such a call does so too,
+/// but the pack may ask before that wakes up.
+fn State.drop_unwanted(mut s: State) {
+    let gone: Vec<u64> = []
+    for c in s.calls { if c.gone && (c.reading == 0 || s.is_read_abandoned(c.reading)) { gone.push(c.request) } }
+    if gone.len() > 0 { s.queue.retain({ t => t.request == 0 || !gone.contains(t.request) }) }
+}
+
+/// Whether the connection is another one than the call of this thread began with.
+fn State.is_elsewhere(s: State) -> bool {
+    let link = s.calls[s.this_call() ?? return false].link()
+    link.epoch != s.epoch || !link.connected
+}
+
+/// Starts something that must end even without the client, such as removing a ticking area. Always
+/// paired with [[lower_shield]].
+fn raise_shield(hub: Shared<Mutex<State>>) {
+    Shared.with_mutex(hub, { mut s => if s.this_call() is .Some(i) { s.calls[i].shields += 1 } })
+}
+
+fn lower_shield(hub: Shared<Mutex<State>>) {
+    Shared.with_mutex(hub, { mut s => if s.this_call() is .Some(i) { s.calls[i].shields -= 1 } })
+}

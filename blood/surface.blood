@@ -1,0 +1,262 @@
+/// The surface of a rectangle of ground: the highest block of each column, and the solid ground
+/// under water, lava or leaves. Read as `readSurface` in `src/scan/reader.ts` does.
+namespace bridge
+
+const MAX_SURFACE_COLUMNS: u64 = 4096
+/// Columns in one compact read, and in one read of single columns.
+const COMPACT_COLUMNS: u64 = 512
+const COLUMN_BATCH: u64 = 256
+
+/// One column. `block` and `ground` are one more than a place in [[Surface.names]].
+@derive(Copy, std.Eq)
+struct Column {
+    /// 0 while the column is unknown.
+    block: u16 = 0
+    y: i16 = 0
+    /// 0 when the pack knows of no ground below the surface.
+    ground: u16 = 0
+    ground_y: i16 = 0
+}
+
+/// Columns run x first, then z.
+struct Surface {
+    x: i64
+    z: i64
+    width: i64
+    depth: i64
+    columns: Vec<Column>
+    names: Vec<str> = []
+}
+
+fn Surface.of(b: Bounds) -> Surface {
+    let size = b.size()
+    Surface { x: b.min.x, z: b.min.z, width: size.x, depth: size.z, columns: Vec.filled((size.x * size.z).to_u64(), Column {}) }
+}
+
+/// The name of the block that a number in a [[Column]] stands for.
+fn Surface.name(s: Surface, slot: u16) -> view str from { s } { s.names[slot.to_u64() - 1] }
+
+fn Surface.known(s: Surface) -> u64 { s.columns.fold(0u64, { n, c => if c.block > 0 { n + 1 } else { n } }) }
+
+fn Surface.slot(mut s: Surface, name: str) -> u16 {
+    if s.names.find_index({ n => n == name }) is .Some(i) { return i.to_u16() + 1 }
+    s.names.push(name.clone())
+    s.names.len().to_u16()
+}
+
+/// `{"min":{"x":..,"z":..},"max":{..}}`
+fn flat_json(b: Bounds) -> str { "{\"min\":{\"x\":${b.min.x},\"z\":${b.min.z}},\"max\":{\"x\":${b.max.x},\"z\":${b.max.z}}}" }
+
+/// A corner of a flat box at height `y`.
+fn tall_corner(c: render.Cell, y: i64) -> str { "{\"x\":${c.x},\"z\":${c.z},\"y\":$y}" }
+
+/// One request for columns.
+enum SurfaceBatch {
+    /// Consecutive columns from `offset`.
+    Compact { offset: u64, count: u64 },
+    /// Single columns, by their place in the grid.
+    Single { places: Vec<u64> },
+}
+
+struct SurfaceScan {
+    on: Reading
+    grid: Surface
+    /// Offsets of compact reads that are unloaded as a whole or were never answered.
+    untouched: Vec<u64> = []
+    read_calls: u64 = 0
+}
+
+fn SurfaceScan.task(s: SurfaceScan, b: SurfaceBatch) -> str {
+    let start = "\"type\":\"blockQueryOp\",\"op\":\"heightmap\",\"yMax\":$MAX_Y"
+    match b {
+        .Compact { offset, count } => {
+            let from = tall_corner(s.on.box.min, MAX_Y)
+            "$start,\"compact\":true,\"from\":$from,\"to\":${tall_corner(s.on.box.max, MAX_Y)},\"offset\":$offset,\"count\":$count"
+        },
+        .Single { places } => {
+            let out = "$start,\"columns\":["
+            for i in 0..places.len() {
+                if i > 0 { out.push(",") }
+                let at = places[i].to_i64()
+                out.push("{\"x\":${s.grid.x + at % s.grid.width},\"z\":${s.grid.z + at / s.grid.width}}")
+            }
+            out.push("]")
+            out
+        },
+    }
+}
+
+/// Whether the pack calls something loaded, or says nothing about that.
+fn says_loaded(n: std.json.DocNode) -> bool {
+    let loaded = n.get("loaded")
+    let unloaded = n.get("unloaded")
+    (loaded is .None || (loaded ?? n).as_bool() == .Some(true)) && (unloaded is .None || (unloaded ?? n).as_bool() == .Some(false))
+}
+
+/// A named block at a height between the bottom of the world and `top`.
+fn SurfaceScan.read_layer(mut s: SurfaceScan, n: std.json.DocNode, height: str, name: str, top: i64) -> Option<(u16, i16)> {
+    let y = int_field(n, height)?
+    let id = n.get(name)?.as_str()?
+    if y < MIN_Y || y > top || !is_block_id(id, true) { return .None }
+    .Some((s.grid.slot(id), y.to_i16()))
+}
+
+/// A column as the pack describes it, or `None` when the entry is not valid.
+fn SurfaceScan.read_column(mut s: SurfaceScan, n: std.json.DocNode) -> Option<Column> {
+    if !n.is_object() || !says_loaded(n) { return .None }
+    let (block, y) = s.read_layer(n, "y", "blockName", MAX_Y)?
+    let (ground, ground_y) = s.read_layer(n, "groundY", "groundBlock", y.to_i64()) ?? (0u16, 0i16)
+    .Some(Column { block, y, ground, ground_y })
+}
+
+/// Stores consecutive columns. Returns whether to send more reads.
+fn SurfaceScan.take_compact(mut s: SurfaceScan, offset: u64, count: u64, data: Option<std.json.DocNode>) -> bool {
+    s.untouched.retain({ o => o != offset })
+    let d = data ?? return false
+    let palette = d.get("palette") ?? return false
+    let indices = d.get("indices") ?? return false
+    if int_field(d, "offset") != .Some(offset.to_i64()) || int_field(d, "count") != .Some(count.to_i64()) { return false }
+    if !palette.is_array() || palette.len() > count || !indices.is_array() || indices.len() != count { return false }
+    let kinds: Vec<Option<Column>> = []
+    let entries = palette.elems()
+    while entries.next(palette) is .Some(entry) { kinds.push(s.read_column(entry)) }
+    let unloaded = kinds.len() == 0
+    let place = offset
+    let cells = indices.elems()
+    while cells.next(indices) is .Some(cell) {
+        let at = cell.as_i64() ?? -2
+        if at != -1 { unloaded = false }
+        if at >= 0 && at < kinds.len().to_i64() {
+            if kinds[at.to_u64()] is .Some(found) { s.grid.columns[place] = found }
+        }
+        place += 1
+    }
+    if unloaded { s.untouched.push(offset) }
+    true
+}
+
+/// Stores single columns. One that the pack describes twice, differently, stays unknown.
+fn SurfaceScan.take_single(mut s: SurfaceScan, places: Vec<u64>, data: Option<std.json.DocNode>) {
+    let list = (data ?? return).get("columns") ?? return
+    if !list.is_array() { return }
+    let found: Vec<Option<Column>> = Vec.filled(places.len(), Option<Column>.None)
+    let conflict: Vec<bool> = Vec.filled(places.len(), false)
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let x = (int_field(item, "x") ?? continue) - s.grid.x
+        let z = (int_field(item, "z") ?? continue) - s.grid.z
+        if x < 0 || x >= s.grid.width || z < 0 || z >= s.grid.depth { continue }
+        let i = places.binary_search((x + z * s.grid.width).to_u64()) catch { NotFound => continue }
+        let column = s.read_column(item)
+        if column is .None || (found[i] is .Some(_) && found[i] != column) { conflict[i] = true }
+        found[i] = column
+    }
+    for i in 0..places.len() {
+        if conflict[i] { continue }
+        if found[i] is .Some(column) { s.grid.columns[places[i]] = column }
+    }
+}
+
+/// Applies the pack's answer to `b`. Returns whether to send more reads.
+fn SurfaceScan.take(mut s: SurfaceScan, b: SurfaceBatch, answer: str) -> bool {
+    let doc = std.json.Doc.parse(answer) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let lost = if root.get("detailUnavailable") is .Some(flag) { flag.as_bool() == .Some(true) } else { false }
+    if lost || (int_field(root, "statusCode") ?? -1) < 0 { return false }
+    match b {
+        .Compact { offset, count } => s.take_compact(offset, count, root.get("data")),
+        .Single { places } => {
+            s.take_single(places, root.get("data"))
+            true
+        },
+    }
+}
+
+fn SurfaceScan.send(mut s: SurfaceScan, hub: Shared<Mutex<State>>, batches: Vec<SurfaceBatch>) needs { std.sys.Clock } fails { WorldChanged } {
+    if batches.len() == 0 { return }
+    let requests: Vec<Request> = batches.map({ b =>
+        let columns = match b {
+            .Compact { count, .. } => count,
+            .Single { places } => places.len(),
+        }
+        Request { task: s.task(b), permits: (columns + COLUMN_BATCH - 1) / COLUMN_BATCH }
+    })
+    let on = s.on.clone()
+    let (sent, _more) = on.send(hub, requests, true, { i, text => s.take(batches[i], text) })?
+    s.read_calls += sent
+}
+
+/// Reads the columns that are still unknown, once. Untouched slices are read as a whole, and gaps
+/// in the others column by column. A slice that a later sweep does not get counts as such a gap.
+fn SurfaceScan.sweep(mut s: SurfaceScan, hub: Shared<Mutex<State>>, first: bool) needs { std.sys.Clock } fails { WorldChanged } {
+    let total = s.grid.columns.len()
+    let whole: Vec<SurfaceBatch> = []
+    let single: Vec<SurfaceBatch> = []
+    let places: Vec<u64> = []
+    let offset: u64 = 0
+    while offset < total {
+        let count = std.num.min(COMPACT_COLUMNS, total - offset)
+        if s.on.features.compact && s.untouched.contains(offset) {
+            whole.push(SurfaceBatch.Compact { offset, count })
+        } else {
+            for i in offset..offset + count {
+                if s.grid.columns[i].block > 0 { continue }
+                places.push(i)
+                if places.len() == COLUMN_BATCH { single.push(SurfaceBatch.Single { places: std.mem.replace(mut places, []) }) }
+            }
+        }
+        offset += count
+    }
+    if places.len() > 0 { single.push(SurfaceBatch.Single { places: move places }) }
+    if !first { s.untouched.clear() }
+    s.send(hub, whole)?
+    s.send(hub, single)?
+}
+
+/// What a read of the ground found.
+struct Ground {
+    bounds: Bounds
+    surface: Surface
+    observed: u64
+    read_calls: u64
+    started_ms: i64
+    done_ms: i64
+}
+
+/// Reads the surface within `bounds`, whose heights do not matter.
+fn read_ground(hub: Shared<Mutex<State>>, bounds: Bounds) -> Ground needs { std.sys.Clock } fails { NotConnected, WorldChanged } {
+    let epoch = connected_epoch(hub)?
+    let size = bounds.size()
+    let room = enter_scan(hub, epoch, (size.x * size.z).to_u64())?
+    defer room.leave(hub)
+    scan_ground(hub, epoch, bounds)?
+}
+
+fn scan_ground(hub: Shared<Mutex<State>>, epoch: u64, bounds: Bounds) -> Ground needs { std.sys.Clock } fails { WorldChanged } {
+    let started_ms = wall_ms()
+    let features = Shared.with_mutex(hub, { h => h.features })
+    let box = Bounds { min: render.Cell { y: MIN_Y, ..bounds.min }, max: render.Cell { y: MAX_Y, ..bounds.max } }
+    let corners = "\"from\":${tall_corner(box.min, MIN_Y)},\"to\":${tall_corner(box.max, MAX_Y)}"
+    let on = Reading { epoch, features, box, corners }
+    let s = SurfaceScan { on: on.clone(), grid: Surface.of(bounds) }
+    if features.compact {
+        let offset: u64 = 0
+        while offset < s.grid.columns.len() {
+            s.untouched.push(offset)
+            offset += COMPACT_COLUMNS
+        }
+    }
+    s.sweep(hub, true)?
+    if s.grid.known() < s.grid.columns.len() {
+        on.load_and_retry(hub, { =>
+            try {
+                s.sweep(hub, false)?
+                Option.Some(s.grid.known() == s.grid.columns.len())
+            } catch { WorldChanged {} => .None }
+        })?
+    }
+    on.go_on(hub)?
+    let observed = s.grid.known()
+    let read_calls = s.read_calls
+    Ground { bounds, surface: move s.grid, observed, read_calls, started_ms, done_ms: wall_ms() }
+}

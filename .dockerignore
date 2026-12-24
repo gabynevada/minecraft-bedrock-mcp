@@ -10,6 +10,7 @@ temp
 .env
 .DS_Store
 docs
+blood
 
 .local
 release

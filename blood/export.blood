@@ -1,0 +1,239 @@
+/// Structures read from the world: `capture` of `schematic` and `read` of `block_query`. Ported from
+/// `src/scan/export.ts`.
+namespace bridge
+
+/// The most blocks and boxes that a full result lists besides its runs.
+const MAX_LISTED_CELLS: u64 = 4096
+const MAX_LISTED_REGIONS: u64 = 2000
+const MAX_FILTER: u64 = 24
+
+/// What to read, as both tools take it.
+struct ReadOrder {
+    bounds: Bounds
+    /// Full block names. Empty when every block counts.
+    filter: Vec<str>
+    full: bool
+}
+
+fn read_edge(box: Fields, name: str) -> render.Cell fails { BadArgs } {
+    let raw: str = need(box.raw(name), name)?
+    let corner = read_args(raw, name)?
+    corner.only(["x", "y", "z"])?
+    let at = read_cell(corner, WORLD_EDGE)?
+    render.Cell { x: at.x, y: at.y, z: at.z }
+}
+
+fn read_bounds(args: Fields) -> Bounds fails { BadArgs } {
+    let raw: str = need(args.raw("bounds"), "bounds")?
+    let box = read_args(raw, "bounds")?
+    box.only(["min", "max"])?
+    Bounds.of(read_edge(box, "min")?, read_edge(box, "max")?)
+}
+
+/// Where an element of an array is in the JSON text of the array.
+@derive(Copy) struct Item { from: u64, to: u64 }
+
+fn Item.text(i: Item, raw: [u8]) -> [u8] from { raw } { raw[i.from..i.to] }
+
+/// The elements of an array that a caller sent.
+fn elements(raw: [u8], name: str) -> Vec<Item> fails { BadArgs } {
+    let out: Vec<Item> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { fail BadArgs { why: "$name: Invalid input: expected array" } }
+        loop {
+            let item = list.next_elem()? ?? break
+            let size = item.raw()?.len()
+            // The list has just passed the element.
+            let to = list.offset()
+            out.push(Item { from: to - size, to })
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadArgs { why: "$name: Invalid JSON" },
+        BadArgs { why } => fail BadArgs { why },
+    }
+    out
+}
+
+/// A block name that a caller sent.
+fn read_id(raw: [u8], name: str) -> str fails { BadArgs } {
+    let id = std.json.Cursor.new(raw).as_str() catch { std.json.Bad { .. } => fail BadArgs { why: "$name: Invalid input: expected string" } }
+    if !is_block_id(id, false) { fail BadArgs { why: "$name: Invalid string: must be a block ID such as minecraft:stone" } }
+    id
+}
+
+fn ReadOrder.read(args: Fields, op: str) -> ReadOrder fails { BadArgs } {
+    args.only([op.clone(), "bounds", "palette", "format"])?
+    let filter: Vec<str> = []
+    if args.raw("palette") is .Some(raw) {
+        let given = elements(raw, "palette")?
+        if given.len() > MAX_FILTER { fail BadArgs { why: "palette: Too big: expected array to have <=24 items" } }
+        for i in 0..given.len() { filter.push(with_namespace(read_id(given[i].text(raw), "palette.$i")?)) }
+    }
+    let full = (args.word("format", ["full", "rle"])? ?? "full") == "full"
+    ReadOrder { bounds: read_bounds(args)?, filter: move filter, full }
+}
+
+/// A volume as runs of equal cells, with a palette in the order in which blocks come up.
+struct Export {
+    /// Where each entry of the palette is in that of the volume. The entry before the first, with
+    /// number 0, stands for cells to leave alone.
+    kinds: Vec<u64> = []
+    runs: Vec<geometry.Run> = []
+    matched: u64 = 0
+    air: u64 = 0
+    filtered: u64 = 0
+    unknown: u64 = 0
+}
+
+fn Export.of(v: render.Volume, filter: Vec<str>) -> Export {
+    let out = Export {}
+    // The number of each slot of the volume, once it has come up.
+    let numbers: Vec<Option<u32>> = Vec.filled(v.palette.len() + 1, Option<u32>.None)
+    let counts: Vec<u64> = Vec.filled(v.palette.len() + 1, 0u64)
+    let at: u64 = 0
+    while at < v.indices.len() {
+        let slot = v.indices[at]
+        let end = at + 1
+        while end < v.indices.len() && v.indices[end] == slot { end += 1 }
+        let s = slot.to_u64()
+        counts[s] += end - at
+        if numbers[s] is .None {
+            let kept = s > 0 && (filter.len() == 0 || filter.contains(v.palette[s - 1].id))
+            if kept { out.kinds.push(s - 1) }
+            numbers[s] = .Some(if kept { out.kinds.len().to_u32() } else { 0 })
+        }
+        let number = numbers[s] ?? 0
+        let count = (end - at).to_u32()
+        let last = out.runs.len()
+        if last > 0 && out.runs[last - 1].slot == number {
+            out.runs[last - 1].count += count
+        } else {
+            out.runs.push(geometry.Run { count, slot: number })
+        }
+        at = end
+    }
+    out.unknown = counts[0]
+    for i in 0..v.palette.len() {
+        let id = v.palette[i].id
+        let n = counts[i + 1]
+        if render.is_air(id) { out.air += n } else if filter.len() > 0 && !filter.contains(id) { out.filtered += n } else { out.matched += n }
+    }
+    out
+}
+
+/// Lists the blocks other than air by kind, in the order of the grid.
+fn Export.push_cells(e: Export, v: render.Volume, mut out: std.bytes.Bytes) {
+    let lists: Vec<std.bytes.Bytes> = Vec.from_fn<std.bytes.Bytes>(e.kinds.len(), { _ => std.bytes.Bytes.new() })
+    let air = e.kinds.map({ k => render.is_air(v.palette[k].id) })
+    let order: Vec<u64> = []
+    let at: i64 = 0
+    for run in e.runs {
+        let from = at
+        at += run.count.to_i64()
+        if run.slot == 0 { continue }
+        let k = run.slot.to_u64() - 1
+        if air[k] { continue }
+        if lists[k].len() == 0 { order.push(k) }
+        for i in from..at {
+            lists[k].push_str(if lists[k].len() == 0 { "[" } else { ",[" })
+            lists[k].push_i64(v.origin.x + i % v.size.x)
+            lists[k].push_byte(',')
+            lists[k].push_i64(v.origin.y + i / (v.size.x * v.size.z))
+            lists[k].push_byte(',')
+            lists[k].push_i64(v.origin.z + i / v.size.x % v.size.z)
+            lists[k].push_byte(']')
+        }
+    }
+    out.push_str(",\"cells\":[")
+    for n in 0..order.len() {
+        let kind = v.palette[e.kinds[order[n]]]
+        if n > 0 { out.push_byte(',') }
+        out.push_str("{\"block\":${quoted(kind.id)},\"positions\":[")
+        out.push_bytes(lists[order[n]].view_of())
+        out.push_byte(']')
+        if kind.states != "{}" { out.push_str(",\"states\":${kind.states}") }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Lists boxes, counted from the origin, by kind. Returns false, and lists none, when there are too many.
+fn Export.push_regions(e: Export, v: render.Volume, mut out: std.bytes.Bytes) -> bool {
+    let size = geometry.Spot { x: v.size.x, y: v.size.y, z: v.size.z }
+    let slots: Vec<u32> = Vec.from_fn<u32>(e.kinds.len() + 1, { i => i.to_u32() })
+    let grid = geometry.Grid.of_runs(e.runs, size, slots, geometry.Quarter {})
+    let boxes: Vec<(u32, geometry.Brick)> = []
+    if !grid.sweep(MAX_LISTED_REGIONS, { slot, b => boxes.push((slot, b)) }) { return false }
+    boxes.sort_by({ a, b => a.0.cmp(b.0) })
+    out.push_str(",\"regions\":[")
+    for i in 0..boxes.len() {
+        let b = boxes[i].1
+        let kind = v.palette[e.kinds[boxes[i].0.to_u64() - 1]]
+        let first = if i > 0 { "," } else { "" }
+        out.push_str("$first{\"x\":${b.from.x},\"y\":${b.from.y},\"z\":${b.from.z},\"x2\":${b.to.x},\"y2\":${b.to.y},\"z2\":${b.to.z},\"block\":${quoted(kind.id)},\"states\":${kind.states}}")
+    }
+    out.push_byte(']')
+    true
+}
+
+/// The structure as JSON text that `schematic` takes back.
+fn Export.json(e: Export, seen: Observation, full: bool) -> str {
+    let v = seen.volume
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"origin\":${cell_json(v.origin)},\"palette\":[\"\"")
+    for k in e.kinds { out.push_str(",${quoted(v.palette[k].id)}") }
+    out.push_str("],\"paletteStates\":[{}")
+    for k in e.kinds { out.push_str(",${v.palette[k].states}") }
+    out.push_str("],\"air_mode\":\"place\",\"size\":[${v.size.x},${v.size.y},${v.size.z}],\"voxels\":[")
+    for i in 0..e.runs.len() {
+        out.push_str(if i > 0 { ",[" } else { "[" })
+        out.push_u64(e.runs[i].count.to_u64())
+        out.push_byte(',')
+        out.push_u64(e.runs[i].slot.to_u64())
+        out.push_byte(']')
+    }
+    out.push_str("],\"stats\":{\"cells\":${v.indices.len()},\"scanCalls\":${seen.read_calls},\"matched\":${e.matched},\"air\":${e.air},\"filtered\":${e.filtered},\"unknown\":${e.unknown}}")
+    let regions = full && e.push_regions(v, mut out)
+    out.push_str(",\"regionsTruncated\":${!regions}")
+    let cells = full && e.matched <= MAX_LISTED_CELLS
+    if cells { e.push_cells(v, mut out) }
+    out.push_str(",\"cellsTruncated\":${!cells}}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn Observation.coverage(o: Observation) -> str {
+    let requested = o.volume.indices.len()
+    let unknown = requested - o.observed
+    "{\"requested\":$requested,\"observed\":${o.observed},\"unknown\":$unknown,\"complete\":${unknown == 0}}"
+}
+
+fn Observation.capture(o: Observation) -> str { "{\"startedAt\":${o.started_ms},\"completedAt\":${o.done_ms}}" }
+
+/// Reads a volume for a tool. Every problem is worded as in TypeScript.
+fn observe(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { Halted } {
+    bounds.check_size()?
+    read_volume(hub, bounds) catch { NotConnected {} | WorldChanged {} => fail Halted { why: WORLD_CHANGED } }
+}
+
+/// The result of reading a structure. `verb` starts the message, and `op` names the operation.
+fn ReadOrder.run(o: ReadOrder, hub: Shared<Mutex<State>>, verb: str, op: str, label: str) -> Outcome needs { std.sys.Clock } {
+    let seen = observe_shared(hub, o.bounds) catch { Halted { why } => return failed("$label$why") }
+    let total = seen.volume.indices.len()
+    let complete = seen.observed == total
+    let rest = if complete { "." } else { "; ${total - seen.observed} unknown cells remain skip." }
+    let structure = Export.of(seen.volume, o.filter).json(seen, o.full)
+    Outcome {
+        success: complete
+        message: "$verb ${seen.observed}/$total cells$rest"
+        data: "{$op,\"result\":$structure,\"coverage\":${seen.coverage()},\"capture\":${seen.capture()},\"bounds\":${o.bounds.json()}}"
+        code: if complete { "" } else { "TOOL_ERROR" }
+    }
+}
+
+/// `block_query` with `op: "read"`.
+fn read_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    let order = ReadOrder.read(args, "op")?
+    need_world(hub, .Some(false))?
+    order.run(hub, "Read", "\"op\":\"read\"", QUERY_ERROR)
+}

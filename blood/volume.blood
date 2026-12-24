@@ -1,0 +1,38 @@
+/// A box of blocks read from the world, shared by the scan tools and the renderers.
+namespace bridge.render
+
+@derive(Copy, Eq, Show)
+pub struct Cell { pub x: i64, pub y: i64, pub z: i64 }
+
+/// One distinct block and its states.
+@derive(Eq)
+pub struct BlockKind {
+    pub id: str
+    /// Whether the states put it in the upper half of its cell. See [[block_shape]].
+    pub top_half: bool = false
+    /// The states as the pack sent them: a JSON object.
+    pub states: str = "{}"
+}
+
+/// `indices` runs x first, then z, then y. `0` is a cell that could not be read; any other value
+/// is one more than the block's place in `palette`.
+pub struct Volume {
+    pub origin: Cell
+    pub size: Cell
+    pub indices: Vec<u16>
+    pub palette: Vec<BlockKind>
+}
+
+/// Where the cell at `x`, `y`, `z` from the origin sits in `indices`.
+@inline
+pub fn Volume.slot(v: Volume, x: i64, y: i64, z: i64) -> u64 {
+    (x + v.size.x * (z + v.size.z * y)).to_u64()
+}
+
+/// The three kinds of air.
+pub fn is_air(id: str) -> bool {
+    match id {
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" => true,
+        _ => false,
+    }
+}

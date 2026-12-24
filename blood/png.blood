@@ -1,0 +1,75 @@
+/// A minimal PNG encoder (8-bit RGB), ported from `src/utils/render/png.ts`.
+namespace bridge.render
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+/// Bit depth 8, truecolour, deflate, standard filters, no interlace.
+const PNG_FORMAT: [u8; 5] = [8, 2, 0, 0, 0]
+
+/// The deflate level of the TypeScript encoder.
+pub const PNG_LEVEL: u8 = 6
+
+/// Starts a chunk and returns where it begins. `close_chunk` fills in its length.
+fn open_chunk(mut out: Vec<u8>, kind: [u8]) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_bytes(kind)
+    at
+}
+
+fn close_chunk(mut out: Vec<u8>, at: u64) {
+    out.put_u32_be(at, (out.len() - at - 8).to_u32())
+    // The checksum covers the kind and the body, not the length.
+    out.push_u32_be(std.hash.crc32(out.view_of()[at + 4..]))
+}
+
+/// Encodes `width * height * 3` bytes of packed RGB, top row first, as a PNG file.
+/// Each row uses the Sub filter, which turns flat runs into zeros.
+pub fn encode_png(width: i64, height: i64, rgb: [u8]) -> Vec<u8>
+    requires width >= 0 && height >= 0
+{
+    encode_png_at(width, height, rgb, PNG_LEVEL)
+}
+
+/// The same pixels with another deflate level, 1 (fast) to 9 (small).
+pub fn encode_png_at(width: i64, height: i64, rgb: [u8], level: u8) -> Vec<u8>
+    requires width >= 0 && height >= 0
+{
+    assert rgb.len() == (width * height * 3).to_u64()
+    let stride = (width * 3).to_u64()
+    let rows = height.to_u64()
+    let raw: Vec<u8> = Vec.filled<u8>((stride + 1) * rows, 0)
+    for y in 0..rows {
+        let line = raw.slice_mut(y * (stride + 1), (y + 1) * (stride + 1))
+        line[0] = 1
+        filter_sub(rgb[y * stride..(y + 1) * stride], mut line[1..])
+    }
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 8 + 1024)
+    out.push_bytes(PNG_SIGNATURE)
+    let header = open_chunk(mut out, "IHDR")
+    out.push_u32_be(width.to_u32())
+    out.push_u32_be(height.to_u32())
+    out.push_bytes(PNG_FORMAT)
+    close_chunk(mut out, header)
+    let body = open_chunk(mut out, "IDAT")
+    let _ = std.compress.deflate.deflate_zlib_level_into(raw, level, mut out)
+    close_chunk(mut out, body)
+    let tail = open_chunk(mut out, "IEND")
+    close_chunk(mut out, tail)
+    out
+}
+
+/// Writes each byte of `row` minus the same channel of the pixel to its left.
+@overflow(wrap)
+fn filter_sub(row: [u8], mut out: [u8]) {
+    let first = std.num.min(3, row.len())
+    for i in 0..first { out[i] = row[i] }
+    for i in 3..row.len() { out[i] = row[i] - row[i - 3] }
+}
+
+/// Standard base64, the form MCP uses for images.
+pub fn to_base64(bytes: [u8]) -> str {
+    let out = Vec.filled<u8>(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
+    let room = out.slice_mut(0, out.len())
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut room)
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,308 @@
+/// The schema and the arguments of `schematic`, as in `src/tools/core/schematic-schema.ts`.
+namespace bridge
+
+const SCHEMATIC_DESCRIPTION: str = "Capture/place structures, preview plans, and restore bounded block checkpoints. capture reads bounds (≤32768 cells), returning stateful RLE under data.result for direct round trips. Use format:rle to omit advisory cells and regions. place (default) accepts ordered regions (last wins) or exact palette+paletteStates+size+voxels RLE, ≤2000000 cells. plan accepts the same payload and returns bounds/work/overlaps/top preview without writes. transform mirrors x/z then rotates clockwise 0/90/180/270; runtime defaults and supported orientations are transformed, unsupported states fail. checkpoint captures bounds into a principal-scoped handle (default 300s); pass checkpoint_id on place to track verified post-state. restore requires checkpoint_id and conflict_policy:abort or overwrite; abort refuses changed/uncertain baselines. discard_checkpoint releases a handle. Checkpoints cover block permutations only, never inventories/entities/NBT; conflict checks are not atomic. Operations self-load chunks when needed."
+const SCHEMATIC_SCHEMA: str = r##"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"action":{"type":"string","const":"capture"},"format":{"description":"Use rle to omit advisory cells and regions. Defaults to full.","$ref":"#/$defs/__schema0"},"bounds":{"$ref":"#/$defs/__schema1"},"palette":{"maxItems":24,"type":"array","items":{"$ref":"#/$defs/__schema4"}}},"required":["action","bounds"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"checkpoint"},"bounds":{"$ref":"#/$defs/__schema1"},"ttl_seconds":{"type":"integer","minimum":30,"maximum":900}},"required":["action","bounds"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"restore"},"checkpoint_id":{"type":"string","format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"},"conflict_policy":{"type":"string","enum":["abort","overwrite"],"description":"abort requires exact current permutations to match the tracked baseline; overwrite deliberately restores every captured block. The check and write are not atomic."}},"required":["action","checkpoint_id","conflict_policy"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"discard_checkpoint"},"checkpoint_id":{"type":"string","format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"}},"required":["action","checkpoint_id"],"additionalProperties":false},{"anyOf":[{"$ref":"#/$defs/__schema5"},{"$ref":"#/$defs/__schema17"},{"$ref":"#/$defs/__schema25"},{"$ref":"#/$defs/__schema32"}]}],"$defs":{"__schema0":{"type":"string","enum":["full","rle"]},"__schema1":{"type":"object","properties":{"min":{"$ref":"#/$defs/__schema2"},"max":{"$ref":"#/$defs/__schema2"}},"required":["min","max"],"additionalProperties":false},"__schema2":{"type":"object","properties":{"x":{"$ref":"#/$defs/__schema3"},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"$ref":"#/$defs/__schema3"}},"required":["x","y","z"],"additionalProperties":false},"__schema3":{"type":"integer","minimum":-30000000,"maximum":30000000},"__schema4":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"},"__schema5":{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema6"},"checkpoint_id":{"$ref":"#/$defs/__schema7"},"transform":{"$ref":"#/$defs/__schema8"},"origin":{"$ref":"#/$defs/__schema11"},"air_mode":{"$ref":"#/$defs/__schema13"},"regions":{"$ref":"#/$defs/__schema14"}},"required":["regions"],"additionalProperties":false},"__schema6":{"type":"string","enum":["place","plan"]},"__schema7":{"type":"string","format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"},"__schema8":{"type":"object","properties":{"rotation":{"$ref":"#/$defs/__schema9"},"mirror":{"$ref":"#/$defs/__schema10"}},"additionalProperties":false,"description":"Mirror the x/z coordinate axis first, then rotate clockwise viewed from above; anchor at the input footprint minimum. Runtime block states are transformed too; unsupported states fail before writes."},"__schema9":{"anyOf":[{"type":"number","const":0},{"type":"number","const":90},{"type":"number","const":180},{"type":"number","const":270}]},"__schema10":{"type":"string","enum":["x","z"]},"__schema11":{"type":"object","properties":{"x":{"$ref":"#/$defs/__schema12"},"y":{"$ref":"#/$defs/__schema12"},"z":{"$ref":"#/$defs/__schema12"}},"additionalProperties":false},"__schema12":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"__schema13":{"type":"string","enum":["skip","place"]},"__schema14":{"minItems":1,"maxItems":8000,"type":"array","items":{"$ref":"#/$defs/__schema15"},"description":"Ordered boxes; later regions win overlaps. Total expanded volume must be at most 2000000 cells. Explicit air regions clear blocks."},"__schema15":{"type":"object","properties":{"x":{"$ref":"#/$defs/__schema12"},"y":{"$ref":"#/$defs/__schema12"},"z":{"$ref":"#/$defs/__schema12"},"x2":{"$ref":"#/$defs/__schema12"},"y2":{"$ref":"#/$defs/__schema12"},"z2":{"$ref":"#/$defs/__schema12"},"block":{"$ref":"#/$defs/__schema4"},"states":{"$ref":"#/$defs/__schema16"}},"required":["x","y","z","block"],"additionalProperties":false},"__schema16":{"type":"object","propertyNames":{"type":"string","minLength":1},"additionalProperties":{"type":["string","number","boolean"]}},"__schema17":{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema6"},"checkpoint_id":{"$ref":"#/$defs/__schema7"},"transform":{"$ref":"#/$defs/__schema8"},"origin":{"$ref":"#/$defs/__schema11"},"air_mode":{"$ref":"#/$defs/__schema13"},"palette":{"$ref":"#/$defs/__schema18"},"paletteStates":{"$ref":"#/$defs/__schema20"},"size":{"$ref":"#/$defs/__schema21"},"voxels":{"$ref":"#/$defs/__schema22"}},"required":["palette","size","voxels"],"additionalProperties":false},"__schema18":{"minItems":1,"maxItems":2000000,"type":"array","items":{"$ref":"#/$defs/__schema19"}},"__schema19":{"anyOf":[{"$ref":"#/$defs/__schema4"},{"type":"string","const":""}]},"__schema20":{"maxItems":2000000,"type":"array","items":{"$ref":"#/$defs/__schema16"}},"__schema21":{"type":"array","prefixItems":[{"type":"integer","minimum":1,"maximum":2000000,"$ref":"#/$defs/__schema12"},{"type":"integer","minimum":1,"maximum":384,"$ref":"#/$defs/__schema12"},{"type":"integer","minimum":1,"maximum":2000000,"$ref":"#/$defs/__schema12"}],"items":false,"minItems":3,"maxItems":3},"__schema22":{"minItems":1,"maxItems":2000000,"type":"array","items":{"$ref":"#/$defs/__schema23"},"description":"RLE [count,paletteIndex], x-fastest then z then y. Counts must sum exactly to size volume; indices must exist in palette."},"__schema23":{"type":"array","prefixItems":[{"type":"integer","minimum":1,"maximum":2000000,"$ref":"#/$defs/__schema12"},{"$ref":"#/$defs/__schema24"}],"items":false,"minItems":2,"maxItems":2},"__schema24":{"type":"integer","minimum":0,"maximum":2000000,"$ref":"#/$defs/__schema12"},"__schema25":{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema6"},"checkpoint_id":{"$ref":"#/$defs/__schema7"},"transform":{"$ref":"#/$defs/__schema8"},"origin":{"$ref":"#/$defs/__schema11"},"air_mode":{"$ref":"#/$defs/__schema13"},"palette":{"$ref":"#/$defs/__schema18"},"paletteStates":{"$ref":"#/$defs/__schema20"},"size":{"$ref":"#/$defs/__schema21"},"voxels":{"$ref":"#/$defs/__schema22"},"regionsTruncated":{"$ref":"#/$defs/__schema26"},"cellsTruncated":{"$ref":"#/$defs/__schema27"},"stats":{"$ref":"#/$defs/__schema28"},"cells":{"$ref":"#/$defs/__schema29"},"regions":{"maxItems":8000,"type":"array","items":{"$ref":"#/$defs/__schema15"}}},"required":["palette","size","voxels","regionsTruncated","cellsTruncated","stats"],"additionalProperties":false},"__schema26":{"type":"boolean"},"__schema27":{"type":"boolean"},"__schema28":{"type":"object","properties":{"cells":{"$ref":"#/$defs/__schema24"},"scanCalls":{"$ref":"#/$defs/__schema24"},"matched":{"$ref":"#/$defs/__schema24"},"air":{"$ref":"#/$defs/__schema24"},"filtered":{"$ref":"#/$defs/__schema24"},"unknown":{"$ref":"#/$defs/__schema24"}},"required":["cells","scanCalls","matched","air","filtered","unknown"],"additionalProperties":false},"__schema29":{"maxItems":32768,"type":"array","items":{"$ref":"#/$defs/__schema30"}},"__schema30":{"type":"object","properties":{"block":{"$ref":"#/$defs/__schema4"},"states":{"$ref":"#/$defs/__schema16"},"positions":{"maxItems":32768,"type":"array","items":{"$ref":"#/$defs/__schema31"}}},"required":["block","positions"],"additionalProperties":false},"__schema31":{"type":"array","prefixItems":[{"$ref":"#/$defs/__schema12"},{"$ref":"#/$defs/__schema12"},{"$ref":"#/$defs/__schema12"}],"items":false,"minItems":3,"maxItems":3},"__schema32":{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema6"},"checkpoint_id":{"$ref":"#/$defs/__schema7"},"transform":{"$ref":"#/$defs/__schema8"},"origin":{"$ref":"#/$defs/__schema11"},"air_mode":{"$ref":"#/$defs/__schema13"},"regionsTruncated":{"$ref":"#/$defs/__schema26"},"cellsTruncated":{"$ref":"#/$defs/__schema27"},"stats":{"$ref":"#/$defs/__schema28"},"cells":{"$ref":"#/$defs/__schema29"},"regions":{"$ref":"#/$defs/__schema14"},"size":{"$ref":"#/$defs/__schema21"}},"required":["regionsTruncated","cellsTruncated","stats","regions"],"additionalProperties":false}}}"##
+
+const MAX_STRUCTURE_CELLS: i64 = 2_000_000
+const MAX_REGIONS: u64 = 8000
+const MAX_STRUCTURE_HEIGHT: i64 = 384
+const MAX_CAPTURED: u64 = 32_768
+
+/// A box of one block.
+struct Region { brick: geometry.Brick, block: str, states: Fields }
+
+/// A structure to place, or only to plan.
+struct Structure {
+    plan: bool = false
+    /// Empty when no checkpoint follows the placement.
+    checkpoint: str = ""
+    turn: geometry.Quarter = geometry.Quarter {}
+    /// The turn as the caller gave it, as JSON text. Empty when there was none.
+    turn_json: str = ""
+    /// Whether air in the palette clears blocks.
+    places_air: bool = false
+    origin: geometry.Spot
+    /// The boxes, when there are no runs.
+    regions: Vec<Region> = []
+    runs: Vec<geometry.Run> = []
+    palette: Vec<str> = []
+    /// Empty when no entry of the palette has any.
+    palette_states: Vec<Fields> = []
+    size: geometry.Spot = geometry.Spot { x: 0, y: 0, z: 0 }
+}
+
+fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// Whether a text is a UUID with a known version, all zeros or all `f`.
+fn is_uuid(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36u64 {
+        let c = id.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (c == '-') || (!dash && !is_hex(c)) { return false }
+    }
+    if id == "00000000-0000-0000-0000-000000000000" || id == "ffffffff-ffff-ffff-ffff-ffffffffffff" { return true }
+    let version = id.byte(14)
+    version >= '1' && version <= '8' && "89abAB".contains(id[19..20])
+}
+
+fn read_checkpoint_id(args: Fields) -> Option<str> fails { BadArgs } {
+    let id = args.text("checkpoint_id")? ?? return .None
+    if !is_uuid(id) { fail BadArgs { why: "checkpoint_id: Invalid UUID" } }
+    .Some(id)
+}
+
+/// A whole number that a caller sent.
+fn whole_item(raw: [u8], name: str, low: i64, high: i64) -> i64 fails { BadArgs } {
+    let n = std.json.Cursor.new(raw).as_f64() catch { std.json.Bad { .. } => fail BadArgs { why: "$name: Invalid input: expected number" } }
+    if std.f64.trunc(n) != n || n < low.to_f64() || n > high.to_f64() {
+        fail BadArgs { why: "$name: Invalid input: expected a whole number from $low to $high" }
+    }
+    n.to_i64()
+}
+
+fn read_origin(args: Fields) -> geometry.Spot fails { BadArgs } {
+    let raw: str = args.raw("origin") ?? return geometry.Spot { x: 0, y: 0, z: 0 }
+    let given = read_args(raw, "origin")?
+    given.only(["x", "y", "z"])?
+    geometry.Spot {
+        x: given.whole("x", -SAFE_INT, SAFE_INT)? ?? 0
+        y: given.whole("y", -SAFE_INT, SAFE_INT)? ?? 0
+        z: given.whole("z", -SAFE_INT, SAFE_INT)? ?? 0
+    }
+}
+
+fn Structure.read_turn(mut s: Structure, args: Fields) fails { BadArgs } {
+    let raw: str = args.raw("transform") ?? return
+    let given = read_args(raw, "transform")?
+    given.only(["rotation", "mirror"])?
+    let shown = Fields {}
+    if given.whole("rotation", 0, 270)? is .Some(degrees) {
+        if degrees % 90 != 0 { fail BadArgs { why: "transform.rotation: Invalid input: expected 0, 90, 180 or 270" } }
+        s.turn.quarters = (degrees / 90).to_u64()
+        shown.set("rotation", "$degrees")
+    }
+    if given.word("mirror", ["x", "z"])? is .Some(axis) {
+        s.turn.mirror_x = axis == "x"
+        s.turn.mirror_z = axis == "z"
+        shown.set_str("mirror", axis)
+    }
+    s.turn_json = shown.json()
+}
+
+/// `o + p`, which must lie in the world.
+fn placed_at(o: geometry.Spot, x: i64, y: i64, z: i64, name: str) -> geometry.Spot fails { BadArgs } {
+    let at = geometry.Spot { x: o.x + x, y: o.y + y, z: o.z + z }
+    if at.x.abs() > geometry.WORLD_EDGE || at.z.abs() > geometry.WORLD_EDGE {
+        fail BadArgs { why: "$name: Placed X and Z coordinates must be within ±${geometry.WORLD_EDGE} after applying origin" }
+    }
+    if at.y < MIN_Y || at.y > MAX_Y {
+        fail BadArgs { why: "$name: Placed Y coordinates must be within -64..319 after applying origin" }
+    }
+    at
+}
+
+/// Checks the shape of a region, and gives its corners before the origin is added.
+fn read_region(raw: [u8], name: str) -> (Region, Cell, Cell) fails { BadArgs } {
+    let given = read_args(raw, name)?
+    given.only(["x", "y", "z", "x2", "y2", "z2", "block", "states"])?
+    let a = Cell {
+        x: need(given.whole("x", -SAFE_INT, SAFE_INT)?, "$name.x")?
+        y: need(given.whole("y", -SAFE_INT, SAFE_INT)?, "$name.y")?
+        z: need(given.whole("z", -SAFE_INT, SAFE_INT)?, "$name.z")?
+    }
+    let b = Cell {
+        x: given.whole("x2", -SAFE_INT, SAFE_INT)? ?? a.x
+        y: given.whole("y2", -SAFE_INT, SAFE_INT)? ?? a.y
+        z: given.whole("z2", -SAFE_INT, SAFE_INT)? ?? a.z
+    }
+    let block = with_namespace(read_block_id(given, "block")?)
+    let states = if given.raw("states") is .Some(text) { read_states(text, "$name.states")?.listed() } else { Fields {} }
+    let nowhere = geometry.Spot { x: 0, y: 0, z: 0 }
+    (Region { brick: geometry.Brick { from: nowhere, to: nowhere }, block, states: move states }, a, b)
+}
+
+fn Structure.read_regions(mut s: Structure, raw: str) fails { BadArgs } {
+    let given = elements(raw, "regions")?
+    if given.len() == 0 { fail BadArgs { why: "regions: Too small: expected array to have >=1 items" } }
+    if given.len() > MAX_REGIONS { fail BadArgs { why: "regions: Too big: expected array to have <=$MAX_REGIONS items" } }
+    let work = 0.0
+    for i in 0..given.len() {
+        let name = "regions.$i"
+        let (found, a, b) = read_region(given[i].text(raw), name)?
+        work += volume(a, b)
+        if work > MAX_STRUCTURE_CELLS.to_f64() {
+            fail BadArgs { why: "regions: Total expanded region volume exceeds $MAX_STRUCTURE_CELLS cells" }
+        }
+        found.brick = geometry.Brick.between(placed_at(s.origin, a.x, a.y, a.z, name)?, placed_at(s.origin, b.x, b.y, b.z, name)?)
+        s.regions.push(move found)
+    }
+}
+
+fn read_size(raw: str) -> geometry.Spot fails { BadArgs } {
+    let given = elements(raw, "size")?
+    if given.len() != 3 { fail BadArgs { why: "size: Invalid input: expected three numbers" } }
+    geometry.Spot {
+        x: whole_item(given[0].text(raw), "size.0", 1, MAX_STRUCTURE_CELLS)?
+        y: whole_item(given[1].text(raw), "size.1", 1, MAX_STRUCTURE_HEIGHT)?
+        z: whole_item(given[2].text(raw), "size.2", 1, MAX_STRUCTURE_CELLS)?
+    }
+}
+
+/// Reads `[[1,2],[3,4]]` when it is written with plain small numbers, as it nearly always is.
+fn quick_runs(b: [u8]) -> Option<Vec<geometry.Run>> {
+    let out: Vec<geometry.Run> = Vec.with_capacity<geometry.Run>(b.len() / 8 + 1)
+    let at = skip_blanks(b, 0)
+    if at >= b.len() || b[at] != '[' { return .None }
+    loop {
+        at = skip_blanks(b, at + 1)
+        if at >= b.len() || b[at] != '[' { return .None }
+        let (count, comma) = quick_number(b, skip_blanks(b, at + 1))?
+        if comma >= b.len() || b[comma] != ',' { return .None }
+        let (slot, close) = quick_number(b, skip_blanks(b, comma + 1))?
+        if close >= b.len() || b[close] != ']' { return .None }
+        out.push(geometry.Run { count, slot })
+        at = skip_blanks(b, close + 1)
+        if at >= b.len() { return .None }
+        if b[at] == ']' { return if skip_blanks(b, at + 1) == b.len() { .Some(out) } else { .None } }
+        if b[at] != ',' { return .None }
+    }
+}
+
+@inline
+fn skip_blanks(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && (b[at] == ' ' || b[at] == '\n' || b[at] == '\r' || b[at] == '\t') { at += 1 }
+    at
+}
+
+/// A number of at most seven digits, and where the text goes on after it and any blanks.
+@inline
+fn quick_number(b: [u8], from: u64) -> Option<(u32, u64)> {
+    let n: u32 = 0
+    let at = from
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+        n = n * 10 + (b[at] - '0').to_u32()
+        at += 1
+        if at - from > 7 { return .None }
+    }
+    if at == from || (b[from] == '0' && at > from + 1) { return .None }
+    .Some((n, skip_blanks(b, at)))
+}
+
+fn slow_runs(raw: [u8]) -> Vec<geometry.Run> fails { BadArgs } {
+    let out: Vec<geometry.Run> = []
+    for item in elements(raw, "voxels")? {
+        let name = "voxels.${out.len()}"
+        let text = item.text(raw)
+        let pair = elements(text, name)?
+        if pair.len() != 2 { fail BadArgs { why: "$name: Invalid input: expected two numbers" } }
+        out.push(geometry.Run {
+            count: whole_item(pair[0].text(text), "$name.0", 0, MAX_STRUCTURE_CELLS)?.to_u32()
+            slot: whole_item(pair[1].text(text), "$name.1", 0, MAX_STRUCTURE_CELLS)?.to_u32()
+        })
+    }
+    out
+}
+
+fn Structure.read_runs(mut s: Structure, args: Fields) fails { BadArgs } {
+    let names = args.need_view("palette")?
+    let ids = elements(names, "palette")?
+    let most = MAX_STRUCTURE_CELLS.to_u64()
+    if ids.len() == 0 || ids.len() > most { fail BadArgs { why: "palette: Invalid input: expected 1 to $most entries" } }
+    for i in 0..ids.len() {
+        let id = std.json.Cursor.new(ids[i].text(names)).as_str() catch { std.json.Bad { .. } => fail BadArgs { why: "palette.$i: Invalid input: expected string" } }
+        if id != "" && !is_block_id(id, false) { fail BadArgs { why: "palette.$i: Invalid string: must be a block ID or empty" } }
+        s.palette.push(move id)
+    }
+    if args.view("paletteStates") is .Some(raw) {
+        let given = elements(raw, "paletteStates")?
+        if given.len() != ids.len() { fail BadArgs { why: "paletteStates must have exactly one entry per palette entry" } }
+        for i in 0..given.len() {
+            s.palette_states.push(read_states(std.text.from_utf8_lossy(given[i].text(raw)), "paletteStates.$i")?.listed())
+        }
+    }
+    s.size = read_size(need(args.raw("size"), "size")?)?
+    let cells = s.size.x * s.size.y * s.size.z
+    if cells > MAX_STRUCTURE_CELLS { fail BadArgs { why: "size: Voxel volume exceeds $MAX_STRUCTURE_CELLS cells" } }
+    let _ = placed_at(s.origin, 0, 0, 0, "origin")?
+    let _ = placed_at(s.origin, s.size.x - 1, s.size.y - 1, s.size.z - 1, "size")?
+    let text = args.need_view("voxels")?
+    s.runs = quick_runs(text) ?? slow_runs(text)?
+    if s.runs.len() == 0 || s.runs.len() > most { fail BadArgs { why: "voxels: Invalid input: expected 1 to $most runs" } }
+    let total: u64 = 0
+    for run in s.runs {
+        if run.count == 0 || run.count.to_u64() > most { fail BadArgs { why: "voxels: Invalid input: expected counts from 1 to $most" } }
+        if run.slot.to_u64() >= ids.len() { fail BadArgs { why: "voxels: RLE palette index does not exist" } }
+        total += run.count.to_u64()
+    }
+    if total != cells.to_u64() { fail BadArgs { why: "voxels: RLE counts must sum exactly to size volume" } }
+}
+
+/// Checks what `capture` adds for people. The runs, or else the regions, are what counts.
+fn check_captured(args: Fields) fails { BadArgs } {
+    let _ = need(args.flag("cellsTruncated")?, "cellsTruncated")?
+    let stats = read_args(args.need_view("stats")?, "stats")?
+    let counts: [str; 6] = ["cells", "scanCalls", "matched", "air", "filtered", "unknown"]
+    stats.only(counts)?
+    for name in counts { let _ = need(stats.whole(name, 0, MAX_STRUCTURE_CELLS)?, name)? }
+    let raw = args.view("cells") ?? return
+    let groups = elements(raw, "cells")?
+    if groups.len() > MAX_CAPTURED { fail BadArgs { why: "cells: Too big: expected array to have <=$MAX_CAPTURED items" } }
+    for item in groups {
+        let group = read_args(item.text(raw), "cells")?
+        group.only(["block", "states", "positions"])?
+        let _ = read_block_id(group, "block")?
+        if group.raw("states") is .Some(states) { let _ = read_states(states, "states")? }
+        let listed = group.need_view("positions")?
+        let positions = elements(listed, "positions")?
+        if positions.len() > MAX_CAPTURED { fail BadArgs { why: "positions: Too big: expected array to have <=$MAX_CAPTURED items" } }
+        for position in positions {
+            let spot = position.text(listed)
+            let at = elements(spot, "positions")?
+            if at.len() != 3 { fail BadArgs { why: "positions: Invalid input: expected three numbers" } }
+            for n in at { let _ = whole_item(n.text(spot), "positions", -SAFE_INT, SAFE_INT)? }
+        }
+    }
+}
+
+const PLACE_KEYS: [str; 5] = ["action", "checkpoint_id", "transform", "origin", "air_mode"]
+const RUN_KEYS: [str; 4] = ["palette", "paletteStates", "size", "voxels"]
+const CAPTURED_KEYS: [str; 4] = ["regionsTruncated", "cellsTruncated", "stats", "cells"]
+
+/// Reads the arguments of `place` and `plan`: boxes, runs, or either as `capture` returned it.
+fn Structure.read(args: Fields) -> Structure fails { BadArgs } {
+    let captured = args.has_any(CAPTURED_KEYS)
+    let by_runs = args.has_any(["palette", "paletteStates", "voxels"])
+    let known: Vec<str> = []
+    for name in PLACE_KEYS { known.push(name.clone()) }
+    if captured { for name in CAPTURED_KEYS { known.push(name.clone()) } }
+    if by_runs { for name in RUN_KEYS { known.push(name.clone()) } }
+    if captured && !by_runs { known.push("size") }
+    if captured || !by_runs { known.push("regions") }
+    args.only(known)?
+    let s = Structure { origin: read_origin(args)? }
+    s.plan = args.word("action", ["place", "plan"])? == .Some("plan")
+    s.checkpoint = read_checkpoint_id(args)? ?? ""
+    s.read_turn(args)?
+    s.places_air = args.word("air_mode", ["skip", "place"])? == .Some("place")
+    if captured {
+        let truncated = need(args.flag("regionsTruncated")?, "regionsTruncated")?
+        check_captured(args)?
+        if truncated && !by_runs { fail BadArgs { why: "regions: Truncated captured regions require the complete RLE payload" } }
+    }
+    if by_runs {
+        s.read_runs(args)?
+        // Boxes beside the runs are for people, but must still make sense.
+        if args.view("regions") is .Some(raw) {
+            let given = elements(raw, "regions")?
+            if given.len() > MAX_REGIONS { fail BadArgs { why: "regions: Too big: expected array to have <=$MAX_REGIONS items" } }
+            for i in 0..given.len() { let _ = read_region(given[i].text(raw), "regions.$i")? }
+        }
+        return s
+    }
+    if args.view("size") is .Some(raw) { let _ = read_size(raw)? }
+    s.read_regions(need(args.raw("regions"), "regions")?)?
+    s
+}

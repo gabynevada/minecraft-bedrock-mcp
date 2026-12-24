@@ -1,0 +1,97 @@
+/// A player that the bridge itself plays, without a token: the tools of `/mcp/player` for one player,
+/// called by a thread of the bridge. Ported from `src/controller/embodied/binding.ts`.
+///
+/// Whoever decides for the player gets a [[BoundPlayer]] and can do no more with it than the holder of
+/// that player's token. An administrator's call makes it with [[bind_player]] and takes the player with
+/// [[BoundPlayer.claim]]. Until then it can only look. [[BoundPlayer.close]] gives the player back.
+namespace bridge
+
+/// Says that the player cannot be used at all: it is not taken yet, given back, or in a lost world.
+/// Nothing was sent.
+@derive(Copy)
+struct NotBound {}
+
+/// Copies share one player. Every copy of a closed one is closed.
+struct BoundPlayer {
+    me: Caller
+    /// The connection that the player was bound in. Its ticket ends with [[BoundPlayer.close]].
+    link: Link
+    /// Whether [[BoundPlayer.claim]] took the player. A copy knows only what was so when it was made.
+    claimed: bool = false
+    /// What the pack said to the claim. It is asked only once.
+    handoff: Option<Outcome> = .None
+}
+
+/// Opens a controller for one player, for as long as the world of `admin` lasts.
+fn bind_player(hub: Shared<Mutex<State>>, admin: Caller, agent: str) -> BoundPlayer needs { std.sys.Clock } fails { NotBound } {
+    if agent.len() == 0 { fail NotBound {} }
+    let world = admin.own_link(hub)
+    let me = Caller { role: Role.Player, principal: "player:$agent", player: agent.clone(), controller: uuid_from(fresh_bytes(hub)) }
+    let ticket = Shared.with_mutex(hub, { mut s =>
+        s.open_controller(me)
+        s.open_ticket(0)
+    })
+    BoundPlayer { me, link: Link { epoch: world.epoch, connected: world.connected, ticket } }
+}
+
+/// Whether the player was given back or its world is lost.
+fn BoundPlayer.is_closed(p: BoundPlayer, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } { p.link.is_lost(hub) || !is_open(hub, p.me) }
+
+/// Takes the player from `admin` or from nobody, in one step, before anything is spent on decisions.
+/// Fails if somebody else has it or it is not in the world.
+fn BoundPlayer.claim(mut p: BoundPlayer, hub: Shared<Mutex<State>>, admin: Caller) -> Outcome needs { std.sys.Clock } {
+    if admin.role != .Admin { return agent_refused("ADMIN_REQUIRED") }
+    if p.is_closed(hub) { return agent_refused("SESSION_CLOSED") }
+    let answer = p.handoff.clone() ?? p.take_over(hub, admin)
+    p.handoff = .Some(answer.clone())
+    if !answer.success { return answer }
+    if p.is_closed(hub) { return agent_refused("SESSION_CLOSED") }
+    p.claimed = true
+    answer
+}
+
+fn BoundPlayer.take_over(p: BoundPlayer, hub: Shared<Mutex<State>>, admin: Caller) -> Outcome needs { std.sys.Clock } {
+    let result = agent_delegate(hub, admin, selector_of("agent_id", p.me.player), p.me) catch {
+        // The pack may have done it. Closing gives the player back then too.
+        AgentLost { .. } => return Outcome { success: false, message: "HANDOFF_RESULT_UNKNOWN", code: "TOOL_ERROR", outcome: "unknown", retryable: .Some(false) },
+    }
+    if result.success { Outcome { success: true, message: "", is_wordless: true } } else { agent_refused(observation_failure("", result.message)) }
+}
+
+/// Makes a ticket for looks, which [[cancel_ticket]] ends, or the time, or closing the player.
+/// [[State.close_ticket]] must close it.
+fn BoundPlayer.open_look(p: BoundPlayer, hub: Shared<Mutex<State>>, until_ns: u64) -> u64 { Shared.with_mutex(hub, { mut s => s.open_timed_ticket(p.link.ticket, until_ns) }) }
+
+/// Calls a tool of the player and waits for its result, which is what the holder of the token would
+/// get. `look` is a ticket of [[BoundPlayer.open_look]], or 0. Only `observe` ends with it: everything
+/// else may have changed the world, so its end is waited for.
+fn BoundPlayer.call(p: BoundPlayer, hub: Shared<Mutex<State>>, tool: str, args: Fields, look: u64) -> Outcome needs { std.sys.Clock } fails { NotBound } {
+    if !is_player_tool(tool) || (!p.claimed && tool != "observe") || p.is_closed(hub) { fail NotBound {} }
+    let caller = p.me.clone()
+    let own: u64 = if tool == "observe" && look == 0 { p.open_look(hub, std.u64.MAX) } else { 0 }
+    defer if own > 0 { Shared.with_mutex(hub, { mut s => s.close_ticket(own) }) }
+    caller.link = .Some(if tool == "observe" { Link { ticket: look + own, ..p.link } } else { Link { ticket: 0, drains: true, ..p.link } })
+    enter_call(hub, caller)
+    defer leave_call(hub)
+    player_mode(hub, tool, args, caller) catch { BadArgs { .. } => agent_refused("INVALID_INPUT") }
+}
+
+/// Gives the player back, and waits until the pack has done so. Looks end at once, and an action is
+/// stopped. Closing twice does no harm.
+fn BoundPlayer.close(p: BoundPlayer, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+    Shared.with_mutex(hub, { mut s => cancel_ticket(mut s, p.link.ticket) })
+    close_controller(hub, p.me.controller)
+    Shared.with_mutex(hub, { mut s => s.close_ticket(p.link.ticket) })
+}
+
+/// Has the work of this thread count as `caller`'s: whose turn it takes, and who may read what it
+/// leaves behind. The thread may be in the middle of another call, which goes on after
+/// [[leave_call]].
+fn enter_call(hub: Shared<Mutex<State>>, caller: Caller) {
+    Shared.with_mutex(hub, { mut s => s.calls.insert(0, ActiveCall { thread: std.perf.thread_id(), request: 0, caller: caller.clone() }) ?? () })
+}
+
+fn leave_call(hub: Shared<Mutex<State>>) {
+    let thread = std.perf.thread_id()
+    Shared.with_mutex(hub, { mut s => if s.calls.find_index({ c => c.thread == thread && c.request == 0 }) is .Some(i) { let _ = s.calls.try_remove(i) } })
+}

@@ -1,0 +1,530 @@
+/// The tools of `/mcp/player`: what the holder of one player's token can see and do. Ported from
+/// `src/tools/core/player-mode.ts`.
+///
+/// A player sees only what its own eyes show, as distances and angles from where it looks. So nothing
+/// of the pack's answers goes out as it is: [[player_state]], [[personal_items]] and [[player_view]]
+/// name each member that may. Coordinates, IDs of entities, fingerprints and errors stay inside.
+namespace bridge
+
+/// How long an action and a batch of them may take, in milliseconds.
+const PLAYER_WAIT_MS: str = "12000"
+const PLAYER_BATCH_MS: str = "30000"
+const PLAYER_GAITS: [str; 3] = ["walk", "sprint", "sneak"]
+/// The most steps of `act`.
+const MAX_PLAYER_STEPS: u64 = 6
+/// What a player learns when the bridge itself cannot make sense of an answer.
+const PLAYER_UNKNOWN: str = "RESULT_UNKNOWN"
+
+fn is_player_tool(name: str) -> bool { PLAYER_TOOLS.any({ t => t.0 == name }) }
+
+fn player_tool_list() -> str { json_list([tool_entry(t.0, t.1, t.2, is_among(["observe", "inventory", "status"], t.0)) for t in PLAYER_TOOLS]) }
+
+// ── Arguments ──────────────────────────────────────────────────────────────
+
+fn PlayerArgs.read(name: str, args: Fields) -> PlayerArgs fails { BadArgs } {
+    let r = ArgReader { given: args.clone() }
+    if name == "observe" {
+        let out = PlayerArgs { pictured: r.given.flag("image")? ?? true, quality: r.given.word("quality", ["glance", "low", "medium", "high"])? ?? "low" }
+        r.given.only(["image", "quality"])?
+        return out
+    }
+    if is_among(["status", "inventory", "release"], name) {
+        r.given.only([])?
+        return PlayerArgs {}
+    }
+    if name == "act" {
+        let steps = read_player_steps(r.given)?
+        r.keep("action", .Some("\"batch\""))
+        r.keep("request_id", read_player_request(r.given)?)
+        r.keep("steps", .Some(json_list(steps)))
+        r.given.only(["steps", "request_id"])?
+        return PlayerArgs { input: r.out }
+    }
+    let known: Vec<str> = []
+    let input = read_player_fields(name, r.given, mut known)?
+    known.push("request_id")
+    let request = read_player_request(r.given)?
+    // The schema of `interact` starts with it, and the pack compares whole actions.
+    if request is .Some(id) {
+        if name == "interact" {
+            let first = Fields {}
+            first.set("request_id", id)
+            for i in 0..input.names.len() { first.set(input.names[i], input.values[i]) }
+            input = first
+        } else { input.set("request_id", id) }
+    }
+    let looks = false
+    if is_among(["move", "look", "wait"], name) {
+        looks = r.given.flag("observe_after")? ?? false
+        known.push("observe_after")
+    }
+    r.given.only(known)?
+    input.set_str("action", player_action(name))
+    PlayerArgs { input, looks }
+}
+
+/// Checked arguments. `input` is the action for the pack, if the tool has one.
+struct PlayerArgs {
+    input: Fields = Fields {}
+    /// Whether to look around once the action has ended.
+    looks: bool = false
+    pictured: bool = false
+    quality: str = ""
+}
+
+/// The pack's name of a tool's action.
+fn player_action(name: str) -> str { if name == "look" { "turn" } else { name.clone() } }
+
+fn read_player_request(given: Fields) -> Option<str> fails { BadArgs } {
+    let id = given.text("request_id")? ?? return .None
+    if !is_plain_name(id, 80) { fail BadArgs { why: "request_id: Invalid string: must match pattern /^[a-zA-Z0-9_-]{1,80}$$/" } }
+    .Some(quoted(id))
+}
+
+fn number_or(given: Fields, name: str, low: f64, high: f64) -> str fails { BadArgs } { js_number(given.number(name, low, high)? ?? 0.0) }
+fn duration_or(given: Fields, most: i64, usual: i64) -> str fails { BadArgs } { "${given.whole("duration_ms", 50, most)? ?? usual}" }
+
+/// The own members of an action, with what is left out filled in. `known` gets their names.
+fn read_player_fields(name: str, given: Fields, mut known: Vec<str>) -> Fields fails { BadArgs } {
+    let out = Fields {}
+    match name {
+        "move" => {
+            known = ["forward", "strafe", "gait", "duration_ms"]
+            for axis in ["forward", "strafe"] { out.set(axis, number_or(given, axis, -1.0, 1.0)?) }
+            out.set_str("gait", given.word("gait", PLAYER_GAITS)? ?? "walk")
+            out.set("duration_ms", duration_or(given, 3000, 300)?)
+        },
+        "look" => {
+            known = ["yaw", "pitch"]
+            for angle in ["yaw", "pitch"] { out.set(angle, number_or(given, angle, -180.0, 180.0)?) }
+        },
+        "equip" => {
+            known = ["slot", "hotbar_slot"]
+            out.set("slot", "${need(given.whole("slot", 0, 35)?, "slot")?}")
+            out.set("hotbar_slot", "${given.whole("hotbar_slot", 0, 8)? ?? 0}")
+        },
+        "place" => {
+            known = ["jump"]
+            if given.flag("jump")? is .Some(jump) { out.set("jump", "$jump") }
+        },
+        "attack" => {
+            known = ["if_mob"]
+            if given.word("if_mob", DEFENSIVE_MOBS)? is .Some(mob) { out.set_str("if_mob", mob) }
+        },
+        "block" => {
+            known = ["duration_ms"]
+            out.set("duration_ms", duration_or(given, 5000, 1000)?)
+        },
+        "use" => {
+            known = ["duration_ms"]
+            out.set("duration_ms", duration_or(given, 5000, 1800)?)
+        },
+        "craft" => {
+            known = ["recipe"]
+            out.set_str("recipe", need(given.word("recipe", PLAYER_RECIPES)?, "recipe")?)
+        },
+        "interact" => {
+            known = ["if_block", "if_open", "if_entity"]
+            read_player_click(given, mut out)?
+        },
+        "chat" => {
+            known = ["message"]
+            let text = trim_js(need(given.text("message")?, "message")?)
+            if text.len() == 0 || utf16_len(text) > 160 { fail BadArgs { why: "message: Invalid input: expected 1 to 160 characters" } }
+            out.set_str("message", text)
+        },
+        "wait" => {
+            known = ["duration_ms", "after"]
+            out.set("duration_ms", duration_or(given, 10_000, 3000)?)
+            if given.whole("after", 0, SAFE_INT)? is .Some(after) { out.set("after", "$after") }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// What must be under the crosshair of an `interact`: a block, which may have to be open or closed, or a
+/// creature.
+fn read_player_click(given: Fields, mut out: Fields) fails { BadArgs } {
+    if given.text("if_block")? is .Some(id) {
+        if !id.starts_with("minecraft:") || !is_type_name(id[10..]) { fail BadArgs { why: "if_block: Invalid string: must match pattern /^minecraft:[a-z0-9_]{1,80}$$/" } }
+        out.set_str("if_block", id)
+    }
+    if given.flag("if_open")? is .Some(open) { out.set("if_open", "$open") }
+    if given.text("if_entity")? is .Some(kind) {
+        if !is_type_name(kind) { fail BadArgs { why: "if_entity: Invalid string: must match pattern /^[a-z0-9_]{1,80}$$/" } }
+        out.set_str("if_entity", kind)
+    }
+    let (block, open, creature) = (out.raw("if_block") is .Some(_), out.raw("if_open") is .Some(_), out.raw("if_entity") is .Some(_))
+    let is_fine = if creature { !out.text_is("if_entity", "player") && !block && !open } else { !open || block }
+    if !is_fine { fail BadArgs { why: "Use if_block with optional if_open, or if_entity for a non-player." } }
+}
+
+/// `text.trim()`.
+fn trim_js(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let size: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !is_js_space(c) {
+            start = std.num.min(start, at)
+            end = at + size
+        }
+        at += size
+    }
+    if start < end { text[start..end].clone() } else { "" }
+}
+
+/// The steps of `act` as actions of the pack.
+fn read_player_steps(given: Fields) -> Vec<str> fails { BadArgs } {
+    let raw: str = need(given.raw("steps"), "steps")?
+    let out: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { fail BadArgs { why: "steps: Invalid input: expected array" } }
+        while list.next_elem()? is .Some(item) {
+            let step = read_args(item.raw()?, "steps.${out.len()}")?
+            let name = need(step.word("action", ["move", "look", "jump", "attack", "block", "shoot", "equip", "mine", "place", "interact", "use", "craft"])?, "action")?
+            let known: Vec<str> = []
+            // Inside a batch, `interact` has no conditions.
+            let one = if name == "interact" { Fields {} } else { read_player_fields(name, step, mut known)? }
+            known.push("action")
+            step.only(known)?
+            one.set_str("action", player_action(name))
+            out.push(one.json())
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadArgs { why: "steps: Invalid JSON" },
+        BadArgs { why } => fail BadArgs { why },
+    }
+    if out.len() == 0 || out.len() > MAX_PLAYER_STEPS { fail BadArgs { why: "steps: Invalid input: expected 1 to $MAX_PLAYER_STEPS items" } }
+    out
+}
+
+// ── What a player may know ─────────────────────────────────────────────────
+
+/// Copies a member as it is, unless it is missing.
+fn copy_member(mut out: Fields, from: std.json.DocNode, name: str) { if from.get(name) is .Some(value) { out.set(name, bridge.goal.tidy_part(value)) } }
+
+/// A member that is an object or a list, or nothing.
+fn part_of(from: std.json.DocNode, name: str) -> Option<std.json.DocNode> from { from } {
+    let value = from.get(name) ?? return .None
+    if value.is_object() || value.is_array() { .Some(value) } else { .None }
+}
+
+fn need_part(from: std.json.DocNode, name: str) -> std.json.DocNode from { from } fails { std.json.Bad } {
+    part_of(from, name) ?? fail std.json.Bad { at: 0, field: .Some(name.clone()), expected: "an object", found: .Missing }
+}
+
+/// A number, or NaN, which JavaScript makes of a missing one.
+fn number_of(from: std.json.DocNode, name: str) -> f64 { (from.get(name) ?? return std.f64.NAN).as_f64() ?? std.f64.NAN }
+
+fn text_from(from: std.json.DocNode, name: str) -> str { (from.get(name) ?? return "").as_str() ?? "" }
+
+fn is_yes(from: std.json.DocNode, name: str) -> bool {
+    let value = from.get(name) ?? return false
+    if value.as_bool() is .Some(yes) { yes } else if value.as_f64() is .Some(x) { x != 0.0 } else { value.is_object() || (value.as_str() ?? "").len() > 0 }
+}
+
+fn items_of(list: std.json.DocNode) -> Vec<std.json.DocNode> from { list } {
+    let out: Vec<std.json.DocNode> = []
+    let it = list.elems()
+    while it.next(list) is .Some(one) { out.push(one) }
+    out
+}
+
+/// To one digit, and to two, as JSON.
+fn to_tenth(x: f64) -> str { json_number(bridge.render.js_round(x * 10.0) / 10.0) }
+fn to_hundredth(x: f64) -> str { json_number(bridge.render.js_round(x * 100.0) / 100.0) }
+
+/// A player's own state, without where it is.
+fn player_state(s: std.json.DocNode) -> Fields fails { std.json.Bad } {
+    if s.is_null() { fail std.json.Bad { at: 0, field: .None, expected: "a player", found: .Missing } }
+    let out = Fields {}
+    for name in ["name", "lifecycle", "health"] { copy_member(mut out, s, name) }
+    if part_of(s, "rotation") is .Some(turned) && turned.get("x") is .Some(pitch) { out.set("pitch", bridge.goal.tidy_part(pitch)) }
+    copy_member(mut out, s, "selected_slot")
+    let action = part_of(s, "action") ?? {
+        out.set("action", "null")
+        return out
+    }
+    let told = Fields {}
+    for name in ["state", "elapsed_ticks"] { copy_member(mut told, action, name) }
+    if part_of(action, "evidence") is .Some(evidence) {
+        if text_from(action, "action") == "move" && text_from(action, "state") == "completed" && part_of(evidence, "initial_position") is .Some(from) && part_of(evidence, "final_position") is .Some(to) {
+            let moved = bridge.goal.across(number_of(to, "x") - number_of(from, "x"), number_of(to, "z") - number_of(from, "z"))
+            if std.f64.is_finite(moved) { told.set("moved", to_tenth(moved)) }
+        }
+        let wake = text_from(evidence, "wake")
+        if is_among(["timeout", "event", "health"], wake) { told.set_str("wake", wake) }
+    }
+    out.set("action", told.json())
+    out
+}
+
+fn personal_items(o: std.json.DocNode) -> Fields fails { std.json.Bad } {
+    let own = need_part(o, "inventory")?
+    let out = Fields {}
+    for name in ["selected_slot", "shield_equipped"] { copy_member(mut out, own, name) }
+    let slots: Vec<str> = []
+    for item in items_of(need_part(own, "slots")?) {
+        let one = Fields {}
+        for name in ["slot", "type", "count", "durability", "enchantments"] { copy_member(mut one, item, name) }
+        slots.push(one.json())
+    }
+    out.set("slots", json_list(slots))
+    out
+}
+
+/// Where a player stands and looks, which only the bridge knows.
+@derive(Copy)
+struct Eyes { eye: bridge.render.Vec3, yaw: f64, pitch: f64 }
+
+fn Eyes.of(o: std.json.DocNode) -> Eyes fails { std.json.Bad } {
+    let camera = need_part(o, "camera")?
+    let eye = need_part(camera, "eye")?
+    Eyes { eye: vec_from(eye), yaw: number_of(camera, "yaw"), pitch: number_of(camera, "pitch") }
+}
+
+fn vec_from(n: std.json.DocNode) -> bridge.render.Vec3 { bridge.render.Vec3 { x: number_of(n, "x"), y: number_of(n, "y"), z: number_of(n, "z") } }
+
+/// How far to turn to face along a side of a block, from -90 up to 90 degrees.
+fn Eyes.turn_along(e: Eyes, face: str) -> f64 { ((if face == "East" || face == "West" { 0.0 } else { 90.0 }) - e.yaw + 450.0) % 180.0 - 90.0 }
+
+/// A block as the player sees it.
+fn sighting(b: std.json.DocNode, all: Vec<std.json.DocNode>, e: Eyes, o: std.json.DocNode) -> Fields fails { std.json.Bad } {
+    let at = vec_from(need_part(b, "position")?)
+    let (x, y, z) = (at.x + 0.5 - e.eye.x, at.y + 0.5 - e.eye.y, at.z + 0.5 - e.eye.z)
+    let yaw = bridge.goal.arctangent(-x, z) * 180.0 / std.f64.PI
+    let pitch = -bridge.goal.arctangent(y, bridge.goal.across(x, z)) * 180.0 / std.f64.PI
+    let face = text_from(b, "face")
+    let out = Fields {}
+    for name in ["block", "face"] { copy_member(mut out, b, name) }
+    if part_of(b, "states") is .Some(states) && states.get("open_bit") is .Some(bit) && bit.as_bool() is .Some(open) && !is_yes(states, "upper_block_bit") { out.set("open", "$open") }
+    if b.get("panel_clearance") is .Some(_) {
+        // One half of a door may show its thin end and the other its broad side.
+        let panel = b
+        for other in all {
+            let place = vec_from(need_part(other, "position")?)
+            if text_from(other, "block") == text_from(b, "block") && place.x == at.x && place.z == at.z && other.get("panel_clearance") is .Some(_) && e.turn_along(text_from(other, "face")).abs() < 15.0 {
+                panel = other
+                break
+            }
+        }
+        out.set("panel_clearance", json_number((number_of(panel, "panel_clearance") * 100.0).floor() / 100.0))
+        out.set("panel_turn", to_tenth(e.turn_along(text_from(panel, "face"))))
+    }
+    if face == "Up" && part_of(b, "support") is .Some(support) && part_of(need_part(o, "self")?, "position") is .Some(feet) {
+        out.set("step_height", to_hundredth(at.y + number_of(support, "height") - number_of(feet, "y")))
+    }
+    out.set("distance", to_tenth(number_of(b, "distance")))
+    out.set("yaw", to_tenth((yaw - e.yaw + 540.0) % 360.0 - 180.0))
+    out.set("pitch", to_tenth(pitch - e.pitch))
+    out
+}
+
+/// What the floor ahead is made of, if every block of it was seen and none is higher or lower. The
+/// player learns nothing here that it has not seen. `walking` looks less far and also at partial blocks.
+fn floor_ahead(o: std.json.DocNode, blocks: Vec<std.json.DocNode>, walking: bool) -> Vec<str> fails { std.json.Bad } {
+    let me = part_of(need_part(o, "self")?, "position") ?? return []
+    if !is_yes(o, "on_ground") { return [] }
+    let camera = need_part(o, "camera")?
+    if !walking && number_of(camera, "pitch") < 30.0 { return [] }
+    let feet = vec_from(me)
+    let (sin, cos) = bridge.render.sin_cos(number_of(camera, "yaw") * std.f64.PI / 180.0)
+    let (dx, dz) = (-sin, cos)
+    let floor: Vec<(f64, f64, str)> = []
+    for b in blocks {
+        let support = part_of(b, "support") ?? continue
+        if text_from(b, "face") != "Up" { continue }
+        let height = number_of(support, "height")
+        let at = vec_from(need_part(b, "position")?)
+        if (walking || (is_yes(support, "solid") && height == 1.0)) && (at.y + height - feet.y).abs() < 0.05 { floor.push((at.x, at.z, text_from(b, "block"))) }
+    }
+    let out: Vec<str> = []
+    let ahead = if walking { 0.875 } else { 0.625 }
+    let last = if walking { 1.625 } else { 2.75 }
+    while ahead <= last {
+        for side in [-0.25f64, 0.0, 0.25] {
+            let x = (feet.x + ahead * dx + side * dz).floor()
+            let z = (feet.z + ahead * dz - side * dx).floor()
+            if walking && x == feet.x.floor() && z == feet.z.floor() { continue }
+            // The last block seen in a column counts.
+            let found: str = ""
+            for (fx, fz, block) in floor { if fx == x && fz == z { found = block.clone() } }
+            if found.len() == 0 { return [] }
+            if !out.contains(found) { out.push(found) }
+        }
+        ahead += 0.125
+    }
+    out
+}
+
+/// Everything that a player sees, hears and has.
+fn player_view(o: std.json.DocNode) -> Fields fails { std.json.Bad } {
+    let out = player_state(need_part(o, "self")?)?
+    let items = personal_items(o)?
+    out.set("inventory", items.json())
+    let blocks = items_of(need_part(o, "blocks")?)
+    for name in ["hunger", "effects", "on_ground"] { copy_member(mut out, o, name) }
+    let floor = floor_ahead(o, blocks, false)?
+    if floor.len() > 0 { out.set("visible_floor_ahead", json_list([quoted(b) for b in floor])) }
+    out.set("level_walk_ahead", "${floor_ahead(o, blocks, true)?.len() > 0}")
+    if items.raw("shield_equipped") is .Some(shield) { out.set("shield_equipped", shield) }
+    let aimed: str = "null"
+    if part_of(o, "crosshair_entity") is .Some(target) {
+        let one = Fields {}
+        copy_member(mut one, target, "type")
+        one.set("distance", to_tenth(number_of(target, "distance")))
+        copy_member(mut one, target, "in_reach")
+        aimed = one.json()
+    }
+    out.set("crosshair_entity", aimed)
+    let eyes: Option<Eyes> = if blocks.len() > 0 || part_of(o, "crosshair") is .Some(_) { .Some(Eyes.of(o)?) } else { .None }
+    let hit: str = "null"
+    if part_of(o, "crosshair") is .Some(target) && eyes is .Some(e) {
+        let one = sighting(target, blocks, e, o)?
+        one.set("in_range", "${number_of(target, "distance") <= 4.5}")
+        hit = one.json()
+    }
+    out.set("crosshair", hit)
+    let seen: Vec<str> = []
+    if eyes is .Some(e) { for b in blocks { seen.push(sighting(b, blocks, e, o)?.json()) } }
+    out.set("blocks", json_list(seen))
+    let others: Vec<str> = []
+    for e in items_of(need_part(o, "visible")?) {
+        let one = Fields {}
+        for name in ["type", "name"] { copy_member(mut one, e, name) }
+        one.set("distance", to_tenth(number_of(e, "distance")))
+        one.set("yaw", to_tenth(number_of(e, "bearing")))
+        if e.get("pitch") is .Some(_) { one.set("pitch", to_tenth(number_of(e, "pitch"))) }
+        others.push(one.json())
+    }
+    out.set("visible", json_list(others))
+    let news = part_of(o, "senses")
+    out.set("events", if news is .Some(list) { bridge.goal.tidy_part(list) } else { "[]" })
+    out.set("cursor", if news is .Some(list) { last_event(list) } else { "0" })
+    out
+}
+
+/// The number of the last event, as JSON.
+fn last_event(events: std.json.DocNode) -> str {
+    let list = items_of(events)
+    if list.len() == 0 { "0" } else { bridge.goal.tidy_part(list[list.len() - 1].get("id") ?? return "0") }
+}
+
+// ── Results ────────────────────────────────────────────────────────────────
+
+fn player_told(data: Fields) -> Outcome { Outcome { success: true, message: "", data: data.json(), is_wordless: true } }
+
+/// A failure as a player may know it: the code at the start of its message, or a general one.
+fn player_failure(o: Outcome) -> Outcome {
+    let code: str = o.message.split(":")[0].clone()
+    let is_code = code.len() >= 2 && code.len() <= 61 && std.text.is_ascii_upper(code.byte(0))
+    for i in 0..code.len() { if !(std.text.is_ascii_upper(code.byte(i)) || code.byte(i) == '_') { is_code = false } }
+    let out = agent_refused(if is_code { code } else { "ACTION_UNAVAILABLE" })
+    if o.outcome == "unknown" {
+        out.outcome = "unknown"
+        out.retryable = .Some(false)
+    }
+    out
+}
+
+/// Runs a tool of the player that `caller` is bound to.
+fn player_mode(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
+    let args = PlayerArgs.read(name, given)?
+    if name == "release" {
+        release_controller(hub, caller)
+        return Outcome { success: true, message: "Control released" }
+    }
+    try {
+        if is_among(["observe", "inventory", "status"], name) { look_around(hub, name, args, caller)? } else { act_as_player(hub, name, args, caller)? }
+    } catch { std.json.Bad { .. } => agent_refused(PLAYER_UNKNOWN) }
+}
+
+/// `observe`, `inventory` and `status`.
+fn look_around(hub: Shared<Mutex<State>>, name: str, args: PlayerArgs, caller: Caller) -> Outcome needs { std.sys.Clock } fails { std.json.Bad } {
+    let me = selector_of("agent_id", caller.player)
+    let pictured = name == "observe" && args.pictured
+    let result = if pictured {
+        let asked = me.clone()
+        asked.set("image", "true")
+        asked.set_str("quality", args.quality)
+        observe_player(hub, asked, caller) catch { BadArgs { .. } => return agent_refused(PLAYER_UNKNOWN) }
+    } else { agent_observe(hub, caller, me, if name == "observe" { "full" } else { "personal" }) }
+    if !result.success {
+        // Even one that is dead or away may know how it stands.
+        if name == "status" {
+            let plain = agent_execute(hub, caller, status_input(me))
+            if plain.success { return player_told(player_state(std.json.Doc.parse(plain.data)?.root())?) }
+        }
+        return player_failure(result)
+    }
+    let doc = std.json.Doc.parse(result.data)?
+    let o = doc.root()
+    match name {
+        "inventory" => player_told(personal_items(o)?),
+        "status" => {
+            let out = player_state(need_part(o, "self")?)?
+            copy_member(mut out, need_part(o, "inventory")?, "shield_equipped")
+            for member_name in ["hunger", "effects", "on_ground"] { copy_member(mut out, o, member_name) }
+            player_told(out)
+        },
+        _ => {
+            let out = player_view(o)?
+            if pictured { out.set_str("image", if result.images.len() > 0 { "available" } else { "unavailable" }) }
+            let told = player_told(out)
+            told.images = result.images.clone()
+            told
+        },
+    }
+}
+
+/// Every tool that sends an action.
+fn act_as_player(hub: Shared<Mutex<State>>, name: str, args: PlayerArgs, caller: Caller) -> Outcome needs { std.sys.Clock } fails { std.json.Bad } {
+    let input = args.input.clone()
+    input.set_str("agent_id", caller.player)
+    // Requests of a player have names of their own, which no other caller's can equal.
+    if input.raw("request_id") is .Some(_) { input.set_str("request_id", "player-${text_of_member(input, "request_id")}") }
+    input.set("wait_ms", if name == "act" { PLAYER_BATCH_MS } else { PLAYER_WAIT_MS })
+    let looked_after: u64 = 0
+    let result = agent_execute_looking(hub, caller, input, if args.looks { "full" } else { "" }, mut looked_after)
+    if !result.success { return player_failure(result) }
+    let doc = std.json.Doc.parse(result.data)?
+    let now = doc.root()
+    let out = player_state(now)?
+    let action = part_of(now, "action")
+    let ended = if action is .Some(a) { text_from(a, "state") == "completed" } else { false }
+    if !ended || text_from(now, "agent_id") != caller.player { return player_told(out) }
+    // A view of another player or another world counts for nothing.
+    let sample: Option<std.json.DocNode> = .None
+    if action is .Some(a) { let _ = need_part(a, "evidence")? }
+    if part_of(now, "observation") is .Some(o) && part_of(o, "self") is .Some(seen) {
+        let world = text_from(now, "generation")
+        if text_from(seen, "agent_id") == caller.player && text_from(o, "generation") == world && text_from(seen, "generation") == world { sample = .Some(o) }
+    }
+    if name == "wait" {
+        let news = if sample is .Some(o) && part_of(o, "senses") is .Some(heard) { Option.Some(heard) } else { part_of(now, "wait_events") }
+        if news is .Some(list) { add_news(mut out, list, wait_start(action, input)) }
+    }
+    if args.looks && sample is .Some(o) {
+        // An action counts even when the view of its end is broken.
+        let view = player_view(o) catch { std.json.Bad { .. } => return player_told(out) }
+        out.set("observation", view.json())
+        out.set("observation_after_ms", "$looked_after")
+    }
+    player_told(out)
+}
+
+/// The event after which a wait began.
+fn wait_start(action: Option<std.json.DocNode>, input: Fields) -> f64 {
+    if action is .Some(a) && part_of(a, "evidence") is .Some(e) && e.get("after") is .Some(after) && !after.is_null() { return after.as_f64() ?? std.f64.NAN }
+    std.num.parse_f64(input.raw("after") ?? "0") ?? 0.0
+}
+
+/// Adds the events after a given one, and the number of the last.
+fn add_news(mut out: Fields, events: std.json.DocNode, after: f64) {
+    out.set("events", json_list([bridge.goal.tidy_part(e) for e in items_of(events) if number_of(e, "id") > after]))
+    out.set("cursor", last_event(events))
+}

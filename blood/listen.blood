@@ -1,0 +1,79 @@
+/// `subscriptions/listen`: a stream that says when a list changes. The lists of this bridge never do,
+/// so the stream only confirms what the client asked for, stays open and ends with the bridge.
+namespace bridge
+
+const SUBSCRIPTION_KEY: str = "io.modelcontextprotocol/subscriptionId"
+/// How long a stream may be silent, unless `MCP_SSE_KEEP_ALIVE_MS` says otherwise.
+const KEEP_ALIVE_MS: u64 = 15_000
+
+/// An open stream.
+struct Listener {
+    request: u64
+    /// The controller that opened it.
+    owner: str
+    /// The ID of the JSON-RPC request, as JSON text.
+    id: str
+    /// The first event, until it is sent.
+    first: str
+    last_ns: u64
+}
+
+fn sse_message(data: str) -> str { "event: message\ndata: $data\n\n" }
+
+/// What the bridge says when it ends a stream.
+fn farewell(id: str) -> str {
+    sse_message("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\",\"_meta\":{\"$SUBSCRIPTION_KEY\":$id,${SERVER_INFO[9..]}}}")
+}
+
+/// The part of the filter that the bridge can serve, as JSON text, or `None` when it is not valid.
+fn honored_filter(params: [u8]) -> Option<str> {
+    let filter = last_member(params, "notifications")?
+    if raw_kind(filter) != .Object { return .None }
+    let kept: Vec<str> = []
+    for name in ["toolsListChanged", "promptsListChanged", "resourcesListChanged"] {
+        let wish = last_member(filter, name) ?? continue
+        if raw_kind(wish) != .Bool { return .None }
+        if name != "promptsListChanged" && std.bytes.eq(wish, "true") { kept.push("\"$name\":true") }
+    }
+    if last_member(filter, "resourceSubscriptions") is .Some(list) {
+        if raw_kind(list) != .Array { return .None }
+        let uris = std.json.Cursor.new(list)
+        try { while uris.next_elem()? is .Some(uri) { if uri.kind()? != .Str { return .None } } } catch { std.json.Bad { .. } => return .None }
+    }
+    .Some("{${std.text.join(kept, ",")}}")
+}
+
+/// Answers the request: with a whole stream when there is nothing to wait for.
+fn listen(id: str, params: [u8]) -> Reply {
+    let filter = honored_filter(params) ?? return rpc_error(200, id, -32602, "Invalid params: 'notifications' is required and must be a valid SubscriptionFilter").as_refusal()
+    let first = sse_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"notifications\":$filter,\"_meta\":{\"$SUBSCRIPTION_KEY\":$id}}}")
+    if filter == "{}" { return Reply { status: 200, body: "$first${farewell(id)}", stream: .Ended } }
+    Reply { status: 200, body: first, stream: .Open(id.clone()) }
+}
+
+fn stream_head() -> http.ResponseHead {
+    let headers = http.ClientHeaders.new()
+    for pair in [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache, no-transform"), ("X-Accel-Buffering", "no")] {
+        headers.set(pair.0, pair.1) ?? ()
+    }
+    http.ResponseHead { status: 200, headers: move headers }
+}
+
+/// Writes what a stream has to say now, and whether it goes on.
+fn State.speak(mut s: State, request: u64, now: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let i = s.listeners.find_index({ l => l.request == request }) ?? return .Done
+    if s.listeners[i].first.len() > 0 {
+        out.push_str(std.mem.replace(mut s.listeners[i].first, ""))
+        s.listeners[i].last_ns = now
+        return .Wait
+    }
+    if s.stopping {
+        out.push_str(farewell(s.listeners[i].id))
+        return .Done
+    }
+    if now >= s.listeners[i].last_ns + s.settings.keep_alive_ms * 1_000_000 {
+        s.listeners[i].last_ns = now
+        out.push_str(": keepalive\n\n")
+    }
+    .Wait
+}

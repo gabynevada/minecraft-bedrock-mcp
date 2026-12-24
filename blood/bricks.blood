@@ -1,0 +1,501 @@
+/// Merges the cells of a structure of many blocks into fills, as `src/tools/core/schematic.ts` does
+/// with `compressRegions`, `mergeRunBoxes` and `consumeGrid`.
+///
+/// Each fill starts at the first cell left of its block, by x, then y, then z, and grows along x as
+/// far as it can, then along y, then along z. That gives the same fills whether the cells are single
+/// blocks or the pieces between neighbouring edges, so this file takes whichever are fewer.
+namespace bridge.geometry
+
+/// A whole position.
+@derive(Copy, std.Eq, std.Show) pub struct Spot { pub x: i64, pub y: i64, pub z: i64 }
+
+/// A box of whole blocks, both corners included, `from` the lower one on every axis.
+@derive(Copy, std.Eq, std.Show) pub struct Brick { pub from: Spot, pub to: Spot }
+
+pub fn Brick.between(a: Spot, b: Spot) -> Brick {
+    Brick {
+        from: Spot { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+        to: Spot { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+    }
+}
+
+pub fn Brick.cells(b: Brick) -> u64 {
+    ((b.to.x - b.from.x + 1) * (b.to.y - b.from.y + 1) * (b.to.z - b.from.z + 1)).to_u64()
+}
+
+/// Whether two boxes share a block, or have fewer than `gap` blocks between them.
+pub fn Brick.near(a: Brick, b: Brick, gap: i64) -> bool {
+    a.from.x <= b.to.x + gap && b.from.x <= a.to.x + gap && a.from.y <= b.to.y + gap && b.from.y <= a.to.y + gap
+        && a.from.z <= b.to.z + gap && b.from.z <= a.to.z + gap
+}
+
+pub fn Brick.cuboid(b: Brick) -> Cuboid {
+    Cuboid {
+        from: Point { x: b.from.x.to_f64(), y: b.from.y.to_f64(), z: b.from.z.to_f64() }
+        to: Point { x: b.to.x.to_f64(), y: b.to.y.to_f64(), z: b.to.z.to_f64() }
+    }
+}
+
+/// Halves a box along its longest side until no piece has more than `most` blocks.
+pub fn Brick.split(b: Brick, most: u64, mut out: Vec<Brick>) {
+    if b.cells() <= most {
+        out.push(b)
+        return
+    }
+    let dx = b.to.x - b.from.x + 1
+    let dy = b.to.y - b.from.y + 1
+    let dz = b.to.z - b.from.z + 1
+    let low = b
+    let high = b
+    if dx >= dy && dx >= dz {
+        low.to.x = b.from.x + dx / 2 - 1
+        high.from.x = low.to.x + 1
+    } else if dy >= dx && dy >= dz {
+        low.to.y = b.from.y + dy / 2 - 1
+        high.from.y = low.to.y + 1
+    } else {
+        low.to.z = b.from.z + dz / 2 - 1
+        high.from.z = low.to.z + 1
+    }
+    low.split(most, mut out)
+    high.split(most, mut out)
+}
+
+/// The order in which fills are found.
+pub fn compare_starts(a: Brick, b: Brick) -> Ordering {
+    if a.from.x != b.from.x { return a.from.x.cmp(b.from.x) }
+    if a.from.y != b.from.y { return a.from.y.cmp(b.from.y) }
+    a.from.z.cmp(b.from.z)
+}
+
+// ── Grids ──────────────────────────────────────────────────────────────────
+
+/// Numbers for the cells of a box, with z fastest, then y, then x: the order in which fills are
+/// found. Zero means that the cell is empty.
+pub struct Grid { nx: u64, ny: u64, nz: u64, cells: Vec<u32> }
+
+pub fn Grid.new(nx: u64, ny: u64, nz: u64) -> Grid { Grid { nx, ny, nz, cells: Vec.filled(nx * ny * nz, 0u32) } }
+
+fn spot_of(x: u64, y: u64, z: u64) -> Spot { Spot { x: x.to_i64(), y: y.to_i64(), z: z.to_i64() } }
+
+/// How many cells hold `slot`, from `at` on and up to `most`.
+@inline
+fn same_run(cells: [u32], at: u64, most: u64, slot: u32) -> u64 {
+    let n: u64 = 0
+    while n < most && cells[at + n] == slot { n += 1 }
+    n
+}
+
+/// Finds the fills of every number at once, and empties the grid. Stops before one more than `most`
+/// and then returns false.
+pub fn Grid.sweep(mut g: Grid, most: u64, visit: |u32, Brick| -> ()) -> bool {
+    let slab = g.ny * g.nz
+    let found: u64 = 0
+    for x in 0..g.nx {
+        for y in 0..g.ny {
+            let row = x * slab + y * g.nz
+            let z: u64 = 0
+            while z < g.nz {
+                let start = row + z
+                let slot = g.cells[start]
+                if slot == 0 {
+                    z += 1
+                    continue
+                }
+                found += 1
+                if found > most { return false }
+                let x2 = x
+                while x2 + 1 < g.nx && g.cells[start + (x2 + 1 - x) * slab] == slot { x2 += 1 }
+                let y2 = y
+                while y2 + 1 < g.ny {
+                    let next = start + (y2 + 1 - y) * g.nz
+                    let i = x
+                    while i <= x2 && g.cells[next + (i - x) * slab] == slot { i += 1 }
+                    if i <= x2 { break }
+                    y2 += 1
+                }
+                let depth = g.nz - z
+                for i in 0..=(x2 - x) {
+                    for j in 0..=(y2 - y) { depth = same_run(g.cells, start + i * slab + j * g.nz, depth, slot) }
+                }
+                for i in 0..=(x2 - x) {
+                    for j in 0..=(y2 - y) {
+                        let at = start + i * slab + j * g.nz
+                        for k in at..at + depth { g.cells[k] = 0 }
+                    }
+                }
+                visit(slot, Brick { from: spot_of(x, y, z), to: spot_of(x2, y2, z + depth - 1) })
+                z += depth
+            }
+        }
+    }
+    true
+}
+
+// ── Turning ────────────────────────────────────────────────────────────────
+
+/// A mirror image, then quarter turns clockwise seen from above.
+@derive(Copy, std.Eq) pub struct Quarter { pub mirror_x: bool = false, pub mirror_z: bool = false, pub quarters: u64 = 0 }
+
+pub fn Quarter.changes(q: Quarter) -> bool { q.mirror_x || q.mirror_z || q.quarters != 0 }
+
+/// Where a vector points after the turn.
+pub fn Quarter.vector(q: Quarter, x: i64, z: i64) -> (i64, i64) {
+    let a = if q.mirror_x { -x } else { x }
+    let b = if q.mirror_z { -z } else { z }
+    match q.quarters {
+        0 => (a, b),
+        1 => (-b, a),
+        2 => (-a, -b),
+        _ => (b, -a),
+    }
+}
+
+/// How far from the origin the world goes along x and z.
+pub const WORLD_EDGE: i64 = 30_000_000
+
+/// Where a position goes when `around` turns and keeps its lowest corner in place. `None` when that
+/// is beyond the world.
+pub fn Quarter.spot(q: Quarter, p: Spot, around: Brick) -> Option<Spot> {
+    if !q.changes() { return .Some(p) }
+    let (ex, ez) = q.vector(around.to.x - around.from.x, around.to.z - around.from.z)
+    let (dx, dz) = q.vector(p.x - around.from.x, p.z - around.from.z)
+    let x = around.from.x + dx - std.num.min(ex, 0)
+    let z = around.from.z + dz - std.num.min(ez, 0)
+    if x.abs() > WORLD_EDGE || z.abs() > WORLD_EDGE { return .None }
+    .Some(Spot { x, y: p.y, z })
+}
+
+/// How many cells in a row hold the same number.
+@derive(Copy, std.Eq) pub struct Run { pub count: u32, pub slot: u32 }
+
+/// Lays out runs that go along x, then z, then y through a box of `size`, turned by `q`. `slots`
+/// says what to store for the number of a run.
+pub fn Grid.of_runs(runs: Vec<Run>, size: Spot, slots: Vec<u32>, q: Quarter) -> Grid {
+    let swap = q.quarters % 2 == 1
+    let ny = size.y.to_u64()
+    let nx = if swap { size.z } else { size.x }
+    let nz = if swap { size.x } else { size.z }
+    let g = Grid.new(nx.to_u64(), ny, nz.to_u64())
+    let slab = size.y * nz
+    let (ax, az) = q.vector(1, 0)
+    let (bx, bz) = q.vector(0, 1)
+    let (ex, ez) = q.vector(size.x - 1, size.z - 1)
+    let origin = -std.num.min(ex, 0) * slab - std.num.min(ez, 0)
+    // How far apart in the grid neighbours along x and z are.
+    let step = ax * slab + az
+    let line = bx * slab + bz
+    let x: i64 = 0
+    let z: i64 = 0
+    let y: i64 = 0
+    for run in runs {
+        let left = run.count.to_i64()
+        let slot = slots[run.slot.to_u64()]
+        while left > 0 {
+            let here = std.num.min(left, size.x - x)
+            if slot != 0 {
+                let at = origin + y * nz + z * line + x * step
+                for _ in 0..here {
+                    g.cells[at.to_u64()] = slot
+                    at += step
+                }
+            }
+            left -= here
+            x += here
+            if x == size.x {
+                x = 0
+                z += 1
+                if z == size.z {
+                    z = 0
+                    y += 1
+                }
+            }
+        }
+    }
+    g
+}
+
+/// Adds the boxes that cover the cells from `start` up to, but not including, `end`, counted along
+/// x, then z, then y through a box of `size` at `origin`.
+pub fn run_bricks(mut out: Vec<Brick>, start: u64, end: u64, size: Spot, origin: Spot) {
+    let width = size.x.to_u64()
+    let layer = width * size.z.to_u64()
+    let at = start
+    while at < end {
+        let next = if at % layer == 0 && end - at >= layer {
+            end - end % layer
+        } else if at % width == 0 && end - at >= width {
+            std.num.min(end - end % width, at + layer - at % layer)
+        } else {
+            std.num.min(end, at + width - at % width)
+        }
+        out.push(Brick { from: spot_in(at, width, layer, origin), to: spot_in(next - 1, width, layer, origin) })
+        at = next
+    }
+}
+
+fn spot_in(i: u64, width: u64, layer: u64, o: Spot) -> Spot {
+    Spot { x: o.x + (i % width).to_i64(), y: o.y + (i / layer).to_i64(), z: o.z + (i % layer / width).to_i64() }
+}
+
+// ── Boxes that overlap or touch ────────────────────────────────────────────
+
+/// The edges of boxes along one axis, in order. Between two neighbouring ones nothing changes.
+struct Ladder {
+    cuts: Vec<i64>
+    /// The place in `cuts` of the edge this far above the first. Empty when edges lie far apart.
+    places: Vec<u32>
+}
+
+fn Ladder.of(edges: Vec<i64>) -> Ladder {
+    let low = edges[0]
+    let high = low
+    for e in edges {
+        low = std.num.min(low, e)
+        high = std.num.max(high, e)
+    }
+    let reach = (high - low).to_u64() + 1
+    let cuts: Vec<i64> = []
+    if reach <= edges.len() * 64 + 65_536 {
+        let places: Vec<u32> = Vec.filled(reach, 0u32)
+        for e in edges { places[(e - low).to_u64()] = 1 }
+        for i in 0..reach {
+            if places[i] == 0 { continue }
+            places[i] = cuts.len().to_u32()
+            cuts.push(low + i.to_i64())
+        }
+        return Ladder { cuts: move cuts, places: move places }
+    }
+    cuts = edges.clone()
+    cuts.sort()
+    cuts.dedup()
+    Ladder { cuts: move cuts, places: [] }
+}
+
+fn Ladder.place(l: Ladder, edge: i64) -> u64 {
+    if l.places.len() > 0 { return l.places[(edge - l.cuts[0]).to_u64()].to_u64() }
+    std.slice.partition_point(l.cuts, { c => c < edge })
+}
+
+fn Ladder.steps(l: Ladder) -> u64 { l.cuts.len() - 1 }
+
+/// Boxes on the grid that their edges form.
+struct Lattice { xs: Ladder, ys: Ladder, zs: Ladder }
+
+/// A box on a [[Lattice]], up to but not including `x2`, `y2` and `z2`.
+@derive(Copy) struct Cut { x: u64, y: u64, z: u64, x2: u64, y2: u64, z2: u64 }
+
+fn Lattice.of(pieces: Vec<Piece>, members: Vec<u64>) -> Lattice {
+    let xs: Vec<i64> = Vec.with_capacity<i64>(members.len() * 2)
+    let ys: Vec<i64> = Vec.with_capacity<i64>(members.len() * 2)
+    let zs: Vec<i64> = Vec.with_capacity<i64>(members.len() * 2)
+    for m in members {
+        let b = pieces[m].brick
+        xs.push(b.from.x)
+        xs.push(b.to.x + 1)
+        ys.push(b.from.y)
+        ys.push(b.to.y + 1)
+        zs.push(b.from.z)
+        zs.push(b.to.z + 1)
+    }
+    Lattice { xs: Ladder.of(xs), ys: Ladder.of(ys), zs: Ladder.of(zs) }
+}
+
+fn Lattice.cells(l: Lattice) -> u64 { l.xs.steps() * l.ys.steps() * l.zs.steps() }
+
+fn Lattice.cut(l: Lattice, b: Brick) -> Cut {
+    Cut {
+        x: l.xs.place(b.from.x), y: l.ys.place(b.from.y), z: l.zs.place(b.from.z)
+        x2: l.xs.place(b.to.x + 1), y2: l.ys.place(b.to.y + 1), z2: l.zs.place(b.to.z + 1)
+    }
+}
+
+/// The real size of a box found on the lattice.
+fn Lattice.real(l: Lattice, b: Brick) -> Brick {
+    Brick {
+        from: Spot { x: l.xs.cuts[b.from.x.to_u64()], y: l.ys.cuts[b.from.y.to_u64()], z: l.zs.cuts[b.from.z.to_u64()] }
+        to: Spot {
+            x: l.xs.cuts[b.to.x.to_u64() + 1] - 1
+            y: l.ys.cuts[b.to.y.to_u64() + 1] - 1
+            z: l.zs.cuts[b.to.z.to_u64() + 1] - 1
+        }
+    }
+}
+
+/// A box of one kind of block. Where boxes overlap, the last one wins.
+@derive(Copy) pub struct Piece { pub kind: u32, pub brick: Brick }
+
+/// What is left of one kind: its fills in order.
+pub struct Share {
+    pub kind: u32
+    /// The piece that shows at the first cell where this kind is left.
+    pub lead: u64
+    pub bricks: Vec<Brick>
+}
+
+/// The piece that first covered a cell of a kind, when that was noticed, and what shows there.
+@derive(Copy) struct First { piece: u64, turn: u64, lead: u64 }
+
+const NEVER: u64 = 0xffff_ffff_ffff_ffff
+/// Marks a cell whose final kind is known.
+const SETTLED: u32 = 0x8000_0000
+/// The largest grid, for few pieces and for each of their blocks.
+const GRID_CELLS: u64 = 4_194_304
+const GRID_CELLS_PER_BLOCK: u64 = 8
+/// Comparing more pieces than this with each other would take too long.
+const MAX_GROUPED: u64 = 16_384
+
+struct Tally { firsts: Vec<First>, bricks: Vec<Vec<Brick>>, turn: u64 }
+
+fn Tally.see(mut t: Tally, kind: u64, piece: u64, lead: u64) {
+    t.turn += 1
+    if piece < t.firsts[kind].piece { t.firsts[kind] = First { piece, turn: t.turn, lead } }
+}
+
+/// Settles the overlaps of some pieces on a grid.
+fn Tally.by_grid(mut t: Tally, pieces: Vec<Piece>, members: Vec<u64>, l: Lattice) {
+    let g = Grid.new(l.xs.steps(), l.ys.steps(), l.zs.steps())
+    let cuts = members.map({ m => l.cut(pieces[m].brick) })
+    for i in 0..cuts.len() {
+        let c = cuts[i]
+        for x in c.x..c.x2 {
+            for y in c.y..c.y2 {
+                let row = (x * g.ny + y) * g.nz
+                for k in row + c.z..row + c.z2 { g.cells[k] = i.to_u32() + 1 }
+            }
+        }
+    }
+    // The first piece to cover a cell decides where the cell comes in the order of kinds.
+    for i in 0..cuts.len() {
+        let c = cuts[i]
+        for x in c.x..c.x2 {
+            for y in c.y..c.y2 {
+                let row = (x * g.ny + y) * g.nz
+                for k in row + c.z..row + c.z2 {
+                    let top = g.cells[k]
+                    if top >= SETTLED { continue }
+                    let lead = members[top.to_u64() - 1]
+                    let kind = pieces[lead].kind
+                    if members[i] < t.firsts[kind.to_u64()].piece { t.see(kind.to_u64(), members[i], lead) }
+                    g.cells[k] = SETTLED | kind
+                }
+            }
+        }
+    }
+    let _ = g.sweep(NEVER, { slot, b => t.bricks[(slot & ~SETTLED).to_u64()].push(l.real(b)) })
+}
+
+/// The same for edges so far apart that a grid would be mostly empty.
+fn Tally.by_cell(mut t: Tally, pieces: Vec<Piece>, members: Vec<u64>, l: Lattice) {
+    let ny = l.ys.steps()
+    let nz = l.zs.steps()
+    // The piece that covered a cell first, and the one that shows.
+    let shown: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+    for m in members {
+        let c = l.cut(pieces[m].brick)
+        for x in c.x..c.x2 {
+            for y in c.y..c.y2 {
+                for z in c.z..c.z2 {
+                    let key = (x * ny + y) * nz + z
+                    let first = if shown.get_view(key) is .Some(old) { old.0 } else { m }
+                    shown.insert(key, (first, m))
+                }
+            }
+        }
+    }
+    let points: Vec<Vec<Point>> = Vec.from_fn<Vec<Point>>(t.firsts.len(), { _ => [] })
+    shown.for_each({ key, on =>
+        let kind = pieces[on.1].kind.to_u64()
+        t.see(kind, on.0, on.1)
+        points[kind].push(Point { x: (key / (ny * nz)).to_f64(), y: (key / nz % ny).to_f64(), z: (key % nz).to_f64() })
+    })
+    for kind in 0..points.len() {
+        for f in optimize(points[kind]).fills {
+            let b = Brick {
+                from: Spot { x: f.from.x.to_i64(), y: f.from.y.to_i64(), z: f.from.z.to_i64() }
+                to: Spot { x: f.to.x.to_i64(), y: f.to.y.to_i64(), z: f.to.z.to_i64() }
+            }
+            t.bricks[kind].push(l.real(b))
+        }
+    }
+}
+
+/// Groups pieces that overlap or touch, directly or through others. No fill can span two groups.
+fn touching_groups(pieces: Vec<Piece>) -> Vec<Vec<u64>> {
+    let order: Vec<u64> = Vec.from_fn<u64>(pieces.len(), { i => i })
+    order.sort_by({ a, b => pieces[a].brick.from.x.cmp(pieces[b].brick.from.x) })
+    let parent: Vec<u64> = Vec.from_fn<u64>(pieces.len(), { i => i })
+    // Pieces that reach far enough along x to touch the next one.
+    let open: Vec<u64> = []
+    for i in order {
+        let b = pieces[i].brick
+        open.retain({ o => pieces[o].brick.to.x + 1 >= b.from.x })
+        for o in open {
+            if !pieces[o].brick.near(b, 1) { continue }
+            let one = root_of(mut parent, o)
+            let other = root_of(mut parent, i)
+            parent[std.num.max(one, other)] = std.num.min(one, other)
+        }
+        open.push(i)
+    }
+    let groups: Vec<Vec<u64>> = []
+    let group_at: Vec<u64> = Vec.filled(pieces.len(), NEVER)
+    for i in 0..pieces.len() {
+        let root = root_of(mut parent, i)
+        if group_at[root] == NEVER {
+            group_at[root] = groups.len()
+            groups.push([])
+        }
+        groups[group_at[root]].push(i)
+    }
+    groups
+}
+
+fn root_of(mut parent: Vec<u64>, i: u64) -> u64 {
+    let at = i
+    while parent[at] != at {
+        parent[at] = parent[parent[at]]
+        at = parent[at]
+    }
+    at
+}
+
+/// Settles overlaps and merges what is left of each kind into fills. The kinds come in the order in
+/// which TypeScript meets them: by the piece that first covers a cell where they show, then by x, y
+/// and z in that piece.
+pub fn resolve(pieces: Vec<Piece>) -> Vec<Share> {
+    let kinds: u64 = 0
+    let blocks: u64 = 0
+    for p in pieces {
+        kinds = std.num.max(kinds, p.kind.to_u64() + 1)
+        blocks += p.brick.cells()
+    }
+    if kinds == 0 { return [] }
+    let t = Tally {
+        firsts: Vec.filled(kinds, First { piece: NEVER, turn: 0, lead: 0 })
+        bricks: Vec.from_fn<Vec<Brick>>(kinds, { _ => [] })
+        turn: 0
+    }
+    let limit = GRID_CELLS + GRID_CELLS_PER_BLOCK * blocks
+    let everything: Vec<u64> = Vec.from_fn<u64>(pieces.len(), { i => i })
+    let whole = Lattice.of(pieces, everything)
+    if whole.cells() <= limit {
+        t.by_grid(pieces, everything, whole)
+    } else {
+        let groups: Vec<Vec<u64>> = if pieces.len() <= MAX_GROUPED { touching_groups(pieces) } else { [move everything] }
+        for members in groups {
+            let l = Lattice.of(pieces, members)
+            if l.cells() <= GRID_CELLS { t.by_grid(pieces, members, l) } else { t.by_cell(pieces, members, l) }
+        }
+        for list in mut t.bricks { list.sort_by({ a, b => compare_starts(a, b) }) }
+    }
+    let left = [k for k in 0..kinds if t.firsts[k].piece != NEVER]
+    left.sort_by({ a, b =>
+        let one = t.firsts[a]
+        let other = t.firsts[b]
+        if one.piece != other.piece { one.piece.cmp(other.piece) } else { one.turn.cmp(other.turn) }
+    })
+    let out: Vec<Share> = []
+    for k in left { out.push(Share { kind: k.to_u32(), lead: t.firsts[k].lead, bricks: std.mem.take(mut t.bricks[k]) }) }
+    out
+}

@@ -1,0 +1,129 @@
+/// `validate_site`: whether a building fits where it is planned. Ported from `siteReadBounds` and
+/// `validateSite` in `src/scan/analysis.ts`.
+namespace bridge
+
+const MAX_SITE_ISSUES: u64 = 12
+
+/// Whether a full block of this kind can carry a building. Blocks that nobody knows cannot.
+fn supports_building(block: str) -> bool {
+    let id = vanilla_name(block) ?? return false
+    if is_natural_ground(id) { return true }
+    for end in ["_planks", "_bricks", "_concrete", "_terracotta", "_wool", "_stained_glass", "_log", "_wood", "_hyphae", "_ore"] {
+        if id.ends_with(end) { return true }
+    }
+    match id {
+        "cobblestone" | "mossy_cobblestone" | "smooth_stone" | "polished_granite" | "polished_diorite" => true,
+        "polished_andesite" | "polished_tuff" | "polished_deepslate" | "cobbled_deepslate" | "deepslate_tiles" => true,
+        "blackstone" | "polished_blackstone" | "basalt" | "polished_basalt" | "smooth_basalt" | "obsidian" => true,
+        "crying_obsidian" | "sandstone" | "red_sandstone" | "cut_sandstone" | "cut_red_sandstone" => true,
+        "smooth_sandstone" | "smooth_red_sandstone" | "glass" | "tinted_glass" | "glowstone" | "sea_lantern" => true,
+        "prismarine" | "dark_prismarine" | "purpur_block" | "purpur_pillar" | "quartz_block" | "quartz_pillar" => true,
+        "smooth_quartz" | "coal_block" | "iron_block" | "gold_block" | "diamond_block" | "emerald_block" => true,
+        "lapis_block" | "redstone_block" | "netherite_block" | "amethyst_block" | "copper_block" => true,
+        "raw_iron_block" | "raw_gold_block" | "raw_copper_block" | "packed_mud" | "bamboo_block" => true,
+        "stripped_bamboo_block" | "dried_kelp_block" | "crimson_stem" | "warped_stem" => true,
+        "stripped_crimson_stem" | "stripped_warped_stem" | "mushroom_stem" => true,
+        _ => false,
+    }
+}
+
+fn check_range(n: i64, name: str, low: i64, high: i64) fails { Halted } {
+    if n < low || n > high { fail Halted { why: "$name must be an integer between $low and $high." } }
+}
+
+/// The box to read: the site with its clearance, and the layer below it.
+fn SiteAsk.read_box(a: SiteAsk) -> Bounds fails { Halted } {
+    let (min, max) = (a.bounds.min, a.bounds.max)
+    let box = Bounds {
+        min: render.Cell { x: min.x - a.clearance, y: min.y - 1, z: min.z - a.clearance }
+        max: render.Cell { x: max.x + a.clearance, y: max.y + a.clearance, z: max.z + a.clearance }
+    }
+    for corner in [("min.x", box.min.x), ("max.x", box.max.x), ("min.z", box.min.z), ("max.z", box.max.z)] {
+        check_range(corner.1, "site read bounds.${corner.0}", -MAX_XZ, MAX_XZ)?
+    }
+    check_range(box.min.y, "site read bounds.min.y", MIN_Y, MAX_Y)?
+    check_range(box.max.y, "site read bounds.max.y", MIN_Y, MAX_Y)?
+    if box.cells() > MAX_VOLUME_CELLS {
+        fail Halted { why: "Site check requires ${box.cells()} cells; limit is $MAX_VOLUME_CELLS. Reduce the envelope or clearance." }
+    }
+    box
+}
+
+/// What the check of a site found.
+struct SiteReport {
+    requested: u64 = 0
+    observed: u64 = 0
+    /// Issues as JSON text: those that rule the site out, and those about unknown cells.
+    blocking: Vec<str> = []
+    unknown: Vec<str> = []
+    issues: u64 = 0
+    blocked: bool = false
+    clearance: bool = true
+    support: bool = true
+    exclusions: bool = true
+}
+
+fn SiteReport.note(mut r: SiteReport, at: render.Cell, reason: str, block: str, decisive: bool) {
+    r.issues += 1
+    if decisive { r.blocked = true }
+    if (if decisive { r.blocking.len() } else { r.unknown.len() }) >= MAX_SITE_ISSUES { return }
+    let issue = "{\"x\":${at.x},\"y\":${at.y},\"z\":${at.z},\"reason\":\"$reason\"$block}"
+    if decisive { r.blocking.push(move issue) } else { r.unknown.push(move issue) }
+}
+
+/// Checks one row of cells along x, which must all be allowed by `fits`, a flag for each palette entry.
+fn SiteReport.check_row(mut r: SiteReport, v: render.Volume, from: render.Cell, count: i64, fits: Vec<bool>, support: bool) {
+    let start = v.slot(from.x - v.origin.x, from.y - v.origin.y, from.z - v.origin.z)
+    r.requested += count.to_u64()
+    for i in 0..count.to_u64() {
+        let slot = v.indices[start + i].to_u64()
+        if slot > 0 { r.observed += 1 }
+        if fits[slot] { continue }
+        if support { r.support = false } else { r.clearance = false }
+        let at = render.Cell { x: from.x + i.to_i64(), ..from }
+        if slot == 0 {
+            r.note(at, if support { "Foundation support is unknown." } else { "Required air clearance is unknown." }, ",\"block\":null", false)
+        } else {
+            let why = if support { "Foundation requires a known full support block." } else { "Required construction or clearance volume is occupied." }
+            r.note(at, why, ",\"block\":\"${v.palette[slot - 1].id}\"", true)
+        }
+    }
+}
+
+/// Checks a site against `v`, which covers `box`.
+fn SiteAsk.check(a: SiteAsk, v: render.Volume, box: Bounds) -> SiteReport {
+    let r = SiteReport {}
+    // Unknown cells, with the number 0, fit nothing.
+    let open: Vec<bool> = [false]
+    let firm: Vec<bool> = [false]
+    for kind in v.palette {
+        open.push(render.is_air(kind.id))
+        firm.push(supports_building(kind.id))
+    }
+    for y in a.bounds.min.y..=box.max.y {
+        for z in box.min.z..=box.max.z { r.check_row(v, render.Cell { x: box.min.x, y, z }, box.size().x, open, false) }
+    }
+    for z in a.bounds.min.z..=a.bounds.max.z {
+        r.check_row(v, render.Cell { x: a.bounds.min.x, y: box.min.y, z }, a.bounds.size().x, firm, true)
+    }
+    for other in a.exclude {
+        if are_separated(a.bounds, other, a.setback) { continue }
+        r.exclusions = false
+        r.note(other.min, "The construction envelope overlaps an exclusion or violates its horizontal setback (empty-column Chebyshev gap).", "", true)
+    }
+    r
+}
+
+fn SiteReport.unknown_cells(r: SiteReport) -> u64 { r.requested - r.observed }
+
+fn SiteReport.status(r: SiteReport) -> str {
+    if r.blocked { "blocked" } else if r.unknown_cells() > 0 { "unknown" } else { "clear" }
+}
+
+/// The members of the report as JSON text, without braces.
+fn SiteReport.fields(r: SiteReport, site: Bounds, box: Bounds) -> str {
+    let issues = r.blocking.clone()
+    for issue in r.unknown { if issues.len() < MAX_SITE_ISSUES { issues.push(issue.clone()) } }
+    let unknown = r.unknown_cells()
+    "\"status\":\"${r.status()}\",\"coverage\":{\"requested\":${r.requested},\"observed\":${r.observed},\"unknown\":$unknown,\"complete\":${unknown == 0}},\"bounds\":${site.json()},\"checkedBounds\":${box.json()},\"issues\":${json_list(issues)},\"issueCount\":${r.issues},\"checks\":{\"clearance\":${r.clearance},\"support\":${r.support},\"exclusions\":${r.exclusions}}"
+}

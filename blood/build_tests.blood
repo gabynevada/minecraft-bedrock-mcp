@@ -1,0 +1,149 @@
+/// Unit tests of the shapes, their fills and the `build_shape` tool, without a pack.
+/// `parity/build.ts` compares all three with the TypeScript bridge.
+namespace bridge
+
+priv fn spot(x: f64, y: f64, z: f64) -> geometry.Point { geometry.Point { x, y, z } }
+
+priv fn some_work(fills: Vec<geometry.Cuboid>, features: Features) -> Work {
+    Work { hub_epoch: 0, features, fills: fills.clone(), materials: [Material.of("minecraft:stone", "")] }
+}
+
+/// `n` separate fills of `length` blocks.
+priv fn bars(n: u64, length: f64) -> Vec<geometry.Cuboid> {
+    Vec.from_fn<geometry.Cuboid>(n, { i =>
+        let x = i.to_f64() * 2.0
+        geometry.Cuboid { from: spot(x, 0.0, 0.0), to: spot(x, 0.0, length - 1.0) }
+    })
+}
+
+priv fn receipts_of(text: str) -> Vec<Receipt> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return [] }
+    read_receipts(doc.root()) ?? []
+}
+
+/// Why the receipts for two fills of three blocks are refused, or nothing.
+priv fn receipt_problem(list: str) -> str {
+    let w = some_work(bars(2, 3.0), Features {})
+    try { w.check_receipts(receipts_of("{\"receipts\":[$list]}"), 0, 2)?; "" } catch { Stopped { why, .. } => why }
+}
+
+test "a cube without its inside becomes six fills" {
+    let points = geometry.cube(spot(0.0, 0.0, 0.0), spot(3.0, 4.0, 5.0), true)
+    let plan = geometry.optimize(points)
+    let direct = geometry.plan_cube(spot(3.0, 0.0, 5.0), spot(0.0, 4.0, 0.0), true)
+    assert plan.fills == direct.fills && plan.fills.len() == 6
+    assert plan.blocks == 96.0 && direct.blocks == 96.0 && points.len() == 96
+}
+
+test "fills never span a gap and count a repeated block once" {
+    let plan = geometry.optimize([spot(0.0, 0.0, 0.0), spot(2.0, 0.0, 0.0), spot(1000000.0, 0.0, 0.0), spot(0.0, 0.0, 0.0), spot(-0.0, 0.0, 1.0)])
+    assert plan.blocks == 4.0 && plan.fills.len() == 3
+    assert plan.fills[0] == geometry.Cuboid { from: spot(0.0, 0.0, 0.0), to: spot(0.0, 0.0, 1.0) }
+    assert geometry.optimize([]).ratio() == 1.0
+}
+
+test "one fill covers a row longer than a word" {
+    let points: Vec<geometry.Point> = []
+    for z in 0..200i64 { if z != 130 { points.push(spot(0.5, 0.0, z.to_f64())) } }
+    let plan = geometry.optimize(points)
+    assert plan.fills.len() == 2 && plan.fills[0].to.z == 129.0 && plan.fills[1].from.z == 131.0 && plan.fills[1].to.z == 199.0
+}
+
+test "a sphere between two sizes still has whole blocks" {
+    let points = geometry.sphere(spot(0.0, 64.0, -3.0), 2.5, true)
+    assert points.len() > 0 && points.all({ p => p.x.floor() == p.x && p.y.floor() == p.y && p.z.floor() == p.z })
+}
+
+test "a bowl has its tip, and opens to the side it is told" {
+    let up = geometry.paraboloid(spot(0.0, 0.0, 0.0), 3.0, 4.0, .Positive, .Y, false)
+    assert up[0] == spot(0.0, 0.0, 0.0) && up[1].y == 1.0
+    let west = geometry.paraboloid(spot(0.0, 0.0, 0.0), 3.0, 4.0, .Negative, .X, false)
+    assert west[0] == spot(3.0, 0.0, 0.0) && west.len() == up.len()
+    // A single layer is the wide end.
+    assert geometry.paraboloid(spot(0.0, 0.0, 0.0), 2.0, 1.0, .Positive, .Y, false).len() == 13
+}
+
+test "a tower stands on its center, whatever its height" {
+    let points = geometry.hyperboloid(spot(0.0, 64.0, 0.0), 5.0, 9.0, 0.4, .Y, false)
+    assert points[0].y == 64.0 && points[points.len() - 1].y == 72.0
+}
+
+test "a spiral grows and turns as it is told" {
+    let start = spot(0.0, 0.0, 0.0)
+    let right = geometry.helix(start, 8.0, 3.0, 2.0, geometry.Growth { axis: .Y, side: .Positive, left: false })
+    let left = geometry.helix(start, 8.0, 3.0, 2.0, geometry.Growth { axis: .Y, side: .Positive, left: true })
+    let down = geometry.helix(start, 8.0, 3.0, 2.0, geometry.Growth { axis: .Y, side: .Negative, left: true })
+    assert right.len() == left.len() && right.len() == down.len()
+    for i in 0..right.len() {
+        assert left[i].z == -right[i].z && left[i].y == right[i].y
+        // Two mirrors undo each other.
+        assert down[i].z == right[i].z && down[i].y == -right[i].y
+        // A left-handed one starts from east to south, which is clockwise from above.
+        assert i != 2 || left[i].z > 0.0
+    }
+}
+
+test "a flat curve stays in its plane" {
+    let points = geometry.bezier(spot(2.0, 0.0, 24.0), spot(108.0, 0.0, 24.0), [spot(30.0, 40.0, 24.0), spot(80.0, 40.0, 24.0)], 150.0)
+    assert points.len() > 100 && points.all({ p => p.z == 24.0 })
+}
+
+test "only a count of nothing means that nothing was left to fill" {
+    for said in ["0 blocks filled", "Error: 0 Block Filled", "10 blocks filled, 0 blocks filled", "é0 blocks filled"] {
+        assert says_nothing_filled(said)
+    }
+    for said in ["", "10 blocks filled", "x0 block filled", "0  blocks filled", "_0 blocks filled"] { assert !says_nothing_filled(said) }
+}
+
+test "a quarter turn moves a tower onto its side" {
+    let points = geometry.cylinder(spot(0.0, 0.0, 0.0), 1.0, 3.0, .Y, false)
+    assert geometry.orient(mut points, "+x", .None) == " (oriented to +x)"
+    let plan = geometry.optimize(points)
+    assert plan.blocks == 15.0 && points.all({ p => p.y.abs() <= 2.0 })
+    assert geometry.orient(mut points, "custom", .None) == ""
+}
+
+test "ratios round as toFixed does" {
+    let shown = [to_fixed(2.125, 2), to_fixed(1.005, 2), to_fixed(1.0, 2), to_fixed(32768.0, 1), to_fixed(10.05, 1), to_fixed(9.999, 2)]
+    assert shown == ["2.13", "1.00", "1.00", "32768.0", "10.1", "10.00"]
+}
+
+test "small fills travel in larger batches" {
+    let all = Features { bulk_writes: true, small_batches: true, guarded_writes: true }
+    assert some_work(bars(300, 3.0), all).batch_end(0) == 256
+    assert some_work(bars(300, 3.0), all).batch_end(256) == 300
+    assert some_work(bars(300, 3.0), Features { bulk_writes: true }).batch_end(0) == 64
+    assert some_work(bars(300, 17.0), all).batch_end(0) == 64
+    assert some_work(bars(4, 16384.0), all).batch_end(0) == 2
+    assert some_work(bars(2, 40000.0), all).batch_end(0) == 1
+    assert some_work(bars(64, 3.0), all).fits_one_task() && !some_work(bars(300, 3.0), all).fits_one_task()
+}
+
+test "receipts must account for every fill" {
+    assert receipt_problem(r#"{"success":true,"placed":3},{"success":true}"#) == ""
+    assert receipt_problem(r#"{"success":true,"placed":0},{"success":false,"error":"x"}"#) == ""
+    assert receipt_problem(r#"{"success":false}"#) == ""
+    assert receipt_problem(r#"{"success":true,"placed":3}"#).starts_with("Incomplete")
+    assert receipt_problem("").starts_with("Incomplete")
+    assert receipt_problem(r#"{"success":false},{"success":true}"#).starts_with("Incomplete")
+    for bad in [r#"{"success":true,"placed":4}"#, r#"{"success":true,"placed":null}"#, r#"{"placed":1}"#, "null", r#"{"success":true,"placed":0.5}"#] {
+        assert receipt_problem(bad) == "Invalid block write receipt"
+    }
+}
+
+test "build_shape checks its parameters" {
+    assert refusal("build_shape", r#"{"shape":"cube","params":{"x1":0,"y1":0,"z1":0,"x2":31,"y2":31,"z2":31}}"#) == ""
+    assert refusal("build_shape", r#"{"shape":"cube","params":{"x1":0,"y1":0,"z1":0,"x2":32,"y2":31,"z2":31}}"#).starts_with("Cube must")
+    assert refusal("build_shape", r#"{"shape":"cube","params":{"x1":0,"y1":0,"z1":0,"x2":1,"y2":320,"z2":1}}"#).contains("<320")
+    assert refusal("build_shape", r#"{"shape":"cone","params":{}}"#).starts_with("shape: Invalid option")
+    assert refusal("build_shape", r#"{"shape":"sphere"}"#) == "params: Required"
+    assert refusal("build_shape", r#"{"shape":"sphere","params":{"centerX":0,"centerY":0,"centerZ":0,"radius":21}}"#).contains("<=20")
+    assert refusal("build_shape", r#"{"shape":"sphere","action":"describe"}"#) == ""
+}
+
+test "the schema has two branches for each shape" {
+    let schema = std.json.Value.parse(build_schema())?
+    let branches = schema.get("anyOf")?
+    assert branches.len() == 20
+    assert build_schema().contains(HELIX_PARAMS)
+}

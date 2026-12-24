@@ -1,0 +1,153 @@
+/// The `observe` tool of restricted callers: what one of their players sees and has. Ported from
+/// `src/tools/core/observe.ts`. It has no free camera and shows nothing behind a wall.
+namespace bridge
+
+const OBSERVE_DESCRIPTION: str = "See through your named character's eyes. Always returns a native snapshot: tick/generation, self, sampled visible blocks with states, crosshair, visible entities with positions/bearings, inventory and short-step affordances. Missing samples are UNKNOWN, not air. image:false uses one fast request. quality:glance samples a short-range image and native state together. Otherwise image:true (default) adds an optional image and render capture timing, then refreshes the snapshot; image and snapshot are not atomic. Use the snapshot for action guards. Render failure preserves the snapshot with render.status:unavailable. Overworld only. No remote camera or hidden entities."
+
+/// The short-range picture that comes with a snapshot: its rays, its range and how wide it sees.
+const GLANCE_WIDTH: i64 = 48
+const GLANCE_HEIGHT: i64 = 27
+const GLANCE_RANGE: f64 = 16.0
+const GLANCE_TAN_X: f64 = 0.8390996311772799
+const GLANCE_TAN_Y: f64 = 0.4719935425372199
+const GLANCE_PIXELS: i64 = 576
+
+const NO_PICTURE: str = "Optional image unavailable; native snapshot remains usable."
+
+fn observe_schema() -> str {
+    let branches: Vec<str> = []
+    for by_name in [true, false] {
+        let members: Vec<(str, str)> = [("image?", r#"{"default":true,"type":"boolean"}"#), ("quality?", r#"{"default":"low","type":"string","enum":["glance","low","medium","high"]}"#)]
+        members.append_cloned(selector_members(by_name))
+        branches.push(object_schema(members))
+    }
+    "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(branches, ",")}],\"$$defs\":{\"name\":$NAME_SCHEMA,\"agentId\":$AGENT_ID_SCHEMA}}"
+}
+
+fn observe_player(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
+    let r = ArgReader { given: args.clone() }
+    let pictured = args.flag("image")? ?? true
+    let quality = args.word("quality", ["glance", "low", "medium", "high"])? ?? "low"
+    read_selector(mut r)?
+    let target = r.out.clone()
+    r.keep("image", .None)
+    r.keep("quality", .None)
+    let _ = r.done()?
+    if !pictured { return agent_observe(hub, caller, target, "") }
+    if quality == "glance" { return glance(hub, caller, target) }
+    let started_at = wall_ms()
+    let started = std.sys.Clock.now()
+    let view = try {
+        let state = agent_state(hub, caller, target)?
+        // The player may get another name while the picture is made.
+        if state.agent.len() > 0 { target = selector_of("agent_id", state.agent) }
+        let asked = Fields {}
+        asked.set_str("quality", quality)
+        let camera = LookArgs.read(asked) catch { BadArgs { why } => fail look_failed(why) }
+        look_as(hub, camera, caller, state, true)?
+    } catch { lost => lost }
+    let completed_at = wall_ms()
+    let took = (std.sys.Clock.now() - started).to_f64() / 1.0e6
+    // A picture can take longer than a guarded action allows, so the snapshot comes after it.
+    let snapshot = agent_observe(hub, caller, target, "")
+    if !snapshot.success { return snapshot }
+    let more = Fields {}
+    more.set("status", if view.success { "\"available\"" } else { "\"unavailable\"" })
+    more.set("started_at", "$started_at")
+    more.set("completed_at", "$completed_at")
+    more.set("elapsed_ms", js_number(bridge.render.js_round(took)))
+    more.set("atomic", "false")
+    more.set("snapshot_captured_after_render", "true")
+    if view.success { more.set("view", view.data) }
+    snapshot.data = with_render(snapshot.data, more)
+    snapshot.message = if view.success {
+        "${snapshot.message}\nImage captured before this snapshot; use snapshot tick/generation for action guards.\n${view.message}"
+    } else { "${snapshot.message}\n$NO_PICTURE" }
+    if view.success { snapshot.images = view.images.clone() }
+    snapshot
+}
+
+/// A snapshot with a note on its picture, and without the rays that only the bridge needs.
+fn with_render(data: str, render: Fields) -> str {
+    let all = read_args(data, "snapshot") catch { BadArgs { .. } => Fields {} }
+    let out = Fields {}
+    for name in all.names { if name != "glance" { out.set(name, all.raw(name) ?? "null") } }
+    out.set("render", render.json())
+    out.json()
+}
+
+/// One request for a snapshot and a small picture of the same moment.
+fn glance(hub: Shared<Mutex<State>>, caller: Caller, target: Fields) -> Outcome needs { std.sys.Clock } {
+    let started = wall_ms()
+    let snapshot = agent_observe(hub, caller, target, "glance")
+    if !snapshot.success { return snapshot }
+    let picture = draw_glance(snapshot.data)
+    let completed = wall_ms()
+    let more = Fields {}
+    more.set("status", if picture is .Some(_) { "\"available\"" } else { "\"unavailable\"" })
+    more.set("started_at", "$started")
+    more.set("completed_at", "$completed")
+    more.set("elapsed_ms", "${completed - started}")
+    more.set("atomic", "false")
+    more.set("snapshot_captured_after_render", "false")
+    let message = if picture is .Some(_) { "Short-range first-person image and native observation. Use the snapshot for action guards." } else { NO_PICTURE }
+    let out = Outcome { success: true, message, data: with_render(snapshot.data, more) }
+    if picture is .Some(png) { out.images = [png.clone()] }
+    out
+}
+
+/// The picture of the rays in a snapshot, or `None` when there are none or they make no sense.
+fn draw_glance(data: str) -> Option<str> {
+    try {
+        let root = std.json.Cursor.new(data)
+        let given = member(root, "glance") ?? return .None
+        if given.field("stride")?.as_u64()? != bridge.render.VIEW_STRIDE { return .None }
+        let palette: Vec<str> = []
+        let names = given.field("palette")?
+        while names.next_elem()? is .Some(name) { palette.push(name.as_str()?) }
+        let rays: Vec<i32> = []
+        let list = given.field("rays")?
+        while list.next_elem()? is .Some(n) { rays.push(n.as_i64()?.to_i32()) }
+        if rays.len() != (GLANCE_WIDTH * GLANCE_HEIGHT).to_u64() * bridge.render.VIEW_STRIDE { return .None }
+        let i: u64 = 0
+        while i < rays.len() {
+            if rays[i] < 0 || rays[i].to_u64() > palette.len() || rays[i + 1] < 0 { return .None }
+            i += bridge.render.VIEW_STRIDE
+        }
+        let camera = root.field("camera")?
+        // Without its place, nothing can be put into the picture. The rays need none.
+        let from = read_vec(camera.field("eye")?)
+        let eye = from ?? bridge.render.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let pitch = std.f64.max(-89.0, std.f64.min(89.0, camera.field("pitch")?.as_f64()?))
+        let entities: Vec<bridge.render.SceneEntity> = []
+        let seen = root.field("visible")?
+        while seen.next_elem()? is .Some(e) {
+            if from is .None { break }
+            let at = read_vec(member(e, "position") ?? continue) ?? continue
+            let name = text_member(e, "name") ?? ""
+            entities.push(bridge.render.SceneEntity {
+                id: .None
+                type_id: "minecraft:${e.field("type")?.as_str()?}"
+                x: at.x
+                y: at.y
+                z: at.z
+                name: if name.len() > 0 { .Some(name) } else { .None }
+                visual: bridge.render.EntityVisual {}
+            })
+        }
+        let view = bridge.render.render_first_person(bridge.render.ViewInput {
+            eye
+            yaw: camera.field("yaw")?.as_f64()?
+            pitch
+            tan_x: GLANCE_TAN_X
+            tan_y: GLANCE_TAN_Y
+            max_distance: GLANCE_RANGE
+            frame: bridge.render.ViewFrame { width: GLANCE_WIDTH, height: GLANCE_HEIGHT, palette, rays }
+            entities
+            title: "FIRST-PERSON"
+            relative: true
+            max_width: GLANCE_PIXELS
+        })
+        .Some(bridge.render.to_base64(view.png))
+    } catch { std.json.Bad { .. } => .None }
+}

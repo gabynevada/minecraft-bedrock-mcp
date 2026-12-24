@@ -1,0 +1,65 @@
+/// Reads entities as the behavior pack reports them.
+namespace bridge.render
+
+fn part_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let found = try { Option.Some(c.field(key)?) } catch { std.json.Bad { .. } => .None }
+    if found is .Some(value) {
+        let absent = (value.kind() ?? .Null) is .Null
+        if absent { return .None }
+    }
+    found
+}
+
+fn text_of(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match part_of(c, key) { .Some(v) => .Some(v.as_str()?), .None => .None }
+}
+
+fn number_of(c: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    match part_of(c, key) { .Some(v) => .Some(v.as_f64()?), .None => .None }
+}
+
+fn flag_of(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    match part_of(c, key) { .Some(v) => v.as_bool()?, .None => false }
+}
+
+fn read_equipment(c: std.json.Cursor) -> Equipment fails { std.json.Bad } {
+    Equipment {
+        head: text_of(c, "head")?
+        chest: text_of(c, "chest")?
+        legs: text_of(c, "legs")?
+        feet: text_of(c, "feet")?
+        mainhand: text_of(c, "mainhand")?
+        offhand: text_of(c, "offhand")?
+    }
+}
+
+fn read_visual(c: std.json.Cursor) -> EntityVisual fails { std.json.Bad } {
+    let color = number_of(c, "color")?
+    let variant = number_of(c, "variant")?
+    EntityVisual {
+        yaw: number_of(c, "yaw")?
+        width: number_of(c, "width")?
+        height: number_of(c, "height")?
+        baby: flag_of(c, "baby")?
+        color: if color is .Some(n) { .Some(n.to_i64()) } else { .None }
+        variant: if variant is .Some(n) { .Some(n.to_i64()) } else { .None }
+        sheared: flag_of(c, "sheared")?
+        equipment: if part_of(c, "equipment") is .Some(worn) { read_equipment(worn)? } else { Equipment {} }
+    }
+}
+
+/// Reads `{"id":..,"typeId":..,"location":{..},"nameTag":..,"visual":{..}}`.
+pub fn read_entity(c: std.json.Cursor) -> SceneEntity fails { std.json.Bad } {
+    let at = c.field("location")?
+    let name = text_of(c, "nameTag")?
+    SceneEntity {
+        id: text_of(c, "id")?
+        type_id: c.field("typeId")?.as_str()?
+        x: at.field("x")?.as_f64()?
+        y: at.field("y")?.as_f64()?
+        z: at.field("z")?.as_f64()?
+        // An empty name tag means the entity has no name.
+        name: if (name.clone() ?? "").len() > 0 { name } else { .None }
+        visual: if part_of(c, "visual") is .Some(seen) { read_visual(seen)? } else { EntityVisual {} }
+    }
+}

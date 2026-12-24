@@ -1,0 +1,81 @@
+/// Unit tests of the `embodied_agent` tool without a pack: the list of players and the requests that are
+/// remembered. `parity/embodied-service.ts` compares the rest with TypeScript.
+namespace bridge
+
+priv fn test_entry(serial: u64, works: bool) -> EmbodiedEntry fails { BadArgs } {
+    let link = Link { epoch: 0, connected: true }
+    EmbodiedEntry {
+        serial
+        agent: "agent_a${serial}_b"
+        name: "Pip"
+        run_id: "run"
+        begun: bridge.goal.Moment { wall: 5.0, mono: 1.0 }
+        plan: bridge.embodied.Plan.read("{}")?
+        progress: "{\"actions\":2}"
+        works
+        player: BoundPlayer { me: Caller { controller: "c$serial" }, link }
+        window: 0
+    }
+}
+
+priv fn test_state() -> State {
+    let s = State.new("secret", "run")
+    s.connected = true
+    s
+}
+
+test "the oldest player without a run makes room, unless a call is changing it" {
+    let s = test_state()
+    for i in 0..MAX_EMBODIED { s.list_run(test_entry(i, i < 2)?) }
+    s.embodied.changing.push("agent_a2_b")
+    s.list_run(test_entry(100, true)?)
+    assert s.embodied.entries.len() == MAX_EMBODIED && s.embodied_at("agent_a3_b") is .None
+    assert s.embodied_at("agent_a0_b") is .Some(_) && s.embodied_at("agent_a2_b") is .Some(_)
+    // A player that is listed already keeps its place.
+    s.list_run(test_entry(4, true)?)
+    assert s.embodied.entries.len() == MAX_EMBODIED && s.embodied_at("agent_a4_b") == .Some(3)
+}
+
+test "a run shows how it stands, and then how it went" {
+    let e = test_entry(1, true)?
+    assert e.json().ends_with(r#""state":"running","actions":2}"#) && e.json().starts_with(r#"{"agent_id":"agent_a1_b","name":"Pip","run_id":"run","started_at":5,"plan":{"#)
+    e.works = false
+    e.state = "limit"
+    e.result = "{\"state\":\"limit\"}"
+    assert e.json().ends_with(r#""state":"limit","result":{"state":"limit"}}"#)
+}
+
+test "a stop, a pause, a shutdown and another world reach a run" {
+    let s = test_state()
+    s.list_run(test_entry(7, true)?)
+    assert !s.run_signs(7).is_stopped && !s.run_signs(7).is_paused && s.run_signs(8).is_stopped
+    let id = s.embodied.entries[0].pause.pause()
+    assert s.run_signs(7).is_paused && s.has_parked("agent_a7_b", id) == .Some(false)
+    s.stopping = true
+    assert s.run_signs(7).is_stopped
+    s.stopping = false
+    s.epoch = 1
+    assert s.run_signs(7).is_stopped
+    s.epoch = 0
+    s.stop_run(0)
+    assert s.run_signs(7).is_stopped
+}
+
+test "the same request gets the same answer for ten minutes" {
+    let b = EmbodiedBook {}
+    assert b.claim("r", "x", 0.0) is .Mine && b.claim("r", "x", 0.0) is .Shared
+    assert (if b.claim("r", "y", 0.0) is .Refused(why) { why == "REQUEST_ID_CONFLICT" } else { false })
+    b.settle("r", agent_refused("NOT_RUNNING"), 1000.0)
+    assert b.claim("r", "x", 1000.0 + KEEP_EMBODIED_MS - 1.0) is .Shared && b.claim("r", "y", 1000.0 + KEEP_EMBODIED_MS) is .Mine
+    for i in 1..MAX_EMBODIED_ASKS { let _ = b.claim("r$i", "x", 0.0) }
+    assert (if b.claim("more", "x", 0.0) is .Refused(why) { why == "REQUEST_CAPACITY" } else { false })
+}
+
+test "memories go to the chosen directory or below the home directory" {
+    assert memory_dir("", "/home/a") == "/home/a/.bedrock-mcp/players" && memory_dir("mem", "/home/a") == "mem"
+    // Never to the root of the disk.
+    assert memory_dir("", "") == ""
+    let e = test_entry(1, true)?
+    e.has_memory = false
+    assert e.json().contains("\"memory\":\"$NO_MEMORY\"") && !test_entry(1, true)?.json().contains("\"memory\"")
+}

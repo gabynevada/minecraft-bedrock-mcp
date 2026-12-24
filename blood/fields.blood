@@ -1,0 +1,318 @@
+/// JSON objects, strict argument checks and number text that behave as they do in JavaScript.
+namespace bridge
+
+/// The largest whole number that JavaScript keeps exact.
+const SAFE_INT: i64 = 9_007_199_254_740_991
+
+/// Arguments that break the tool's schema.
+pub struct BadArgs { pub why: str }
+
+/// A JSON object in order: each member's name and the JSON text of its value.
+pub struct Fields {
+    names: Vec<str> = []
+    values: Vec<str> = []
+}
+
+/// Sets a member. A name that is already there keeps its place, as in a JavaScript object.
+pub fn Fields.set(mut f: Fields, name: str, value: str) {
+    for i in 0..f.names.len() {
+        if f.names[i] == name {
+            f.values[i] = value.clone()
+            return
+        }
+    }
+    f.names.push(name.clone())
+    f.values.push(value.clone())
+}
+
+pub fn Fields.set_str(mut f: Fields, name: str, value: str) {
+    let text: str = std.json.encode(value)
+    f.set(name, text)
+}
+
+/// The JSON text of a member, or `None` when it is absent.
+pub fn Fields.raw(f: Fields, name: str) -> Option<str> {
+    for i in 0..f.names.len() {
+        if f.names[i] == name { return .Some(f.values[i].clone()) }
+    }
+    .None
+}
+
+/// [[Fields.raw]] without a copy, for long values.
+pub fn Fields.view(f: Fields, name: str) -> Option<view str> from { f } {
+    f.values.get_view(f.names.find_index({ n => n == name }) ?? return .None)
+}
+
+fn Fields.need_view(f: Fields, name: str) -> view str from { f } fails { BadArgs } {
+    match f.view(name) {
+        .Some(text) => text,
+        .None => fail BadArgs { why: "$name: Required" },
+    }
+}
+
+fn Fields.has_any(f: Fields, names: [str]) -> bool { f.names.any({ n => index_in(names, n).is_some() }) }
+
+/// Copies every member of the object in `text`, like `{...f, ...text}`.
+pub fn Fields.merge(mut f: Fields, text: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    while c.next_field()? is .Some(member) {
+        f.set(member.key_str()?, std.text.from_utf8_lossy(member.value.raw()?))
+    }
+}
+
+pub fn Fields.json(f: Fields) -> str {
+    let out: str = "{"
+    for i in 0..f.names.len() {
+        if i > 0 { out.push(",") }
+        let name: str = std.json.encode(f.names[i])
+        out.push("$name:${f.values[i]}")
+    }
+    out.push("}")
+    out
+}
+
+/// Reads an object that a caller sent. `at` names it in messages.
+pub fn read_args(text: [u8], at: str) -> Fields fails { BadArgs } {
+    let given = Fields {}
+    try {
+        if std.json.Cursor.new(text).kind()? != .Object { fail BadArgs { why: "$at: Invalid input: expected object" } }
+        given.merge(text)?
+    } catch {
+        std.json.Bad { .. } => fail BadArgs { why: "$at: Invalid JSON" },
+        BadArgs { why } => fail BadArgs { why },
+    }
+    given
+}
+
+fn is_among(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// Refuses members that the schema does not name.
+pub fn Fields.only(f: Fields, allowed: [str]) fails { BadArgs } {
+    for name in f.names {
+        if !is_among(allowed, name) { fail BadArgs { why: "Unrecognized key: ${std.json.encode(name)}" } }
+    }
+}
+
+pub fn Fields.text(f: Fields, name: str) -> Option<str> fails { BadArgs } {
+    let raw = f.raw(name) ?? return .None
+    let value = std.json.Cursor.new(raw).as_str() catch {
+        std.json.Bad { .. } => fail BadArgs { why: "$name: Invalid input: expected string" },
+    }
+    .Some(value)
+}
+
+/// Whether a text has more than `most` characters. The schemas count code points.
+fn is_longer(text: str, most: u64) -> bool {
+    if text.len() <= most { return false }
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n > most
+}
+
+/// A string that must be there and must not be empty.
+pub fn Fields.filled(f: Fields, name: str) -> str fails { BadArgs } {
+    let value = need(f.text(name)?, name)?
+    if value.len() == 0 { fail BadArgs { why: "$name: Too small: expected string to have >=1 characters" } }
+    value
+}
+
+/// One of a fixed set of words.
+pub fn Fields.word(f: Fields, name: str, among: [str]) -> Option<str> fails { BadArgs } {
+    let value = f.text(name)? ?? return .None
+    for want in among { if want == value { return .Some(value.clone()) } }
+    let known: str = ""
+    for want in among {
+        if known.len() > 0 { known.push("|") }
+        known.push(want)
+    }
+    fail BadArgs { why: "$name: Invalid option: expected one of $known" }
+}
+
+pub fn Fields.flag(f: Fields, name: str) -> Option<bool> fails { BadArgs } {
+    let raw = f.raw(name) ?? return .None
+    let value = std.json.Cursor.new(raw).as_bool() catch {
+        std.json.Bad { .. } => fail BadArgs { why: "$name: Invalid input: expected boolean" },
+    }
+    .Some(value)
+}
+
+/// A finite number within inclusive limits.
+pub fn Fields.number(f: Fields, name: str, low: f64, high: f64) -> Option<f64> fails { BadArgs } {
+    let raw = f.raw(name) ?? return .None
+    let value = std.json.Cursor.new(raw).as_f64() catch {
+        std.json.Bad { .. } => fail BadArgs { why: "$name: Invalid input: expected number" },
+    }
+    if value < low { fail BadArgs { why: "$name: Too small: expected number to be >=${js_number(low)}" } }
+    if value > high { fail BadArgs { why: "$name: Too big: expected number to be <=${js_number(high)}" } }
+    .Some(value)
+}
+
+/// A whole number within inclusive limits. `1.0` and `1e2` are whole, as in JavaScript.
+pub fn Fields.whole(f: Fields, name: str, low: i64, high: i64) -> Option<i64> fails { BadArgs } {
+    let value = f.number(name, low.to_f64(), high.to_f64())? ?? return .None
+    if std.f64.trunc(value) != value { fail BadArgs { why: "$name: Invalid input: expected int" } }
+    .Some(value.to_i64())
+}
+
+/// The value of a required member.
+pub fn need<T>(move given: Option<T>, name: str) -> T fails { BadArgs } {
+    match move given {
+        .Some(value) => value,
+        .None => fail BadArgs { why: "$name: Required" },
+    }
+}
+
+/// True for `stone` and `minecraft:stone`: `^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$`.
+/// `prefixed` makes the namespace compulsory.
+pub fn is_block_id(id: str, prefixed: bool) -> bool {
+    let colon = id.find(":") catch { NotFound => return !prefixed && is_id_part(id, true) }
+    is_id_part(id[..colon], false) && is_id_part(id[colon + 1..], true)
+}
+
+fn is_id_part(part: str, slash: bool) -> bool {
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !plain && !(slash && c == '/') { return false }
+    }
+    part.len() > 0
+}
+
+/// Writes a finite number the way JavaScript's `String(x)` does: `1`, `0.000001`, `1e-7`, `1e+21`.
+pub fn js_number(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    if x.abs() < 1.0e15 && std.f64.trunc(x) == x { return "${x.to_i64()}" }
+    // Blood prints the same shortest digits, but places the point and the exponent differently.
+    let shown: str = "$x"
+    let out: str = ""
+    let digits: str = ""
+    // The value is 0.DIGITS times ten to the power `point`.
+    let point: i64 = 0
+    let in_fraction = false
+    let i: u64 = 0
+    while i < shown.len() {
+        let c = shown.byte(i)
+        if c == '-' {
+            out.push("-")
+        } else if c == '.' {
+            in_fraction = true
+        } else if c == 'e' {
+            point += std.num.parse_i64(shown[i + 1..]) ?? 0
+            break
+        } else if c == '0' && digits.len() == 0 {
+            if in_fraction { point -= 1 }
+        } else {
+            digits.push(shown[i..i + 1])
+            if !in_fraction { point += 1 }
+        }
+        i += 1
+    }
+    let kept = digits.len()
+    while kept > 1 && digits.byte(kept - 1) == '0' { kept -= 1 }
+    let count = kept.to_i64()
+    if count <= point && point <= 21 {
+        out.push(digits[..kept])
+        out.push("0".repeat((point - count).to_u64()))
+    } else if point > 0 && point <= 21 {
+        out.push(digits[..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..kept])
+    } else if point > -6 && point <= 0 {
+        out.push("0.")
+        out.push("0".repeat((-point).to_u64()))
+        out.push(digits[..kept])
+    } else {
+        out.push(digits[..1])
+        if kept > 1 {
+            out.push(".")
+            out.push(digits[1..kept])
+        }
+        let power = point - 1
+        out.push(if power < 0 { "e" } else { "e+" })
+        out.push("$power")
+    }
+    out
+}
+
+/// The JSON text of a string as `JSON.stringify` writes it, given any JSON text of it.
+fn plain_json_text(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let value = std.json.Cursor.new(raw).as_str() catch { std.json.Bad { .. } => return raw.clone() }
+    std.json.encode(value)
+}
+
+/// The order of ASCII characters in `localeCompare`. Those left out do not count.
+const LOCALE_ORDER: str = "\t\n\u{b}\u{c}\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// The rank of every byte in [[LOCALE_ORDER]], from 1. A capital ranks as its small letter, and bytes
+/// beyond ASCII come last, in their own order.
+const LOCALE_RANKS: [u16; 256] = locale_ranks()
+
+fn locale_ranks() -> [u16; 256] {
+    let ranks: [u16; 256] = [0; 256]
+    for i in 0..LOCALE_ORDER.len() { ranks[LOCALE_ORDER.byte(i).to_u64()] = i.to_u16() + 1 }
+    let (big, small): (u64, u64) = ('A', 'a')
+    for c in 0..26u64 { ranks[big + c] = ranks[small + c] }
+    for c in 128..256u64 { ranks[c] = c.to_u16() }
+    ranks
+}
+
+/// Compares two names as `a.localeCompare(b)` does, if they are ASCII: small letters come before
+/// capitals, but only between names that are otherwise the same.
+fn compare_names(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    let capitals: Ordering = .Equal
+    loop {
+        while i < a.len() && LOCALE_RANKS[a.byte(i).to_u64()] == 0 { i += 1 }
+        while j < b.len() && LOCALE_RANKS[b.byte(j).to_u64()] == 0 { j += 1 }
+        if i == a.len() || j == b.len() { break }
+        let one = a.byte(i)
+        let other = b.byte(j)
+        if one != other {
+            let order = LOCALE_RANKS[one.to_u64()].cmp(LOCALE_RANKS[other.to_u64()])
+            if order != .Equal { return order }
+            if capitals == .Equal { capitals = other.cmp(one) }
+        }
+        i += 1
+        j += 1
+    }
+    if i < a.len() { return .Greater }
+    if j < b.len() { return .Less }
+    capitals
+}
+
+/// The number that a member name is to JavaScript, which lists such members first.
+fn array_index(name: str) -> Option<u64> {
+    if name.len() == 0 || name.len() > 10 || (name.len() > 1 && name.byte(0) == '0') { return .None }
+    let n: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < 4_294_967_295 { .Some(n) } else { .None }
+}
+
+/// The members in the order that a JavaScript object gives them.
+fn Fields.listed(f: Fields) -> Fields {
+    if !f.names.any({ n => array_index(n).is_some() }) { return f.clone() }
+    let first = f.names.filter({ n => array_index(n).is_some() })
+    first.sort_by({ a, b => (array_index(a) ?? 0).cmp(array_index(b) ?? 0) })
+    let out = Fields {}
+    for name in first { out.set(name, f.raw(name) ?? "null") }
+    for name in f.names { if array_index(name).is_none() { out.set(name, f.raw(name) ?? "null") } }
+    out
+}
+
+/// The same members in the order in which TypeScript sorts the states of a block.
+pub fn Fields.sorted(f: Fields) -> Fields {
+    let names = f.names.clone()
+    names.sort_by({ a, b => compare_names(a, b) })
+    let out = Fields {}
+    for name in names { out.set(name, f.raw(name) ?? "null") }
+    out.listed()
+}

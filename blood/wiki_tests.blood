@@ -1,0 +1,101 @@
+/// Tests of [[minecraft_wiki]] and of its way to the wiki.
+namespace bridge
+
+priv fn found(status: u16, body: str) -> WikiReply { WikiReply.Page { status, body: body.clone() } }
+
+priv fn told(trouble: WikiTrouble) -> str {
+    match trouble {
+        .Api(why) | .Told(why) => why.clone(),
+        .Shape => "an odd form",
+        .NotFound => "not found",
+    }
+}
+
+priv fn why_not(reply: WikiReply) -> str {
+    let _ = read_wiki(reply) catch { trouble => return told(trouble) }
+    "no failure"
+}
+
+test "a failed question says why" {
+    assert why_not(.TimedOut) == "MediaWiki API request timed out (8 seconds)"
+    assert why_not(.Broken("gone")) == "MediaWiki API call failed: gone"
+    assert why_not(found(503, "")) == "MediaWiki API call failed: HTTP 503: Service Unavailable"
+    assert why_not(found(200, "<html>")) == "MediaWiki API call failed: JSON Parse error: Unrecognized token '<'"
+    assert why_not(found(200, "{} {}")).ends_with("Unable to parse JSON string")
+    assert why_not(found(200, r#"{"error":{"code":"x"}}"#)) == "MediaWiki API call failed: MediaWiki API Error: x"
+    assert why_not(found(200, "\u{feff}{}")) == "no failure"
+}
+
+test "search results leave out what fits only Java" {
+    let data = members_of(r#"{"query":{"search":[{"title":"Forge","snippet":"a"},{"title":"Shield","snippet":"In Java Edition"},{"title":"Give","snippet":"a <b>b</b>&amp;\n c","size":2}],"searchinfo":{"totalhits":3}}}"#)
+    let pages = found_pages(data)?
+    assert pages.json() == r#"{"pages":[{"title":"Give","snippet":"a b c","size":2}],"totalHits":3,"suggestion":null}"#
+}
+
+test "marks without an end stay" {
+    assert cut_marks("a<b>c<>d<e", '<', '>', "") == "ac<>d<e"
+    assert cut_marks("&;x&a;y&", '&', ';', " ") == "&;x y&"
+    assert clean_snippet(" \u{a0}a\t<i> \u{3000}b ") == "a b"
+}
+
+test "a page gives the lines around Bedrock and commands, or its start" {
+    assert bedrock_lines("a\nb\nc\n<b>Syn</b>tax\nd\ne\nf\ng\nh") == r#""b\nc\nSyntax\nd\ne\nf\ng""#
+    let long = "x".repeat(999)
+    // The start can end within a character, as in JavaScript.
+    assert bedrock_lines("$long\u{1f600}").ends_with("x\\ud83d\"")
+}
+
+test "the first page is the one that JavaScript lists first" {
+    let data = members_of(r#"{"query":{"pages":{"b":{"title":"B"},"20":{"title":"20"},"3":{"title":"3","extract":"x"}}}}"#)
+    let page = page_content(data, "a", false)?
+    assert page.json() == r#"{"title":"3","extract":"x"}"#
+}
+
+test "a section is found by its title or anchor" {
+    let list = r#"[{"line":"One","anchor":"a"},{"line":"Two","anchor":"Data_values"}]"#
+    let section = need_section(list, "data_V", "p")?
+    assert section.raw("line") == .Some("\"Two\"")
+    let why: str = try {
+        let _ = need_section(list, "x", "p")?
+        ""
+    } catch { trouble => told(trouble) }
+    assert why == "Section \"x\" not found in page \"p\""
+}
+
+test "a step of the tool's own sequence reports little" {
+    let args = members_of(r#"{"action":"get_page","title":"a"}"#)
+    let whole = Outcome { success: true, message: "m", data: r#"{"action":"get_page","result":{"title":"T","extract":"abc"},"timestamp":1}"# }
+    let brief = whole.in_brief(args, 2)
+    assert brief.message == "Step 2: Retrieved page \"T\""
+    assert brief.data == r#"{"action":"get_page","title":"T","summary":"abc..."}"#
+}
+
+priv fn title_of(text: str) -> str { (WikiCall.read(members_of(text)) catch { BadArgs { .. } => return "refused" }).page }
+
+test "a title may come under two names, and the first may be empty" {
+    assert title_of(r#"{"action":"get_page","title":"a","page_title":"b"}"#) == "b"
+    assert title_of(r#"{"action":"get_page","title":"a","page_title":""}"#) == "a"
+    assert title_of(r#"{"action":"get_page","title":""}"#) == "refused"
+    assert title_of(r#"{"action":"get_section","title":"a"}"#) == "refused"
+}
+
+test "the proxy's address can hold a name and a password" {
+    assert proxy_login("://user:p%40ss@proxy:80/") == "Basic ${bridge.render.to_base64("user:p@ss")}"
+    assert proxy_login("proxy:80") == ""
+}
+
+test "certificates are read from PEM text" {
+    let text = "note\n-----BEGIN CERTIFICATE-----\nAQID\nBAUG\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"
+    let certs = read_pem(text)
+    assert certs.len() == 1 && certs[0] == [1, 2, 3, 4, 5, 6]
+}
+
+test "without a way to the wiki, a question fails at once" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        let args = members_of(r#"{"action":"search","query":"a"}"#)
+        let result = minecraft_wiki(hub, args, Caller {}) catch { BadArgs { why } => failed(why) }
+        assert result.message == "Minecraft Wiki search error: MediaWiki API call failed: The bridge has no way to the wiki"
+        Shared.release_mutex(move hub)
+    }
+}

@@ -1,0 +1,965 @@
+/// The `build_shape` tool: `src/tools/advanced/building/` and the files in `src/utils/integration/`
+/// that place its blocks. `schematic` writes through them too.
+///
+/// A shape becomes a list of fills. If they fit one task and the pack can check that the area is
+/// loaded, that task is all. Otherwise the area is kept loaded by a temporary ticking area while the
+/// fills go out in order, one batch at a time.
+namespace bridge
+
+// ── Limits ─────────────────────────────────────────────────────────────────
+
+/// The most fills in one task, and the most when all of them are small.
+const WRITE_BATCH: u64 = 64
+const SMALL_WRITE_BATCH: u64 = 256
+/// The most blocks in a small fill, and the longest block name or states in a small task.
+const SMALL_WRITE_CELLS: f64 = 16.0
+const SMALL_WRITE_TEXT: u64 = 512
+/// The most blocks in one task, unless a single fill is larger.
+const WRITE_BATCH_CELLS: f64 = 32_768.0
+/// A task of small fills takes half of what one poll hands out.
+const SMALL_WRITE_COST: u64 = 40
+/// How far from the origin most shapes may reach.
+const SHAPE_EDGE: f64 = 30_000_000.0
+const SHAPE_LOW: f64 = -64.0
+const SHAPE_HIGH: f64 = 319.0
+/// The waits before each try in an area that may still be loading, in milliseconds.
+const WRITE_WAITS: [i64; 5] = [0, 800, 1500, 2500, 4000]
+
+const WORLD_CHANGED: str = "World connection changed"
+
+// ── Tasks and receipts ─────────────────────────────────────────────────────
+
+/// The pack did not confirm a task, which may have run or not.
+struct Unconfirmed { why: str }
+
+/// The pack refused a whole batch because its area is not loaded. Nothing was written.
+@derive(Copy) struct NotLoaded {}
+
+/// The writes stopped. If `unsure`, blocks may have been placed that no receipt counts.
+struct Stopped { why: str, unsure: bool }
+
+/// What the pack says about one fill.
+struct Receipt {
+    /// `None` when the pack did not say.
+    success: Option<bool>
+    /// NaN when it is not a number.
+    placed: Option<f64>
+    /// JSON text.
+    error: str = "\"Block placement failed\""
+}
+
+/// Why the pack refused a fill.
+fn Receipt.why(r: Receipt) -> str { std.json.Cursor.new(r.error).as_str() catch { std.json.Bad { .. } => r.error.clone() } }
+
+/// A block with its states, ready for a task.
+struct Material {
+    /// The name as JSON text.
+    id: str
+    /// JSON text, empty when there are none to send.
+    states: str = ""
+    /// So long that only the usual number of fills may share a task.
+    long: bool = false
+}
+
+fn Material.of(block: str, states: str) -> Material {
+    Material {
+        id: std.json.encode(block), states: states.clone()
+        long: utf16_len(block) > SMALL_WRITE_TEXT || utf16_len(states) > SMALL_WRITE_TEXT
+    }
+}
+
+/// Everything needed to write some fills.
+struct Work {
+    hub_epoch: u64
+    features: Features
+    fills: Vec<geometry.Cuboid>
+    materials: Vec<Material>
+    /// Which material each fill has. Empty when all have the first.
+    picks: Vec<u32> = []
+    /// Goes on after a fill that the pack refuses, and never tries again. Otherwise the first refusal
+    /// ends the try, and an incomplete result leads to another.
+    tolerant: bool = false
+}
+
+fn Work.pick(w: Work, i: u64) -> u64 { if w.picks.len() == 0 { 0 } else { w.picks[i].to_u64() } }
+
+/// Sends a task and waits for its reply. Like [[ask]], but for a build, which must not go on in
+/// another world.
+fn Work.ask(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> Answer needs { std.sys.Clock } fails { Unconfirmed } {
+    let id = w.start(hub, fields, cost)?
+    w.finish(hub, id)?
+}
+
+/// [[Work.ask]] even when the client has hung up.
+fn Work.ask_anyway(w: Work, hub: Shared<Mutex<State>>, fields: str) -> Answer needs { std.sys.Clock } fails { Unconfirmed } {
+    raise_shield(hub)
+    defer lower_shield(hub)
+    w.ask(hub, fields, 1)?
+}
+
+/// Sends a task, whose reply must be collected with [[Work.finish]].
+fn Work.start(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> str needs { std.sys.Clock } fails { Unconfirmed } {
+    let now = std.sys.Clock.now()
+    try {
+        Shared.with_mutex(hub, { mut h =>
+            h.expire(now)
+            if h.connected && h.epoch != w.hub_epoch { fail Unconfirmed { why: WORLD_CHANGED } }
+            h.enqueue_sized(fields, cost, now)?
+        })
+    } catch {
+        NotConnected {} => fail Unconfirmed { why: "Pack not connected" },
+        Busy {} => fail Unconfirmed { why: BACKPRESSURE },
+        Unconfirmed { why } => fail Unconfirmed { why },
+    }
+}
+
+fn Work.finish(w: Work, hub: Shared<Mutex<State>>, id: str) -> Answer needs { std.sys.Clock } fails { Unconfirmed } {
+    let raw = wait_task(hub, id) catch {
+        NoAnswer { why, .. } => fail Unconfirmed { why },
+    }
+    let got = Answer.read(raw) catch { std.json.Bad { .. } => fail Unconfirmed { why: BAD_RESULT } }
+    let reply = std.json.Cursor.new(raw)
+    if is_set(reply, "detailUnavailable") {
+        fail Unconfirmed { why: with_receipt(RESULT_GONE, id) }
+    }
+    if is_set(reply, "notStarted") { fail Unconfirmed { why: with_receipt(got.message, id) } }
+    got
+}
+
+fn is_set(c: std.json.Cursor, key: str) -> bool {
+    if member(c, key) is .Some(value) { value.as_bool() ?? false } else { false }
+}
+
+/// Whether the writing must stop, because the connection is over or the client has hung up.
+fn Work.world_changed(w: Work, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
+    w.world_lost(hub) || Shared.with_mutex(hub, { h => h.is_abandoned() })
+}
+
+fn Work.world_lost(w: Work, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { mut h =>
+        h.expire(now)
+        h.epoch != w.hub_epoch
+    })
+}
+
+/// Waits until a time, unless the writing must stop.
+fn Work.wait_until(w: Work, hub: Shared<Mutex<State>>, until: u64) needs { std.sys.Clock } {
+    while !w.world_changed(hub) {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, LINK_CHECK_NS)))
+    }
+}
+
+fn corner_json(p: geometry.Point) -> str {
+    "{\"x\":${json_number(p.x)},\"y\":${json_number(p.y)},\"z\":${json_number(p.z)}}"
+}
+
+/// Where the batch that starts at `start` ends.
+fn Work.batch_end(w: Work, start: u64) -> u64 {
+    let end = start
+    let cells = 0.0
+    let limit = if w.features.small_batches && w.fills.len() - start > WRITE_BATCH { SMALL_WRITE_BATCH } else { WRITE_BATCH }
+    while end < w.fills.len() && end - start < limit {
+        let more = w.fills[end].volume()
+        if end > start && cells + more > WRITE_BATCH_CELLS { break }
+        if limit > WRITE_BATCH && (more > SMALL_WRITE_CELLS || w.materials[w.pick(end)].long) {
+            limit = WRITE_BATCH
+            if end - start >= limit { break }
+        }
+        cells += more
+        end += 1
+    }
+    end
+}
+
+/// The length of a text in JavaScript.
+fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+/// Whether one task can hold every fill and first check that the area is loaded.
+fn Work.fits_one_task(w: Work) -> bool {
+    w.features.guarded_writes && w.fills.len() > 0 && w.fills[0].volume() <= WRITE_BATCH_CELLS && w.batch_end(0) == w.fills.len()
+}
+
+/// Reads the receipts of a batch, or `None` when there is no list of them.
+fn read_receipts(data: std.json.DocNode) -> Option<Vec<Receipt>> {
+    let list = data.get("receipts")?
+    if !list.is_array() { return .None }
+    let out: Vec<Receipt> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let receipt = Receipt {
+            success: if item.get("success") is .Some(said) { said.as_bool() } else { .None }
+            placed: if item.get("placed") is .Some(n) { .Some(n.as_f64() ?? std.f64.NAN) } else { .None }
+        }
+        if item.get("error") is .Some(why) {
+            match why.kind() {
+                .Null => {},
+                _ => receipt.error = std.text.from_utf8_lossy(why.raw_bytes()),
+            }
+        }
+        out.push(move receipt)
+    }
+    .Some(out)
+}
+
+/// Writes one batch with one task.
+fn Work.send_together(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, guarded: bool) -> Vec<Receipt>
+    needs { std.sys.Clock } fails { NotLoaded, Unconfirmed }
+{
+    let small = end - start > WRITE_BATCH
+    let task: str = "\"type\":\"blockWriteBatchOp\",\"operations\":["
+    for i in start..end {
+        if i > start { task.push(",") }
+        let m = w.materials[w.pick(i)]
+        task.push("{\"from\":${corner_json(w.fills[i].from)},\"to\":${corner_json(w.fills[i].to)},\"blockId\":${m.id}")
+        if m.states.len() > 0 { task.push(",\"states\":${m.states}") }
+        task.push("}")
+    }
+    task.push("]")
+    if small { task.push(",\"smallWrites\":true") }
+    task.push(",\"stopOnError\":${!w.tolerant}")
+    if guarded { task.push(",\"requireLoaded\":true") }
+    let got = w.ask(hub, task, if small { SMALL_WRITE_COST } else { 1 })?
+    if got.failed { fail Unconfirmed { why: got.message.clone() } }
+    let doc = std.json.Doc.parse(got.data) catch { std.json.Bad { .. } => fail Unconfirmed { why: BAD_RESULT } }
+    let data = doc.root()
+    let refused = data.get("notStarted")
+    if refused is .Some(why) && guarded && data.get("receipts") is .None && why.as_str() == .Some("REGION_NOT_LOADED") {
+        fail NotLoaded {}
+    }
+    if refused is .None {
+        if read_receipts(data) is .Some(receipts) { return receipts }
+    }
+    fail Unconfirmed { why: "Invalid block write batch response" }
+}
+
+/// Whether a message has `0 blocks filled` or `0 block filled` in it, and not `10 blocks filled`.
+fn says_nothing_filled(message: str) -> bool {
+    let said = std.text.ascii_lower_str(message)
+    for words in ["0 blocks filled", "0 block filled"] {
+        let from: u64 = 0
+        loop {
+            let at = said.find_from(words, from) catch { NotFound => break }
+            let before = if at > 0 { said.byte(at - 1) } else { ' ' }
+            let in_word = (before >= '0' && before <= '9') || (before >= 'a' && before <= 'z') || before == '_'
+            if !in_word { return true }
+            from = at + 1
+        }
+    }
+    false
+}
+
+/// Writes one batch with a task for each fill, for a pack from before batches. The receipts of the
+/// fills before one that got no answer still count.
+fn Work.send_singly(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, mut receipts: Vec<Receipt>)
+    needs { std.sys.Clock } fails { Unconfirmed }
+{
+    for i in start..end {
+        let fill = w.fills[i]
+        let single = fill.from == fill.to
+        let m = w.materials[w.pick(i)]
+        let place: str = if single {
+            "\"op\":\"set\",\"blockId\":${m.id},\"location\":${corner_json(fill.from)}"
+        } else {
+            "\"op\":\"fill\",\"blockId\":${m.id},\"from\":${corner_json(fill.from)},\"to\":${corner_json(fill.to)}"
+        }
+        if m.states.len() > 0 { place.push(",\"blockStates\":${m.states}") }
+        let got = w.ask(hub, "\"type\":\"blockWriteOp\",$place", 1)?
+        // The pack calls it a failure when every block was already there.
+        let nothing_new = says_nothing_filled(got.message)
+        if got.failed && !nothing_new {
+            receipts.push(Receipt { success: .Some(false), placed: .None, error: std.json.encode(got.message) })
+            if !w.tolerant { return }
+            continue
+        }
+        let placed: Option<f64> = if nothing_new { .Some(0.0) } else if single { .Some(1.0) } else { .None }
+        if !nothing_new && member(std.json.Cursor.new(got.data), "placed") is .Some(n) { placed = .Some(n.as_f64() ?? std.f64.NAN) }
+        receipts.push(Receipt { success: .Some(true), placed })
+    }
+}
+
+// ── Writing ────────────────────────────────────────────────────────────────
+
+/// The most refused fills that a result lists.
+const MAX_REFUSALS: u64 = 50
+
+/// A fill that a tolerant write could not place, and why, as JSON text.
+struct Refusal { index: u64, error: str }
+
+/// How far one try to write every fill got.
+struct Attempt {
+    /// The fill that failed, if one did.
+    failed_at: Option<u64> = .None
+    /// The whole area, when no single fill failed but the world went away.
+    lost_in: Option<geometry.Cuboid> = .None
+    why: str = ""
+    unsure: bool = false
+    /// Nothing was written, because the pack found the area not loaded.
+    not_loaded: bool = false
+    placed: f64 = 0.0
+    done: u64 = 0
+    /// Whether some counts are only what was asked for.
+    estimated: bool = false
+    /// Only for a tolerant write: the blocks placed of each material, the fills that failed, and
+    /// whether the world went away before the end.
+    by_material: Vec<f64> = []
+    refusals: Vec<Refusal> = []
+    lost: bool = false
+}
+
+/// Counts what the pack says about fill `index`.
+fn Work.count(w: Work, mut a: Attempt, r: Receipt, index: u64) {
+    if r.success != .Some(true) {
+        if !w.tolerant {
+            a.failed_at = .Some(index)
+            a.why = r.why()
+            return
+        }
+        if a.refusals.len() < MAX_REFUSALS { a.refusals.push(Refusal { index, error: r.error.clone() }) }
+    } else {
+        let placed = r.placed ?? w.fills[index].volume()
+        if r.placed is .None { a.estimated = true }
+        a.placed += placed
+        if w.tolerant { a.by_material[w.pick(index)] += placed }
+    }
+    a.done += 1
+}
+
+/// Whether another try could not do better.
+fn Attempt.is_final(a: Attempt, wanted: f64) -> bool { a.unsure || (a.failed_at is .None && a.placed >= wanted) }
+
+/// Refuses receipts that cannot be true, or that leave out what happened to a fill.
+fn Work.check_receipts(w: Work, receipts: Vec<Receipt>, start: u64, end: u64) fails { Stopped } {
+    let count = end - start
+    for i in 0..receipts.len() {
+        let r = receipts[i]
+        let valid = match r.placed {
+            .Some(n) => std.f64.trunc(n) == n && n >= 0.0 && n <= SAFE_INT.to_f64() && i < count && n <= w.fills[start + i].volume(),
+            .None => count <= WRITE_BATCH || r.success == .Some(false),
+        }
+        if r.success is .None || !valid { fail Stopped { why: "Invalid block write receipt", unsure: true } }
+    }
+    let failure = if w.tolerant { Option<u64>.None } else { receipts.find_index({ r => r.success == .Some(false) }) }
+    let complete = if failure is .Some(i) { i + 1 == receipts.len() } else { receipts.len() == count }
+    if receipts.len() == 0 || receipts.len() > count || !complete {
+        fail Stopped {
+            why: "Incomplete or out-of-order block write receipts; additional blocks may have been placed"
+            unsure: true
+        }
+    }
+}
+
+fn Work.write_batches(w: Work, hub: Shared<Mutex<State>>, guarded: bool, mut a: Attempt)
+    needs { std.sys.Clock } fails { NotLoaded, Stopped }
+{
+    let start: u64 = 0
+    while start < w.fills.len() {
+        if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+        let end = w.batch_end(start)
+        let receipts: Vec<Receipt> = []
+        try {
+            // A batch that has left is awaited even without the client.
+            raise_shield(hub)
+            defer lower_shield(hub)
+            if w.features.bulk_writes {
+                receipts = w.send_together(hub, start, end, guarded)?
+            } else {
+                w.send_singly(hub, start, end, mut receipts)?
+            }
+        } catch {
+            NotLoaded {} => fail NotLoaded {},
+            Unconfirmed { why } => {
+                for i in 0..receipts.len() { w.count(mut a, receipts[i], start + i) }
+                fail Stopped {
+                    why: "Block write batch was not acknowledged; additional blocks may have been placed. $why"
+                    unsure: true
+                }
+            },
+        }
+        w.check_receipts(receipts, start, end)?
+        for i in 0..receipts.len() { w.count(mut a, receipts[i], start + i) }
+        if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+        if a.failed_at is .Some(_) { return }
+        start = end
+    }
+}
+
+/// Tries once to write every fill, and stops at the first that fails.
+fn Work.write_all(w: Work, hub: Shared<Mutex<State>>, guarded: bool) -> Attempt needs { std.sys.Clock } {
+    let a = Attempt {}
+    if w.tolerant { a.by_material = Vec.filled(w.materials.len(), 0.0) }
+    try { w.write_batches(hub, guarded, mut a)? } catch {
+        NotLoaded {} => a.not_loaded = true,
+        // Losing the world after the last receipt takes nothing back.
+        Stopped { why, unsure } => if w.tolerant {
+            if unsure { a.refusals.push(Refusal { index: a.done, error: std.json.encode(why) }) } else { a.lost = a.done < w.fills.len() }
+            a.unsure = unsure
+        } else if a.done < w.fills.len() {
+            a.failed_at = .Some(a.done)
+            a.why = why.clone()
+            a.unsure = unsure
+        },
+    }
+    a
+}
+
+/// The smallest box around every fill, on whole coordinates.
+fn Work.bounds(w: Work) -> geometry.Cuboid {
+    let low = w.fills[0].from
+    let high = w.fills[0].to
+    for f in w.fills {
+        low = geometry.Point { x: std.f64.min(low.x, f.from.x), y: std.f64.min(low.y, f.from.y), z: std.f64.min(low.z, f.from.z) }
+        high = geometry.Point { x: std.f64.max(high.x, f.to.x), y: std.f64.max(high.y, f.to.y), z: std.f64.max(high.z, f.to.z) }
+    }
+    geometry.Cuboid {
+        from: geometry.Point { x: low.x.floor(), y: low.y.floor(), z: low.z.floor() }
+        to: geometry.Point { x: high.x.floor(), y: high.y.floor(), z: high.z.floor() }
+    }
+}
+
+/// Waits until the area is loaded, or for the settling time when the pack cannot tell.
+fn Work.settle_area(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + SETTLE_NS
+    let ready = false
+    if w.features.readiness {
+        let probe = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${corner_json(area.from)},\"to\":${corner_json(area.to)}"
+        ready = try {
+            let got = w.ask(hub, probe, 1)?
+            !got.failed && is_set(std.json.Cursor.new(got.data), "loaded")
+        } catch { Unconfirmed { .. } => false }
+    }
+    if !ready { w.wait_until(hub, until) }
+}
+
+/// The result of a try after which the world went away. That must not hide what was placed, or that
+/// blocks may have been.
+fn Work.cut_short(w: Work, mut a: Attempt, area: geometry.Cuboid, wanted: f64) fails { Stopped } {
+    if w.tolerant {
+        a.lost = true
+        return
+    }
+    if a.unsure { return }
+    if a.placed == 0.0 { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+    if a.failed_at is .None && a.placed < wanted {
+        a.failed_at = .Some(0)
+        a.lost_in = .Some(area)
+        a.why = WORLD_CHANGED
+    }
+}
+
+/// Writes while `area` is held loaded. New chunks can take seconds to come up, so an incomplete
+/// result is tried again, from the first fill on.
+fn Work.write_held(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid, wanted: f64) -> Attempt
+    needs { std.sys.Clock } fails { Stopped }
+{
+    w.settle_area(hub, area)
+    let last = Attempt {}
+    for wait_ms in WRITE_WAITS {
+        if wait_ms > 0 { w.wait_until(hub, std.sys.Clock.now() + wait_ms.to_u64() * 1_000_000) }
+        if !w.world_changed(hub) { last = w.write_all(hub, false) }
+        if w.world_changed(hub) {
+            w.cut_short(mut last, area, wanted)?
+            break
+        }
+        if w.tolerant || last.is_final(wanted) { break }
+    }
+    last
+}
+
+/// Writes with a temporary ticking area, so that it works away from players. Without the area the
+/// writes still go ahead, once.
+fn Work.write_loaded(w: Work, hub: Shared<Mutex<State>>, wanted: f64) -> Attempt
+    needs { std.sys.Clock } fails { Stopped }
+{
+    if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+    let area = w.bounds()
+    let name = area_name(hub)
+    // Listed first, so that it is removed when the same world comes back after a lost connection.
+    Shared.with_mutex(hub, { mut h => h.areas.push(name.clone()) })
+    let low = "${show_number(area.from.x)} ${show_number(area.from.y)} ${show_number(area.from.z)}"
+    let high = "${show_number(area.to.x)} ${show_number(area.to.y)} ${show_number(area.to.z)}"
+    let added: Option<bool> = try {
+        .Some(!w.ask_anyway(hub, command_task("tickingarea add $low $high $name"))?.failed)
+    } catch { Unconfirmed { .. } => .None }
+    if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(name) }) }
+    let result = try {
+        let a = if added == .Some(true) { w.write_held(hub, area, wanted)? } else { w.write_all(hub, false) }
+        if w.world_changed(hub) { w.cut_short(mut a, area, wanted)? }
+        Result<Attempt, Stopped>.Ok(a)
+    } catch { why => .Err(why) }
+    // An unanswered add may still have worked, and removing a missing area does no harm.
+    if added != .Some(false) && !w.world_lost(hub) {
+        let gone = try { !w.ask_anyway(hub, command_task("tickingarea remove $name"))?.failed } catch { Unconfirmed { .. } => false }
+        if gone { Shared.with_mutex(hub, { mut h => h.forget_area(name) }) }
+    }
+    match move result {
+        .Ok(a) => a,
+        .Err(why) => fail why,
+    }
+}
+
+fn Work.write(w: Work, hub: Shared<Mutex<State>>, wanted: f64) -> Attempt needs { std.sys.Clock } fails { Stopped } {
+    if w.fits_one_task() {
+        let a = w.write_all(hub, true)
+        if !a.not_loaded { return a }
+    }
+    w.write_loaded(hub, wanted)?
+}
+
+// ── Results ────────────────────────────────────────────────────────────────
+
+/// A refusal that says nothing about trying again.
+fn refused(message: str) -> Outcome { Outcome { success: false, message: message.clone(), code: "TOOL_ERROR" } }
+
+/// `x.toFixed(digits)` of JavaScript for a number from 0 to a billion, with one or two digits.
+fn to_fixed(x: f64, digits: u64) -> str {
+    let scale = if digits == 1 { 10.0 } else { 100.0 }
+    let scaled = x * scale
+    // What the multiplication rounded away decides the cases next to one half.
+    let lost = std.f64.fma(x, scale, -scaled)
+    let low = scaled.floor()
+    let n = low.to_u64() + if (scaled - low - 0.5) + lost >= 0.0 { 1 } else { 0 }
+    let unit = scale.to_u64()
+    let rest = "${n % unit}"
+    "${n / unit}.${"0".repeat(digits - rest.len())}$rest"
+}
+
+fn plan_stats(plan: geometry.Plan) -> str {
+    let ratio = plan.ratio()
+    let fills = plan.fills.len()
+    if ratio >= 10.0 { return "High-efficiency optimization: ${to_fixed(ratio, 1)}x compression ($fills fillBlocks operations)" }
+    if ratio >= 2.0 { return "Optimization: ${to_fixed(ratio, 2)}x compression ($fills fillBlocks operations)" }
+    "Linear structure, so compression ratio is ${to_fixed(ratio, 2)}x (placed individually)"
+}
+
+fn point_words(p: geometry.Point) -> str { "{x:${show_number(p.x)}, y:${show_number(p.y)}, z:${show_number(p.z)}}" }
+
+/// Reports a write that stopped early.
+fn stopped_outcome(plan: geometry.Plan, a: Attempt, at: u64, about: Fields) -> Outcome fails { std.json.Bad } {
+    let fill = a.lost_in ?? plan.fills[at]
+    let placed = js_number(a.placed)
+    let wanted = js_number(plan.blocks)
+    let total = plan.fills.len()
+    let data = Fields {}
+    data.set("blocksPlaced", placed)
+    data.set("requestedBlocks", wanted)
+    data.set("blocksMissing", js_number(plan.blocks - a.placed))
+    data.set("fillOperationsCompleted", "${a.done}")
+    data.set("fillOperationsTotal", "$total")
+    if a.unsure { data.set("placementUncertain", "true") }
+    data.merge(about.json())?
+    let place = "${point_words(fill.from)} to ${point_words(fill.to)}"
+    Outcome {
+        success: false
+        message: "Failed to place blocks at position $place. Error: ${a.why}. Placed $placed of $wanted requested blocks (${a.done}/$total fill operations) before failure."
+        data: data.json()
+        code: "TOOL_ERROR"
+        outcome: if a.unsure { "unknown" } else { "" }
+        retryable: if a.unsure { .Some(false) } else { .None }
+    }
+}
+
+/// Reports a write that went through, even if it placed fewer blocks than asked.
+fn placed_outcome(plan: geometry.Plan, a: Attempt, block: str, turned: str, about: Fields) -> Outcome fails { std.json.Bad } {
+    let placed = js_number(a.placed)
+    let wanted = js_number(plan.blocks)
+    let missing = js_number(std.f64.max(0.0, plan.blocks - a.placed))
+    let fills = plan.fills.len()
+    let message: str = "Structure built with $block$turned. Placed $placed/$wanted blocks with $fills fillBlocks operations (${to_fixed(plan.ratio(), 2)}x compression)."
+    if a.estimated {
+        message.push(" NOTE: server did not return fill counts; placed total is estimated from requested volume.")
+    } else if missing != "0" {
+        message.push(" WARNING: $missing fewer blocks changed than requested — likely outside loaded chunks or build-height limits, or those blocks were already the target block.")
+    }
+    let data = Fields {}
+    data.set("blocksPlaced", placed)
+    data.set("requestedBlocks", wanted)
+    data.set("blocksMissing", missing)
+    data.set("countEstimated", "${a.estimated}")
+    data.set("fullyPlaced", "${a.placed >= plan.blocks}")
+    let stats: str = std.json.encode(plan_stats(plan))
+    data.set("optimization", "{\"fillOperations\":$fills,\"compressionRatio\":${js_number(plan.ratio())},\"stats\":$stats}")
+    data.merge(about.json())?
+    done(message, data)
+}
+
+/// Places a planned shape. `turned` says how it was turned.
+fn build_plan(hub: Shared<Mutex<State>>, move plan: geometry.Plan, block: str, turned: str, about: Fields) -> Outcome
+    needs { std.sys.Clock }
+{
+    let (epoch, features) = Shared.with_mutex(hub, { h => (h.epoch, h.features) })
+    let w = Work { hub_epoch: epoch, features, fills: plan.fills.clone(), materials: [Material.of(block, "")] }
+    let a = w.write(hub, plan.blocks) catch { Stopped { why, .. } => return refused("Building error: $why") }
+    try {
+        if a.failed_at is .Some(at) { stopped_outcome(plan, a, at, about)? } else { placed_outcome(plan, a, block, turned, about)? }
+    } catch { std.json.Bad { .. } => failed(BAD_RESULT) }
+}
+
+/// A shape that passed its checks.
+struct Built {
+    points: Vec<geometry.Point>
+    block: str
+    /// The most blocks it may have, in thousands.
+    thousands: u64
+    /// What the result says about the shape.
+    about: Fields
+    direction: str = ""
+}
+
+fn Built.place(move b: Built, hub: Shared<Mutex<State>>) -> Outcome needs { std.sys.Clock } {
+    if b.points.len() > b.thousands * 1000 { return refused("Too many blocks to place (maximum ${b.thousands},000)") }
+    if b.points.len() == 0 { return refused("No blocks to place") }
+    let turned = geometry.orient(mut b.points, b.direction, .None)
+    build_plan(hub, geometry.optimize(b.points), b.block, turned, b.about)
+}
+
+// ── Parameters ─────────────────────────────────────────────────────────────
+
+/// A required number of any size.
+fn any_number(args: Fields, name: str) -> f64 fails { BadArgs } { need(args.number(name, -std.f64.MAX, std.f64.MAX)?, name)? }
+
+fn size_param(args: Fields, name: str, low: f64, high: f64) -> f64 fails { BadArgs } { need(args.number(name, low, high)?, name)? }
+
+fn whole_point(x: f64, y: f64, z: f64) -> geometry.Point { geometry.Point { x: x.floor(), y: y.floor(), z: z.floor() } }
+
+/// The block that holds the point in three members.
+fn read_spot(args: Fields, x: str, y: str, z: str) -> geometry.Point fails { BadArgs } {
+    whole_point(any_number(args, x)?, any_number(args, y)?, any_number(args, z)?)
+}
+
+fn read_center(args: Fields) -> geometry.Point fails { BadArgs } { read_spot(args, "centerX", "centerY", "centerZ")? }
+
+/// The block to build with. TypeScript does not check the name.
+fn read_material(args: Fields) -> str fails { BadArgs } { with_namespace(args.text("material")? ?? "minecraft:stone") }
+
+/// Some shapes also turn a name that has a namespace into lower case.
+fn read_material_lower(args: Fields) -> str fails { BadArgs } {
+    let given = args.text("material")? ?? "minecraft:stone"
+    // The one letter that becomes two.
+    if given.contains(":") { std.text.lower(given.replace("İ", "i\u{307}")) } else { "minecraft:$given" }
+}
+
+fn read_axis(args: Fields) -> str fails { BadArgs } { args.word("axis", ["x", "y", "z"])? ?? "y" }
+
+fn axis_of(name: str) -> geometry.Axis {
+    match name {
+        "x" => .X,
+        "z" => .Z,
+        _ => .Y,
+    }
+}
+
+const DIRECTION_WORDS: [str; 7] = ["+x", "+y", "+z", "-x", "-y", "-z", "custom"]
+
+/// How the result describes any shape, in the order of the members given.
+fn about_build(kind: str, members: [(str, str)]) -> Fields {
+    let about = Fields {}
+    about.set_str("type", kind)
+    for m in members { about.set(m.0, m.1) }
+    about.set_str("apiUsed", "Socket-BE")
+    about
+}
+
+fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// Whether two opposite corners of a box, in any order, lie in the world.
+fn in_world(low: geometry.Point, high: geometry.Point) -> bool {
+    for p in [low, high] {
+        if p.x.abs() > SHAPE_EDGE || p.z.abs() > SHAPE_EDGE || p.y < SHAPE_LOW || p.y > SHAPE_HIGH { return false }
+    }
+    true
+}
+
+/// Checks the box of a shape whose layers go from `from` to `to` along `axis`, and reach `reach` to
+/// each side of it.
+fn check_column(c: geometry.Point, axis: str, from: f64, to: f64, reach: f64, name: str) fails { Outcome } {
+    let r = reach
+    let (low, high) = match axis {
+        "x" => (geometry.Point { x: c.x + from, y: c.y - r, z: c.z - r }, geometry.Point { x: c.x + to, y: c.y + r, z: c.z + r }),
+        "z" => (geometry.Point { x: c.x - r, y: c.y - r, z: c.z + from }, geometry.Point { x: c.x + r, y: c.y + r, z: c.z + to }),
+        _ => (geometry.Point { x: c.x - r, y: c.y + from, z: c.z - r }, geometry.Point { x: c.x + r, y: c.y + to, z: c.z + r }),
+    }
+    if !in_world(low, high) { fail failed("$name extends beyond valid coordinates") }
+}
+
+fn side_of(direction: str) -> geometry.Side { if direction == "negative" { .Negative } else { .Positive } }
+
+// ── Shapes ─────────────────────────────────────────────────────────────────
+
+// The schemas already limit most sizes, so the checks of the TypeScript shape tools that can never
+// fail are left out here. Those that remain have the same order and the same words.
+
+fn is_safe(x: f64) -> bool { x.abs() <= SAFE_INT.to_f64() }
+
+fn build_cube(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["x1", "y1", "z1", "x2", "y2", "z2", "material", "hollow", "direction"])?
+    for name in ["y1", "y2"] {
+        if size_param(args, name, SHAPE_LOW, SHAPE_HIGH + 1.0)? == SHAPE_HIGH + 1.0 { fail BadArgs { why: "$name: Too big: expected number to be <320" } }
+    }
+    let from = read_spot(args, "x1", "y1", "z1")?
+    let to = read_spot(args, "x2", "y2", "z2")?
+    let block = read_material(args)?
+    let hollow = args.flag("hollow")? ?? false
+    let direction = args.word("direction", DIRECTION_WORDS)? ?? "+y"
+    // Turning opposite corners by quarter turns gives the same box as turning every block.
+    let corners: Vec<geometry.Point> = [from, to]
+    let turned = geometry.orient(mut corners, direction, .None)
+    let valid = is_safe(from.x) && is_safe(from.z) && is_safe(to.x) && is_safe(to.z)
+        && geometry.Cuboid { from, to }.volume() <= MAX_FILL_VOLUME
+        && corners.all({ p => p.y >= SHAPE_LOW && p.y <= SHAPE_HIGH && is_safe(p.x) && is_safe(p.z) })
+    if !valid { fail BadArgs { why: "Cube must use safe coordinates, Y -64..319 and at most 32768 cells" } }
+    need_world(hub, .Some(false))?
+    let about = about_build("cube", [
+        ("from", corner_json(from)), ("to", corner_json(to)), ("material", quoted(block)), ("hollow", "$hollow"),
+        ("direction", quoted(direction)),
+    ])
+    build_plan(hub, geometry.plan_cube(corners[0], corners[1], hollow), block, turned, about)
+}
+
+fn build_line(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["x1", "y1", "z1", "x2", "y2", "z2", "material"])?
+    let from = read_spot(args, "x1", "y1", "z1")?
+    let to = read_spot(args, "x2", "y2", "z2")?
+    let block = read_material(args)?
+    for y in [from.y, to.y] {
+        if y < SHAPE_LOW || y > SHAPE_HIGH { fail refused("Y coordinates must be between -64 and 319") }
+    }
+    if !in_world(from, to) { fail failed("Line extends beyond valid coordinates") }
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    if (dx * dx + dy * dy + dz * dz).sqrt() > 100.0 { fail refused("Line too long (maximum 100 blocks)") }
+    let points = geometry.line(from, to)
+    need_world(hub, .None)?
+    let about = about_build("line", [("from", corner_json(from)), ("to", corner_json(to)), ("material", quoted(block))])
+    Built { points, block, thousands: 10, about }.place(hub)
+}
+
+fn build_sphere(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["centerX", "centerY", "centerZ", "radius", "material", "hollow", "direction"])?
+    let center = read_center(args)?
+    let radius = size_param(args, "radius", 1.0, 20.0)?
+    let block = read_material(args)?
+    let hollow = args.flag("hollow")? ?? false
+    let direction = args.word("direction", DIRECTION_WORDS)? ?? "+y"
+    need_world(hub, .None)?
+    if center.y - radius.floor() < SHAPE_LOW || center.y + radius.floor() > SHAPE_HIGH {
+        fail refused("Sphere extends beyond valid Y coordinates (-64 to 319)")
+    }
+    let c = center
+    if !in_world(geometry.Point { x: c.x - radius, y: c.y, z: c.z - radius }, geometry.Point { x: c.x + radius, y: c.y, z: c.z + radius }) {
+        fail failed("Sphere extends beyond valid coordinates")
+    }
+    let points = geometry.sphere(center, radius, hollow)
+    let about = about_build("sphere", [
+        ("center", corner_json(center)), ("radius", js_number(radius)), ("material", quoted(block)), ("hollow", "$hollow"),
+        ("direction", quoted(direction)),
+    ])
+    Built { points, block, thousands: 50, about, direction }.place(hub)
+}
+
+fn build_cylinder(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["centerX", "centerY", "centerZ", "radius", "height", "material", "hollow", "axis"])?
+    let center = read_center(args)?
+    let radius = render.js_round(size_param(args, "radius", 1.0, 30.0)?)
+    let height = render.js_round(size_param(args, "height", 1.0, 50.0)?)
+    let block = read_material_lower(args)?
+    let hollow = args.flag("hollow")? ?? false
+    let axis = read_axis(args)?
+    need_world(hub, .None)?
+    check_column(center, axis, 0.0, height - 1.0, radius, "Cylinder")?
+    let about = about_build("cylinder", [
+        ("center", corner_json(center)), ("radius", js_number(radius)), ("height", js_number(height)), ("axis", quoted(axis)),
+        ("hollow", "$hollow"), ("material", quoted(block)),
+    ])
+    Built { points: geometry.cylinder(center, radius, height, axis_of(axis), hollow), block, thousands: 80, about }.place(hub)
+}
+
+fn build_ellipsoid(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["centerX", "centerY", "centerZ", "radiusX", "radiusY", "radiusZ", "material", "hollow"])?
+    let c = read_center(args)?
+    let r = geometry.Point {
+        x: render.js_round(size_param(args, "radiusX", 1.0, 50.0)?)
+        y: render.js_round(size_param(args, "radiusY", 1.0, 50.0)?)
+        z: render.js_round(size_param(args, "radiusZ", 1.0, 50.0)?)
+    }
+    let block = read_material_lower(args)?
+    let hollow = args.flag("hollow")? ?? false
+    need_world(hub, .None)?
+    let low = geometry.Point { x: c.x - r.x, y: c.y - r.y, z: c.z - r.z }
+    if !in_world(low, geometry.Point { x: c.x + r.x, y: c.y + r.y, z: c.z + r.z }) {
+        fail failed("Ellipsoid extends beyond valid coordinates")
+    }
+    let points = geometry.ellipsoid(c, r, hollow)
+    let about = about_build("ellipsoid", [
+        ("center", corner_json(c)), ("radiusX", js_number(r.x)), ("radiusY", js_number(r.y)), ("radiusZ", js_number(r.z)),
+        ("material", quoted(block)), ("hollow", "$hollow"),
+    ])
+    Built { points, block, thousands: 60, about }.place(hub)
+}
+
+fn build_torus(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["centerX", "centerY", "centerZ", "majorRadius", "minorRadius", "material", "hollow", "axis"])?
+    let c = read_center(args)?
+    let major = render.js_round(size_param(args, "majorRadius", 3.0, 50.0)?)
+    let minor = render.js_round(size_param(args, "minorRadius", 1.0, 20.0)?)
+    let block = read_material_lower(args)?
+    let hollow = args.flag("hollow")? ?? false
+    let axis = read_axis(args)?
+    need_world(hub, .None)?
+    if minor >= major { fail failed("Minor radius must be smaller than major radius") }
+    check_column(c, axis, -minor, minor, major + minor, "Torus")?
+    let about = about_build("torus", [
+        ("center", corner_json(c)), ("majorRadius", js_number(major)), ("minorRadius", js_number(minor)),
+        ("material", quoted(block)), ("hollow", "$hollow"), ("axis", quoted(axis)),
+    ])
+    Built { points: geometry.torus(c, major, minor, axis_of(axis), hollow), block, thousands: 40, about }.place(hub)
+}
+
+/// `clockwise` and `chirality` both name the handedness, and `chirality` wins.
+fn build_helix(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only([
+        "centerX", "centerY", "centerZ", "radius", "height", "turns", "material", "clockwise", "axis", "direction", "chirality",
+    ])?
+    let center = read_center(args)?
+    let radius = render.js_round(size_param(args, "radius", 1.0, 50.0)?)
+    let height = render.js_round(size_param(args, "height", 2.0, 100.0)?)
+    let turns = size_param(args, "turns", 0.5, 20.0)?
+    let block = read_material_lower(args)?
+    let clockwise = args.flag("clockwise")? ?? true
+    let usual = if clockwise { "left" } else { "right" }
+    let axis = read_axis(args)?
+    let direction = args.word("direction", ["positive", "negative"])? ?? "positive"
+    let chirality = args.word("chirality", ["right", "left"])? ?? usual
+    need_world(hub, .None)?
+    check_column(center, axis, 0.0, if direction == "negative" { -height } else { height }, radius, "Helix")?
+    let about = about_build("helix", [
+        ("center", corner_json(center)), ("radius", js_number(radius)), ("height", js_number(height)), ("turns", js_number(turns)),
+        ("material", quoted(block)), ("clockwise", "${chirality == "left"}"), ("axis", quoted(axis)), ("direction", quoted(direction)),
+        ("chirality", quoted(chirality)),
+    ])
+    let growth = geometry.Growth { axis: axis_of(axis), side: side_of(direction), left: chirality == "left" }
+    Built { points: geometry.helix(center, height, radius, turns, growth), block, thousands: 20, about }.place(hub)
+}
+
+fn is_near(p: geometry.Point) -> bool { p.x.abs() <= SHAPE_EDGE && p.y.abs() <= SHAPE_EDGE && p.z.abs() <= SHAPE_EDGE }
+
+/// The points that a curve is drawn towards. They may have members besides x, y and z.
+fn read_controls(raw: str) -> Vec<geometry.Point> fails { BadArgs } {
+    let out: Vec<geometry.Point> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { fail BadArgs { why: "controlPoints: Invalid input: expected array" } }
+        while list.next_elem()? is .Some(item) {
+            out.push(read_spot(read_args(item.raw()?, "controlPoints.${out.len()}")?, "x", "y", "z")?)
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadArgs { why: "controlPoints: Invalid JSON" },
+        BadArgs { why } => fail BadArgs { why },
+    }
+    out
+}
+
+fn build_bezier(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only([
+        "startX", "startY", "startZ", "endX", "endY", "endZ", "controlPoints", "material", "segments", "adaptive",
+    ])?
+    let start = read_spot(args, "startX", "startY", "startZ")?
+    let end = read_spot(args, "endX", "endY", "endZ")?
+    let controls = read_controls(need(args.raw("controlPoints"), "controlPoints")?)?
+    let block = read_material(args)?
+    let given = args.number("segments", 10.0, 1000.0)?
+    let adaptive = args.flag("adaptive")? ?? true
+    if !is_online(hub) { fail refused("World not available. Ensure the behavior pack is polling the bridge") }
+    if controls.len() == 0 { fail failed("Invalid control points: must provide at least 2 points for Bezier curve") }
+    if controls.len() > 10 { fail failed("Too many control points (maximum: 10)") }
+    // The curve stays among its points. Those may lie above or below the world.
+    let within = is_near(start) && is_near(end) && controls.all({ p => is_near(p) })
+    if !within { fail failed("Bezier curve extends beyond valid coordinates") }
+    let segments = given ?? if adaptive { geometry.bezier_segments(start, end, controls) } else { 50.0 }
+    let listed = std.text.join(controls.map({ p => corner_json(p) }), ",")
+    let about = about_build("bezier", [
+        ("start", corner_json(start)), ("end", corner_json(end)), ("controlPoints", "[$listed]"), ("material", quoted(block)),
+        ("segments", js_number(segments)),
+    ])
+    Built { points: geometry.bezier(start, end, controls, segments), block, thousands: 10, about }.place(hub)
+}
+
+fn build_paraboloid(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["centerX", "centerY", "centerZ", "radius", "height", "material", "hollow", "axis", "direction"])?
+    let center = read_center(args)?
+    let radius = render.js_round(size_param(args, "radius", 2.0, 50.0)?)
+    let height = render.js_round(size_param(args, "height", 1.0, 50.0)?)
+    let block = read_material(args)?
+    let hollow = args.flag("hollow")? ?? false
+    let axis = read_axis(args)?
+    let direction = args.word("direction", ["positive", "negative"])? ?? "positive"
+    need_world(hub, .None)?
+    check_column(center, axis, 0.0, height - 1.0, radius, "Paraboloid")?
+    let about = about_build("paraboloid", [
+        ("center", corner_json(center)), ("radius", js_number(radius)), ("height", js_number(height)), ("material", quoted(block)),
+        ("hollow", "$hollow"), ("axis", quoted(axis)), ("direction", quoted(direction)),
+    ])
+    let points = geometry.paraboloid(center, radius, height, side_of(direction), axis_of(axis), hollow)
+    Built { points, block, thousands: 30, about }.place(hub)
+}
+
+fn build_hyperboloid(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["centerX", "centerY", "centerZ", "baseRadius", "waistRadius", "height", "material", "hollow", "axis"])?
+    let center = read_center(args)?
+    let exact_base = size_param(args, "baseRadius", 3.0, 50.0)?
+    let exact_waist = size_param(args, "waistRadius", 1.0, 30.0)?
+    let exact_height = size_param(args, "height", 4.0, 100.0)?
+    let block = read_material(args)?
+    let hollow = args.flag("hollow")? ?? false
+    let axis = read_axis(args)?
+    need_world(hub, .None)?
+    if exact_waist >= exact_base { fail refused("Waist radius must be smaller than base radius") }
+    let base = render.js_round(exact_base)
+    let waist = render.js_round(exact_waist)
+    let height = render.js_round(exact_height)
+    // The ends are wider than the base radius.
+    check_column(center, axis, 0.0, height - 1.0, render.distance(base, waist).floor(), "Hyperboloid")?
+    let about = about_build("hyperboloid", [
+        ("center", corner_json(center)), ("baseRadius", js_number(base)), ("waistRadius", js_number(waist)),
+        ("height", js_number(height)), ("material", quoted(block)), ("hollow", "$hollow"), ("axis", quoted(axis)),
+    ])
+    let points = geometry.hyperboloid(center, base, height, waist / base, axis_of(axis), hollow)
+    Built { points, block, thousands: 30, about }.place(hub)
+}
+
+fn build_shape(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["shape", "action", "params"])?
+    let shape = need(args.word("shape", SHAPES)?, "shape")?
+    let action = args.word("action", ["build", "describe"])? ?? "build"
+    let raw = args.raw("params")
+    if action == "describe" {
+        if raw is .Some(given) { let _ = read_args(given, "params")? }
+        let (about, schema) = about_shape(shape)
+        let data = Fields {}
+        data.set_str("shape", shape)
+        data.set_str("description", about)
+        data.set("schema", "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",${schema[1..]}")
+        return done("Parameters for $shape", data)
+    }
+    let given: str = need(raw, "params")?
+    let params = read_args(given, "params")?
+    match shape {
+        "cube" => build_cube(hub, params)?,
+        "line" => build_line(hub, params)?,
+        "sphere" => build_sphere(hub, params)?,
+        "cylinder" => build_cylinder(hub, params)?,
+        "ellipsoid" => build_ellipsoid(hub, params)?,
+        "torus" => build_torus(hub, params)?,
+        "helix" => build_helix(hub, params)?,
+        "bezier" => build_bezier(hub, params)?,
+        "paraboloid" => build_paraboloid(hub, params)?,
+        _ => build_hyperboloid(hub, params)?,
+    }
+}

@@ -1,0 +1,372 @@
+/// The checks that a request passes before anything reads it further: its headers, its shape as
+/// JSON-RPC and what it says about itself. Worded as in the MCP SDK for TypeScript.
+namespace bridge
+
+const PROTOCOL_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const CLIENT_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+/// The largest MCP request. It holds a structure of some 600,000 runs.
+const MCP_BODY_LIMIT: u64 = 4_194_304
+
+/// The headers that repeat what the body says, so that proxies need not read it.
+struct RpcHead {
+    /// False in unit tests, which leave the headers out.
+    given: bool = false
+    content_type: str = ""
+    version: Option<str> = .None
+    method: Option<str> = .None
+    name: Option<str> = .None
+}
+
+fn RpcHead.of(req: http.Request) -> RpcHead {
+    RpcHead {
+        given: true
+        content_type: req.header("content-type") ?? ""
+        version: req.header("mcp-protocol-version")
+        method: req.header("mcp-method")
+        name: req.header("mcp-name")
+    }
+}
+
+/// A request that may be answered. `id` is JSON text, and `params` says where they are in the body.
+struct RpcCall { id: str, method: str, params: Item }
+
+/// What a message asks for.
+enum RpcMessage { Call(RpcCall), Refused(Reply) }
+
+/// The members of a JSON-RPC message as JSON text. A name that comes twice counts the last time, as in
+/// JavaScript.
+struct RpcParts {
+    version: str = ""
+    id: Option<str> = .None
+    method: Option<str> = .None
+    params: Option<Item> = .None
+    meta: Option<str> = .None
+    result: bool = false
+    error: bool = false
+    strange: bool = false
+}
+
+fn RpcParts.read(body: [u8]) -> RpcParts fails { std.json.Bad } {
+    let parts = RpcParts {}
+    let c = std.json.Cursor.new(body)
+    loop {
+        let m = c.next_field()? ?? break
+        let value = m.value.raw()?
+        let size = value.len()
+        // Those can be megabytes, so only their place is noted.
+        let raw: str = if m.key_str()? == "params" { "" } else { std.text.from_utf8_lossy(value) }
+        match m.key_str()? {
+            "jsonrpc" => parts.version = raw,
+            "id" => parts.id = .Some(raw),
+            "method" => parts.method = .Some(raw),
+            "params" => {
+                // The object has just passed the value.
+                let to = c.offset()
+                parts.params = .Some(Item { from: to - size, to })
+            },
+            "result" => parts.result = true,
+            "error" => parts.error = true,
+            _ => parts.strange = true,
+        }
+    }
+    if parts.params is .Some(at) {
+        if last_member(at.text(body), "_meta") is .Some(raw) { parts.meta = .Some(std.text.from_utf8_lossy(raw)) }
+    }
+    parts
+}
+
+fn raw_kind(raw: [u8]) -> std.json.Kind { std.json.Cursor.new(raw).kind() ?? std.json.Kind.Null }
+
+fn raw_number(raw: [u8]) -> f64 { std.json.Cursor.new(raw).as_f64() ?? std.f64.NAN }
+
+fn raw_string(raw: [u8]) -> str { std.json.Cursor.new(raw).as_str() ?? "" }
+
+fn is_whole(raw: [u8]) -> bool {
+    let n = raw_number(raw)
+    raw_kind(raw) == .Number && n.floor() == n && n.abs() <= SAFE_INT.to_f64()
+}
+
+/// The ID as JSON text, if it is one: text or a number, which has to be `whole` in a valid message.
+fn RpcParts.id_text(p: RpcParts, whole: bool) -> Option<str> {
+    let id = p.id.clone()?
+    if raw_kind(id) == .Str { return .Some(plain_json_text(id)) }
+    if raw_kind(id) != .Number || (whole && !is_whole(id)) { return .None }
+    let n = raw_number(id)
+    .Some(if std.f64.is_finite(n) { js_number(n) } else { "null" })
+}
+
+fn RpcParts.has_method(p: RpcParts) -> bool { if p.method is .Some(m) { raw_kind(m) == .Str } else { false } }
+
+fn RpcParts.method_text(p: RpcParts) -> str { if p.method is .Some(m) { raw_string(m) } else { "" } }
+
+/// The JSON text of the last member of an object with a name, or `None`.
+fn last_member(raw: [u8], name: str) -> Option<[u8]> from { raw } {
+    if raw_kind(raw) != .Object { return .None }
+    let found: Option<Item> = .None
+    let all = std.json.Cursor.new(raw)
+    try {
+        loop {
+            let m = all.next_field()? ?? break
+            if m.key_str()? != name { continue }
+            let size = m.value.raw()?.len()
+            let to = all.offset()
+            found = .Some(Item { from: to - size, to })
+        }
+    } catch { std.json.Bad { .. } => return .None }
+    let at = found?
+    .Some(at.text(raw))
+}
+
+/// Whether `_meta` has the members that every message may have, in the right shape.
+fn is_meta(meta: [u8]) -> bool {
+    if raw_kind(meta) != .Object { return false }
+    if last_member(meta, "progressToken") is .Some(token) && raw_kind(token) != .Str && !is_whole(token) { return false }
+    let task = last_member(meta, "io.modelcontextprotocol/related-task") ?? return true
+    if last_member(task, "taskId") is .Some(id) { raw_kind(id) == .Str } else { false }
+}
+
+/// Why a message is refused, for whom, and with which status.
+fn refuse_message(code: i64, message: str, details: str, id: str) -> RpcMessage { .Refused(rpc_refusal(400, id, code, message, details).as_refusal()) }
+
+fn Reply.as_refusal(r: Reply) -> Reply { Reply { status: r.status, body: r.body.clone(), type_name: REFUSAL_TYPE } }
+
+fn disagree(header: str, body: str, id: str) -> RpcMessage {
+    let details = "{\"mismatch\":{\"header\":${quoted(header)},\"body\":${quoted(body)}}}"
+    refuse_message(-32020, "Bad Request: the request headers and body disagree: $body", details, id)
+}
+
+const BAD_SHAPE: str = "Bad Request: the request body is not a valid JSON-RPC message"
+
+/// Reads one message and checks it against its headers.
+fn read_message(head: RpcHead, body: [u8]) -> RpcMessage {
+    if head.given && std.text.ascii_lower_str(head.content_type.split(";").get_cloned(0) ?? "").trim() != "application/json" {
+        return .Refused(rpc_error(415, "null", -32000, "Unsupported Media Type: Content-Type must be application/json").as_refusal())
+    }
+    if body.len() > MCP_BODY_LIMIT {
+        return .Refused(rpc_error(413, "null", -32000, "Payload Too Large: Request body must not exceed $MCP_BODY_LIMIT bytes").as_refusal())
+    }
+    let root = std.json.Cursor.new(body)
+    let kind = try {
+        let end = root
+        end.skip_value()?
+        if !end.at_end() { return refuse_message(-32700, BAD_JSON, "", "null") }
+        root.kind()?
+    } catch { std.json.Bad { .. } => return refuse_message(-32700, BAD_JSON, "", "null") }
+    match kind {
+        .Array => read_group(body),
+        .Object => {
+            let parts = RpcParts.read(body) catch { std.json.Bad { .. } => return refuse_message(-32700, BAD_JSON, "", "null") }
+            read_parts(head, parts, body)
+        },
+        _ => refuse_message(-32600, BAD_SHAPE, "", "null"),
+    }
+}
+
+const BAD_JSON: str = "Parse error: the request body is not valid JSON"
+
+/// Several messages at once, which this protocol does not have any more.
+fn read_group(body: [u8]) -> RpcMessage {
+    let count: u64 = 0
+    let all = std.json.Cursor.new(body)
+    try {
+        loop {
+            let one = (all.next_elem()? ?? break).raw()?
+            count += 1
+            if raw_kind(one) != .Object { return refuse_message(-32600, "Bad Request: JSON-RPC batch contains an invalid message", "", "null") }
+            let parts = RpcParts.read(one)?
+            if parts.claims() {
+                return refuse_message(-32600, "Bad Request: JSON-RPC batches may not contain requests for protocol revision $PROTOCOL or later", "", "null")
+            }
+            if !(parts.is_call(one) || parts.is_notice(one) || parts.is_answer()) {
+                return refuse_message(-32600, "Bad Request: JSON-RPC batch contains an invalid message", "", "null")
+            }
+        }
+    } catch { std.json.Bad { .. } => return refuse_message(-32700, BAD_JSON, "", "null") }
+    refuse_message(-32600, if count == 0 { "Bad Request: empty JSON-RPC batch" } else { "Bad Request: JSON-RPC batches are not supported by this endpoint" }, "", "null")
+}
+
+/// Whether the message says that it follows the current protocol.
+fn RpcParts.claims(p: RpcParts) -> bool { if p.meta is .Some(meta) { last_member(meta, PROTOCOL_KEY) is .Some(_) } else { false } }
+
+fn RpcParts.is_message(p: RpcParts, body: [u8]) -> bool {
+    if raw_string(p.version) != "2.0" || !p.has_method() || p.result || p.error || p.strange { return false }
+    if p.params is .Some(at) && raw_kind(at.text(body)) != .Object { return false }
+    if p.meta is .Some(meta) { is_meta(meta) } else { true }
+}
+
+fn RpcParts.is_call(p: RpcParts, body: [u8]) -> bool { p.is_message(body) && p.id_text(true) is .Some(_) }
+
+fn RpcParts.is_notice(p: RpcParts, body: [u8]) -> bool { p.is_message(body) && p.id is .None }
+
+fn RpcParts.is_answer(p: RpcParts) -> bool {
+    if raw_string(p.version) != "2.0" || p.method is .Some(_) || p.params is .Some(_) || p.strange || p.result == p.error { return false }
+    p.error || p.id_text(true) is .Some(_)
+}
+
+fn read_parts(head: RpcHead, p: RpcParts, body: [u8]) -> RpcMessage {
+    if p.is_answer() { return refuse_message(-32600, "Bad Request: JSON-RPC responses cannot be posted to this endpoint", "", "null") }
+    if p.is_notice(body) { return read_notice(head, p) }
+    let method = p.method_text()
+    if !p.is_call(body) {
+        return refuse_message(-32600, BAD_SHAPE, "", if p.has_method() { p.id_text(false) ?? "null" } else { "null" })
+    }
+    let id = p.id_text(true) ?? "null"
+    let at = p.params ?? Item { from: 0, to: 0 }
+    let params = at.text(body)
+    let meta = p.meta.clone() ?? "{}"
+    let version = raw_string(last_member(meta, PROTOCOL_KEY) ?? [])
+    let problem = envelope_problem(meta)
+    // The old way to begin, unless all else is new.
+    let begins = method == "initialize" && (problem is .Some(_) || version < PROTOCOL)
+    if begins && head.version is .Some(said) && said >= PROTOCOL {
+        return disagree(said, "an initialize request (legacy handshake) was sent with a modern MCP-Protocol-Version header", id)
+    }
+    if begins || !p.claims() { return p.unclaimed(head, method, params, id) }
+    if problem is .Some(bad) {
+        return refuse_message(-32602, "Invalid _meta envelope for protocol revision $PROTOCOL: ${bad.0}: ${bad.1}", "{\"envelope\":{\"key\":${quoted(bad.0)},\"problem\":${quoted(bad.1)}}}", id)
+    }
+    if head.version is .Some(said) && said != version {
+        return disagree(said, "the body envelope names protocol version $version but the MCP-Protocol-Version header names $said", id)
+    }
+    if head.method is .Some(said) && said != method {
+        return disagree(said, "the body names method $method but the Mcp-Method header names $said", id)
+    }
+    if version != PROTOCOL {
+        return refuse_message(-32022, "Unsupported protocol version: $version", "{\"supported\":[\"$PROTOCOL\"],\"requested\":${quoted(version)}}", id)
+    }
+    if head.given {
+        if head.version is .None {
+            return disagree("(missing)", "the body envelope names protocol version $version but the required MCP-Protocol-Version header is absent", id)
+        }
+        if head.method is .None { return disagree("(missing)", "the body names method $method but the required Mcp-Method header is absent", id) }
+        if head.name_problem(method, params) is .Some(bad) { return disagree(bad.0, bad.1, id) }
+    }
+    .Call(RpcCall { id, method, params: at })
+}
+
+/// The answer to a request that does not say which protocol it follows, or an older one.
+fn RpcParts.unclaimed(p: RpcParts, head: RpcHead, method: str, params: [u8], id: str) -> RpcMessage {
+    let asked: Option<str> = if method == "initialize" {
+        if last_member(params, "protocolVersion") is .Some(v) && raw_kind(v) == .Str { .Some(raw_string(v)) } else { .None }
+    } else {
+        if head.version is .Some(v) && v >= PROTOCOL {
+            let missing: Vec<str> = []
+            if p.meta is .Some(meta) {
+                for key in [PROTOCOL_KEY, CLIENT_KEY] { if last_member(meta, key) is .None { missing.push(key.clone()) } }
+            } else {
+                missing.push("_meta")
+            }
+            let list = std.text.join(missing.map({ key => quoted(key) }), ",")
+            return refuse_message(-32602, "Invalid params: the MCP-Protocol-Version header names protocol revision $v, but the request is missing the required per-request envelope key(s): ${std.text.join(missing, ", ")}", "{\"envelope\":{\"missing\":[$list]}}", id)
+        }
+        head.version.clone()
+    }
+    match asked {
+        .Some(v) => refuse_message(-32022, "Unsupported protocol version: $v", "{\"supported\":[\"$PROTOCOL\"],\"requested\":${quoted(v)}}", id),
+        .None => refuse_message(-32022, "Unsupported protocol version: the request did not name a protocol version", "{\"supported\":[\"$PROTOCOL\"]}", id),
+    }
+}
+
+/// The first thing wrong with what a request says about itself: the member and the problem.
+fn envelope_problem(meta: [u8]) -> Option<(str, str)> {
+    let abilities = last_member(meta, CLIENT_KEY) ?? return .Some((CLIENT_KEY.clone(), "missing"))
+    let version = last_member(meta, PROTOCOL_KEY) ?? return .Some((PROTOCOL_KEY.clone(), "missing"))
+    if raw_kind(version) != .Str { return .Some((PROTOCOL_KEY.clone(), "Invalid input: expected string, received ${kind_name(version)}")) }
+    if last_member(meta, "io.modelcontextprotocol/clientInfo") is .Some(info) {
+        let key = "io.modelcontextprotocol/clientInfo"
+        if raw_kind(info) != .Object { return .Some((key, "Invalid input: expected object, received ${kind_name(info)}")) }
+        for name in ["name", "version"] {
+            let given = last_member(info, name) ?? return .Some(("$key.$name", "Invalid input: expected string, received undefined"))
+            if raw_kind(given) != .Str { return .Some(("$key.$name", "Invalid input: expected string, received ${kind_name(given)}")) }
+        }
+    }
+    if raw_kind(abilities) != .Object { return .Some((CLIENT_KEY.clone(), "Invalid input: expected object, received ${kind_name(abilities)}")) }
+    .None
+}
+
+fn kind_name(raw: [u8]) -> str {
+    match raw_kind(raw) {
+        .Null => "null",
+        .Bool => "boolean",
+        .Number => "number",
+        .Str => "string",
+        .Array => "array",
+        .Object => "object",
+    }
+}
+
+/// What is wrong with the `Mcp-Name` header: the header, and how it disagrees with the body.
+fn RpcHead.name_problem(h: RpcHead, method: str, params: [u8]) -> Option<(str, str)> {
+    let field: str = match method {
+        "tools/call" | "prompts/get" | "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => "name",
+        "resources/read" => "uri",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
+        _ => return .None,
+    }
+    let wanted: Option<str> = if last_member(params, field) is .Some(raw) && raw_kind(raw) == .Str { .Some(raw_string(raw)) } else { .None }
+    let given = h.name.clone() ?? return if wanted is .Some(text) {
+        .Some(("(missing)", "the body carries params.$field=\"$text\" but the required Mcp-Name header is absent"))
+    } else { .None }
+    let said = decode_header(given) ?? return .Some((given, "the Mcp-Name header carries an invalid Base64 sentinel value"))
+    let text = wanted ?? return .None
+    if said == text { return .None }
+    .Some((given, "the body carries params.$field=\"$text\" but the Mcp-Name header names \"$said\""))
+}
+
+/// The text that a header stands for. One with other than plain characters is sent as Base64.
+fn decode_header(value: str) -> Option<str> {
+    let (start, end) = ("=?base64?", "?=")
+    if !(value.starts_with(start) && value.ends_with(end)) { return .Some(value.clone()) }
+    if value.len() < start.len() + end.len() { return .Some("") }
+    let out: buf<u8> = std.buf.new<u8>()
+    try {
+        let _ = std.enc.base64_decode(value[start.len()..value.len() - end.len()], std.enc.Base64.Standard, mut out)?
+        .Some(std.text.from_utf8_slice(out.view_of())?)
+    } catch { std.Malformed { .. } => .None }
+}
+
+/// A message that wants no answer. The bridge has no use for any, and accepts all that are valid.
+fn read_notice(head: RpcHead, p: RpcParts) -> RpcMessage {
+    let method = p.method_text()
+    let version = head.version.clone() ?? ""
+    if p.claims() {
+        let meta = p.meta.clone() ?? "{}"
+        let claim = last_member(meta, PROTOCOL_KEY) ?? []
+        if raw_kind(claim) != .Str {
+            let problem = "Invalid input: expected string, received ${kind_name(claim)}"
+            return refuse_message(-32602, "Invalid _meta envelope for protocol revision $PROTOCOL: $PROTOCOL_KEY: $problem", "{\"envelope\":{\"key\":\"$PROTOCOL_KEY\",\"problem\":${quoted(problem)}}}", "null")
+        }
+        version = raw_string(claim)
+        let said = head.version.clone() ?? version.clone()
+        if said != version {
+            return disagree(said, "the notification envelope names protocol version $version but the MCP-Protocol-Version header names $said", "null")
+        }
+    }
+    let said = head.method.clone() ?? method.clone()
+    if version >= PROTOCOL && said != method {
+        return disagree(said, "the notification body names method $method but the Mcp-Method header names $said", "null")
+    }
+    if version > PROTOCOL {
+        return refuse_message(-32022, "Unsupported protocol version: $version", "{\"supported\":[\"$PROTOCOL\"],\"requested\":${quoted(version)}}", "null")
+    }
+    .Refused(Reply { status: 202, body: "" })
+}
+
+/// What is wrong with the parameters of a method that the bridge has, as a list of problems, or empty.
+fn param_problems(method: str, params: [u8]) -> str {
+    let wanted: Vec<(str, str, bool)> = match method {
+        "tools/call" => [("name", "string", true), ("arguments", "record", false)],
+        "resources/read" => [("uri", "string", true)],
+        "tools/list" | "resources/list" | "resources/templates/list" => [("cursor", "string", false)],
+        _ => [],
+    }
+    let out: Vec<str> = []
+    for w in wanted {
+        let given = last_member(params, w.0)
+        if given is .None && !w.2 { continue }
+        let found: str = if given is .Some(raw) { kind_name(raw) } else { "undefined" }
+        if found == w.1 || (w.1 == "record" && found == "object") { continue }
+        out.push("  {\n    \"expected\": \"${w.1}\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"${w.0}\"\n    ],\n    \"message\": \"Invalid input: expected ${w.1}, received $found\"\n  }")
+    }
+    if out.len() == 0 { "" } else { "[\n${std.text.join(out, ",\n")}\n]" }
+}

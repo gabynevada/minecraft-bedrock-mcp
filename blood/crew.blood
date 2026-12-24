@@ -1,0 +1,224 @@
+/// Threads that answer requests, like `http.WorkerPool`, except that each starts only when a request
+/// finds all others busy. Every thread holds some 150 KB, and 128 calls at once are rare.
+namespace bridge
+
+/// A request on its way to a thread.
+linear struct CrewJob { job: http.OffloadJob<http.Outcome>, meta: http.RequestMeta, req: http.Request, body: http.CompletedBody }
+
+struct CrewState {
+    /// Where the outcomes go, while a server uses the crew.
+    queue: Option<http.OffloadQueue<http.Outcome>> = .None
+    server: u64 = 0
+    /// Requests that wait for a thread or have one.
+    open: u64 = 0
+    threads: u64 = 0
+    closed: bool = false
+}
+
+struct CrewParts {
+    threads: u64
+    room: u64
+    max_reply: u64
+    jobs: std.sync.Channel<CrewJob>
+    /// Asks for another thread.
+    wanted: std.sync.Channel<u64>
+    state: Mutex<CrewState>
+}
+
+/// `threads` run at most, and `room` requests may be open. [[Crew.release]] frees it.
+struct Crew { parts: Shared<CrewParts> }
+
+fn Crew.new(threads: u64, room: u64, max_reply: u64) -> Crew {
+    Crew { parts: Shared.new<CrewParts>(CrewParts {
+        threads, room, max_reply,
+        jobs: std.sync.Channel.new<CrewJob>(std.num.max(1u64, room))
+        wanted: std.sync.Channel.new<u64>(std.num.max(1u64, threads))
+        state: Mutex.new<CrewState>(CrewState {})
+    }) }
+}
+
+fn Crew.next_job(c: Crew) -> Option<CrewJob> from {} {
+    Shared.with(c.parts, { p => try { Option<CrewJob>.Some(p.jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None } })
+}
+
+/// Waits until another thread is needed, and says whether one ever will be.
+fn Crew.is_wanted(c: Crew) -> bool {
+    Shared.with(c.parts, { p => try { p.wanted.recv()? > 0 } catch { std.sync.ChannelClosed { .. } => false } })
+}
+
+/// Starts threads until [[Crew.close]], and then waits for their last answers.
+fn Crew.run(c: Crew) needs { http.WorkerHandler, std.tasks.Tasks } {
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while c.is_wanted() { running.push_linear(fork { c.work() }) }
+        for t in move running { std.tasks.Task.join_ok<()>(move t) }
+    }
+}
+
+/// One thread.
+fn Crew.work(c: Crew) needs { http.WorkerHandler } {
+    loop {
+        let .Some(next) = c.next_job() else { return }
+        if c.is_closed() {
+            drop_job(move next)
+            continue
+        }
+        let CrewJob { job, meta, req, body } = move next
+        let outcome = http.WorkerHandler.handle(meta, mut req, body)
+        // Requests hold tokens.
+        if req.rx.cap() > 0 { req.rx.zeroize() }
+        // First, so that the client's next request finds this thread free.
+        Shared.with(c.parts, { p => p.state.with({ mut s => s.open -= 1 }) })
+        // Nobody wants the outcome when the server has stopped.
+        let _ = job.complete(move outcome).is_ok()
+    }
+}
+
+fn Crew.is_closed(c: Crew) -> bool { Shared.with(c.parts, { p => p.state.with({ s => s.closed }) }) }
+
+/// Takes no more requests. Those that a thread has get their answer, and the others do not begin.
+fn Crew.close(c: Crew) {
+    Shared.with(c.parts, { p =>
+        p.state.with({ mut s => s.closed = true })
+        std.sync.Channel.close(p.wanted)
+        std.sync.Channel.close(p.jobs)
+    })
+}
+
+fn Crew.release(move c: Crew) {
+    let Crew { parts } = move c
+    Shared.release_with<CrewParts>(move parts, { move p =>
+        let CrewParts { jobs, wanted, state, .. } = move p
+        std.sync.Channel.release(move wanted)
+        jobs.close_drain({ move left => drop_job(move left) })
+        let CrewState { queue, .. } = Mutex.into_inner<CrewState>(move state)
+        drop_queue(move queue)
+    })
+}
+
+fn drop_queue(move queue: Option<http.OffloadQueue<http.Outcome>>) {
+    match move queue {
+        .Some(q) => q.release(),
+        .None => {},
+    }
+}
+
+fn drop_rest(move rest: Option<CrewJob>) {
+    match move rest {
+        .Some(left) => drop_job(move left),
+        .None => {},
+    }
+}
+
+fn drop_job(move left: CrewJob) {
+    let CrewJob { job, req, .. } = move left
+    req.rx.zeroize()
+    job.cancel()
+}
+
+/// Hands the requests of one server to a crew.
+layer CrewLane(crew: Crew): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { crew.is_closed() }
+    fn max_response_bytes() -> u64 { Shared.with(crew.parts, { p => p.max_reply }) }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        crew.serve(id, move wake)
+        true
+    }
+    fn release_reactor(id: u64) { crew.leave(id) }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        crew.take(id, conn, meta, move req, move body)
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { crew.drain(id, mut out) }
+    fn in_flight() -> u64 { crew.in_flight() }
+}
+
+fn Crew.serve(c: Crew, id: u64, move wake: http.OffloadWake) {
+    let given: Option<http.OffloadWake> = .Some(move wake)
+    let old = Shared.with(c.parts, { p => p.serve(id, mut given) })
+    if move given is .Some(left) { left.release() }
+    drop_queue(move old)
+}
+
+fn CrewParts.serve(p: CrewParts, id: u64, mut given: Option<http.OffloadWake>) -> Option<http.OffloadQueue<http.Outcome>> from {} {
+    p.state.with({ mut s =>
+        let .Some(signal) = std.mem.replace(mut given, Option<http.OffloadWake>.None) else { return Option<http.OffloadQueue<http.Outcome>>.None }
+        let queue = http.OffloadQueue.with_wake<http.Outcome>(http.OffloadOptions { max_in_flight: p.room }, move signal)
+        s.server = id
+        std.mem.replace(mut s.queue, Option<http.OffloadQueue<http.Outcome>>.Some(move queue))
+    })
+}
+
+fn Crew.leave(c: Crew, id: u64) { drop_queue(Shared.with(c.parts, { p => p.leave(id) })) }
+
+fn CrewParts.leave(p: CrewParts, id: u64) -> Option<http.OffloadQueue<http.Outcome>> from {} {
+    p.state.with({ mut s =>
+        if s.server != id { return Option<http.OffloadQueue<http.Outcome>>.None }
+        std.mem.replace(mut s.queue, Option<http.OffloadQueue<http.Outcome>>.None)
+    })
+}
+
+fn Crew.drain(c: Crew, id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { Shared.with(c.parts, { p => p.drain(id, mut out) }) }
+
+fn CrewParts.drain(p: CrewParts, id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+    p.state.with({ s =>
+        if s.server != id { return 0 }
+        match s.queue {
+            .Some(q) => q.drain_into(mut out),
+            .None => 0,
+        }
+    })
+}
+
+fn Crew.in_flight(c: Crew) -> u64 {
+    Shared.with(c.parts, { p =>
+        p.state.with({ s =>
+            match s.queue {
+                .Some(q) => q.in_flight(),
+                .None => s.open,
+            }
+        })
+    })
+}
+
+/// Makes room for a request, and says whether it needs another thread.
+fn CrewParts.admit(p: CrewParts, id: u64, conn: http.ConnId) -> Option<(http.OffloadJob<http.Outcome>, bool)> from {} {
+    p.state.with({ mut s =>
+        if s.closed || s.server != id { return Option<(http.OffloadJob<http.Outcome>, bool)>.None }
+        let made: Option<http.OffloadJob<http.Outcome>> = match s.queue {
+            .Some(q) => try { .Some(q.try_submit(conn)?) } catch { http.Overloaded { .. } => .None },
+            .None => .None,
+        }
+        let .Some(job) = move made else { return Option<(http.OffloadJob<http.Outcome>, bool)>.None }
+        s.open += 1
+        let more = s.open > s.threads && s.threads < p.threads
+        if more { s.threads += 1 }
+        .Some((move job, more))
+    })
+}
+
+/// Queues a request, or gives it back when there is no room.
+fn Crew.take(c: Crew, id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+    let admitted = Shared.with(c.parts, { p => p.admit(id, conn) })
+    let .Some((job, more)) = move admitted else {
+        let room = Shared.with(c.parts, { p => p.room })
+        return .Err((http.Overloaded { in_flight: room, max_in_flight: room, retry_after_secs: .Some(1) }, move req))
+    }
+    let work: Option<CrewJob> = .Some(CrewJob { job, meta, req: move req, body: move body })
+    let refused = Shared.with(c.parts, { p => p.push(mut work, more) })
+    drop_rest(move refused)
+    drop_rest(move work)
+    .Ok(())
+}
+
+/// Queues what `work` holds, or returns it when the crew closed meanwhile. There is a place for each
+/// request that was admitted.
+fn CrewParts.push(p: CrewParts, mut work: Option<CrewJob>, more: bool) -> Option<CrewJob> from {} {
+    if more { let _ = p.wanted.try_send(1).is_ok() }
+    let .Some(item) = std.mem.replace(mut work, Option<CrewJob>.None) else { return .None }
+    match p.jobs.try_send(move item) {
+        .Ok(_) => .None,
+        .Err(.Full { item: left }) => .Some(move left),
+        .Err(.Closed { item: left }) => .Some(move left),
+    }
+}

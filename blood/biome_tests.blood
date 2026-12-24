@@ -1,0 +1,76 @@
+/// Unit tests of the `biome` tool, without a pack. `parity/tools.ts` compares the whole tool with
+/// the TypeScript bridge.
+namespace bridge
+
+priv fn some_biomes() -> Vec<Biome> {
+    let out: Vec<Biome> = []
+    for id in ["minecraft:cherry_grove", "minecraft:hell", "minecraft:mesa", "minecraft:mesa2", "minecraft:mesa_bryce", "minecraft:plains"] {
+        out.push(Biome { id: id.clone(), tags: if id == "minecraft:hell" { ["nether"] } else { [] }, raw: "{}" })
+    }
+    out
+}
+
+/// The ID that a name resolves to, or the message that refuses it.
+priv fn resolved(name: str) -> str {
+    try { resolve_biome(name, some_biomes())?.id } catch { Outcome { message, .. } => message }
+}
+
+test "biome takes a player or a place, not both" {
+    assert refusal("biome", r#"{"op":"get","x":1,"z":2}"#) == ""
+    assert refusal("biome", r#"{"op":"get","x":1}"#) == "z: Required"
+    assert refusal("biome", r#"{"op":"get","player":"Ada","y":1}"#).contains("not both")
+    assert refusal("biome", r#"{"op":"locate"}"#) == "biome: Required"
+    assert refusal("biome", r#"{"op":"locate","biome":"mesa","max_radius":63}"#).contains(">=64")
+    assert refusal("biome", r#"{"op":"list","biome":"mesa"}"#) == "Unrecognized key: \"biome\""
+}
+
+test "names resolve by ID, Java name or a fragment that fits one biome" {
+    assert normal_biome_name(" MINECRAFT:Cherry - Grove ") == "cherry_grove"
+    for name in ["Cherry Grove", "minecraft:cherry-grove", "cherry"] { assert resolved(name) == "minecraft:cherry_grove" }
+    assert resolved("badlands") == "minecraft:mesa" && resolved("nether wastes") == "minecraft:hell"
+}
+
+test "unclear names get advice, closest first" {
+    assert resolved("plans") == "Unknown biome \"plans\". Did you mean: minecraft:plains?"
+    assert resolved("mes") == "Unknown biome \"mes\". Did you mean: minecraft:mesa, minecraft:mesa_bryce, minecraft:mesa2, minecraft:hell?"
+    assert resolved("a very strange place") == "Unknown biome \"a very strange place\". Use op list to see biome ids."
+}
+
+test "distances count letters, and rare signs count as in JavaScript" {
+    assert edit_distance("kitten", "sitting") == 3 && edit_distance("", "abc") == 3
+    assert utf16_units("a😀").len() == 3
+}
+
+test "north is -Z and east is +X" {
+    let here = Flat { x: 10.0, z: 10.0 }
+    let looked: Vec<str> = []
+    for to in [Flat { x: 10.0, z: 0.0 }, Flat { x: 20.0, z: 0.0 }, Flat { x: 20.0, z: 10.0 }, Flat { x: 10.0, z: 20.0 }, Flat { x: 0.0, z: 10.0 }, Flat { x: 9.0, z: -90.0 }, here] {
+        let degrees = biome_bearing(here, to)
+        looked.push("$degrees${compass_name(degrees)}")
+    }
+    assert looked == ["0N", "45NE", "90E", "180S", "270W", "359N", "180S"]
+}
+
+test "the kept list is dropped with its connection" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        defer Shared.release_mutex(move hub)
+        assert kept_biomes(hub) is .None
+        keep_biomes(hub, "[1]")
+        keep_biomes(hub, "[2]")
+        assert kept_biomes(hub) == .Some("[2]") && Shared.with_mutex(hub, { s => s.pending.len() }) == 1
+        Shared.with_mutex(hub, { mut s => s.generation = .Some("next") })
+        assert kept_biomes(hub) is .None
+    }
+}
+
+test "a locate leaves nothing behind" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        defer Shared.release_mutex(move hub)
+        let turn = join_locates(hub)
+        assert Shared.with_mutex(hub, { s => s.pending.len() }) == 1
+        leave_locates(hub, turn)
+        assert Shared.with_mutex(hub, { s => s.pending.len() }) == 0
+    }
+}

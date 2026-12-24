@@ -1,0 +1,517 @@
+/// How a block looks in the renderers: a colour, a coarse shape and whether it is see-through.
+/// Ported from `src/utils/render/block-style.ts`; the order of the rules matters.
+namespace bridge.render
+
+/// Coarse render shape.
+@derive(Copy, Eq) pub enum BlockShape { Cube, SlabBottom, SlabTop, Flat, Plant, Post, None }
+
+fn exact(name: str) -> Option<Rgb> {
+    match name {
+        // Terrain
+        "grass_block" => .Some(rgb(109, 153, 48)),
+        "dirt" => .Some(rgb(134, 96, 67)),
+        "coarse_dirt" => .Some(rgb(119, 85, 59)),
+        "rooted_dirt" => .Some(rgb(144, 103, 76)),
+        "podzol" => .Some(rgb(91, 63, 24)),
+        "mycelium" => .Some(rgb(111, 99, 105)),
+        "farmland" => .Some(rgb(81, 44, 15)),
+        "grass_path" | "dirt_path" => .Some(rgb(148, 122, 65)),
+        "mud" => .Some(rgb(60, 57, 60)),
+        "sand" => .Some(rgb(219, 207, 163)),
+        "red_sand" => .Some(rgb(190, 102, 33)),
+        "suspicious_sand" => .Some(rgb(219, 207, 163)),
+        "gravel" | "suspicious_gravel" => .Some(rgb(131, 127, 126)),
+        "clay" => .Some(rgb(160, 166, 179)),
+        "stone" => .Some(rgb(125, 125, 125)),
+        "cobblestone" => .Some(rgb(122, 122, 122)),
+        "mossy_cobblestone" => .Some(rgb(110, 118, 94)),
+        "granite" => .Some(rgb(149, 103, 85)),
+        "diorite" => .Some(rgb(188, 188, 188)),
+        "andesite" => .Some(rgb(136, 136, 137)),
+        "deepslate" => .Some(rgb(80, 80, 82)),
+        "cobbled_deepslate" => .Some(rgb(77, 77, 80)),
+        "tuff" => .Some(rgb(108, 109, 102)),
+        "calcite" => .Some(rgb(223, 224, 220)),
+        "dripstone_block" => .Some(rgb(134, 107, 92)),
+        "bedrock" => .Some(rgb(85, 85, 85)),
+        "obsidian" => .Some(rgb(15, 10, 24)),
+        "crying_obsidian" => .Some(rgb(32, 10, 60)),
+        "moss_block" | "moss_carpet" => .Some(rgb(89, 109, 45)),
+        "sandstone" => .Some(rgb(216, 203, 155)),
+        "red_sandstone" => .Some(rgb(186, 99, 29)),
+        "netherrack" => .Some(rgb(97, 38, 38)),
+        "soul_sand" => .Some(rgb(81, 62, 50)),
+        "soul_soil" => .Some(rgb(75, 57, 46)),
+        "crimson_nylium" => .Some(rgb(130, 31, 31)),
+        "warped_nylium" => .Some(rgb(43, 114, 101)),
+        "end_stone" => .Some(rgb(219, 222, 158)),
+        "magma" => .Some(rgb(142, 63, 31)),
+        "amethyst_block" => .Some(rgb(133, 97, 191)),
+        "budding_amethyst" => .Some(rgb(132, 96, 186)),
+        // Fluids / cold
+        "water" | "flowing_water" => .Some(rgb(63, 118, 228)),
+        "lava" | "flowing_lava" => .Some(rgb(207, 92, 20)),
+        "snow" | "snow_layer" => .Some(rgb(249, 254, 254)),
+        "powder_snow" => .Some(rgb(248, 253, 253)),
+        "ice" => .Some(rgb(145, 183, 253)),
+        "packed_ice" => .Some(rgb(141, 180, 250)),
+        "blue_ice" => .Some(rgb(116, 167, 253)),
+        // Ores
+        "coal_ore" => .Some(rgb(105, 105, 105)),
+        "iron_ore" => .Some(rgb(136, 129, 122)),
+        "copper_ore" => .Some(rgb(124, 125, 120)),
+        "gold_ore" => .Some(rgb(145, 133, 106)),
+        "redstone_ore" => .Some(rgb(133, 107, 107)),
+        "lapis_ore" => .Some(rgb(99, 110, 132)),
+        "diamond_ore" => .Some(rgb(121, 141, 140)),
+        "emerald_ore" => .Some(rgb(117, 136, 124)),
+        "nether_gold_ore" => .Some(rgb(115, 54, 42)),
+        "quartz_ore" => .Some(rgb(117, 65, 62)),
+        "ancient_debris" => .Some(rgb(96, 64, 56)),
+        // Built stone
+        "stone_bricks" => .Some(rgb(122, 121, 122)),
+        "mossy_stone_bricks" => .Some(rgb(115, 121, 105)),
+        "cracked_stone_bricks" => .Some(rgb(118, 117, 118)),
+        "chiseled_stone_bricks" => .Some(rgb(120, 119, 120)),
+        "smooth_stone" => .Some(rgb(159, 159, 159)),
+        "bricks" | "brick_block" => .Some(rgb(151, 98, 83)),
+        "mud_bricks" => .Some(rgb(137, 103, 79)),
+        "packed_mud" => .Some(rgb(142, 106, 80)),
+        "deepslate_bricks" => .Some(rgb(70, 70, 71)),
+        "deepslate_tiles" => .Some(rgb(54, 54, 55)),
+        "polished_deepslate" => .Some(rgb(72, 72, 73)),
+        "tuff_bricks" => .Some(rgb(98, 102, 95)),
+        "polished_tuff" => .Some(rgb(97, 104, 99)),
+        "polished_granite" => .Some(rgb(154, 106, 89)),
+        "polished_diorite" => .Some(rgb(193, 193, 195)),
+        "polished_andesite" => .Some(rgb(132, 134, 133)),
+        "quartz_block" | "smooth_quartz" => .Some(rgb(236, 230, 223)),
+        "quartz_bricks" => .Some(rgb(234, 229, 221)),
+        "quartz_pillar" => .Some(rgb(235, 230, 224)),
+        "chiseled_quartz_block" => .Some(rgb(231, 226, 218)),
+        "purpur_block" => .Some(rgb(170, 126, 170)),
+        "purpur_pillar" => .Some(rgb(171, 129, 171)),
+        "prismarine" => .Some(rgb(99, 156, 151)),
+        "prismarine_bricks" => .Some(rgb(99, 171, 158)),
+        "dark_prismarine" => .Some(rgb(51, 91, 75)),
+        "nether_brick" | "nether_bricks" => .Some(rgb(44, 21, 26)),
+        "red_nether_brick" | "red_nether_bricks" => .Some(rgb(69, 7, 9)),
+        "blackstone" => .Some(rgb(42, 36, 41)),
+        "polished_blackstone" => .Some(rgb(53, 48, 56)),
+        "polished_blackstone_bricks" => .Some(rgb(48, 42, 49)),
+        "basalt" => .Some(rgb(80, 81, 86)),
+        "polished_basalt" => .Some(rgb(99, 98, 100)),
+        "smooth_basalt" => .Some(rgb(72, 72, 78)),
+        "end_bricks" | "end_stone_bricks" => .Some(rgb(218, 224, 162)),
+        "smooth_sandstone" => .Some(rgb(223, 214, 170)),
+        "cut_sandstone" => .Some(rgb(217, 206, 159)),
+        "smooth_red_sandstone" => .Some(rgb(181, 97, 31)),
+        "cut_red_sandstone" => .Some(rgb(189, 101, 31)),
+        // Metal / mineral blocks
+        "iron_block" => .Some(rgb(220, 220, 220)),
+        "gold_block" => .Some(rgb(246, 208, 61)),
+        "diamond_block" => .Some(rgb(98, 237, 228)),
+        "emerald_block" => .Some(rgb(42, 203, 87)),
+        "lapis_block" => .Some(rgb(30, 67, 140)),
+        "redstone_block" => .Some(rgb(175, 24, 5)),
+        "coal_block" => .Some(rgb(16, 15, 15)),
+        "netherite_block" => .Some(rgb(66, 61, 63)),
+        "copper_block" => .Some(rgb(192, 107, 79)),
+        "exposed_copper" => .Some(rgb(161, 125, 103)),
+        "weathered_copper" => .Some(rgb(108, 153, 110)),
+        "oxidized_copper" => .Some(rgb(82, 162, 132)),
+        "raw_iron_block" => .Some(rgb(166, 135, 107)),
+        "raw_gold_block" => .Some(rgb(221, 169, 46)),
+        "raw_copper_block" => .Some(rgb(154, 105, 79)),
+        "bone_block" => .Some(rgb(229, 225, 207)),
+        // Utility / furniture
+        "hay_block" => .Some(rgb(166, 136, 38)),
+        "bookshelf" => .Some(rgb(117, 94, 59)),
+        "crafting_table" => .Some(rgb(120, 80, 50)),
+        "furnace" => .Some(rgb(110, 110, 110)),
+        "blast_furnace" => .Some(rgb(95, 95, 97)),
+        "smoker" => .Some(rgb(95, 83, 69)),
+        "chest" | "trapped_chest" => .Some(rgb(160, 110, 40)),
+        "barrel" => .Some(rgb(134, 100, 58)),
+        "ender_chest" => .Some(rgb(30, 45, 45)),
+        "anvil" => .Some(rgb(68, 68, 68)),
+        "cauldron" => .Some(rgb(60, 60, 62)),
+        "tnt" => .Some(rgb(180, 60, 40)),
+        "jukebox" => .Some(rgb(94, 64, 47)),
+        "noteblock" => .Some(rgb(88, 58, 40)),
+        "beacon" => .Some(rgb(117, 220, 215)),
+        "enchanting_table" => .Some(rgb(80, 30, 40)),
+        "glowstone" => .Some(rgb(171, 131, 84)),
+        "sea_lantern" => .Some(rgb(172, 199, 190)),
+        "redstone_lamp" => .Some(rgb(150, 90, 50)),
+        "lit_redstone_lamp" => .Some(rgb(210, 150, 90)),
+        "shroomlight" => .Some(rgb(240, 146, 70)),
+        "ochre_froglight" => .Some(rgb(250, 245, 206)),
+        "verdant_froglight" => .Some(rgb(229, 244, 228)),
+        "pearlescent_froglight" => .Some(rgb(245, 240, 239)),
+        "torch" => .Some(rgb(250, 200, 80)),
+        "soul_torch" => .Some(rgb(110, 220, 230)),
+        "redstone_torch" => .Some(rgb(210, 40, 20)),
+        "lantern" => .Some(rgb(200, 150, 70)),
+        "soul_lantern" => .Some(rgb(90, 170, 180)),
+        "campfire" => .Some(rgb(160, 90, 50)),
+        "glass" | "glass_pane" => .Some(rgb(200, 220, 230)),
+        "tinted_glass" => .Some(rgb(44, 38, 46)),
+        "iron_bars" => .Some(rgb(140, 140, 140)),
+        "ladder" => .Some(rgb(150, 115, 70)),
+        "rail" => .Some(rgb(125, 110, 90)),
+        "golden_rail" => .Some(rgb(150, 125, 80)),
+        "detector_rail" => .Some(rgb(120, 100, 90)),
+        "activator_rail" => .Some(rgb(130, 90, 80)),
+        "scaffolding" => .Some(rgb(175, 145, 80)),
+        "cobweb" | "web" => .Some(rgb(228, 233, 234)),
+        // Plants
+        "short_grass" | "tallgrass" | "tall_grass" => .Some(rgb(95, 145, 55)),
+        "fern" | "large_fern" => .Some(rgb(85, 130, 50)),
+        "deadbush" | "dead_bush" => .Some(rgb(120, 90, 40)),
+        "vine" => .Some(rgb(60, 110, 30)),
+        "waterlily" | "lily_pad" => .Some(rgb(32, 128, 48)),
+        "reeds" | "sugar_cane" => .Some(rgb(148, 192, 101)),
+        "cactus" => .Some(rgb(85, 127, 43)),
+        "pumpkin" | "carved_pumpkin" => .Some(rgb(198, 118, 24)),
+        "lit_pumpkin" => .Some(rgb(214, 140, 30)),
+        "melon_block" => .Some(rgb(111, 145, 30)),
+        "wheat" => .Some(rgb(170, 160, 70)),
+        "carrots" | "potatoes" => .Some(rgb(80, 140, 40)),
+        "beetroot" => .Some(rgb(80, 130, 40)),
+        "bamboo" => .Some(rgb(93, 144, 19)),
+        "seagrass" => .Some(rgb(50, 120, 40)),
+        "kelp" => .Some(rgb(60, 120, 40)),
+        "brown_mushroom" => .Some(rgb(150, 110, 80)),
+        "red_mushroom" => .Some(rgb(200, 40, 40)),
+        "brown_mushroom_block" => .Some(rgb(149, 111, 81)),
+        "red_mushroom_block" => .Some(rgb(200, 46, 45)),
+        "sweet_berry_bush" => .Some(rgb(60, 100, 40)),
+        "azalea" => .Some(rgb(100, 125, 50)),
+        "flowering_azalea" => .Some(rgb(150, 120, 140)),
+        "big_dripleaf" | "small_dripleaf_block" => .Some(rgb(95, 140, 40)),
+        "spore_blossom" => .Some(rgb(210, 110, 170)),
+        "hanging_roots" => .Some(rgb(160, 115, 90)),
+        "glow_lichen" => .Some(rgb(110, 130, 120)),
+        "pointed_dripstone" => .Some(rgb(130, 105, 90)),
+        "sculk" | "sculk_vein" => .Some(rgb(13, 30, 36)),
+        "sculk_sensor" => .Some(rgb(20, 60, 70)),
+        "sculk_catalyst" => .Some(rgb(30, 50, 55)),
+        "sculk_shrieker" => .Some(rgb(190, 190, 170)),
+        // Misc
+        "terracotta" | "hardened_clay" => .Some(rgb(152, 94, 68)),
+        "honey_block" => .Some(rgb(240, 170, 40)),
+        "honeycomb_block" => .Some(rgb(229, 148, 29)),
+        "slime" => .Some(rgb(110, 190, 90)),
+        "sponge" => .Some(rgb(195, 192, 74)),
+        "wet_sponge" => .Some(rgb(171, 181, 70)),
+        "dried_kelp_block" => .Some(rgb(50, 58, 38)),
+        "target" => .Some(rgb(226, 170, 157)),
+        "bell" => .Some(rgb(230, 190, 60)),
+        "flower_pot" => .Some(rgb(120, 65, 50)),
+        // Bedrock legacy: bare door/trapdoor/fence-gate ids are oak
+        "wooden_door" | "trapdoor" | "fence_gate" | "wooden_slab" | "double_wooden_slab" => .Some(rgb(162, 131, 79)),
+        "iron_door" | "iron_trapdoor" => .Some(rgb(200, 200, 200)),
+        _ => .None,
+    }
+}
+
+fn dye(name: str) -> Option<Rgb> {
+    match name {
+        "white" => .Some(rgb(207, 213, 214)),
+        "orange" => .Some(rgb(224, 97, 1)),
+        "magenta" => .Some(rgb(169, 48, 159)),
+        "light_blue" => .Some(rgb(36, 137, 199)),
+        "yellow" => .Some(rgb(241, 175, 21)),
+        "lime" => .Some(rgb(94, 169, 24)),
+        "pink" => .Some(rgb(214, 101, 143)),
+        "gray" => .Some(rgb(55, 58, 62)),
+        "light_gray" | "silver" => .Some(rgb(125, 125, 115)),
+        "cyan" => .Some(rgb(21, 119, 136)),
+        "purple" => .Some(rgb(100, 32, 156)),
+        "blue" => .Some(rgb(45, 47, 143)),
+        "brown" => .Some(rgb(96, 60, 32)),
+        "green" => .Some(rgb(73, 91, 36)),
+        "red" => .Some(rgb(142, 33, 33)),
+        "black" => .Some(rgb(8, 10, 15)),
+        _ => .None,
+    }
+}
+
+fn dyed_terracotta(name: str) -> Option<Rgb> {
+    match name {
+        "white" => .Some(rgb(210, 178, 161)),
+        "orange" => .Some(rgb(162, 84, 38)),
+        "magenta" => .Some(rgb(150, 88, 109)),
+        "light_blue" => .Some(rgb(113, 109, 138)),
+        "yellow" => .Some(rgb(186, 133, 35)),
+        "lime" => .Some(rgb(104, 118, 53)),
+        "pink" => .Some(rgb(162, 78, 79)),
+        "gray" => .Some(rgb(58, 42, 36)),
+        "light_gray" | "silver" => .Some(rgb(135, 107, 98)),
+        "cyan" => .Some(rgb(87, 91, 91)),
+        "purple" => .Some(rgb(118, 70, 86)),
+        "blue" => .Some(rgb(74, 60, 91)),
+        "brown" => .Some(rgb(77, 51, 36)),
+        "green" => .Some(rgb(76, 83, 42)),
+        "red" => .Some(rgb(143, 61, 47)),
+        "black" => .Some(rgb(37, 23, 17)),
+        _ => .None,
+    }
+}
+
+struct Wood { name: str, planks: Rgb, bark: Rgb, leaves: Rgb }
+
+const WOODS: [Wood; 12] = [
+    Wood { name: "pale_oak", planks: rgb(228, 217, 216), bark: rgb(88, 77, 74), leaves: rgb(160, 165, 150) },
+    Wood { name: "dark_oak", planks: rgb(67, 43, 20), bark: rgb(60, 46, 26), leaves: rgb(50, 95, 25) },
+    Wood { name: "oak", planks: rgb(162, 131, 79), bark: rgb(109, 85, 50), leaves: rgb(60, 110, 30) },
+    Wood { name: "spruce", planks: rgb(115, 85, 49), bark: rgb(58, 37, 16), leaves: rgb(55, 90, 55) },
+    Wood { name: "birch", planks: rgb(192, 175, 121), bark: rgb(216, 215, 210), leaves: rgb(80, 110, 45) },
+    Wood { name: "jungle", planks: rgb(160, 115, 81), bark: rgb(85, 68, 25), leaves: rgb(50, 120, 25) },
+    Wood { name: "acacia", planks: rgb(168, 90, 50), bark: rgb(103, 96, 86), leaves: rgb(70, 110, 25) },
+    Wood { name: "mangrove", planks: rgb(117, 54, 48), bark: rgb(84, 66, 36), leaves: rgb(70, 110, 30) },
+    Wood { name: "cherry", planks: rgb(226, 178, 172), bark: rgb(54, 33, 44), leaves: rgb(230, 170, 200) },
+    Wood { name: "bamboo", planks: rgb(194, 173, 80), bark: rgb(127, 142, 58), leaves: rgb(93, 144, 19) },
+    Wood { name: "crimson", planks: rgb(101, 48, 70), bark: rgb(92, 25, 29), leaves: rgb(130, 20, 20) },
+    Wood { name: "warped", planks: rgb(43, 104, 99), bark: rgb(58, 58, 77), leaves: rgb(22, 120, 120) },
+]
+
+fn strip(id: str) -> view str {
+    if id.starts_with("minecraft:") { id[10..] } else { id[..] }
+}
+
+/// FNV-1a over UTF-16 units, kept to muted mid-tones so that an unknown block never looks like
+/// water, lava or grass.
+@overflow(wrap)
+fn hash_color(name: str) -> Rgb {
+    let h: u32 = 2166136261
+    for ch in name.chars() {
+        if ch > 0xffff {
+            let above = ch - 0x10000
+            h = (h ^ (0xd800 + (above >> 10))) * 16777619
+            h = (h ^ (0xdc00 + (above & 0x3ff))) * 16777619
+        } else {
+            h = (h ^ ch) * 16777619
+        }
+    }
+    rgb((90 + h % 80).to_u8(), (90 + (h >> 8) % 80).to_u8(), (90 + (h >> 16) % 80).to_u8())
+}
+
+fn lighten(c: Rgb, t: f64) -> Rgb { mix(c, rgb(255, 255, 255), t) }
+
+/// Whether `.` in a JavaScript pattern matches every character.
+fn one_line(s: str) -> bool {
+    !(s.contains("\n") || s.contains("\r") || s.contains("\u{2028}") || s.contains("\u{2029}"))
+}
+
+fn dye_family(b: str) -> Option<Rgb> {
+    // Only `light_blue` and `light_gray` hold an underscore themselves.
+    let from: u64 = if b.starts_with("light_") { 6 } else { 0 }
+    let end = b.find_from("_", from) catch { NotFound {} => return .None }
+    let name: view str = b[..end]
+    let rest: view str = b[end + 1..]
+    let .Some(base) = dye(name) else { return .None }
+    if rest.is_empty() || !one_line(rest) { return .None }
+    let glazed = rest.contains("glazed")
+    if rest.contains("terracotta") && !glazed { return dyed_terracotta(name) }
+    if rest == "wool" || rest == "carpet" { return .Some(lighten(base, 0.12)) }
+    if rest == "concrete_powder" { return .Some(lighten(base, 0.22)) }
+    if glazed && rest.contains("glazed_terracotta") { return .Some(lighten(base, 0.1)) }
+    for part in ["concrete", "stained_glass", "candle", "bed", "banner", "shulker_box", "stained_hardened_clay"] {
+        if rest.contains(part) { return .Some(base) }
+    }
+    // For example red_mushroom, red_sand or blue_ice: not a dye family.
+    .None
+}
+
+fn wood_family(b: str) -> Option<Rgb> {
+    // The leftmost species wins, so `dark_oak` comes before the `oak` inside it.
+    let at = b.len()
+    let found: u64 = 0
+    for i in 0..WOODS.len() {
+        let here = b.find(WOODS[i].name) ?? b.len()
+        if here < at {
+            at = here
+            found = i
+        }
+    }
+    if at == b.len() { return .None }
+    let wood = WOODS[found]
+    if b.contains("leaves") || b.contains("wart_block") { return .Some(wood.leaves) }
+    if b.starts_with("stripped_") { return .Some(lighten(wood.planks, 0.05)) }
+    if b.ends_with("_log") || b.ends_with("_wood") || b.ends_with("_stem") || b.ends_with("_hyphae") { return .Some(wood.bark) }
+    if at == 0 && b[wood.name.len()..] == "_block" { return .Some(wood.bark) }
+    for part in ["planks", "stairs", "slab", "fence", "door", "button", "pressure_plate", "sign", "shelf"] {
+        if b.contains(part) { return .Some(wood.planks) }
+    }
+    if b.contains("sapling") || b.contains("propagule") { return .Some(wood.leaves) }
+    .None
+}
+
+/// The colour of the material that a stair, slab, wall or similar is made from.
+fn variant_base(b: str) -> Option<Rgb> {
+    for suffix in ["_stairs", "_double_slab", "_slab", "_wall", "_fence", "_fence_gate", "_pressure_plate", "_button"] {
+        if b.ends_with(suffix) {
+            let base: view str = b[..b.len() - suffix.len()]
+            if exact(base) is .Some(c) { return .Some(c) }
+            if exact("${base}s") is .Some(c) { return .Some(c) }
+            if exact("${base}_block") is .Some(c) { return .Some(c) }
+            return if base.starts_with("smooth_") { exact(base[7..]) } else { .None }
+        }
+    }
+    .None
+}
+
+/// The first keyword in `b` decides.
+fn keyword(b: str) -> Option<Rgb> {
+    if b.contains("water") { return exact("water") }
+    if b.contains("lava") { return exact("lava") }
+    if b.contains("glass") { return exact("glass") }
+    if b.contains("leaves") { return .Some(rgb(60, 110, 30)) }
+    if b.contains("copper") { return exact("copper_block") }
+    if b.contains("deepslate") { return exact("deepslate") }
+    if b.contains("blackstone") { return exact("blackstone") }
+    if b.ends_with("_ore") { return exact("stone") }
+    if b.contains("sandstone") { return exact("sandstone") }
+    if b.contains("brick") { return exact("bricks") }
+    if b.contains("quartz") { return exact("quartz_block") }
+    if b.contains("stone") { return exact("stone") }
+    if b.contains("sand") { return exact("sand") }
+    if b.contains("dirt") { return exact("dirt") }
+    if b.contains("snow") { return exact("snow") }
+    if b.contains("ice") { return exact("ice") }
+    if b.contains("coral") { return .Some(rgb(200, 80, 120)) }
+    if has_any(b, ["tulip", "poppy", "rose"]) { return .Some(rgb(200, 50, 50)) }
+    if has_any(b, ["dandelion", "sunflower"]) { return .Some(rgb(240, 210, 40)) }
+    if b.contains("cornflower") { return .Some(rgb(70, 100, 220)) }
+    if has_any(b, ["allium", "lilac", "orchid"]) { return .Some(rgb(180, 110, 200)) }
+    if has_any(b, ["daisy", "bluet", "lily_of_the_valley"]) { return .Some(rgb(230, 230, 220)) }
+    if has_any(b, ["peony", "pink_petals"]) { return .Some(rgb(230, 160, 190)) }
+    if b.contains("flower") { return .Some(rgb(200, 90, 140)) }
+    if has_any(b, ["sapling", "bush", "roots", "sprouts", "grass", "plant"]) { return .Some(rgb(90, 140, 50)) }
+    if b.contains("candle") { return .Some(rgb(220, 200, 160)) }
+    if b.contains("rail") { return exact("rail") }
+    .None
+}
+
+fn has_any(b: str, parts: [str]) -> bool {
+    for part in parts { if b.contains(part) { return true } }
+    false
+}
+
+fn plain_color(b: str) -> Rgb {
+    if exact(b) is .Some(c) { return c }
+    if dye_family(b) is .Some(c) { return c }
+    if wood_family(b) is .Some(c) { return c }
+    if variant_base(b) is .Some(c) { return c }
+    if keyword(b) is .Some(c) { return c }
+    hash_color(b)
+}
+
+/// Average texture colour of a block. The `minecraft:` prefix is optional.
+pub fn block_color(id: str) -> Rgb {
+    // A marker for places without data, never a real block.
+    if id == "mcp:unknown" { return rgb(225, 55, 210) }
+    let b: view str = strip(id)
+    let c = plain_color(b)
+    // Doors share the colour of their planks; darker, a doorway still shows in a wall of them.
+    if b.ends_with("door") && !b.ends_with("trapdoor") { shade(c, 0.62) } else { c }
+}
+
+/// Coarse render shape. `top_half` says that the block states put a slab in the upper half.
+pub fn block_shape(id: str, top_half: bool) -> BlockShape {
+    let b: view str = strip(id)
+    if is_nothing(b) { return .None }
+    if b.contains("slab") && !b.contains("double") { return if top_half { .SlabTop } else { .SlabBottom } }
+    if is_flat(b) { return .Flat }
+    if is_plant(b) { return .Plant }
+    if is_post(b) { return .Post }
+    .Cube
+}
+
+fn is_nothing(b: str) -> bool {
+    match b {
+        "air" | "cave_air" | "void_air" | "light_block" | "structure_void" | "barrier" => true,
+        _ => b.starts_with("light_block_") && all_digits(b[12..]),
+    }
+}
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+fn is_flat(b: str) -> bool {
+    match b {
+        "snow_layer" | "waterlily" | "lily_pad" | "frame" | "glow_frame" => true,
+        _ => b.ends_with("rail") || has_any(b, ["carpet", "trapdoor", "pressure_plate", "redstone_wire", "pink_petals", "leaf_litter"]),
+    }
+}
+
+fn is_plant(b: str) -> bool {
+    match b {
+        "short_grass" | "tallgrass" | "tall_grass" | "fern" | "large_fern" | "deadbush" | "dead_bush" => true,
+        "seagrass" | "kelp" | "vine" | "reeds" | "sugar_cane" | "wheat" | "carrots" | "potatoes" | "beetroot" => true,
+        "sweet_berry_bush" | "brown_mushroom" | "red_mushroom" | "cobweb" | "web" | "fire" | "soul_fire" => true,
+        "lever" | "tripwire" | "tripwire_hook" | "ladder" | "bamboo" | "hanging_roots" | "glow_lichen" => true,
+        "sculk_vein" | "pointed_dripstone" | "spore_blossom" | "nether_sprouts" | "crimson_roots" | "warped_roots" => true,
+        "twisting_vines" | "weeping_vines" | "flower_pot" | "small_dripleaf_block" | "big_dripleaf" => true,
+        "lantern" | "soul_lantern" | "skull" => true,
+        _ => is_plant_like(b),
+    }
+}
+
+fn is_plant_like(b: str) -> bool {
+    if b.starts_with("cave_vines") && one_line(b) { return true }
+    if b.ends_with("coral") || b.ends_with("sign") || b.ends_with("_head") { return true }
+    // "flower" also covers sunflower and cornflower.
+    has_any(b, [
+        "torch", "flower", "sapling", "propagule", "tulip", "poppy", "dandelion", "orchid", "allium", "bluet", "daisy",
+        "lily_of_the_valley", "lilac", "rose_bush", "peony", "candle", "button", "coral_fan", "banner",
+    ])
+}
+
+fn is_post(b: str) -> bool {
+    let post = b.ends_with("fence") || b.ends_with("_wall") || b.ends_with("chain") || has_any(b, ["end_rod", "lightning_rod"])
+    post && !b.contains("fence_gate")
+}
+
+/// See-through blocks: what is behind them stays visible.
+pub fn is_translucent(id: str) -> bool {
+    let b: view str = strip(id)
+    match b {
+        "ice" | "water" | "flowing_water" | "iron_bars" | "slime" | "honey_block" => true,
+        "tinted_glass" => false,
+        _ => b.contains("glass"),
+    }
+}
+
+pub fn is_water(id: str) -> bool {
+    let b: view str = strip(id)
+    b == "water" || b == "flowing_water"
+}
+
+const DIRT: Rgb = Rgb { r: 134, g: 96, b: 67 }
+
+fn has_dirt_sides(b: str) -> bool {
+    match b {
+        "grass_block" | "mycelium" | "podzol" | "grass_path" | "dirt_path" | "farmland" => true,
+        _ => false,
+    }
+}
+
+/// Side colour of a single block: grass-type blocks have dirt flanks.
+pub fn block_side_color(id: str) -> Rgb {
+    if has_dirt_sides(strip(id)) { DIRT } else { block_color(id) }
+}
+
+/// Side colour of a terrain column that ends in `id`. Under grass, snow and plants it is dirt.
+pub fn terrain_side_color(id: str) -> Rgb {
+    let b: view str = strip(id)
+    if has_dirt_sides(b) || b == "snow_layer" || b == "snow" { return DIRT }
+    match block_shape(b, false) {
+        .Plant | .Flat => DIRT,
+        _ => block_color(b),
+    }
+}

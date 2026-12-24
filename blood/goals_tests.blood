@@ -1,0 +1,150 @@
+/// Unit tests of goals without a pack: their records, turns, halts and requests. `parity/goals.ts`
+/// compares whole goals with the TypeScript bridge.
+namespace bridge
+
+const TEST_WALL: f64 = 1000000.0
+
+/// A world in which `me` owns the player `a1`.
+priv fn goal_world() -> State {
+    let s = State.new("secret", "run")
+    s.connected = true
+    s.features = Features { agent_events: true, job_events: true }
+    s.job_world = "g"
+    s.settings.usual.mode = "manual"
+    s.open_controller(Caller { controller: "me" })
+    s
+}
+
+priv fn test_start(goal: str) -> bridge.goal.GoalStart fails { BadArgs } {
+    let .Start(start) = bridge.goal.read_goal_request("{\"action\":\"start\",\"agent_id\":\"a1\",\"request_id\":\"r\",\"goal\":$goal}")? else { fail BadArgs { why: "start" } }
+    start.clone()
+}
+
+const FOLLOW: str = r#"{"type":"follow","entity_id":"e"}"#
+const PROTECT: str = r#"{"type":"protect","player":"Ann"}"#
+
+/// Adds a goal for a player and returns its place, or says why it cannot be.
+priv fn try_goal(mut s: State, agent: str, goal: str) -> str fails { BadArgs } {
+    let me = GoalSelf { agent: agent.clone(), generation: "g", lifecycle: "alive" }
+    match s.add_goal(test_start(goal)?, Caller { controller: "me" }, me, "id-$agent", "key-$agent", TEST_WALL) {
+        .Ok(_) => "",
+        .Err(why) => why.clone(),
+    }
+}
+
+priv fn standing(s: State, i: u64) -> str { "${s.goals.records[i].state} ${s.goals.records[i].reason}" }
+
+/// Lets the thread of a goal end.
+priv fn finish_run(mut s: State, i: u64, ended: Result<bridge.goal.GoalEnd, str>) {
+    s.goals.records[i].runs = false
+    s.goals.records[i].settle_run(ended, TEST_WALL)
+}
+
+test "a player has one goal at a time, and only so many goals go on" {
+    let s = goal_world()
+    assert try_goal(mut s, "a1", FOLLOW)? == "" && try_goal(mut s, "a1", FOLLOW)? == "GOAL_ALREADY_EXISTS"
+    s.goals.records[0].end("completed", "GOAL_REACHED", TEST_WALL)
+    assert try_goal(mut s, "a1", FOLLOW)? == ""
+    for i in 0..MAX_ACTIVE_GOALS - 1 { assert try_goal(mut s, "b$i", FOLLOW)? == "" }
+    assert try_goal(mut s, "c", FOLLOW)? == "GOAL_CAPACITY"
+    s.stopping = true
+    assert try_goal(mut s, "c", FOLLOW)? == "SERVER_STOPPING"
+}
+
+test "what ended is forgotten after ten minutes, and its request with it" {
+    let s = goal_world()
+    let _ = try_goal(mut s, "a1", FOLLOW)?
+    s.goals.claims.push(GoalClaim { key: "k", print: "p", result: .Some(no_goal()), settled_at: TEST_WALL, goal: "id-a1" })
+    s.prune_goals(TEST_WALL + 9.0 * KEEP_GOAL_MS)
+    assert s.goals.records.len() == 1 && s.goals.claims.len() == 1
+    s.goals.records[0].end("cancelled", "CANCELLED", TEST_WALL)
+    s.prune_goals(TEST_WALL + KEEP_GOAL_MS)
+    assert s.goals.records.len() == 1
+    s.prune_goals(TEST_WALL + KEEP_GOAL_MS + 1.0)
+    assert s.goals.records.len() == 0 && s.goals.claims.len() == 0
+}
+
+test "a halted goal becomes what was asked for, once its thread is done" {
+    let s = goal_world()
+    let _ = try_goal(mut s, "a1", PROTECT)?
+    s.launch_goal(0, TEST_WALL)
+    let looks = s.goals.records[0].looks
+    assert standing(s, 0) == "running RUNNING" && s.goals.records[0].json().contains(r#""protection":{"phase":"starting","observed_damage":0,"questions":0}"#)
+    // The pack is told at once to end its standing order.
+    assert s.halt_goal(0, "paused", 0, TEST_WALL) is .Some(_) && s.is_over(looks) && s.goals.records[0].state == "pausing"
+    assert s.queue[0].json.contains(r#""protection":null"#)
+    finish_run(mut s, 0, .Ok(goal_end("cancelled", "CANCELLED")))
+    assert standing(s, 0) == "paused PAUSED" && s.goals.records[0].stops == 1
+    assert s.halt_goal(0, "limit", 0, TEST_WALL) is .None && standing(s, 0) == "limit CONTROL_LIMIT"
+    assert s.halt_goal(0, "cancelled", 0, TEST_WALL) is .None && standing(s, 0) == "limit CONTROL_LIMIT"
+}
+
+test "a failure needs a plan and leaves an escalation, and a spent budget is a limit" {
+    let s = goal_world()
+    let _ = try_goal(mut s, "a1", PROTECT)?
+    let _ = try_goal(mut s, "a2", FOLLOW)?
+    finish_run(mut s, 0, .Err("PROTECT_PLAYER_NOT_VISIBLE"))
+    assert standing(s, 0) == "needs_plan PROTECT_PLAYER_NOT_VISIBLE" && s.goals.records[0].phase == "escalated"
+    assert s.goals.records[0].detail.contains(r#""escalation":{"reason":"PROTECT_PLAYER_NOT_VISIBLE","created_at":1000000,"required_action":"inspect_and_replan"},"coverage":"impaired""#)
+    s.goals.records[1].budget.is_spent = true
+    finish_run(mut s, 1, .Ok(goal_end("needs_plan", "CONTROLLER_UNAVAILABLE")))
+    assert standing(s, 1) == "limit MODEL_CALL_LIMIT" && s.goals.records[1].detail == ""
+}
+
+test "a goal whose time is over waits for its turn to be halted" {
+    let s = goal_world()
+    let _ = try_goal(mut s, "a1", FOLLOW)?
+    s.launch_goal(0, TEST_WALL)
+    s.goals.records[0].is_timed = true
+    assert s.tend_goals(0, TEST_WALL).len() == 1 && s.tend_goals(0, TEST_WALL).len() == 0
+    // The call that started it still has the first turn.
+    let _ = s.tend_goals(0, TEST_WALL + 60000.0)
+    assert s.goals.records[0].state == "running"
+    s.goals.records[0].turn += 1
+    let _ = s.tend_goals(0, TEST_WALL + 60000.0)
+    assert s.goals.records[0].state == "cancelling" && s.has_goals()
+    finish_run(mut s, 0, .Ok(goal_end("cancelled", "CANCELLED")))
+    let _ = s.tend_goals(0, TEST_WALL + 60001.0)
+    assert standing(s, 0) == "limit CONTROL_LIMIT" && s.goals.records[0].turn == 2 && !s.has_goals()
+}
+
+test "a bridge that stops halts every goal and ends every wait" {
+    let s = goal_world()
+    for name in ["a1", "a2"] {
+        let _ = try_goal(mut s, name, FOLLOW)?
+    }
+    for i in 0..2u64 {
+        s.launch_goal(i, TEST_WALL)
+        s.goals.records[i].turn += 1
+    }
+    let ticket = s.open_ticket(0)
+    s.stopping = true
+    let _ = s.tend_goals(0, TEST_WALL)
+    assert s.is_over(ticket) && s.goals.records[1].state == "cancelling"
+    for i in 0..2u64 { finish_run(mut s, i, .Ok(goal_end("cancelled", "CANCELLED"))) }
+    let _ = s.tend_goals(0, TEST_WALL)
+    assert !s.has_goals() && standing(s, 1) == "cancelled CANCELLED"
+}
+
+test "a ticket ends with its parent, and by itself" {
+    let s = goal_world()
+    let parent = s.open_ticket(0)
+    let (child, late) = (s.open_timed_ticket(parent, 0), s.open_timed_ticket(0, 50))
+    s.last_poll_ns = 50
+    s.expire(49)
+    assert !s.is_over(child) && !s.is_over(late)
+    s.expire(50)
+    cancel_ticket(mut s, parent)
+    assert s.is_over(child) && s.is_over(late) && s.is_over(s.open_timed_ticket(parent, 0))
+}
+
+test "requests are the same however they are written" {
+    let one = test_start(r#"{"type":"follow","entity_id":"e","distance":3}"#)?
+    assert goal_print(one) == goal_print(test_start(r#"{"distance":3.0,"entity_id":"e","type":"follow"}"#)?)
+    assert goal_print(one) != goal_print(test_start(r#"{"type":"follow","entity_id":"e","distance":4}"#)?)
+}
+
+test "an error loses its class, and a list its first items" {
+    assert error_message("PackTaskError: Pack not connected") == "Pack not connected" && error_message("Error: x") == "x" && error_message("x") == "x"
+    assert last_items("[1,{\"a\":2},3]", 2) == "[{\"a\":2},3]" && names_in(r#"["a","b\""]"#) == ["a", "b\""] && names_in("") == []
+}

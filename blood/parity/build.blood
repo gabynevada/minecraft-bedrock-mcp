@@ -1,0 +1,141 @@
+/// Computes and optimises the shapes that `build.ts` sends, for it to compare with the TypeScript
+/// calculators. Not part of the bridge. The wire format is that of `foundation.blood`.
+namespace bridge.parity.build
+
+pub fn read_point(mut i: bridge.parity.Input) -> bridge.geometry.Point {
+    bridge.geometry.Point { x: i.num(), y: i.num(), z: i.num() }
+}
+
+fn read_points(mut i: bridge.parity.Input) -> Vec<bridge.geometry.Point> {
+    let out: Vec<bridge.geometry.Point> = []
+    for _ in 0..i.word() { out.push(read_point(mut i)) }
+    out
+}
+
+fn read_axis(mut i: bridge.parity.Input) -> bridge.geometry.Axis {
+    match i.byte() {
+        'x' => .X,
+        'y' => .Y,
+        _ => .Z,
+    }
+}
+
+fn read_flag(mut i: bridge.parity.Input) -> bool { i.byte() == 1 }
+
+/// Everything that one shape needs, so that it can be computed again and again.
+pub struct Order {
+    kind: u8
+    a: bridge.geometry.Point
+    b: bridge.geometry.Point
+    /// Sizes, in the order in which the calculator takes them.
+    sizes: Vec<f64>
+    controls: Vec<bridge.geometry.Point>
+    axis: bridge.geometry.Axis
+    hollow: bool
+    side: bridge.geometry.Side
+    left: bool
+}
+
+pub fn Order.read(mut i: bridge.parity.Input) -> Order {
+    let kind = i.byte()
+    let a = read_point(mut i)
+    let b = read_point(mut i)
+    let sizes: Vec<f64> = []
+    for _ in 0..i.word() { sizes.push(i.num()) }
+    let controls = read_points(mut i)
+    Order { kind, a, b, sizes, controls, axis: read_axis(mut i), hollow: read_flag(mut i), side: if read_flag(mut i) { .Negative } else { .Positive }, left: read_flag(mut i) }
+}
+
+pub fn Order.points(o: Order) -> Vec<bridge.geometry.Point> {
+    let n = o.sizes
+    match o.kind {
+        'c' => bridge.geometry.cube(o.a, o.b, o.hollow),
+        'l' => bridge.geometry.line(o.a, o.b),
+        's' => bridge.geometry.sphere(o.a, n[0], o.hollow),
+        'e' => bridge.geometry.ellipsoid(o.a, bridge.geometry.Point { x: n[0], y: n[1], z: n[2] }, o.hollow),
+        'y' => bridge.geometry.cylinder(o.a, n[0], n[1], o.axis, o.hollow),
+        't' => bridge.geometry.torus(o.a, n[0], n[1], o.axis, o.hollow),
+        'h' => bridge.geometry.helix(o.a, n[0], n[1], n[2], bridge.geometry.Growth { axis: o.axis, side: o.side, left: o.left }),
+        'b' => bridge.geometry.bezier(o.a, o.b, o.controls, n[0]),
+        'p' => bridge.geometry.paraboloid(o.a, n[0], n[1], o.side, o.axis, o.hollow),
+        _ => bridge.geometry.hyperboloid(o.a, n[0], n[1], n[2], o.axis, o.hollow),
+    }
+}
+
+fn put_point(mut out: std.bytes.Bytes, p: bridge.geometry.Point) {
+    out.push_u64_le(p.x.to_bits())
+    out.push_u64_le(p.y.to_bits())
+    out.push_u64_le(p.z.to_bits())
+}
+
+fn put_points(mut out: std.bytes.Bytes, points: [bridge.geometry.Point]) {
+    out.push_u64_le(points.len())
+    for p in points { put_point(mut out, p) }
+}
+
+pub fn put_plan(mut out: std.bytes.Bytes, plan: bridge.geometry.Plan) {
+    out.push_u64_le(plan.fills.len())
+    for f in plan.fills {
+        put_point(mut out, f.from)
+        put_point(mut out, f.to)
+    }
+    out.push_u64_le(plan.blocks.to_bits())
+    out.push_u64_le(plan.ratio().to_bits())
+}
+
+fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) {
+    while i.at < i.data.len() {
+        match i.byte() {
+            // A shape, then its fills.
+            'S' => {
+                let points = Order.read(mut i).points()
+                put_points(mut out, points)
+                put_plan(mut out, bridge.geometry.optimize(points))
+            },
+            'C' => {
+                let a = read_point(mut i)
+                let b = read_point(mut i)
+                put_plan(mut out, bridge.geometry.plan_cube(a, b, read_flag(mut i)))
+            },
+            'N' => {
+                let a = read_point(mut i)
+                let b = read_point(mut i)
+                out.push_u64_le(bridge.geometry.bezier_segments(a, b, read_points(mut i)).to_bits())
+            },
+            // Points, then where they go when turned.
+            'R' => {
+                let points = read_points(mut i)
+                let direction = i.text()
+                let turns: Vec<bridge.geometry.Turn> = []
+                let has_turns = read_flag(mut i)
+                for _ in 0..i.word() {
+                    turns.push(bridge.geometry.Turn { axis: read_axis(mut i), degrees: i.num(), origin: read_point(mut i) })
+                }
+                let said = bridge.geometry.orient(mut points, direction, if has_turns { .Some(turns) } else { .None })
+                bridge.parity.put_blob(mut out, said)
+                put_points(mut out, points)
+            },
+            'O' => put_plan(mut out, bridge.geometry.optimize(read_points(mut i))),
+            _ => assert false,
+        }
+    }
+}
+
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let i = bridge.parity.Input { data }
+    let out = std.bytes.Bytes.new()
+    replay(mut i, mut out)
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("parity: $kind $path")
+            return 1
+        },
+    }
+    0
+}

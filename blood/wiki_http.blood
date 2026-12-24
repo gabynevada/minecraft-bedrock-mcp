@@ -1,0 +1,438 @@
+/// How the bridge reads the Minecraft wiki: one HTTPS request per question, on threads of its own, so
+/// that the tools need no access to the network.
+///
+/// The certificate must be valid for the host, by the roots of the system and those that
+/// `NODE_EXTRA_CA_CERTS` adds. Blood's TLS checks the chain, the names, the dates and what each
+/// certificate is for. It speaks only TLS 1.3, does not ask whether a certificate was revoked, and
+/// nobody has audited it. That is enough to read public pages: a request holds no secret, and the
+/// answer is data that the caller must not trust anyway.
+namespace bridge
+
+const WIKI_NS: u64 = 8_000_000_000
+const WIKI_AGENT: str = "Minecraft-Bedrock-MCP-Server/1.0"
+/// The most bytes of an answer, once unpacked. The largest pages have a few million.
+const MAX_WIKI_BYTES: u64 = 67_108_864
+const MAX_WIKI_REDIRECTS: u64 = 20
+/// How many questions the bridge asks at once. More have to wait.
+const WIKI_THREADS: u64 = 32
+/// How often to look for new questions.
+const WIKI_CHECK_NS: u64 = 5_000_000
+/// The end of many of Bun's texts, which the TypeScript bridge passes on.
+const WIKI_MORE: str = "For more information, pass `verbose: true` in the second argument to fetch()"
+const WIKI_CLOSED: str = "ECONNRESET: The socket connection was closed unexpectedly. $WIKI_MORE"
+const WIKI_TOO_LARGE: str = "The answer has more than $MAX_WIKI_BYTES bytes"
+
+/// What came back: a status with the text of the body, or why nothing did.
+enum WikiReply { Page { status: u16, body: str }, Broken(str), TimedOut }
+
+/// A question, and its answer once there is one.
+struct WikiAsk { id: u64, url: str, until: u64, taken: bool = false, reply: Option<WikiReply> = .None }
+
+/// A question on its way to a thread.
+struct WikiJob { id: u64, url: str, until: u64 }
+
+/// The way to the wiki.
+struct WikiRoute {
+    /// An HTTP proxy as `host:port`, or empty.
+    proxy: str = ""
+    /// Its `Proxy-Authorization` header, or empty.
+    login: str = ""
+    /// Hosts to reach without it.
+    direct: Vec<str> = []
+}
+
+// ── The tool's side ────────────────────────────────────────────────────────
+
+/// Asks for `url`. The question outlives a client that hangs up, as in the TypeScript bridge.
+fn fetch_page(hub: Shared<Mutex<State>>, url: str) -> WikiReply needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + WIKI_NS
+    // The checks of a sequence run the tool without a way to the wiki.
+    if !Shared.with_mutex(hub, { s => s.wiki_open }) { return .Broken("The bridge has no way to the wiki") }
+    let id = Shared.with_mutex(hub, { mut s =>
+        s.next_id += 1
+        s.wiki.push(WikiAsk { id: s.next_id, url: url.clone(), until })
+        s.next_id
+    })
+    defer Shared.with_mutex(hub, { mut s => s.wiki.retain({ a => a.id != id }) })
+    loop {
+        let now = std.sys.Clock.now()
+        let (reply, stopping) = Shared.with_mutex(hub, { s =>
+            let i = s.wiki.find_index({ a => a.id == id }) ?? return (Option<WikiReply>.None, true)
+            (s.wiki[i].reply.clone(), s.stopping)
+        })
+        if reply is .Some(found) { return found.clone() }
+        if stopping { return .Broken("The bridge shuts down") }
+        if now >= until { return .TimedOut }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+fn State.new_wiki_jobs(mut s: State) -> Vec<WikiJob> {
+    let out: Vec<WikiJob> = []
+    for a in mut s.wiki {
+        if a.taken { continue }
+        a.taken = true
+        out.push(WikiJob { id: a.id, url: a.url.clone(), until: a.until })
+    }
+    out
+}
+
+fn State.file_page(mut s: State, id: u64, move reply: WikiReply) {
+    if s.wiki.find_index({ a => a.id == id }) is .Some(i) { s.wiki[i].reply = .Some(move reply) }
+}
+
+// ── The threads ────────────────────────────────────────────────────────────
+
+/// Hands questions to threads, `threads` at most, until `stop` is set.
+fn serve_wiki(hub: Shared<Mutex<State>>, route: WikiRoute, threads: u64, stop: Atomic<bool>)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
+{
+    let jobs = std.sync.Channel.unbounded<WikiJob>()
+    Shared.with_mutex(hub, { mut s => s.wiki_open = true })
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !stop.load(.Acquire) {
+            let (new, open) = Shared.with_mutex(hub, { mut s =>
+                let new = s.new_wiki_jobs()
+                (new, s.wiki.fold(0u64, { n, a => if a.taken && a.reply.is_none() { n + 1 } else { n } }))
+            })
+            // Threads start when they are needed, and stay.
+            while running.len() < std.num.min(open, threads) { running.push_linear(fork { read_pages(hub, route, jobs) }) }
+            for job in new { if jobs.send(job.clone()) is .Err(_) { break } }
+            std.sys.Clock.sleep(std.time.nanos(WIKI_CHECK_NS))
+        }
+        std.sync.Channel.close(jobs)
+        for t in move running { std.tasks.Task.join_ok<()>(move t) }
+    }
+    std.sync.Channel.release(move jobs)
+}
+
+fn read_pages(hub: Shared<Mutex<State>>, route: WikiRoute, jobs: std.sync.Channel<WikiJob>)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let reply = if Shared.with_mutex(hub, { s => s.stopping }) { WikiReply.Broken(WIKI_CLOSED) } else { follow_page(hub, route, job) }
+        Shared.with_mutex(hub, { mut s => s.file_page(job.id, move reply) })
+    }
+}
+
+/// The certificates of the system and those in `more`, as PEM. They are read once, for the first
+/// connection, which takes a quarter of a second and 15 MB on macOS. Whoever comes meanwhile waits.
+layer KnownRoots(more: str): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    let known: Mutex<Option<std.sys.RootSource>> = Mutex.new<Option<std.sys.RootSource>>(.None)
+
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        known.with { mut roots =>
+            if roots is .None { roots = .Some(add_roots(std.sys.TlsRoots.system_roots()?, more)) }
+            if roots is .Some(kept) { kept.clone() } else { std.sys.TlsRoots.system_roots()? }
+        }
+    }
+}
+
+fn add_roots(known: std.sys.RootSource, more: str) -> std.sys.RootSource {
+    match known {
+        .Pem { bytes } => {
+            let all = bytes.clone()
+            all.push_str("\n$more")
+            .Pem { bytes: all }
+        },
+        .Der { certs, ca_only, denied } => {
+            let all = certs.clone()
+            for cert in read_pem(more) { all.push(cert.clone()) }
+            .Der { certs: all, ca_only, denied: denied.clone() }
+        },
+    }
+}
+
+/// The text of the file that `NODE_EXTRA_CA_CERTS` names, or empty.
+fn read_more_roots() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let file = std.sys.Env.var("NODE_EXTRA_CA_CERTS") ?? ""
+    if file.len() == 0 { return .Ok("") }
+    .Ok(std.sys.Fs.read_text(file) catch { _ => return .Err("NODE_EXTRA_CA_CERTS names a file that cannot be read: $file") })
+}
+
+/// How long to wait at once, before looking whether the bridge shuts down.
+const WIKI_SLICE_NS: u64 = 100_000_000
+
+/// The part of a wait to do now. Fails when the bridge shuts down.
+fn wait_slice(hub: Shared<Mutex<State>>, until: Option<u64>) -> u64 needs { std.sys.Clock } fails { http.ClientError } {
+    if Shared.with_mutex(hub, { s => s.stopping }) {
+        fail http.ClientError.Request { method: .Get, url: "", kind: http.RequestError.Cancelled }
+    }
+    let now = std.sys.Clock.now()
+    std.num.min(WIKI_SLICE_NS, (until ?? now + WIKI_SLICE_NS).saturating_sub(now))
+}
+
+fn end_of(timeout_ns: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    if timeout_ns is .Some(ns) { .Some(std.sys.Clock.now() + ns) } else { .None }
+}
+
+/// TLS whose waits end when the bridge shuts down.
+layer PatientTls(hub: Shared<Mutex<State>>): http.Tls needs { http.Tls, std.sys.Clock } {
+    fn connect(fd: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } { http.Tls.connect(fd, config)? }
+    fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } { http.Tls.connect_start(fd, config)? }
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        let until = end_of(timeout_ns)
+        loop {
+            let slice = wait_slice(hub, until)?
+            if http.Tls.handshake_within(s, .Some(slice))? is .Some(done) { return .Some(done) }
+            if slice < WIKI_SLICE_NS { return .None }
+        }
+    }
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let until = end_of(timeout_ns)
+        loop {
+            let slice = wait_slice(hub, until)?
+            if http.Tls.read_within(s, max_bytes, .Some(slice))? is .Some(got) { return .Some(got.clone()) }
+            if slice < WIKI_SLICE_NS { return .None }
+        }
+    }
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        http.Tls.write_some_within(s, data, timeout_ns)?
+    }
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } { http.Tls.peer_info(s)? }
+    fn close(move s: http.TlsStream) { http.Tls.close(move s) }
+}
+
+/// The certificates in a PEM text. Anything else in it is left out.
+fn read_pem(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let body: Option<str> = .None
+    for line in text.lines() {
+        let said = line.trim()
+        if said == "-----BEGIN CERTIFICATE-----" {
+            body = .Some("")
+        } else if said == "-----END CERTIFICATE-----" {
+            let der: buf<u8> = std.buf.new<u8>()
+            let whole = try { std.enc.base64_decode(body ?? "", std.enc.Base64.Standard, mut der)? > 0 } catch { std.Malformed { .. } => false }
+            if whole { out.push(std.slice.to_vec(der.view_of())) }
+            body = .None
+        } else if body is .Some(kept) {
+            body = .Some("$kept$said")
+        }
+    }
+    out
+}
+
+/// Why a step failed. `late` means that the time was over.
+struct WikiLost { why: str, late: bool = false }
+
+fn follow_page(hub: Shared<Mutex<State>>, route: WikiRoute, job: WikiJob) -> WikiReply
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let url = job.url.clone()
+    for _ in 0..MAX_WIKI_REDIRECTS + 1 {
+        let got = try { read_page(hub, route, url, job.until)? } catch {
+            WikiLost { why, late } => return if late { .TimedOut } else { .Broken(why) },
+        }
+        let to = got.1 ?? return got.0
+        url = to
+    }
+    .Broken("More than $MAX_WIKI_REDIRECTS redirects")
+}
+
+fn left_ms(until: u64) -> u64 needs { std.sys.Clock } fails { WikiLost } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail WikiLost { why: "", late: true } }
+    (until - now + 999_999) / 1_000_000
+}
+
+/// Reads one page. Returns where to go instead when it has moved.
+fn read_page(hub: Shared<Mutex<State>>, route: WikiRoute, url: str, until: u64) -> (WikiReply, Option<str>)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { WikiLost }
+{
+    let to = http.parse_url(url) catch { http.BadUrl { .. } => fail WikiLost { why: "Invalid URL" } }
+    // Neither the question nor the answer may travel in the open, whatever a redirect says.
+    if !(to.scheme is .Https) { fail WikiLost { why: "A redirect to $url is not safe" } }
+    let request = http.ClientRequest.get(url)
+    for h in [("User-Agent", WIKI_AGENT), ("Accept", "application/json"), ("Accept-Encoding", "gzip"), ("Connection", "close")] {
+        request = (move request).with_header(h.0, h.1) catch { _ => fail WikiLost { why: "Invalid header" } }
+    }
+    let fd = dial(hub, route, to, until)?
+    let ms = left_ms(until) catch {
+        lost => {
+            std.sys.Net.close_quiet(move fd)
+            fail lost
+        },
+    }
+    request = (move request).with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
+    let raw = fd.borrow().raw_fd().to_u64()
+    let stream = http.Tls.connect_start(raw, http.TlsConnectConfig { server_name: to.host.clone(), alpn_h2: false, timeout_ms: ms }) catch {
+        bad => {
+            std.sys.Net.close_quiet(move fd)
+            fail explain(bad, url, until)
+        },
+    }
+    // The stream owns the socket now.
+    let _ = std.os.into_raw(move fd)
+    let shaken = http.Tls.handshake_within(stream, .Some(ms * 1_000_000)) catch {
+        bad => {
+            http.Tls.close(move stream)
+            fail explain(bad, url, until)
+        },
+    }
+    if shaken.is_none() {
+        http.Tls.close(move stream)
+        fail WikiLost { why: "", late: true }
+    }
+    let page = http.HttpStream.open_tls(move stream, request, http.StreamConfig { max_body_bytes: .Some(MAX_WIKI_BYTES) }) catch {
+        bad => fail explain(bad, url, until),
+    }
+    defer http.HttpStream.close(move page)
+    let status = page.status()
+    if status >= 300 && status < 400 && page.header("location") is .Some(place) {
+        let next = http.resolve_location(to, place) catch { _ => fail WikiLost { why: "A redirect to $place is not safe" } }
+        return (WikiReply.Page { status, body: "" }, .Some(http.url_text(next)))
+    }
+    // The body of a failure does not matter.
+    if status < 200 || status > 299 { return (WikiReply.Page { status, body: "" }, .None) }
+    let packed = std.bytes.Bytes.new()
+    loop {
+        let chunk = page.next_chunk() catch { bad => fail explain(bad, url, until) }
+        packed.push_bytes((chunk ?? break).view_of())
+    }
+    let coding = std.text.ascii_lower_str(page.header("content-encoding") ?? "")
+    if coding == "gzip" || coding == "x-gzip" {
+        let whole = std.compress.gzip.decompress(packed.view_of(), MAX_WIKI_BYTES) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail WikiLost { why: WIKI_TOO_LARGE },
+            _ => fail WikiLost { why: "ZlibError fetching \"$url\". $WIKI_MORE" },
+        }
+        return (WikiReply.Page { status, body: std.text.from_utf8_lossy(whole.view_of()) }, .None)
+    }
+    if coding != "" && coding != "identity" { fail WikiLost { why: "Unsupported Content-Encoding: $coding" } }
+    (WikiReply.Page { status, body: std.text.from_utf8_lossy(packed.view_of()) }, .None)
+}
+
+/// Words a failure as Bun does, whose texts the TypeScript bridge passes on.
+fn explain(bad: http.ClientError, url: str, until: u64) -> WikiLost needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= until { return WikiLost { why: "", late: true } }
+    let why: str = match bad {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => return WikiLost { why: "", late: true },
+            .Tls { kind: fault, detail } => match fault {
+                .UnknownCa => "unable to verify the first certificate",
+                .Expired => "certificate has expired",
+                .HostnameMismatch => "ERR_TLS_CERT_ALTNAME_INVALID fetching \"$url\". $WIKI_MORE",
+                .Closed => WIKI_CLOSED,
+                _ => "TLS failed: $detail",
+            },
+            .BodyRead { .. } | .Transport { .. } => WIKI_CLOSED,
+            other => std.text.show(other),
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => WIKI_TOO_LARGE,
+            .Malformed { .. } => "Malformed_HTTP_Response fetching \"$url\". $WIKI_MORE",
+            other => std.text.show(other),
+        },
+    }
+    WikiLost { why }
+}
+
+/// Connects to the host, or to the proxy and through it.
+fn dial(hub: Shared<Mutex<State>>, route: WikiRoute, to: http.Url, until: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { WikiLost }
+{
+    let direct = route.proxy.len() == 0 || route.direct.any({ name =>
+        name == "*" || to.host == name || to.host.ends_with(if name.starts_with(".") { name.clone() } else { ".$name" })
+    })
+    if direct { return dial_host(to.host, to.port, until)? }
+    let colon = route.proxy.rfind(":") catch { NotFound => fail WikiLost { why: "Invalid proxy" } }
+    let port = (std.num.parse_u64(route.proxy[colon + 1..]) ?? 0).to_u16()
+    let fd = dial_host(route.proxy[..colon].clone(), port, until)?
+    let said = open_tunnel(hub, fd, route, "${to.host}:${to.port}", until) catch {
+        lost => {
+            std.sys.Net.close_quiet(move fd)
+            fail lost
+        },
+    }
+    if said.len() > 0 {
+        std.sys.Net.close_quiet(move fd)
+        fail WikiLost { why: "Proxy refused to open a tunnel: $said" }
+    }
+    fd
+}
+
+/// Connects to a host by name.
+fn dial_host(host: str, port: u16, until: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { WikiLost }
+{
+    let names: Vec<str> = if http.parse_ip(host) is .Some(_) { [host.clone()] } else {
+        std.sys.Dns.resolve(host) catch { _ => fail WikiLost { why: "getaddrinfo ENOTFOUND $host" } }
+    }
+    let addresses = std.sys.SocketAddr.from_dns(names, port) catch { std.Malformed { .. } => fail WikiLost { why: "getaddrinfo ENOTFOUND $host" } }
+    let refused = false
+    for address in addresses {
+        let ms = left_ms(until)?
+        let wait = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: (ms % 1000 * 1_000_000).to_i64() }
+        // The next address may still answer.
+        return std.sys.Net.connect(address, .Some(wait)) catch {
+            std.sys.IoError { .. } => {
+                refused = true
+                continue
+            },
+        }
+    }
+    fail WikiLost { why: if refused { "ECONNREFUSED: Unable to connect. Is the computer able to access the url?" } else { "getaddrinfo ENOTFOUND $host" } }
+}
+
+/// Asks the proxy for a connection. Returns the status line when it refuses, and nothing otherwise.
+fn open_tunnel(hub: Shared<Mutex<State>>, fd: std.os.Fd, route: WikiRoute, target: str, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { WikiLost }
+{
+    let login: str = if route.login.len() > 0 { "Proxy-Authorization: ${route.login}\r\n" } else { "" }
+    let closed = WikiLost { why: WIKI_CLOSED }
+    std.sys.Net.send(fd, "CONNECT $target HTTP/1.1\r\nHost: $target\r\n$login\r\n") catch { std.sys.IoError { .. } => fail closed.clone() }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => fail closed.clone() }
+    let got = std.bytes.Bytes.new()
+    loop {
+        let _ = left_ms(until)?
+        if Shared.with_mutex(hub, { s => s.stopping }) { fail closed.clone() }
+        // Byte by byte, because what follows the head belongs to the host behind the proxy.
+        let n = std.sys.Net.recv_upto(fd, mut got, 1) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { fail closed.clone() }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            },
+        }
+        if n == 0 || got.len() > 16_384 { fail closed.clone() }
+        if std.bytes.ends_with(got.view_of(), "\r\n\r\n") { break }
+    }
+    let line = std.text.from_utf8_lossy(got.view_of()).lines().get_cloned(0) ?? ""
+    let space = line.find(" ") catch { NotFound => fail closed }
+    let status = line[space + 1..].trim()
+    if status.starts_with("2") { "" } else { status }
+}
+
+// ── Settings ───────────────────────────────────────────────────────────────
+
+/// Reads the settings that Bun follows, too: `HTTPS_PROXY` and `NO_PROXY`. Fails with a text when one
+/// makes no sense, rather than going past the proxy.
+fn read_route() -> Result<WikiRoute, str> needs { std.sys.Env } {
+    let route = WikiRoute {}
+    let proxy = std.sys.Env.var("https_proxy") ?? std.sys.Env.var("HTTPS_PROXY") ?? ""
+    if proxy.len() > 0 {
+        let to = http.parse_url(if proxy.contains("://") { proxy.clone() } else { "http://$proxy" }) catch {
+            http.BadUrl { .. } => return .Err("HTTPS_PROXY is not a URL.")
+        }
+        if to.scheme is .Https { return .Err("HTTPS_PROXY must start with http://. This bridge cannot reach a proxy through TLS.") }
+        route.proxy = "${to.host}:${to.port}"
+        let place: str = proxy[(proxy.find("://") ?? 0)..].clone()
+        route.login = proxy_login(place)
+    }
+    let direct = std.sys.Env.var("no_proxy") ?? std.sys.Env.var("NO_PROXY") ?? ""
+    for name in direct.split(",") { if name.trim().len() > 0 { route.direct.push(std.text.ascii_lower_str(name.trim())) } }
+    .Ok(route)
+}
+
+/// The header for the name and password in a proxy's address, or empty.
+fn proxy_login(address: str) -> str {
+    let from: u64 = if address.starts_with("://") { 3 } else { 0 }
+    let slash = address[from..].find("/") ?? (address.len() - from)
+    let place = address[from..from + slash].clone()
+    let at = place.rfind("@") catch { NotFound => return "" }
+    let who: str = ""
+    std.enc.push_percent_decode_lossy(mut who, place[..at])
+    "Basic ${bridge.render.to_base64(who)}"
+}

@@ -1,0 +1,68 @@
+/// What scans saw, kept for a short time so that it can be shown again. Ported from
+/// `src/scan/snapshots.ts`.
+namespace bridge
+
+const MAX_SNAPSHOTS: u64 = 16
+const MAX_SNAPSHOT_CELLS: u64 = 131_072
+const SNAPSHOT_TTL_MS: i64 = 30_000
+const NO_SNAPSHOT: str = "Snapshot unavailable or expired. Run survey or inspect with explicit bounds again."
+
+/// What a scan saw.
+enum Seen {
+    Blocks(Observation),
+    Terrain { ground: Ground, survey: Survey },
+}
+
+fn Seen.cells(s: Seen) -> u64 {
+    match s {
+        .Blocks(o) => o.volume.indices.len(),
+        .Terrain { ground, .. } => ground.surface.columns.len(),
+    }
+}
+
+struct Snapshot {
+    id: str
+    /// The controller that made it. No other one may use it.
+    owner: str
+    expires_ms: i64
+    cells: u64
+    /// Empty until the scan is complete. Nobody knows the ID before that.
+    view: Option<ScanView> = .None
+}
+
+/// What a scan saw and the entities there.
+struct ScanView { seen: Seen, scene: Scene }
+
+/// What a result says about the snapshot that it shows.
+struct SnapshotLabel { id: str, expires_ms: i64, historical: bool }
+
+fn State.prune_snapshots(mut s: State, now_ms: i64) { s.snapshots.retain({ k => k.expires_ms > now_ms }) }
+
+/// Makes room for a scan of `cells` cells and names it. The oldest snapshots go first.
+fn State.open_snapshot(mut s: State, move id: str, owner: str, cells: u64, now_ms: i64) -> SnapshotLabel {
+    s.prune_snapshots(now_ms)
+    let kept = s.snapshots.fold(0u64, { sum, k => sum + k.cells })
+    let drop: u64 = 0
+    while drop < s.snapshots.len() && (s.snapshots.len() - drop >= MAX_SNAPSHOTS || kept + cells > MAX_SNAPSHOT_CELLS) {
+        kept -= s.snapshots[drop].cells
+        drop += 1
+    }
+    s.snapshots.drop_front(drop)
+    let expires_ms = now_ms + SNAPSHOT_TTL_MS
+    s.snapshots.push(Snapshot { id: id.clone(), owner: owner.clone(), expires_ms, cells })
+    SnapshotLabel { id, expires_ms, historical: false }
+}
+
+/// Stores what an opened snapshot holds, unless other scans have pushed it out already.
+fn State.fill_snapshot(mut s: State, id: str, move view: ScanView) {
+    let i = s.snapshots.find_index({ k => k.id == id }) ?? return
+    s.snapshots[i].view = .Some(move view)
+}
+
+/// A copy of a snapshot, if it is still there and belongs to `owner`.
+fn State.recall_snapshot(mut s: State, id: str, owner: str, now_ms: i64) -> Option<(SnapshotLabel, ScanView)> {
+    s.prune_snapshots(now_ms)
+    let i = s.snapshots.find_index({ k => k.id == id && k.owner == owner })?
+    let view = s.snapshots[i].view.clone()?
+    .Some((SnapshotLabel { id: id.clone(), expires_ms: s.snapshots[i].expires_ms, historical: true }, view))
+}

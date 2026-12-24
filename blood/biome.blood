@@ -1,0 +1,572 @@
+/// The `biome` tool: find and identify biomes, as in `src/tools/core/biome.ts`. It only reads.
+namespace bridge
+
+const BIOME_DESCRIPTION: str = "Find and identify biomes (read-only; never moves players). Ops: locate(nearest biome by name from player or x,z; computed from the world seed so it works in unexplored chunks; approximate like /locate; returns x/z, distance and compass bearing — move players separately with the player tool), get(biome at player or x,y,z; loaded chunks only), list(biome ids and tags, optional filter). Names accept Bedrock ids, Java names and fragments, e.g. \"cherry grove\", \"mushroom_fields\". Nether/End biomes search their own dimension."
+const BIOME_SCHEMA: str = r##"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"op":{"type":"string","const":"list"},"filter":{"type":"string","description":"list: keep ids containing this text or carrying this tag"}},"required":["op"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"get"},"player":{"$ref":"#/$defs/player"},"x":{"$ref":"#/$defs/none"},"y":{"$ref":"#/$defs/none"},"z":{"$ref":"#/$defs/none"},"dimension":{"$ref":"#/$defs/dimension"}},"required":["op","player"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"get"},"player":{"$ref":"#/$defs/none"},"x":{"$ref":"#/$defs/x"},"y":{"$ref":"#/$defs/y"},"z":{"$ref":"#/$defs/z"},"dimension":{"$ref":"#/$defs/dimension"}},"required":["op","x","z"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"get"},"player":{"$ref":"#/$defs/none"},"x":{"$ref":"#/$defs/none"},"y":{"$ref":"#/$defs/none"},"z":{"$ref":"#/$defs/none"},"dimension":{"$ref":"#/$defs/dimension"}},"required":["op"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"locate"},"player":{"$ref":"#/$defs/player"},"x":{"$ref":"#/$defs/none"},"y":{"$ref":"#/$defs/none"},"z":{"$ref":"#/$defs/none"},"dimension":{"$ref":"#/$defs/dimension"},"max_radius":{"$ref":"#/$defs/radius"},"biome":{"$ref":"#/$defs/biome"}},"required":["op","player","biome"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"locate"},"player":{"$ref":"#/$defs/none"},"x":{"$ref":"#/$defs/x"},"y":{"$ref":"#/$defs/y"},"z":{"$ref":"#/$defs/z"},"dimension":{"$ref":"#/$defs/dimension"},"max_radius":{"$ref":"#/$defs/radius"},"biome":{"$ref":"#/$defs/biome"}},"required":["op","x","z","biome"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"locate"},"player":{"$ref":"#/$defs/none"},"x":{"$ref":"#/$defs/none"},"y":{"$ref":"#/$defs/none"},"z":{"$ref":"#/$defs/none"},"dimension":{"$ref":"#/$defs/dimension"},"max_radius":{"$ref":"#/$defs/radius"},"biome":{"$ref":"#/$defs/biome"}},"required":["op","biome"],"additionalProperties":false}],"$defs":{"none":{"not":{}},"player":{"type":"string","minLength":1,"description":"Player whose position is the origin (locate/get). Defaults to the only online player."},"x":{"type":"number","description":"Origin X (instead of player)"},"y":{"type":"number","description":"Origin Y (default 64)"},"z":{"type":"number","description":"Origin Z (instead of player)"},"dimension":{"type":"string","enum":["overworld","nether","the_end"],"description":"Dimension for x/y/z. locate infers it from the biome when omitted."},"radius":{"type":"number","minimum":64,"maximum":4000,"description":"locate: search radius in blocks (default 2048, max 4000)"},"biome":{"type":"string","minLength":1,"description":"Biome to locate, e.g. cherry_grove or minecraft:jungle"}}}"##
+
+const BIOME_ERROR: str = "Biome error: "
+const BIOME_DEFAULT_RADIUS: f64 = 2048.0
+/// The first search box. Each later one is twice as wide.
+const BIOME_FIRST_BOX: i64 = 512
+/// The engine refuses boxes narrower than this.
+const BIOME_MIN_BOX: i64 = 128
+const BIOME_REFINE_ROUNDS: u64 = 3
+const BIOME_SUGGESTIONS: u64 = 6
+
+/// Java Edition names and the Bedrock IDs that differ from them.
+const BIOME_JAVA_NAMES: str = "badlands=mesa eroded_badlands=mesa_bryce wooded_badlands=mesa_plateau_stone mushroom_fields=mushroom_island nether_wastes=hell windswept_hills=extreme_hills windswept_forest=extreme_hills_plus_trees windswept_gravelly_hills=extreme_hills_mutated windswept_savanna=savanna_mutated dark_forest=roofed_forest old_growth_pine_taiga=mega_taiga old_growth_spruce_taiga=redwood_taiga_mutated old_growth_birch_forest=birch_forest_mutated snowy_plains=ice_plains ice_spikes=ice_plains_spikes snowy_taiga=cold_taiga stony_shore=stone_beach snowy_beach=cold_beach sparse_jungle=jungle_edge swamp=swampland end=the_end"
+
+fn biome(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    match need(args.word("op", ["locate", "get", "list"])?, "op")? {
+        "list" => {
+            args.only(["op", "filter"])?
+            let filter = args.text("filter")? ?? ""
+            need_world(hub, .None)?
+            list_biomes(known_biomes(hub)?, std.text.lower(filter.trim()))
+        },
+        "get" => {
+            args.only(["op", "player", "x", "y", "z", "dimension"])?
+            let from = BiomeOrigin.read(args)?
+            need_world(hub, .None)?
+            get_biome(hub, from.resolve(hub)?)?
+        },
+        _ => {
+            args.only(["op", "biome", "player", "x", "y", "z", "dimension", "max_radius"])?
+            let from = BiomeOrigin.read(args)?
+            let wanted = args.filled("biome")?
+            let radius = args.number("max_radius", 64.0, 4000.0)? ?? BIOME_DEFAULT_RADIUS
+            need_world(hub, .None)?
+            locate_biome(hub, move from, wanted, radius)?
+        },
+    }
+}
+
+/// Runs a `biomeOp`. An older pack would never answer it, so such a pack is refused here.
+fn biome_ask(hub: Shared<Mutex<State>>, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    if Shared.with_mutex(hub, { s => s.connected && !s.features.biomes }) {
+        return Answer {
+            failed: true
+            message: "The connected behavior pack does not support biome queries; rebuild and redeploy it."
+            data: "null"
+            raw: "{}"
+        }
+    }
+    ask(hub, BIOME_ERROR, task)?
+}
+
+// ── The biome registry ─────────────────────────────────────────────────────
+
+/// One biome that the game knows.
+struct Biome {
+    id: str
+    tags: Vec<str>
+    /// The pack's own JSON text for it.
+    raw: str
+}
+
+fn read_biomes(list: str) -> Vec<Biome> fails { std.json.Bad } {
+    let out: Vec<Biome> = []
+    let c = std.json.Cursor.new(list)
+    while c.next_elem()? is .Some(item) {
+        let tags: Vec<str> = []
+        let given = item.field("tags")?
+        while given.next_elem()? is .Some(tag) { tags.push(tag.as_str()?) }
+        out.push(Biome { id: item.field("id")?.as_str()?, tags, raw: std.text.from_utf8_lossy(item.raw()?) })
+    }
+    out
+}
+
+/// The array of biomes in the pack's reply. Anything else there counts as an empty one.
+fn biome_list_text(data: str) -> str fails { std.json.Bad } {
+    let list = std.text.from_utf8_lossy(std.json.Cursor.new(data).field("biomes")?.raw()?)
+    if list.starts_with("[") { list } else { "[]" }
+}
+
+/// Every biome. The pack is asked once per connection, because the answer is long and fixed.
+fn known_biomes(hub: Shared<Mutex<State>>) -> Vec<Biome> needs { std.sys.Clock } fails { Outcome } {
+    try {
+        if kept_biomes(hub) is .Some(list) { return read_biomes(list)? }
+        let got = biome_ask(hub, "\"type\":\"biomeOp\",\"op\":\"list\"")?
+        if got.failed {
+            let why = if got.message.len() > 0 { got.message.clone() } else { "list failed" }
+            fail failed("$BIOME_ERROR$why")
+        }
+        let list = biome_list_text(got.data) catch { std.json.Bad { .. } => "[]" }
+        let found = read_biomes(list)?
+        if found.len() == 0 { fail failed("${BIOME_ERROR}the pack returned no usable biome list") }
+        keep_biomes(hub, list)
+        found
+    } catch {
+        std.json.Bad { .. } => fail failed("$BIOME_ERROR$BAD_RESULT"),
+        lost => fail lost,
+    }
+}
+
+fn list_biomes(all: Vec<Biome>, filter: str) -> Outcome {
+    let names: Vec<str> = []
+    let raws: Vec<str> = []
+    for b in all {
+        if filter.len() > 0 && !b.id.contains(filter) && !b.tags.contains(filter) { continue }
+        names.push(short_id(b.id))
+        raws.push(b.raw.clone())
+    }
+    let data = Fields {}
+    data.set_str("op", "list")
+    data.set("biomes", "[${std.text.join(raws, ",")}]")
+    done("${names.len()} biome(s): ${std.text.join(names, ", ")}", data)
+}
+
+/// `Cherry Grove`, `cherry-grove` and `minecraft:cherry_grove` all become `cherry_grove`.
+fn normal_biome_name(query: str) -> str {
+    let out: str = ""
+    let in_gap = false
+    for c in short_id(std.text.lower(query.trim())).chars() {
+        let gap = c == 0x2d || c == 0xfeff || std.text.is_whitespace(c)
+        if !gap { out.push(std.text.from_scalar(c)) } else if !in_gap { out.push("_") }
+        in_gap = gap
+    }
+    out
+}
+
+/// The Bedrock ID, without its namespace, for a Java name. Other names stay as they are.
+fn bedrock_name(name: str) -> str {
+    for pair in BIOME_JAVA_NAMES.split(" ") {
+        if pair.starts_with("$name=") { return pair[name.len() + 1..].clone() }
+    }
+    name.clone()
+}
+
+/// Finds the biome that a caller means: an ID, a Java name, or a fragment that fits only one ID.
+/// Otherwise it fails with the closest names instead of guessing.
+fn resolve_biome(query: str, all: Vec<Biome>) -> Biome fails { Outcome } {
+    let q = normal_biome_name(query)
+    for name in [q.clone(), bedrock_name(q)] {
+        for b in all { if short_id(b.id) == name { return b.clone() } }
+    }
+    let fits: Vec<u64> = []
+    for i in 0..all.len() { if short_id(all[i].id).contains(q) { fits.push(i) } }
+    if q.len() > 0 && fits.len() == 1 { return all[fits[0]].clone() }
+    let near = close_names(q, all)
+    let advice: str = if near.len() > 0 { " Did you mean: ${std.text.join(near, ", ")}?" } else { " Use op list to see biome ids." }
+    fail failed("Unknown biome \"$query\".$advice")
+}
+
+/// Up to six IDs that contain `q` or are a few letters away from it, closest first.
+fn close_names(q: str, all: Vec<Biome>) -> Vec<str> {
+    let limit = std.num.max(3u64, utf16_units(q).len() / 3)
+    // Sorting `score, name` pairs as text needs a fixed width for the score.
+    let ranked: Vec<str> = []
+    for b in all {
+        let name = short_id(b.id)
+        let score = if name.contains(q) { 0u64 } else { edit_distance(q, name) }
+        if score <= limit { ranked.push("${1000 + std.num.min(score, 8999u64)}${collation_key(name)} $name") }
+    }
+    ranked.sort()
+    let out: Vec<str> = []
+    for entry in ranked {
+        if out.len() == BIOME_SUGGESTIONS { break }
+        let at = entry.find(" ") catch { NotFound => continue }
+        out.push("minecraft:${entry[at + 1..]}")
+    }
+    out
+}
+
+/// Text that sorts by byte as `localeCompare` sorts IDs: punctuation, then digits, then letters.
+fn collation_key(id: str) -> str {
+    id.replace("_", "!").replace("-", "\"").replace(":", "#").replace(".", "$$").replace("/", "%")
+}
+
+fn utf16_units(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        if c >= 0x10000 {
+            out.push(0xd800 + ((c - 0x10000) >> 10))
+            out.push(0xdc00 + ((c - 0x10000) & 0x3ff))
+        } else {
+            let unit: u32 = c
+            out.push(unit)
+        }
+    }
+    out
+}
+
+/// How many letters must be added, dropped or changed to turn `a` into `b`.
+fn edit_distance(a: str, b: str) -> u64 {
+    let from = utf16_units(a)
+    let to = utf16_units(b)
+    let row: Vec<u64> = []
+    for j in 0..to.len() + 1 { row.push(j) }
+    for i in 0..from.len() {
+        let above = row[0]
+        row[0] = i + 1
+        for j in 0..to.len() {
+            let keep = above + if from[i] == to[j] { 0u64 } else { 1u64 }
+            above = row[j + 1]
+            row[j + 1] = std.num.min(keep, std.num.min(above, row[j]) + 1)
+        }
+    }
+    row[to.len()]
+}
+
+/// Nether and End biomes carry their dimension as a tag.
+fn Biome.dimension(b: Biome) -> str {
+    if b.tags.contains("nether") { "nether" } else if b.tags.contains("the_end") { "the_end" } else { "overworld" }
+}
+
+// ── Where a search starts ──────────────────────────────────────────────────
+
+/// A player or a place, each as JSON text, and maybe a dimension. Without both, the only online
+/// player counts.
+struct BiomeOrigin { player: str = "", location: str = "", dimension: str = "" }
+
+fn BiomeOrigin.read(args: Fields) -> BiomeOrigin fails { BadArgs } {
+    let from = BiomeOrigin { dimension: args.word("dimension", ["overworld", "nether", "the_end"])? ?? "" }
+    let x = entities_number(args, "x")?
+    let y = entities_number(args, "y")?
+    let z = entities_number(args, "z")?
+    if args.raw("player") is .Some(_) {
+        if x.is_some() || y.is_some() || z.is_some() { fail BadArgs { why: "Pass player or x and z, not both." } }
+        from.player = std.json.encode(args.filled("player")?)
+    } else if x.is_some() || y.is_some() || z.is_some() {
+        from.location = point_json(bridge.render.Vec3 { x: need(x, "x")?, y: y ?? 64.0, z: need(z, "z")? })
+    }
+    from
+}
+
+/// The part of a task that names the origin.
+fn BiomeOrigin.resolve(from: BiomeOrigin, hub: Shared<Mutex<State>>) -> str fails { Outcome } {
+    let tail: str = if from.dimension.len() > 0 { ",\"dimension\":\"${from.dimension}\"" } else { "" }
+    if from.player.len() > 0 { return "\"playerName\":${from.player}$tail" }
+    if from.location.len() > 0 { return "\"location\":${from.location}$tail" }
+    let names = Shared.with_mutex(hub, { s =>
+        let out: Vec<str> = []
+        for p in s.players { out.push(p.name.clone()) }
+        out
+    })
+    if names.len() == 0 { fail failed("No player online; pass x and z (y optional).") }
+    if names.len() > 1 { fail failed("Several players online (${std.text.join(names, ", ")}); pass player or x and z.") }
+    let only: str = std.json.encode(names[0])
+    "\"playerName\":$only$tail"
+}
+
+/// The whole or fractional number under `key`, as JavaScript prints it.
+fn number_text(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { js_number(c.field(key)?.as_f64()?) }
+
+/// `(x, y, z)` of a position in the pack's reply.
+fn place_text(at: std.json.Cursor) -> str fails { std.json.Bad } {
+    "${number_text(at, "x")?}, ${number_text(at, "y")?}, ${number_text(at, "z")?}"
+}
+
+// ── get ────────────────────────────────────────────────────────────────────
+
+fn get_biome(hub: Shared<Mutex<State>>, from: str) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+    let got = biome_ask(hub, "\"type\":\"biomeOp\",\"op\":\"get\",$from")?
+    biome_outcome(got) catch { std.json.Bad { .. } => failed("$BIOME_ERROR$BAD_RESULT") }
+}
+
+fn biome_outcome(got: Answer) -> Outcome fails { std.json.Bad } {
+    if got.failed { return failed(if got.message.len() > 0 { got.message.clone() } else { "biome get failed" }) }
+    let d = std.json.Cursor.new(got.data)
+    let place = "Biome at (${place_text(d.field("location")?)?}) in ${d.field("dimension")?.as_str()?}"
+    let loaded = d.field("loaded")?.as_bool()?
+    let data = Fields {}
+    data.set_str("op", "get")
+    data.merge(got.data)?
+    if loaded { return done("$place: ${d.field("biome")?.as_str()?}", data) }
+    Outcome {
+        success: false
+        message: "$place: unknown (chunk unloaded). Use locate, or load the region and retry."
+        data: data.json()
+        code: "TOOL_ERROR"
+    }
+}
+
+// ── locate ─────────────────────────────────────────────────────────────────
+
+/// What one native search said.
+struct Located {
+    /// Where the biome is, if the box has it.
+    found: Option<Flat>
+    origin: Flat
+    /// The origin as the pack sent it.
+    origin_json: str
+    origin_y: f64
+    dimension: str
+}
+
+/// A place on the map.
+@derive(Copy)
+struct Flat { x: f64, z: f64 }
+
+/// What a whole `locate` call cost.
+@derive(Copy)
+struct SearchCost { searches: u64 = 0, native_ms: f64 = 0.0 }
+
+fn SearchCost.add_to(c: SearchCost, mut data: Fields) {
+    data.set("searches", "${c.searches}")
+    data.set("nativeMs", json_number(c.native_ms))
+}
+
+fn read_flat(at: std.json.Cursor) -> Flat fails { std.json.Bad } {
+    Flat { x: at.field("x")?.as_f64()?, z: at.field("z")?.as_f64()? }
+}
+
+/// Reads one search reply and adds its cost.
+fn read_located(got: Answer, mut cost: SearchCost) -> Located fails { std.json.Bad, Outcome } {
+    if got.failed { fail failed(if got.message.len() > 0 { got.message.clone() } else { "biome locate failed" }) }
+    let d = std.json.Cursor.new(got.data)
+    let origin = d.field("origin")?
+    // The pack sends `null` for a box without the biome.
+    let hit = if member(d, "found") is .Some(at) { std.text.from_utf8_lossy(at.raw()?) } else { "null" }
+    let missed = hit == "null" || hit == "false"
+    let found = if missed { Option<Flat>.None } else { Option.Some(read_flat(std.json.Cursor.new(hit))?) }
+    cost.searches += 1
+    // A time that is missing makes the sum `null`, but `null` itself counts as 0.
+    let spent = if member(d, "elapsedMs") is .Some(ms) { std.text.from_utf8_lossy(ms.raw()?) } else { "" }
+    cost.native_ms += if spent == "null" { 0.0 } else { number_in(got.data, "elapsedMs") ?? std.f64.NAN }
+    Located {
+        found
+        origin: read_flat(origin)?
+        origin_json: std.text.from_utf8_lossy(origin.raw()?)
+        origin_y: origin.field("y")?.as_f64()?
+        dimension: d.field("dimension")?.as_str()?
+    }
+}
+
+fn locate_task(id: str, size: i64, from: str) -> str {
+    let biome: str = std.json.encode(id)
+    "\"type\":\"biomeOp\",\"op\":\"locate\",\"biome\":$biome,\"size\":$size,$from"
+}
+
+enum SearchLost { Offline, Busy, Unanswered(NoAnswer), Garbled }
+
+/// The result for a search without a usable reply, worded as in `ask`.
+fn search_failure(why: SearchLost) -> Outcome {
+    match why {
+        .Offline => Outcome { success: false, message: NO_WORLD, code: "TOOL_ERROR" },
+        .Busy => too_busy(BIOME_ERROR),
+        .Unanswered(how) => unanswered(BIOME_ERROR, how),
+        .Garbled => failed("$BIOME_ERROR$BAD_RESULT"),
+    }
+}
+
+/// Runs several searches at once, as the TypeScript bridge does. None of them stays pending.
+fn search_all(hub: Shared<Mutex<State>>, tasks: Vec<str>) -> Vec<Answer> needs { std.sys.Clock } fails { Outcome } {
+    let ids: Vec<str> = []
+    let out: Vec<Answer> = []
+    let lost: Option<SearchLost> = try {
+        for task in tasks { ids.push(start_task(hub, task)?) }
+        for id in ids { out.push(Answer.read(wait_task(hub, id)?)?) }
+        .None
+    } catch {
+        NotConnected {} => .Some(.Offline),
+        Busy {} => .Some(.Busy),
+        NoAnswer { sent, lost, why, code } => .Some(.Unanswered(NoAnswer { sent, lost, why, code })),
+        std.json.Bad { .. } => .Some(.Garbled),
+    }
+    if lost is .Some(why) {
+        Shared.with_mutex(hub, { mut s => for id in ids { let _ = s.forget(id) } })
+        fail search_failure(why)
+    }
+    out
+}
+
+/// Widens the search box until the biome turns up, then looks closer.
+fn locate_biome(hub: Shared<Mutex<State>>, move from: BiomeOrigin, wanted: str, radius: f64) -> Outcome
+    needs { std.sys.Clock } fails { Outcome }
+{
+    let target = resolve_biome(wanted, known_biomes(hub)?)?
+    if from.dimension.len() == 0 { from.dimension = target.dimension() }
+    let start = from.resolve(hub)?
+    let turn = join_locates(hub)
+    let result = try { Result<Outcome, Outcome>.Ok(search_biome(hub, target, from.dimension, start, radius)?) } catch {
+        std.json.Bad { .. } => .Err(failed("$BIOME_ERROR$BAD_RESULT")),
+        why => .Err(why),
+    }
+    leave_locates(hub, turn)
+    match move result {
+        .Ok(found) => found,
+        .Err(why) => fail why,
+    }
+}
+
+fn search_biome(hub: Shared<Mutex<State>>, target: Biome, dimension: str, start: str, radius: f64) -> Outcome
+    needs { std.sys.Clock } fails { std.json.Bad, Outcome }
+{
+    let cost = SearchCost {}
+    let widest = std.num.max(BIOME_MIN_BOX, (radius * 2.0).ceil().to_i64())
+    let size = BIOME_FIRST_BOX
+    loop {
+        let last = size >= widest
+        let got = biome_ask(hub, locate_task(target.id, if last { widest } else { size }, start))?
+        let seen = read_located(got, mut cost)?
+        if seen.found is .Some(at) {
+            let best = refine_biome(hub, target.id, seen, at, mut cost)?
+            return found_biome(hub, target, seen, best, cost)?
+        }
+        if last { break }
+        size *= 2
+    }
+    let data = Fields {}
+    data.set_str("op", "locate")
+    data.set_str("biome", target.id)
+    data.set_str("dimension", dimension)
+    data.set("found", "false")
+    data.set("searchedRadius", js_number(radius))
+    cost.add_to(mut data)
+    done("No ${target.id} within ${js_number(radius)} blocks in $dimension. Raise max_radius (max 4000) or search from elsewhere.", data)
+}
+
+/// The engine samples a big box coarsely, so it can miss a thin region and report a farther one.
+/// Anything nearer lies within the distance found, so this searches that square again as four finer
+/// tiles for as long as the answer gets better.
+fn refine_biome(hub: Shared<Mutex<State>>, id: str, first: Located, found: Flat, mut cost: SearchCost) -> Flat
+    needs { std.sys.Clock } fails { std.json.Bad, Outcome }
+{
+    let best = found
+    let distance = biome_distance(first.origin, found)
+    let world: str = std.json.encode(first.dimension)
+    for _ in 0..BIOME_REFINE_ROUNDS {
+        let size = std.num.max(BIOME_MIN_BOX, distance.ceil().to_i64())
+        let half = distance / 2.0
+        let tasks: Vec<str> = []
+        for corner in [Flat { x: -1.0, z: -1.0 }, Flat { x: 1.0, z: -1.0 }, Flat { x: -1.0, z: 1.0 }, Flat { x: 1.0, z: 1.0 }] {
+            let middle = bridge.render.Vec3 { x: first.origin.x + corner.x * half, y: first.origin_y, z: first.origin.z + corner.z * half }
+            tasks.push(locate_task(id, size, "\"location\":${point_json(middle)},\"dimension\":$world"))
+        }
+        let better = false
+        for got in search_all(hub, tasks)? {
+            let at = read_located(got, mut cost)?.found ?? continue
+            let d = biome_distance(first.origin, at)
+            if d < distance {
+                best = at
+                distance = d
+                better = true
+            }
+        }
+        // The engine cannot search finer than the narrowest box.
+        if !better || size == BIOME_MIN_BOX { break }
+    }
+    best
+}
+
+/// The distance over the ground in whole blocks.
+fn biome_distance(from: Flat, to: Flat) -> f64 {
+    bridge.render.js_round(bridge.render.distance(to.x - from.x, to.z - from.z))
+}
+
+/// The direction in whole degrees. North is -Z and east is +X. The same place counts as south, as
+/// in the TypeScript bridge.
+fn biome_bearing(from: Flat, to: Flat) -> i64 {
+    let angle = std.f64.atan2(to.x - from.x, -(to.z - from.z)) * 180.0 / std.f64.PI
+    (bridge.render.js_round(angle).to_i64() + 360) % 360
+}
+
+fn compass_name(degrees: i64) -> str {
+    let names = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    names[(bridge.render.js_round(degrees.to_f64() / 45.0).to_u64()) % 8].clone()
+}
+
+/// The height to stand at in a column, or `null` when it is all air.
+fn surface_above(hub: Shared<Mutex<State>>, x: str, z: str) -> str
+    needs { std.sys.Clock } fails { std.json.Bad, Outcome }
+{
+    let probe = "\"type\":\"dimQuery\",\"query\":\"getTopSolidBlock\",\"x\":$x,\"z\":$z,\"yMax\":320"
+    let top = std.json.Cursor.new(need_data(ask_ok(hub, BIOME_ERROR, probe)?, BIOME_ERROR)?)
+    if top.field("blockName")?.as_str()? == "minecraft:air" { return "null" }
+    js_number(top.field("location")?.field("y")?.as_f64()? + 1.0)
+}
+
+fn found_biome(hub: Shared<Mutex<State>>, target: Biome, seen: Located, at: Flat, cost: SearchCost) -> Outcome
+    needs { std.sys.Clock } fails { std.json.Bad }
+{
+    let distance = biome_distance(seen.origin, at)
+    let degrees = biome_bearing(seen.origin, at)
+    let compass = compass_name(degrees)
+    let x = js_number(at.x)
+    let z = js_number(at.z)
+    let surface: str = "null"
+    if seen.dimension == "overworld" {
+        // The match usually lies in a chunk that is not loaded, where the pack reports no surface.
+        // The height is optional; the match still stands.
+        surface = surface_above(hub, x, z) catch { std.json.Bad { .. } => "null", Outcome { .. } => "null" }
+    }
+    let way: str = if distance == 0.0 { "at the origin" } else { "${js_number(distance)} blocks $compass" }
+    let origin = place_text(std.json.Cursor.new(seen.origin_json))?
+    let message: str = "Nearest ${target.id}: $way, x $x, z $z in ${seen.dimension} (from $origin). Computed from the world seed; terrain edited since generation may differ."
+    message.push(if surface != "null" { " Surface at y $surface." } else {
+        " Surface height unknown until that chunk loads; teleport with a safe-landing approach."
+    })
+    if target.tags.contains("caves") {
+        message.push(" Cave biome: it lies underground in that column; confirm the depth with get once the chunk is loaded.")
+    }
+    let data = Fields {}
+    data.set_str("op", "locate")
+    data.set_str("biome", target.id)
+    data.set_str("dimension", seen.dimension)
+    data.set("found", "true")
+    // The y of a seed search is a sample height, not a place to stand.
+    data.set("location", "{\"x\":$x,\"z\":$z}")
+    data.set("surfaceY", surface)
+    data.set("origin", seen.origin_json)
+    data.set("distance", js_number(distance))
+    data.set("bearing", "{\"degrees\":$degrees,\"compass\":\"$compass\"}")
+    cost.add_to(mut data)
+    done(message, data)
+}
+
+// ── Kept in the hub ────────────────────────────────────────────────────────
+//
+// HUB WORKAROUND: this tool needs two things that outlive a call, and `State` has no field for
+// either. Until it has, they sit among the pending tasks under IDs that no task can have. That
+// only adds to `pendingCount` in the pack's status. Replace them with fields of `State`.
+
+const BIOME_LIST_KEY: str = "biome list "
+const BIOME_TURN_KEY: str = "biome turn "
+
+/// Where the biome list of the current connection is kept.
+fn biome_list_id(s: State) -> str {
+    let since = if s.connected_at is .Some(t) { t.ns } else { 0 }
+    "$BIOME_LIST_KEY$since ${s.generation ?? ""}"
+}
+
+fn kept_biomes(hub: Shared<Mutex<State>>) -> Option<str> {
+    Shared.with_mutex(hub, { s =>
+        let id = biome_list_id(s)
+        for p in s.pending { if p.id == id { return p.result.clone() } }
+        Option<str>.None
+    })
+}
+
+/// Keeps the list and drops one from an earlier connection.
+fn keep_biomes(hub: Shared<Mutex<State>>, list: str) {
+    Shared.with_mutex(hub, { mut s =>
+        let id = biome_list_id(s)
+        s.pending.retain({ p => !p.id.starts_with(BIOME_LIST_KEY) })
+        s.pending.push(Pending { id, result: .Some(list.clone()) })
+    })
+}
+
+/// The place in the queue that a marker stands for, or `None` for any other pending task.
+fn turn_number(id: str) -> Option<u64> {
+    if !id.starts_with(BIOME_TURN_KEY) { return .None }
+    .Some(std.num.parse_u64(id[BIOME_TURN_KEY.len()..]) ?? 0)
+}
+
+/// Waits until every earlier `locate` is over, and returns the marker to leave with. A seed search
+/// blocks the game's only script thread, so one call searches at a time.
+fn join_locates(hub: Shared<Mutex<State>>) -> str needs { std.sys.Clock } {
+    let mine = Shared.with_mutex(hub, { mut s =>
+        s.next_id += 1
+        s.pending.push(Pending { id: "$BIOME_TURN_KEY${s.next_id}" })
+        s.next_id
+    })
+    while Shared.with_mutex(hub, { s => s.pending.any({ p => (turn_number(p.id) ?? mine) < mine }) }) {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    "$BIOME_TURN_KEY$mine"
+}
+
+fn leave_locates(hub: Shared<Mutex<State>>, turn: str) { Shared.with_mutex(hub, { mut s => s.pending.retain({ p => p.id != turn }) }) }

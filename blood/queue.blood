@@ -1,0 +1,120 @@
+/// Which waiting tasks the pack gets next: `takeTasks` of `src/transport/task-performance.ts` and
+/// the dispatch budget of `src/transport/work-policy.ts`.
+namespace bridge
+
+/// The most tasks one poll or offer hands out.
+const MAX_TASKS_PER_POLL: u64 = 20
+/// How much work one poll or offer hands out: two full region slices. The pack runs a batch in
+/// one go, so more would hold up the game.
+const POLL_BUDGET: u64 = 80
+/// A read that has waited so long goes before all others.
+const AGED_NS: u64 = 1_000_000_000
+/// The most bytes of tasks that may wait, and of one task.
+const MAX_PENDING_BYTES: u64 = 8_388_608
+const MAX_TASK_BYTES: u64 = 2_097_152
+/// What the ID and the braces add to a task in the TypeScript bridge, which has the same limits.
+const TASK_ID_BYTES: u64 = 46
+
+const TASK_TOO_LARGE: str = "TASK_BYTES_LIMIT"
+const BACKPRESSURE: str = "BRIDGE_BACKPRESSURE"
+const CALLER_GONE: str = "REQUEST_CANCELLED"
+
+/// The least that a task counts for in [[POLL_BUDGET]]. Reads of slices and views say more themselves.
+fn usual_cost(fields: str) -> u64 {
+    let query = "\"type\":\"blockQueryOp\",\"op\":\""
+    if fields.starts_with(query) {
+        let op: view str = fields[query.len()..]
+        if op.starts_with("get\"") { return 1 }
+        if op.starts_with("loaded\"") { return 2 }
+        return if op.starts_with("find\"") { COST_PER_BATCH * find_batches(fields) } else { COST_PER_BATCH }
+    }
+    if fields.starts_with("\"type\":\"biomeOp\"") { return if fields.contains("\"op\":\"locate\"") { 20 } else { 2 } }
+    if fields.starts_with("\"type\":\"entityOp\"") && is_read_task(fields) { 2 } else { 1 }
+}
+
+/// How many batches of cells the box of a `find` holds.
+fn find_batches(fields: str) -> u64 {
+    try {
+        let task = std.json.Cursor.new("{$fields}")
+        let (from, to) = (task.field("from")?, task.field("to")?)
+        let cells = 1.0
+        for axis in ["x", "y", "z"] { cells *= (to.field(axis)?.as_f64()? - from.field(axis)?.as_f64()?).abs() + 1.0 }
+        std.num.max(1u64, (cells / CELL_BATCH.to_f64()).ceil().to_u64())
+    } catch { std.json.Bad { .. } => 1 }
+}
+
+/// Takes out of `pool` what the pack gets next: at least one task, and no more than the game can run
+/// at once. Reads may pass each other, so that no caller waits for all reads of another. Any other
+/// task keeps its place.
+fn State.pick(mut s: State, mut pool: Vec<Task>, now: u64) -> Vec<Task> {
+    let budget = s.pace.budget(now)
+    let spent: u64 = 0
+    let out: Vec<Task> = []
+    while out.len() < MAX_TASKS_PER_POLL && pool.len() > 0 {
+        let i = s.next_in(pool, now)
+        if out.len() > 0 && spent + pool[i].cost > budget { break }
+        let .Some(task) = pool.try_remove(i) else { break }
+        spent += task.cost
+        if task.passes { s.last_owner = task.owner.clone() }
+        out.push(move task)
+    }
+    out
+}
+
+fn State.next_in(s: State, pool: Vec<Task>, now: u64) -> u64 {
+    let end = pool.find_index({ t => !t.passes }) ?? pool.len()
+    if end == 0 { return 0 }
+    let owners: Vec<str> = []
+    for i in 0..end {
+        if now >= pool[i].queued_ns + AGED_NS { return i }
+        if !owners.contains(pool[i].owner) { owners.push(pool[i].owner.clone()) }
+    }
+    let turn = if owners.find_index({ o => o == s.last_owner }) is .Some(last) { (last + 1) % owners.len() } else { 0 }
+    let best: Option<u64> = .None
+    for i in 0..end {
+        if pool[i].owner != owners[turn] { continue }
+        if best is .Some(b) && pool[b].cost <= pool[i].cost { continue }
+        best = .Some(i)
+    }
+    best ?? 0
+}
+
+// ── Pace ───────────────────────────────────────────────────────────────────
+
+/// How long a report of the pack counts.
+const PACE_NS: u64 = 20_000_000_000
+/// A tick that took longer than this, in milliseconds, was slow.
+const SLOW_TICK: f64 = 75.0
+
+/// Whether the game keeps up. It gets half as much at once after two reports in a row with many slow
+/// ticks, until two in a row have few. One hitch changes nothing.
+@derive(Copy)
+struct Pace { slow: u64 = 0, healthy: u64 = 0, reduced: bool = false, seen_ns: u64 = 0 }
+
+fn Pace.budget(mut p: Pace, now: u64) -> u64 {
+    p.expire(now)
+    if p.reduced { POLL_BUDGET / 2 } else { POLL_BUDGET }
+}
+
+fn Pace.expire(mut p: Pace, now: u64) { if now > p.seen_ns + PACE_NS { p = Pace { seen_ns: p.seen_ns } } }
+
+/// Notes how long the last ticks took, in milliseconds.
+fn Pace.observe(mut p: Pace, ticks: Vec<f64>, now: u64) {
+    if ticks.len() < 100 || ticks.len() > 256 || ticks.any({ ms => !std.f64.is_finite(ms) || ms < 0.0 }) { return }
+    p.expire(now)
+    p.seen_ns = now
+    let share = ticks.fold(0.0, { n, ms => if ms > SLOW_TICK { n + 1.0 } else { n } }) / ticks.len().to_f64()
+    p.slow = if share >= 0.2 { p.slow + 1 } else { 0 }
+    p.healthy = if share <= 0.05 { p.healthy + 1 } else { 0 }
+    if p.slow >= 2 { p.reduced = true }
+    if p.healthy >= 2 { p.reduced = false }
+}
+
+/// The tick times in a report.
+fn read_ticks(metrics: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let out: Vec<f64> = []
+    let list = metrics.field("tickIntervalsMs")?
+    while list.next_elem()? is .Some(ms) { out.push(ms.as_f64()?) }
+    if out.len() > SAMPLE_WINDOW || out.any({ ms => ms < 0.0 }) { fail std.json.Bad { at: 0, field: .Some("tickIntervalsMs"), expected: "at most $SAMPLE_WINDOW times", found: .Missing } }
+    out
+}

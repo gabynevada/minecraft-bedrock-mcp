@@ -1,0 +1,182 @@
+/// What became of each task, for a caller that never got its answer. Ported from
+/// `src/transport/operation-receipts.ts`, and read as `minecraft://operations/ID`.
+namespace bridge
+
+const MAX_RECEIPTS: u64 = 512
+const MAX_RECEIPT_BYTES: u64 = 16_777_216
+const RECEIPT_TTL_MS: i64 = 300_000
+/// What a receipt counts for besides the answer in it.
+const RECEIPT_BASE_BYTES: u64 = 256
+
+@derive(Copy, std.Eq)
+enum Fate { Pending, Completed, Unknown, NotStarted }
+
+fn Fate.name(f: Fate) -> str {
+    match f {
+        .Pending => "pending",
+        .Completed => "completed",
+        .Unknown => "unknown",
+        .NotStarted => "not_started",
+    }
+}
+
+struct TaskReceipt {
+    id: str
+    /// Who may read it.
+    owner: str
+    generation: Option<str>
+    /// The task changes nothing, so its receipt goes first when room is short.
+    read: bool
+    /// Its place among the changes that are not in doubt, which go next. 0 while it has none.
+    turn: u64 = 0
+    fate: Fate = Fate.Pending
+    created_ms: i64
+    expires_ms: i64
+    /// The pack's answer, as JSON text.
+    result: str = ""
+    /// The answer came but was not kept.
+    unkept: bool = false
+    bytes: u64 = RECEIPT_BASE_BYTES
+}
+
+/// The newest receipts, oldest first.
+struct Receipts {
+    kept: Vec<TaskReceipt> = []
+    bytes: u64 = 0
+    turns: u64 = 0
+    last_created_ms: i64 = 0
+}
+
+/// Searches from the newest, because most answers come soon.
+fn Receipts.find(r: Receipts, id: str) -> Option<u64> {
+    let i = r.kept.len()
+    while i > 0 {
+        i -= 1
+        if r.kept[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn Receipts.remove(mut r: Receipts, i: u64) {
+    if r.kept.try_remove(i) is .Some(gone) { r.bytes -= gone.bytes }
+}
+
+fn Receipts.next_turn(mut r: Receipts) -> u64 {
+    r.turns += 1
+    r.turns
+}
+
+/// Drops receipts that are too old at `now_ms`. All live equally long, so the oldest expire first.
+fn Receipts.expire(mut r: Receipts, now_ms: i64) {
+    while r.kept.len() > 0 && r.kept[0].expires_ms <= now_ms { r.remove(0) }
+}
+
+/// The settled change that has waited longest, if it is not `incoming`.
+fn Receipts.oldest_change(r: Receipts, incoming: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let turn = std.u64.MAX
+    for i in 0..r.kept.len() {
+        if r.kept[i].turn > 0 && r.kept[i].turn < turn {
+            turn = r.kept[i].turn
+            found = .Some(i)
+        }
+    }
+    if found is .Some(i) && r.kept[i].id == incoming { return .None }
+    found
+}
+
+/// Makes room: first reads go, then changes whose end is known, and only then those in doubt.
+fn Receipts.shrink(mut r: Receipts, incoming: str) {
+    while r.kept.len() > MAX_RECEIPTS || r.bytes > MAX_RECEIPT_BYTES {
+        r.remove(r.kept.find_index({ k => k.read }) ?? r.oldest_change(incoming) ?? 0)
+    }
+}
+
+/// Opens the receipt of a new task.
+fn Receipts.start(mut r: Receipts, id: str, owner: str, generation: Option<str>, read: bool, now_ms: i64) {
+    // A clock that jumps back must not hide an earlier expiry behind a later one.
+    r.last_created_ms = std.num.max(r.last_created_ms, now_ms)
+    let turn = if read { 0 } else { r.next_turn() }
+    r.bytes += RECEIPT_BASE_BYTES
+    r.kept.push(TaskReceipt {
+        id: id.clone(), owner: owner.clone(), generation: generation.clone(), read, turn
+        created_ms: now_ms, expires_ms: r.last_created_ms + RECEIPT_TTL_MS
+    })
+    r.expire(now_ms)
+    r.shrink(if read { "" } else { id })
+}
+
+/// Notes that a task ended without an answer.
+fn Receipts.settle(mut r: Receipts, id: str, fate: Fate) {
+    let i = r.find(id) ?? return
+    if r.kept[i].fate == .Completed { return }
+    r.kept[i].fate = fate
+    if fate == .Unknown { r.kept[i].turn = 0 } else if !r.kept[i].read && r.kept[i].turn == 0 { r.kept[i].turn = r.next_turn() }
+}
+
+fn has_member(c: std.json.Cursor, key: str) -> bool { member(c, key) is .Some(_) }
+
+/// Files an answer, even one that its caller no longer waits for.
+fn Receipts.complete(mut r: Receipts, id: str, generation: Option<str>, answer: str) {
+    let i = r.find(id) ?? return
+    let c = std.json.Cursor.new(answer)
+    let refused = (number_in(answer, "statusCode") ?? 0.0) < 0.0
+    if refused && is_set(c, "notStarted") {
+        r.settle(id, .NotStarted)
+        return
+    }
+    if r.kept[i].fate == .Completed || r.kept[i].generation != generation { return }
+    let was_pending = r.kept[i].fate == .Pending
+    r.kept[i].fate = .Completed
+    // The caller of a read already has what it asked for.
+    if r.kept[i].read && was_pending && !refused && has_member(c, "data") {
+        r.kept[i].unkept = true
+        return
+    }
+    if !r.kept[i].read && r.kept[i].turn == 0 { r.kept[i].turn = r.next_turn() }
+    if is_set(c, "detailUnavailable") { r.kept[i].unkept = true }
+    if answer.len() > MAX_RECEIPT_BYTES / 2 { r.kept[i].unkept = true } else {
+        r.kept[i].result = answer.clone()
+        r.kept[i].bytes += answer.len()
+        r.bytes += answer.len()
+    }
+    r.shrink("")
+}
+
+fn TaskReceipt.json(r: TaskReceipt) -> str {
+    let world: str = if r.generation is .Some(name) { std.json.encode(name) } else { "null" }
+    let out = "{\"id\":\"${r.id}\",\"generation\":$world,\"outcome\":\"${r.fate.name()}\",\"createdAt\":${r.created_ms},\"expiresAt\":${r.expires_ms}"
+    if r.unkept { out.push(",\"detailUnavailable\":true") }
+    if r.result.len() > 0 { out.push(",\"result\":${r.result}") }
+    out.push("}")
+    out
+}
+
+/// The receipt of a task as JSON text, if it is still there and `owner` may read it.
+fn Receipts.read(mut r: Receipts, id: str, owner: str, now_ms: i64) -> Option<str> {
+    r.expire(now_ms)
+    let i = r.find(id) ?? return .None
+    if r.kept[i].owner == owner { .Some(r.kept[i].json()) } else { .None }
+}
+
+/// The message of a failure whose receipt the caller can read.
+fn with_receipt(message: str, id: str) -> str { "$message. Reconcile receipt: minecraft://operations/$id" }
+
+/// Whether a task leaves the world as it is. Any kind not listed may change it.
+fn is_read_task(fields: str) -> bool {
+    for kind in ["\"type\":\"blockQueryOp\"", "\"type\":\"worldOp\"", "\"type\":\"playerOp\"", "\"type\":\"scoreboardOp\"", "\"type\":\"dimQuery\"", "\"type\":\"biomeOp\""] {
+        if fields.starts_with(kind) { return true }
+    }
+    for kind in ["\"type\":\"entityOp\",\"op\":\"query\"", "\"type\":\"entityOp\",\"op\":\"count\"", "\"type\":\"persistOp\",\"op\":\"get\"", "\"type\":\"persistOp\",\"op\":\"list_keys\""] {
+        if fields.starts_with(kind) { return true }
+    }
+    false
+}
+
+/// The `type` of a task.
+fn task_kind(fields: str) -> str {
+    let start = "\"type\":\""
+    if !fields.starts_with(start) { return "" }
+    let end = fields.find_from("\"", start.len()) catch { NotFound => return "" }
+    fields[start.len()..end].clone()
+}

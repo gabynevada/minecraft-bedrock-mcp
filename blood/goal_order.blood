@@ -1,0 +1,310 @@
+/// The actions that a policy may choose, the questions about them, and the check of an answer, as in
+/// `src/controller/tactical.ts` and `runtime.ts`.
+namespace bridge.goal
+
+/// How old an observation may be when an action rests on it.
+pub const OBSERVATION_WINDOW_MS: f64 = 1500.0
+const MAX_GUARD_AGE: str = "40"
+
+/// A native behavior. Empty members are left out.
+pub struct Behavior {
+    pub kind: str = ""
+    pub style: str = ""
+    pub registration: str = ""
+    pub escape_direction: str = ""
+    pub follow_distance: Option<f64> = .None
+    pub continuous: bool = false
+    pub maneuver: str = ""
+}
+
+/// What the pack must still find true. Empty members are left out.
+pub struct Guard {
+    generation: str = ""
+    agent_id: Option<str> = .None
+    tick: f64 = 0.0
+    safe_move: bool = false
+    /// The blocks that must stand there, as JSON.
+    blocks: str = ""
+    item: Option<(f64, str)> = .None
+    hunt: Option<(str, str)> = .None
+    /// The registration, the hit and who did it.
+    defense: Option<(str, str, str)> = .None
+}
+
+/// An action for the managed player (`AgentInput`). What is empty or missing is left out.
+pub struct Order {
+    pub action: str = ""
+    pub entity_id: Option<str> = .None
+    pub position: Option<bridge.render.Vec3> = .None
+    pub face: str = ""
+    pub slot: Option<f64> = .None
+    pub hotbar_slot: Option<f64> = .None
+    pub yaw: Option<f64> = .None
+    pub pitch: Option<f64> = .None
+    pub forward: Option<f64> = .None
+    pub duration_ms: Option<f64> = .None
+    pub speed: Option<f64> = .None
+    pub timeout_ms: Option<f64> = .None
+    pub behavior: Option<Behavior> = .None
+    pub guard: Option<Guard> = .None
+    /// Set by [[guarded]]: the request's ID and how long to wait for its end.
+    pub request_id: str = ""
+    pub wait_ms: f64 = 0.0
+    /// Whether the guard was there before the request had an ID, which puts it first in the JSON.
+    guard_first: bool = false
+}
+
+fn add_filled(mut out: str, name: str, value: str) { if value.len() > 0 { add_text(mut out, name, value) } }
+
+fn Behavior.json(b: Behavior) -> str {
+    let out: str = "{"
+    add_text(mut out, "kind", b.kind)
+    add_filled(mut out, "style", b.style)
+    add_text(mut out, "registration", b.registration)
+    add_filled(mut out, "escape_direction", b.escape_direction)
+    add_maybe(mut out, "follow_distance", b.follow_distance)
+    if b.continuous { add(mut out, "continuous", "true") }
+    add_filled(mut out, "maneuver", b.maneuver)
+    "$out}"
+}
+
+fn Guard.json(g: Guard) -> str {
+    let out: str = "{"
+    add_text(mut out, "generation", g.generation)
+    if g.agent_id is .Some(id) { add_text(mut out, "agent_id", id) }
+    add_number(mut out, "tick", g.tick)
+    add(mut out, "max_age_ticks", MAX_GUARD_AGE)
+    if g.safe_move { add(mut out, "safe_move", "true") }
+    if g.blocks.len() > 0 { add(mut out, "blocks", g.blocks) }
+    if g.item is .Some(i) { add(mut out, "item", "{\"slot\":${bridge.json_number(i.0)},\"fingerprint\":${quote(i.1)}}") }
+    if g.hunt is .Some(h) { add(mut out, "hunt", "{\"registration\":${quote(h.0)},\"quarry_id\":${quote(h.1)}}") }
+    if g.defense is .Some(d) { add(mut out, "defense", "{\"registration\":${quote(d.0)},\"event_id\":${quote(d.1)},\"attacker_id\":${quote(d.2)}}") }
+    "$out}"
+}
+
+/// The order as the pack takes it.
+pub fn Order.json(o: Order) -> str {
+    let out: str = "{"
+    add_text(mut out, "action", o.action)
+    if o.entity_id is .Some(id) { add_text(mut out, "entity_id", id) }
+    if o.position is .Some(p) { add(mut out, "position", bridge.point_json(p)) }
+    add_filled(mut out, "face", o.face)
+    add_maybe(mut out, "slot", o.slot)
+    add_maybe(mut out, "hotbar_slot", o.hotbar_slot)
+    add_maybe(mut out, "yaw", o.yaw)
+    add_maybe(mut out, "pitch", o.pitch)
+    add_maybe(mut out, "forward", o.forward)
+    add_maybe(mut out, "duration_ms", o.duration_ms)
+    add_maybe(mut out, "speed", o.speed)
+    add_maybe(mut out, "timeout_ms", o.timeout_ms)
+    if o.behavior is .Some(b) { add(mut out, "behavior", b.json()) }
+    let first = o.guard_first || o.request_id.len() == 0
+    if first && o.guard is .Some(g) { add(mut out, "guard", g.json()) }
+    if o.request_id.len() > 0 {
+        add_text(mut out, "request_id", o.request_id)
+        add_number(mut out, "wait_ms", o.wait_ms)
+    }
+    if !first && o.guard is .Some(g) { add(mut out, "guard", g.json()) }
+    "$out}"
+}
+
+fn Order.kind(o: Order) -> str { if o.behavior is .Some(b) { b.kind.clone() } else { "" } }
+
+/// The behavior's kind, or the action for one without a behavior.
+fn Order.name(o: Order) -> str { if o.behavior is .Some(b) { b.kind.clone() } else { o.action.clone() } }
+
+/// A guard on the world, the character and the age of the observation.
+fn Guard.on(v: Observation) -> Guard { Guard { generation: v.generation.clone(), agent_id: v.me.agent_id.clone(), tick: v.tick } }
+
+/// The order with an ID, and with the guard that every action of a goal has. `blocks` is JSON or empty.
+pub fn guarded(input: Order, v: Observation, request_id: str, wait_ms: f64, blocks: str) -> Order {
+    let out = input.clone()
+    let guard = Guard.on(v)
+    guard.safe_move = input.action == "move"
+    guard.blocks = blocks.clone()
+    if input.guard is .Some(own) {
+        let kept = own.clone()
+        kept.safe_move = guard.safe_move
+        kept.blocks = blocks.clone()
+        guard = move kept
+        out.guard_first = true
+    }
+    out.guard = .Some(move guard)
+    out.request_id = request_id.clone()
+    out.wait_ms = wait_ms
+    out
+}
+
+// ── Choices ────────────────────────────────────────────────────────────────
+
+/// One thing to do: an action with the item it needs. Without `input` it means to wait.
+pub struct Choice {
+    pub key: str = ""
+    pub description: str = ""
+    pub phase: str = ""
+    pub input: Option<Order> = .None
+    pub item: Option<Item> = .None
+    /// The hit that permits to strike back.
+    pub evidence: Option<Evidence> = .None
+    /// The quarry that permits to strike.
+    pub quarry: str = ""
+    /// The last sighting that a search goes to.
+    pub sighting: Option<Sighting> = .None
+    /// The blocks that must stand there, as JSON.
+    pub blocks: str = ""
+}
+
+pub struct Sighting { pub name: str = "", pub tick: f64 = 0.0 }
+
+pub struct Branch { pub name: str = "", pub choices: Vec<Choice> = [] }
+
+/// One question: what to tell the service, and each option's name and description.
+pub struct Question { pub id: str = "", pub instructions: str = "", pub options: Vec<(str, str)> = [] }
+
+/// What rules choose when there is nothing to weigh.
+pub enum Routine {
+    /// There is something to weigh.
+    Absent,
+    /// Keep watching.
+    Watch,
+    Take(Choice),
+}
+
+/// What a policy makes of an observation. `questions` start with `activity`, whose options name
+/// the other questions; each of those offers the choices of the branch with its name.
+pub struct Plan {
+    pub questions: Vec<Question> = []
+    pub branches: Vec<Branch> = []
+    /// What the service gets to know, as JSON.
+    pub state: str = "{}"
+    /// Why there is no plan, or empty.
+    pub reason: str = ""
+    /// The phase to report while there is nothing to do, or empty.
+    pub waiting: str = ""
+    pub routine: Routine = .Absent
+}
+
+/// Adds a choice, or replaces the one with the same key.
+fn put_choice(mut list: Vec<Choice>, move choice: Choice) {
+    if list.find_index({ c => c.key == choice.key }) is .Some(i) { list[i] = move choice } else { list.push(move choice) }
+}
+
+fn put_branch(mut list: Vec<Branch>, name: str, move choices: Vec<Choice>) {
+    if list.find_index({ b => b.name == name }) is .Some(i) {
+        list[i].choices = move choices
+    } else {
+        list.push(Branch { name: name.clone(), choices: move choices })
+    }
+}
+
+pub fn Plan.branch(p: Plan, name: str) -> Option<view Branch> from { p } {
+    p.branches.get_view(p.branches.find_index({ b => b.name == name }) ?? return .None)
+}
+
+pub fn Plan.question(p: Plan, id: str) -> Option<view Question> from { p } {
+    p.questions.get_view(p.questions.find_index({ q => q.id == id }) ?? return .None)
+}
+
+fn Branch.choice(b: Branch, key: str) -> Option<view Choice> from { b } {
+    b.choices.get_view(b.choices.find_index({ c => c.key == key }) ?? return .None)
+}
+
+fn Question.offers(q: Question, key: str) -> bool { q.options.any({ o => o.0 == key }) }
+
+/// Whether two choices mean the same action on the same target with the same item.
+fn Choice.is_like(a: Choice, b: Choice) -> bool {
+    let same_order = match a.input {
+        .None => b.input is .None,
+        .Some(x) => if b.input is .Some(y) { x.action == y.action && x.entity_id == y.entity_id && same_behavior(x.behavior, y.behavior) } else { false },
+    }
+    let same_item = match a.item {
+        .None => b.item is .None,
+        .Some(x) => if b.item is .Some(y) { x.slot == y.slot && x.fingerprint == y.fingerprint } else { false },
+    }
+    a.phase == b.phase && same_order && same_item
+}
+
+fn same_behavior(a: Option<Behavior>, b: Option<Behavior>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => if b is .Some(y) { x.kind == y.kind && x.style == y.style && x.maneuver == y.maneuver && x.escape_direction == y.escape_direction } else { false },
+    }
+}
+
+/// The same choice in a newer plan, or nothing when it is no longer offered. Branches may have
+/// changed places, so the action, target and item count, not the names.
+pub fn Plan.refresh(p: Plan, selected: Choice) -> Option<Choice> {
+    if p.reason.len() > 0 { return .None }
+    let activity = p.question("activity") ?? return .None
+    for option in activity.options {
+        let branch = p.branch(option.0) ?? continue
+        for choice in branch.choices { if choice.is_like(selected) { return .Some(choice.clone()) } }
+    }
+    .None
+}
+
+// ── Answers ────────────────────────────────────────────────────────────────
+
+/// The answer to one question.
+pub struct Decision {
+    pub choice: str = ""
+    pub confidence: f64 = 0.0
+    pub probabilities: Option<Vec<(str, f64)>> = .None
+    /// Set in an answer to a single question.
+    pub model: str = ""
+    pub input_tokens: Option<f64> = .None
+}
+
+/// The answers to all questions of a request, by the question's ID.
+pub struct Batch {
+    pub answers: Vec<(str, Decision)> = []
+    pub input_tokens: f64 = 0.0
+    pub model: Option<str> = .None
+}
+
+pub fn Decision.json(d: Decision) -> str {
+    let out: str = "{"
+    add_text(mut out, "choice", d.choice)
+    add_number(mut out, "confidence", d.confidence)
+    if d.probabilities is .Some(list) {
+        let each: str = "{"
+        for p in list { add_number(mut each, p.0, p.1) }
+        add(mut out, "probabilities", "$each}")
+    }
+    add_filled(mut out, "model", d.model)
+    add_maybe(mut out, "inputTokens", d.input_tokens)
+    "$out}"
+}
+
+pub fn Batch.answer(b: Batch, id: str) -> Option<view Decision> from { b } {
+    let i = b.answers.find_index({ a => a.0 == id }) ?? return .None
+    .Some(b.answers[i].1)
+}
+
+fn Decision.is_sure(d: Decision) -> bool { d.confidence >= 0.0 && d.confidence <= 1.0 }
+
+/// The choice that the service made: an offered activity and one of its offered options. Fails with
+/// `REASSESS_REQUESTED` or `INVALID_DECISION`.
+pub fn Plan.resolve(p: Plan, batch: Batch) -> Choice fails { Fault } {
+    let wrong = "INVALID_DECISION"
+    let activity = batch.answer("activity") ?? fail fault(wrong)
+    let offered = p.question("activity") ?? fail fault(wrong)
+    if !offered.offers(activity.choice) { fail fault(wrong) }
+    let action = batch.answer(activity.choice) ?? fail fault(wrong)
+    let question = p.question(activity.choice) ?? fail fault(wrong)
+    // The confidence says how strong the preference is. It is no permission, so any will do.
+    if !question.offers(action.choice) || !activity.is_sure() || !action.is_sure() { fail fault(wrong) }
+    if action.choice == "reassess" { fail fault("REASSESS_REQUESTED") }
+    let branch = p.branch(activity.choice) ?? fail fault(wrong)
+    let choice = branch.choice(action.choice) ?? fail fault(wrong)
+    choice.to_owned()
+}
+
+/// Whether only a person or a planner can help. A new observation cannot.
+pub fn needs_intervention(reason: str) -> bool {
+    match reason {
+        "RESULT_UNKNOWN" | "ACTION_PENDING" | "JEV_AUTH_ERROR" | "JEV_REQUEST_REJECTED" | "DECISION_INPUT_TOO_LARGE" => true,
+        "INVALID_QUESTIONS" | "JEV_INVALID_RESPONSE" | "JEV_INVALID_DECISION" | "BATCH_PROVIDER_UNAVAILABLE" => true,
+        _ => false,
+    }
+}

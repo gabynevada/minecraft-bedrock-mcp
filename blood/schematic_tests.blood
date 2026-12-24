@@ -1,0 +1,158 @@
+/// Unit tests of `schematic` and of how fills are merged, without a pack. `parity/schematic.ts`
+/// compares the whole tool with the TypeScript bridge.
+namespace bridge
+
+priv fn at_spot(x: i64, y: i64, z: i64) -> geometry.Spot { geometry.Spot { x, y, z } }
+
+priv fn brick_of(a: geometry.Spot, b: geometry.Spot) -> geometry.Brick { geometry.Brick.between(a, b) }
+
+priv fn states_of(text: str) -> Fields { read_args(text, "states") catch { BadArgs { .. } => Fields {} } }
+
+/// A volume of one row along x, with a palette entry for each name.
+priv fn row_of(blocks: Vec<(str, str)>) -> render.Volume {
+    let v = render.Volume {
+        origin: render.Cell { x: 0, y: 64, z: 0 }, size: render.Cell { x: blocks.len().to_i64(), y: 1, z: 1 }, indices: [], palette: []
+    }
+    for b in blocks {
+        v.palette.push(render.BlockKind { id: b.0.clone(), states: b.1.clone() })
+        v.indices.push(v.palette.len().to_u16())
+    }
+    v
+}
+
+test "names sort as localeCompare sorts them" {
+    let names: Vec<str> = ["ba", "b1", "b_a", "b:a", "B1", "a", "b-a", "ab", "Ab", "aB"]
+    names.sort_by({ a, b => compare_names(a, b) })
+    assert names == ["a", "ab", "aB", "Ab", "b_a", "b-a", "b:a", "b1", "B1", "ba"]
+    assert states_of(r#"{"b":1,"10":2,"a":3,"9":4,"01":5}"#).sorted().json() == r#"{"9":4,"10":2,"01":5,"a":3,"b":1}"#
+}
+
+test "the last of overlapping boxes wins, however far apart they are" {
+    let far: i64 = 9_000_000_000
+    for gap in [0i64, 40, far] {
+        let pieces: Vec<geometry.Piece> = [
+            geometry.Piece { kind: 0, brick: brick_of(at_spot(0, 0, 0), at_spot(4, 0, 0)) },
+            geometry.Piece { kind: 1, brick: brick_of(at_spot(2, 0, 0), at_spot(2, 0, 0)) },
+            geometry.Piece { kind: 2, brick: brick_of(at_spot(5 + gap, 7, 9), at_spot(5 + gap, 7, 9)) },
+            geometry.Piece { kind: 2, brick: brick_of(at_spot(5 + gap, 7, 9), at_spot(5 + gap, 8, 9)) },
+        ]
+        let shares = geometry.resolve(pieces)
+        assert shares.len() == 3 && shares[0].kind == 0 && shares[1].kind == 1 && shares[2].kind == 2
+        assert shares[0].bricks == [brick_of(at_spot(0, 0, 0), at_spot(1, 0, 0)), brick_of(at_spot(3, 0, 0), at_spot(4, 0, 0))]
+        assert shares[1].lead == 1 && shares[2].lead == 3 && shares[2].bricks.len() == 1
+    }
+}
+
+test "a long chain of boxes gives the same fills as its cells" {
+    let pieces: Vec<geometry.Piece> = []
+    for i in 0..400i64 {
+        pieces.push(geometry.Piece { kind: (i % 3).to_u32(), brick: brick_of(at_spot(i * 2, i % 100 * 2, i * 2), at_spot(i * 2 + 2, i % 100 * 2 + 2, i * 2 + 2)) })
+    }
+    let blocks: u64 = 0
+    for share in geometry.resolve(pieces) {
+        for i in 1..share.bricks.len() { assert geometry.compare_starts(share.bricks[i - 1], share.bricks[i]) == .Less }
+        blocks += share.bricks.fold(0u64, { sum, b => sum + b.cells() })
+    }
+    // Each box shares one corner with the next, except where the chain starts again at the bottom.
+    assert blocks == 400 * 27 - 396
+}
+
+test "runs fill whole layers, whole rows and what is left" {
+    let out: Vec<geometry.Brick> = []
+    geometry.run_bricks(mut out, 2, 23, at_spot(3, 3, 2), at_spot(0, 0, 0))
+    assert out.len() == 5 && out.fold(0u64, { sum, b => sum + b.cells() }) == 21
+    assert out[2] == brick_of(at_spot(0, 1, 0), at_spot(2, 2, 1))
+}
+
+test "a grid of runs turns like single positions" {
+    let runs: Vec<geometry.Run> = [geometry.Run { count: 1, slot: 0 }, geometry.Run { count: 5, slot: 1 }]
+    for quarters in 0..4u64 {
+        for mirror_x in [false, true] {
+            let turn = geometry.Quarter { quarters, mirror_x }
+            let grid = geometry.Grid.of_runs(runs, at_spot(3, 1, 2), [0, 7], turn)
+            let blocks: u64 = 0
+            let hole = turn.spot(at_spot(0, 0, 0), brick_of(at_spot(0, 0, 0), at_spot(2, 0, 1))) ?? at_spot(9, 9, 9)
+            let _ = grid.sweep(100, { slot, b =>
+                blocks += b.cells()
+                assert slot == 7 && !b.near(brick_of(hole, hole), 0)
+            })
+            assert blocks == 5
+        }
+    }
+    let beyond = brick_of(at_spot(SAFE_INT - 1, 0, 0), at_spot(SAFE_INT, 0, 40))
+    assert geometry.Quarter { quarters: 1 }.spot(at_spot(SAFE_INT, 0, 0), beyond) is .None
+}
+
+test "a large box splits along its longest side" {
+    let out: Vec<geometry.Brick> = []
+    brick_of(at_spot(0, 0, 0), at_spot(39_999, 0, 1)).split(32_768, mut out)
+    assert out.len() == 4 && out[1].from.x == 10_000 && out.all({ b => b.cells() == 20_000 })
+}
+
+test "either name of a state sets the other on slabs, chests and gates" {
+    let tries: [(str, str, str, str); 4] = [
+        ("oak_slab", r#"{"top_slot_bit":false,"minecraft:vertical_half":"bottom"}"#, r#"{"minecraft:vertical_half":"top"}"#, r#"{"top_slot_bit":true,"minecraft:vertical_half":"top"}"#),
+        ("chest", r#"{"facing_direction":2,"minecraft:cardinal_direction":"north"}"#, r#"{"facing_direction":4}"#, r#"{"facing_direction":2,"minecraft:cardinal_direction":"north"}"#),
+        ("observer", r#"{"facing_direction":0,"minecraft:facing_direction":"down"}"#, r#"{"minecraft:facing_direction":"south"}"#, r#"{"facing_direction":4,"minecraft:facing_direction":"west"}"#),
+        ("fence_gate", r#"{"direction":0,"minecraft:cardinal_direction":"south"}"#, "{}", r#"{"direction":1,"minecraft:cardinal_direction":"west"}"#),
+    ]
+    for (name, usual, supplied, wanted) in tries {
+        let block = "minecraft:$name"
+        let turned = try {
+            turn_states(geometry.Quarter { quarters: 1 }, block, merge_states(block, states_of(usual), states_of(supplied))?)?
+        } catch { Halted { .. } => Fields {} }
+        assert turned.json() == wanted
+    }
+}
+
+test "either name of a door's direction sets the other" {
+    let usual = states_of(r#"{"direction":0,"minecraft:cardinal_direction":"south"}"#)
+    let by_name = merge_states("minecraft:oak_door", usual, states_of(r#"{"minecraft:cardinal_direction":"north"}"#)) catch { Halted { .. } => Fields {} }
+    assert by_name.raw("direction") == .Some("2")
+    let turned = turn_states(geometry.Quarter { quarters: 1 }, "minecraft:oak_door", by_name) catch { Halted { .. } => Fields {} }
+    assert turned.json() == r#"{"direction":3,"minecraft:cardinal_direction":"east"}"#
+    let why = try {
+        let _ = merge_states("minecraft:oak_door", usual, states_of(r#"{"direction":1,"minecraft:cardinal_direction":"north"}"#))?
+        ""
+    } catch { Halted { why } => why.clone() }
+    assert why == "Conflicting direction and minecraft:cardinal_direction on minecraft:oak_door"
+}
+
+test "a state with an unknown meaning stops a turn" {
+    let turn = geometry.Quarter { quarters: 2 }
+    for (block, states) in [("minecraft:rail", r#"{"rail_direction":0}"#), ("a:b", "{}"), ("minecraft:chest", r#"{"minecraft:cardinal_direction":"constructor"}"#)] {
+        let stopped = try { let _ = turn_states(turn, block, states_of(states))?; false } catch { Halted { .. } => true }
+        assert stopped
+    }
+}
+
+test "restoring one half of a bed takes the other half too" {
+    let foot = r#"{"direction":3,"head_piece_bit":false}"#
+    let head = r#"{"direction":3,"head_piece_bit":true}"#
+    let before = row_of([("minecraft:red_bed", foot), ("minecraft:red_bed", head.clone()), ("minecraft:stone", "{}")])
+    let after = row_of([("minecraft:air", "{}"), ("minecraft:red_bed", head), ("minecraft:stone", "{}")])
+    let changes = volume_differences(after, before)
+    assert changes == [0]
+    assert select_restored(before, after, changes).indices == [1u16, 2, 0]
+}
+
+test "checkpoints expire, fill up and belong to one call at a time" {
+    let s = State.new("secret", "run")
+    let v = row_of([("minecraft:stone", "{}")])
+    let b = Bounds { min: v.origin, max: v.origin }
+    for i in 0..8u64 { s.keep_checkpoint(Checkpoint { id: "$i", expires_ms: 1000 + i.to_i64(), bounds: b, original: v.clone() }, 0)? }
+    let full = try { s.keep_checkpoint(Checkpoint { id: "x", expires_ms: 9, bounds: b, original: v.clone() }, 0)?; false } catch { Halted { .. } => true }
+    assert full
+    assert s.borrow_checkpoint("7", 1000)?.is_some() && s.borrow_checkpoint("7", 1000)?.is_none()
+    let gone = try { let _ = s.borrow_checkpoint("0", 1000)?; false } catch { Halted { .. } => true }
+    assert gone && s.checkpoints.len() == 7
+    s.connected = true
+    s.disconnect("test")
+    assert s.checkpoints.len() == 0
+}
+
+test "runs are read quickly or slowly, with the same result" {
+    let quick = quick_runs(" [[1,0] , [ 20,3 ]]\n") ?? []
+    assert quick == slow_runs("[[1.0,0],[2e1,3]]")? && quick.len() == 2
+    for text in ["[]", "[[1,0]", "[[01,0]]", "[[1,0],]", "[[1.0,0]]", "[[1,-1]]", "[[123456789,0]]", "[[1,0]] x"] { assert quick_runs(text) is .None }
+}

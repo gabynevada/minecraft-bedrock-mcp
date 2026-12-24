@@ -1,0 +1,389 @@
+/// The arguments of the `agent` tool and of physical actions elsewhere: their JSON schemas and their
+/// checks. Ported from `src/agent/schema.ts`.
+///
+/// The pack compares the text of an action when a request is sent again, so a checked action has its
+/// members in the order of the TypeScript schema, however the caller wrote them.
+namespace bridge
+
+const MAX_BATCH_ACTIONS: u64 = 64
+const MAX_GUARD_BLOCKS: u64 = 4
+const BLOCK_FACES: [str; 6] = ["Up", "Down", "North", "South", "East", "West"]
+/// Actions that change nothing, so they need no request ID and nobody waits for their end.
+const READING_ACTIONS: [str; 3] = ["status", "list", "inventory"]
+
+// ── Schemas ────────────────────────────────────────────────────────────────
+
+const NAME_SCHEMA: str = r#"{"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"}"#
+const AGENT_ID_SCHEMA: str = r#"{"type":"string","minLength":1,"maxLength":80}"#
+const NEVER_SCHEMA: str = r#"{"not":{}}"#
+const PLACE_SCHEMA: str = r#"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"],"additionalProperties":false}"#
+const SAFE_SCHEMA: str = r#"{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}"#
+const BLOCK_PLACE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"x\":$SAFE_SCHEMA,\"y\":$SAFE_SCHEMA,\"z\":$SAFE_SCHEMA},\"required\":[\"x\",\"y\",\"z\"],\"additionalProperties\":false}"
+const SHADE_SCHEMA: str = r#"{"type":"number","minimum":0,"maximum":1}"#
+const APPEARANCE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"arm_size\":{\"type\":\"string\",\"enum\":[\"Slim\",\"Wide\"]},\"skin_color\":{\"type\":\"object\",\"properties\":{\"red\":$SHADE_SCHEMA,\"green\":$SHADE_SCHEMA,\"blue\":$SHADE_SCHEMA},\"required\":[\"red\",\"green\",\"blue\"],\"additionalProperties\":false}},\"additionalProperties\":false}"
+const SHORT_ID_SCHEMA: str = r#"{"type":"string","minLength":1,"maxLength":128}"#
+const STATES_SCHEMA: str = r#"{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":["string","number","boolean"]}}"#
+const GUARD_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"generation\":$SHORT_ID_SCHEMA,\"agent_id\":$AGENT_ID_SCHEMA,\"tick\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9007199254740991},\"max_age_ticks\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":40},\"blocks\":{\"maxItems\":4,\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"position\":{\"$$ref\":\"#/$$defs/place\"},\"block\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256},\"states\":$STATES_SCHEMA},\"required\":[\"position\",\"block\"],\"additionalProperties\":false}},\"safe_move\":{\"type\":\"boolean\"},\"item\":{\"type\":\"object\",\"properties\":{\"slot\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":35},\"fingerprint\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096}},\"required\":[\"slot\",\"fingerprint\"],\"additionalProperties\":false},\"defense\":{\"type\":\"object\",\"properties\":{\"registration\":$SHORT_ID_SCHEMA,\"event_id\":$SHORT_ID_SCHEMA,\"attacker_id\":$SHORT_ID_SCHEMA},\"required\":[\"registration\",\"event_id\",\"attacker_id\"],\"additionalProperties\":false}},\"required\":[\"generation\",\"agent_id\",\"tick\",\"max_age_ticks\"],\"additionalProperties\":false}"
+const FACE_SCHEMA: str = r#"{"type":"string","enum":["Up","Down","North","South","East","West"]}"#
+const PACE_SCHEMA: str = r#"{"type":"number","minimum":0.1,"maximum":1}"#
+const HOLD_SCHEMA: str = r#"{"type":"integer","minimum":50,"maximum":5000}"#
+
+/// The definitions that the schemas of actions refer to.
+fn action_defs() -> str {
+    "\"name\":$NAME_SCHEMA,\"agentId\":$AGENT_ID_SCHEMA,\"place\":$PLACE_SCHEMA,\"blockPlace\":$BLOCK_PLACE_SCHEMA,\"look\":$APPEARANCE_SCHEMA,\"guard\":$GUARD_SCHEMA,\"face\":$FACE_SCHEMA,\"pace\":$PACE_SCHEMA,\"requestId\":$SHORT_ID_SCHEMA,\"wait\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":31000},\"limit\":{\"type\":\"integer\",\"minimum\":100,\"maximum\":30000},\"slot\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":35},\"entity\":{\"type\":\"string\",\"minLength\":1},\"step\":${any_schema(action_shapes([("wait_ms?", schema_ref("wait"))]).map({ shape => shape.schema("") }))}"
+}
+
+fn schema_ref(name: str) -> str { "{\"$$ref\":\"#/$$defs/$name\"}" }
+fn any_schema(branches: Vec<str>) -> str { "{\"anyOf\":[${std.text.join(branches, ",")}]}" }
+
+/// The members of one kind of action. A name that ends in `?` is optional.
+struct ActionShape { action: str, members: Vec<(str, str)> }
+
+fn object_schema(members: Vec<(str, str)>) -> str {
+    let (properties, required): (Vec<str>, Vec<str>) = ([], [])
+    for (given, schema) in members {
+        let optional = given.ends_with("?")
+        let name: str = if optional { given[..given.len() - 1].clone() } else { given.clone() }
+        properties.push("\"$name\":$schema")
+        if !optional { required.push("\"$name\"") }
+    }
+    let needed: str = if required.len() > 0 { ",\"required\":[${std.text.join(required, ",")}]" } else { "" }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}}$needed,\"additionalProperties\":false}"
+}
+
+/// The schema of an action for the player that `selector` names: `agent`, `agent_id`, or neither.
+fn ActionShape.schema(shape: ActionShape, selector: str) -> str {
+    let members: Vec<(str, str)> = [("action", "{\"type\":\"string\",\"const\":\"${shape.action}\"}")]
+    for (name, schema) in shape.members { members.push((name.clone(), schema.clone())) }
+    if selector.len() > 0 { members.append_cloned(selector_members(selector == "agent")) }
+    object_schema(members)
+}
+
+/// A call names a player by its name or by its ID, never by both.
+fn selector_members(by_name: bool) -> Vec<(str, str)> {
+    if by_name { [("agent", schema_ref("name")), ("agent_id?", NEVER_SCHEMA)] } else { [("agent?", NEVER_SCHEMA), ("agent_id", schema_ref("agentId"))] }
+}
+
+fn ActionShape.selected(shape: ActionShape) -> str { any_schema([shape.schema("agent"), shape.schema("agent_id")]) }
+
+/// Every physical action. `common` are the members that all of them have.
+fn action_shapes(common: Vec<(str, str)>) -> Vec<ActionShape> {
+    let guarded = common.clone()
+    guarded.push(("guard?", schema_ref("guard")))
+    let out: Vec<ActionShape> = []
+    let kinds: Vec<(str, Vec<(str, str)>)> = [
+        ("navigate", [("timeout_ms?", schema_ref("limit")), ("position", schema_ref("place")), ("speed?", schema_ref("pace")), ("tolerance?", schema_ref("pace"))])
+        ("move", [("forward", "{\"type\":\"number\",\"minimum\":-1,\"maximum\":1}"), ("strafe?", "{\"default\":0,\"type\":\"number\",\"minimum\":-1,\"maximum\":1}"), ("speed?", schema_ref("pace")), ("duration_ms", HOLD_SCHEMA)])
+        ("turn", [("position", schema_ref("place"))])
+        ("turn", [("entity_id", schema_ref("entity"))])
+        ("turn", [("yaw", "{\"type\":\"number\",\"minimum\":-180,\"maximum\":180}"), ("pitch?", "{\"type\":\"number\",\"minimum\":-89,\"maximum\":89}")])
+        ("jump", [])
+        ("equip", [("slot", schema_ref("slot")), ("hotbar_slot?", "{\"type\":\"integer\",\"minimum\":0,\"maximum\":8}")])
+        ("mine", [("timeout_ms?", schema_ref("limit")), ("position", schema_ref("blockPlace"))])
+        ("place", [("position", "{\"$$ref\":\"#/$$defs/blockPlace\",\"description\":\"Support block; place against face\"}"), ("slot?", "{\"type\":\"integer\",\"minimum\":0,\"maximum\":8}"), ("face", schema_ref("face"))])
+        ("interact", [("position?", schema_ref("blockPlace")), ("face?", schema_ref("face"))])
+        ("interact", [("entity_id", schema_ref("entity")), ("face?", schema_ref("face"))])
+        ("attack", [("entity_id?", schema_ref("entity"))])
+        ("use", [("item_use?", "{\"type\":\"string\",\"const\":\"consume\"}"), ("duration_ms", HOLD_SCHEMA)])
+        ("use", [("item_use", "{\"type\":\"string\",\"const\":\"bow\"}"), ("entity_id", schema_ref("entity")), ("duration_ms", "{\"type\":\"integer\",\"minimum\":1200,\"maximum\":5000}")])
+    ]
+    for (action, own) in kinds {
+        let members = guarded.clone()
+        members.append_cloned(own)
+        out.push(ActionShape { action: action.clone(), members })
+    }
+    out.push(ActionShape { action: "respawn", members: common.clone() })
+    out
+}
+
+/// The schema of the `agent` tool. A restricted caller can neither choose where a player appears nor
+/// take one out of the world.
+fn agent_schema(restricted: bool) -> str {
+    let common: Vec<(str, str)> = [("request_id?", schema_ref("requestId")), ("wait_ms?", schema_ref("wait"))]
+    let spawn: Vec<(str, str)> = if restricted { [] } else { [("spawn?", schema_ref("place"))] }
+    let created = common.clone()
+    created.push(("name", schema_ref("name")))
+    created.append_cloned(spawn)
+    created.push(("appearance?", schema_ref("look")))
+    let step = any_schema([
+        schema_ref("step")
+        ActionShape { action: "appearance", members: [("wait_ms?", schema_ref("wait")), ("appearance", schema_ref("look"))] }.schema("")
+        ActionShape { action: "rename", members: [("wait_ms?", schema_ref("wait")), ("name", schema_ref("name"))] }.schema("")
+    ])
+    let shapes = action_shapes(common)
+    let others: Vec<(str, Vec<(str, str)>)> = [
+        ("appearance", [("appearance", schema_ref("look"))])
+        ("join", spawn.clone())
+        ("rename", [("name", schema_ref("name"))])
+        ("stop", [])
+        ("batch", [("steps", "{\"minItems\":1,\"maxItems\":$MAX_BATCH_ACTIONS,\"type\":\"array\",\"items\":$step}")])
+        ("leave", [])
+        ("remove", [])
+    ]
+    for (action, own) in others {
+        if restricted && (action == "leave" || action == "remove") { continue }
+        let members = common.clone()
+        members.append_cloned(own)
+        shapes.push(ActionShape { action: action.clone(), members })
+    }
+    shapes.push(ActionShape { action: "inventory", members: [] })
+    shapes.push(ActionShape { action: "status", members: [("action_id?", schema_ref("requestId"))] })
+    let branches: Vec<str> = [
+        ActionShape { action: "list", members: [] }.schema("")
+        ActionShape { action: "release", members: [] }.schema("")
+        ActionShape { action: "create", members: created }.schema("")
+    ]
+    for shape in shapes { branches.push(shape.selected()) }
+    "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(branches, ",")}],\"$$defs\":{${action_defs()}}}"
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+/// Collects the checked members of an object in the order of its schema.
+struct ArgReader { given: Fields, known: Vec<str> = [], out: Fields = Fields {} }
+
+fn ArgReader.of(raw: str, at: str) -> ArgReader fails { BadArgs } { ArgReader { given: read_args(raw, at)? } }
+
+fn ArgReader.keep(mut r: ArgReader, name: str, move value: Option<str>) {
+    r.known.push(name.clone())
+    if value is .Some(text) { r.out.set(name, text) }
+}
+
+/// Keeps the member that every action has.
+fn ArgReader.required(mut r: ArgReader, name: str, move value: Option<str>) fails { BadArgs } {
+    r.keep(name, .Some(need(value, name)?))
+}
+
+fn ArgReader.number(r: ArgReader, name: str, low: f64, high: f64) -> Option<str> fails { BadArgs } {
+    if r.given.number(name, low, high)? is .Some(x) { .Some(js_number(x)) } else { .None }
+}
+
+fn ArgReader.whole(r: ArgReader, name: str, low: i64, high: i64) -> Option<str> fails { BadArgs } {
+    if r.given.whole(name, low, high)? is .Some(n) { .Some("$n") } else { .None }
+}
+
+/// A text of 1 to `most` characters.
+fn ArgReader.text(r: ArgReader, name: str, most: u64) -> Option<str> fails { BadArgs } {
+    if r.given.raw(name) is .None { return .None }
+    .Some(quoted(short_text(r.given, name, most)?))
+}
+
+fn ArgReader.word(r: ArgReader, name: str, among: [str]) -> Option<str> fails { BadArgs } {
+    if r.given.word(name, among)? is .Some(word) { .Some(quoted(word)) } else { .None }
+}
+
+fn ArgReader.name(r: ArgReader, name: str) -> Option<str> fails { BadArgs } {
+    let text = r.given.text(name)? ?? return .None
+    if !is_plain_name(text, 32) { fail BadArgs { why: "$name: Invalid string: must match pattern /^[A-Za-z0-9_-]{1,32}$/" } }
+    .Some(quoted(text))
+}
+
+fn ArgReader.place(r: ArgReader, name: str, whole: bool) -> Option<str> fails { BadArgs } {
+    .Some(read_place_of(r.given.raw(name) ?? return .None, name, whole)?)
+}
+
+/// The checked object, which must have no other members.
+fn ArgReader.done(r: ArgReader) -> Fields fails { BadArgs } {
+    r.given.only(r.known)?
+    r.out.clone()
+}
+
+/// A checked `{"x":..,"y":..,"z":..}` as JSON text. `whole` asks for a block's place.
+fn read_place_of(raw: str, at: str, whole: bool) -> str fails { BadArgs } {
+    let r = ArgReader.of(raw, at)?
+    for axis in ["x", "y", "z"] {
+        r.required(axis, if whole { r.whole(axis, -SAFE_INT, SAFE_INT)? } else { r.number(axis, -std.f64.MAX, std.f64.MAX)? })?
+    }
+    r.done()?.json()
+}
+
+/// The checked elements of an array, as JSON text.
+fn read_list(raw: str, name: str, least: u64, most: u64, read: (str, str) -> str fails E) -> str fails { BadArgs, E } {
+    let items: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { fail BadArgs { why: "$name: Invalid input: expected array" } }
+        while list.next_elem()? is .Some(item) {
+            if items.len() == most { fail BadArgs { why: "$name: Too big: expected array to have <=$most items" } }
+            items.push(std.text.from_utf8_lossy(item.raw()?))
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadArgs { why: "$name: Invalid JSON" },
+        BadArgs { why } => fail BadArgs { why },
+    }
+    if items.len() < least { fail BadArgs { why: "$name: Too small: expected array to have >=$least items" } }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(read(items[i], "$name.$i")?) }
+    json_list(out)
+}
+
+/// Block states as a JavaScript object holds them.
+fn read_free_states(raw: str, at: str) -> str fails { BadArgs } {
+    let given = read_args(raw, at)?
+    let known = Fields {}
+    // JavaScript cannot hold a member of this name, so the TypeScript schema leaves it out.
+    for name in given.names { if name != "__proto__" { known.set(name, given.raw(name) ?? "null") } }
+    state_values(known, at)?.listed().json()
+}
+
+fn read_guard_block(raw: str, at: str) -> str fails { BadArgs } {
+    let r = ArgReader.of(raw, at)?
+    r.required("position", r.place("position", false)?)?
+    r.required("block", r.text("block", 256)?)?
+    r.keep("states", if r.given.raw("states") is .Some(states) { .Some(read_free_states(states, "states")?) } else { .None })
+    r.done()?.json()
+}
+
+/// What must still be true of the world when an action begins.
+fn read_guard(raw: str) -> str fails { BadArgs } {
+    let r = ArgReader.of(raw, "guard")?
+    r.required("generation", r.text("generation", 128)?)?
+    r.required("agent_id", r.text("agent_id", 80)?)?
+    r.required("tick", r.whole("tick", 0, SAFE_INT)?)?
+    r.required("max_age_ticks", r.whole("max_age_ticks", 1, 40)?)?
+    r.keep("blocks", if r.given.raw("blocks") is .Some(list) { .Some(read_list(list, "blocks", 0, MAX_GUARD_BLOCKS, { item, at => read_guard_block(item, at)? })?) } else { .None })
+    r.keep("safe_move", if r.given.flag("safe_move")? is .Some(on) { .Some("$on") } else { .None })
+    if r.given.raw("item") is .Some(held) {
+        let item = ArgReader.of(held, "item")?
+        item.required("slot", item.whole("slot", 0, 35)?)?
+        item.required("fingerprint", item.text("fingerprint", 4096)?)?
+        r.keep("item", .Some(item.done()?.json()))
+    }
+    if r.given.raw("defense") is .Some(claim) {
+        let defense = ArgReader.of(claim, "defense")?
+        for name in ["registration", "event_id", "attacker_id"] { defense.required(name, defense.text(name, 128)?)? }
+        r.keep("defense", .Some(defense.done()?.json()))
+    }
+    r.done()?.json()
+}
+
+fn read_appearance(raw: str) -> str fails { BadArgs } {
+    let r = ArgReader.of(raw, "appearance")?
+    r.keep("arm_size", r.word("arm_size", ["Slim", "Wide"])?)
+    if r.given.raw("skin_color") is .Some(color) {
+        let shades = ArgReader.of(color, "skin_color")?
+        for shade in ["red", "green", "blue"] { shades.required(shade, shades.number(shade, 0.0, 1.0)?)? }
+        r.keep("skin_color", .Some(shades.done()?.json()))
+    }
+    r.done()?.json()
+}
+
+const PHYSICAL_ACTIONS: [str; 11] = ["navigate", "move", "turn", "jump", "equip", "mine", "place", "interact", "attack", "use", "respawn"]
+
+/// Reads the members of a physical action after the common ones.
+fn read_physical(mut r: ArgReader, action: str) fails { BadArgs } {
+    if action == "respawn" { return }
+    r.keep("guard", if r.given.raw("guard") is .Some(guard) { .Some(read_guard(guard)?) } else { .None })
+    match action {
+        "navigate" => {
+            r.keep("timeout_ms", r.whole("timeout_ms", 100, 30_000)?)
+            r.required("position", r.place("position", false)?)?
+            r.keep("speed", r.number("speed", 0.1, 1.0)?)
+            r.keep("tolerance", r.number("tolerance", 0.1, 1.0)?)
+        },
+        "move" => {
+            r.required("forward", r.number("forward", -1.0, 1.0)?)?
+            r.keep("strafe", .Some(r.number("strafe", -1.0, 1.0)? ?? "0"))
+            r.keep("speed", r.number("speed", 0.1, 1.0)?)
+            r.required("duration_ms", r.whole("duration_ms", 50, 5000)?)?
+        },
+        "turn" => if r.given.raw("position") is .Some(_) {
+            r.required("position", r.place("position", false)?)?
+        } else if r.given.raw("entity_id") is .Some(_) {
+            r.required("entity_id", r.text("entity_id", std.u64.MAX)?)?
+        } else {
+            r.required("yaw", r.number("yaw", -180.0, 180.0)?)?
+            r.keep("pitch", r.number("pitch", -89.0, 89.0)?)
+        },
+        "equip" => {
+            r.required("slot", r.whole("slot", 0, 35)?)?
+            r.keep("hotbar_slot", r.whole("hotbar_slot", 0, 8)?)
+        },
+        "mine" => {
+            r.keep("timeout_ms", r.whole("timeout_ms", 100, 30_000)?)
+            r.required("position", r.place("position", true)?)?
+        },
+        "place" => {
+            r.required("position", r.place("position", true)?)?
+            r.keep("slot", r.whole("slot", 0, 8)?)
+            r.required("face", r.word("face", BLOCK_FACES)?)?
+        },
+        "interact" => {
+            if r.given.raw("entity_id") is .Some(_) { r.required("entity_id", r.text("entity_id", std.u64.MAX)?)? } else {
+                r.keep("position", r.place("position", true)?)
+            }
+            r.keep("face", r.word("face", BLOCK_FACES)?)
+        },
+        "attack" => r.keep("entity_id", r.text("entity_id", std.u64.MAX)?),
+        "use" => {
+            let kind = r.word("item_use", ["consume", "bow"])?
+            let is_bow = kind == .Some("\"bow\"")
+            r.keep("item_use", kind)
+            if is_bow { r.required("entity_id", r.text("entity_id", std.u64.MAX)?)? }
+            r.required("duration_ms", r.whole("duration_ms", if is_bow { 1200 } else { 50 }, 5000)?)?
+        },
+        _ => {},
+    }
+}
+
+/// A physical action as a step of a job, or of a batch if `batch`, which may also change how the
+/// player looks and what it is called.
+fn read_action_step(raw: str, at: str, batch: bool) -> str fails { BadArgs } {
+    let r = ArgReader.of(raw, at)?
+    let known: Vec<str> = []
+    for name in PHYSICAL_ACTIONS { known.push(name.clone()) }
+    if batch {
+        known.push("appearance")
+        known.push("rename")
+    }
+    let action = need(r.given.word("action", known)?, "action")?
+    r.keep("action", .Some(quoted(action)))
+    r.keep("wait_ms", r.whole("wait_ms", 0, 31_000)?)
+    match action {
+        "appearance" => r.required("appearance", .Some(read_appearance(need(r.given.raw("appearance"), "appearance")?)?))?,
+        "rename" => r.required("name", r.name("name")?)?,
+        _ => read_physical(mut r, action)?,
+    }
+    r.done()?.json()
+}
+
+/// Reads the arguments of the `agent` tool. A restricted caller has fewer actions.
+fn read_agent_args(args: Fields, restricted: bool) -> Fields fails { BadArgs } {
+    let r = ArgReader { given: args.clone() }
+    let known: Vec<str> = []
+    for name in PHYSICAL_ACTIONS { known.push(name.clone()) }
+    for name in ["list", "release", "create", "inventory", "appearance", "status", "join", "rename", "stop", "batch"] { known.push(name.clone()) }
+    if !restricted { for name in ["leave", "remove"] { known.push(name.clone()) } }
+    let action = need(r.given.word("action", known)?, "action")?
+    r.keep("action", .Some(quoted(action)))
+    if action == "list" || action == "release" { return r.done()? }
+    if !is_among(["inventory", "status"], action) {
+        r.keep("request_id", r.text("request_id", 128)?)
+        r.keep("wait_ms", r.whole("wait_ms", 0, 31_000)?)
+    }
+    match action {
+        "create" => {
+            r.required("name", r.name("name")?)?
+            if !restricted { r.keep("spawn", r.place("spawn", false)?) }
+            r.keep("appearance", if r.given.raw("appearance") is .Some(look) { .Some(read_appearance(look)?) } else { .None })
+            return r.done()?
+        },
+        "inventory" | "stop" | "leave" | "remove" => {},
+        "appearance" => r.required("appearance", .Some(read_appearance(need(r.given.raw("appearance"), "appearance")?)?))?,
+        "status" => r.keep("action_id", r.text("action_id", 128)?),
+        "join" => if !restricted { r.keep("spawn", r.place("spawn", false)?) },
+        "rename" => r.required("name", r.name("name")?)?,
+        "batch" => {
+            let steps: str = need(r.given.raw("steps"), "steps")?
+            r.required("steps", .Some(read_list(steps, "steps", 1, MAX_BATCH_ACTIONS, { item, at => read_action_step(item, at, true)? })?))?
+        },
+        _ => read_physical(mut r, action)?,
+    }
+    read_selector(mut r)?
+    r.done()?
+}
+
+/// Reads which player a call is for: exactly one of `agent` and `agent_id`.
+fn read_selector(mut r: ArgReader) fails { BadArgs } {
+    if r.given.raw("agent") is .Some(_) { r.required("agent", r.name("agent")?)? } else { r.required("agent_id", r.text("agent_id", 80)?)? }
+}

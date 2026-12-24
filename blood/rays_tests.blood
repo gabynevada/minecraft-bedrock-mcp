@@ -1,0 +1,32 @@
+namespace bridge
+
+priv fn blank() -> bridge.render.ViewFrame {
+    bridge.render.ViewFrame { width: 2, height: 2, palette: ["minecraft:stone"], rays: Vec.filled<i32>(24, 0) }
+}
+
+priv fn why(reply: str) -> str {
+    let frame = blank()
+    try { let _ = read_rows(mut frame, reply, 0, 1, false)?; "" } catch {
+        ViewFailed { why } => why,
+        std.json.Bad { .. } => "bad JSON",
+    }
+}
+
+test "rows land in place, with sky runs and a shared palette" {
+    let frame = blank()
+    let reply: str = r#"{"statusCode":0,"data":{"palette":["minecraft:dirt","minecraft:stone"],"rays":[-1,1,9,-5,60,7,123]}}"#
+    assert read_rows(mut frame, reply, 1, 2, false)?
+    assert frame.palette == ["minecraft:stone", "minecraft:dirt"]
+    assert frame.rays[12] == 0 && frame.rays[18] == 2 && frame.rays[20] == -5 && frame.rays[23] == 123
+    let hit = bridge.render.ray_at(frame, 1, 1) ?? return
+    assert hit.slot == 1 && hit.face == 1 && hit.through_glass && hit.distance == 12.3
+}
+
+test "damaged replies are refused" {
+    assert why(r#"{"statusCode":-1,"statusMessage":"no camera"}"#) == "no camera"
+    assert why(r#"{"statusCode":0,"data":{"palette":[],"rays":[-3]}}"#) == "Invalid view sky run"
+    assert why(r#"{"statusCode":0,"data":{"palette":[],"rays":[-1]}}"#) == "Incomplete view ray batch"
+    assert why(r#"{"statusCode":0,"data":{"palette":[],"rays":[1,0,0,0,0,0,-1]}}"#) == "Invalid view palette index"
+    assert why(r#"{"statusCode":0,"data":{"palette":["a"],"rays":[1,0]}}"#) == "Invalid view ray count"
+    assert why("[") == "bad JSON"
+}

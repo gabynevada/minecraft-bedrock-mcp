@@ -1,0 +1,189 @@
+/// Copies of small regions that `schematic` can put back. Ported from
+/// `src/tools/core/schematic-checkpoints.ts`.
+namespace bridge
+
+const MAX_CHECKPOINTS: u64 = 8
+/// Each checkpoint counts twice, for the original and for what later placements made of it.
+const MAX_CHECKPOINT_CELLS: u64 = 262_144
+
+struct Checkpoint {
+    id: str
+    /// Who may use it.
+    owner: str = ""
+    expires_ms: i64
+    bounds: Bounds
+    original: render.Volume
+    /// What the region should hold after the last verified placement. `None` means the original.
+    expected: Option<render.Volume> = .None
+    /// Blocks may have been written that nobody checked.
+    uncertain: bool = false
+    /// Another call is using it.
+    busy: bool = false
+}
+
+const NO_CHECKPOINT: str = "Checkpoint unavailable, expired, or not owned by this principal"
+
+fn State.prune_checkpoints(mut s: State, now_ms: i64) { s.checkpoints.retain({ c => c.busy || c.expires_ms > now_ms }) }
+
+/// Keeps a copy of a region.
+fn State.keep_checkpoint(mut s: State, move c: Checkpoint, now_ms: i64) fails { Halted } {
+    s.prune_checkpoints(now_ms)
+    let kept = s.checkpoints.fold(c.original.indices.len() * 2, { sum, old => sum + old.original.indices.len() * 2 })
+    if s.checkpoints.len() >= MAX_CHECKPOINTS || kept > MAX_CHECKPOINT_CELLS {
+        fail Halted {
+            why: "Checkpoint capacity reached (8 handles / 262144 retained cells); discard a checkpoint or wait for expiry"
+        }
+    }
+    c.owner = s.this_owner()
+    s.checkpoints.push(move c)
+}
+
+fn State.checkpoint_at(mut s: State, id: str, now_ms: i64) -> u64 fails { Halted } {
+    s.prune_checkpoints(now_ms)
+    let i = s.checkpoints.find_index({ c => c.id == id && c.owner == s.this_owner() }) ?? fail Halted { why: NO_CHECKPOINT }
+    if s.checkpoints[i].expires_ms <= now_ms { fail Halted { why: NO_CHECKPOINT } }
+    i
+}
+
+/// Takes a checkpoint for one call, or `None` when another call has it. [[State.return_checkpoint]]
+/// gives it back.
+fn State.borrow_checkpoint(mut s: State, id: str, now_ms: i64) -> Option<Checkpoint> fails { Halted } {
+    let i = s.checkpoint_at(id, now_ms)?
+    if s.checkpoints[i].busy { return .None }
+    s.checkpoints[i].busy = true
+    .Some(s.checkpoints[i].clone())
+}
+
+/// Stores what a call made of a checkpoint, unless its world has gone.
+fn State.return_checkpoint(mut s: State, move c: Checkpoint) {
+    let i = s.checkpoints.find_index({ old => old.id == c.id }) ?? return
+    c.busy = false
+    s.checkpoints[i] = move c
+}
+
+fn State.discard_checkpoint(mut s: State, id: str, now_ms: i64) fails { Halted } {
+    let i = s.checkpoint_at(id, now_ms)?
+    if s.checkpoints[i].busy { fail Halted { why: "Checkpoint is in use" } }
+    let _ = s.checkpoints.try_remove(i)
+}
+
+/// The volume that the region should hold.
+fn Checkpoint.wanted(c: Checkpoint) -> view render.Volume from { c } {
+    match c.expected {
+        .Some(v) => v,
+        .None => c.original,
+    }
+}
+
+/// The cells where two volumes of the same bounds differ. A cell that could not be read differs
+/// from everything.
+fn volume_differences(a: render.Volume, b: render.Volume) -> Vec<u64> {
+    let kinds: Map<str, u64> = Map.new<str, u64>()
+    let left = kind_numbers(a, mut kinds)
+    let right = kind_numbers(b, mut kinds)
+    let out: Vec<u64> = []
+    for i in 0..a.indices.len() {
+        let slot = a.indices[i].to_u64()
+        if slot == 0 || left[slot] != right[b.indices[i].to_u64()] { out.push(i) }
+    }
+    out
+}
+
+/// A number for each entry of the palette, the same for the same block and states. Unread cells have 0.
+fn kind_numbers(v: render.Volume, mut kinds: Map<str, u64>) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for kind in v.palette {
+        let key = "${kind.id}${kind.states}"
+        let next = kinds.len() + 1
+        let number = kinds.lookup(key) ?? next
+        if number == next { kinds.insert(move key, next) }
+        out.push(number)
+    }
+    out
+}
+
+/// What the restoring of doors and beds needs to know about a block. The texts are JSON, and empty
+/// when there is no such state.
+struct Half { block: str, upper: str, head: str, direction: str }
+
+fn halves_of(v: render.Volume) -> Vec<Half> {
+    v.palette.map({ kind =>
+        let paired = kind.states.contains("_bit\"")
+        let states = Fields {}
+        if paired { states.merge(kind.states) ?? () }
+        Half {
+            block: kind.id.clone(), upper: states.raw("upper_block_bit") ?? "", head: states.raw("head_piece_bit") ?? ""
+            direction: states.raw("direction") ?? ""
+        }
+    })
+}
+
+/// Whether two texts are the two halves of one thing: `mate === !own`.
+fn is_other_half(mate: str, own: str) -> bool { mate == (if is_truthy(own) { "false" } else { "true" }) }
+
+/// The changed cells of `original`, with the other half of each door and bed among them, and doors
+/// and beds that stand on them. All other cells are left empty.
+fn select_restored(original: render.Volume, current: render.Volume, changes: Vec<u64>) -> render.Volume {
+    let width = original.size.x
+    let plane = width * original.size.z
+    let total = original.indices.len().to_i64()
+    let chosen: Vec<bool> = Vec.filled(original.indices.len(), false)
+    let queue: Vec<i64> = []
+    for i in changes {
+        chosen[i] = true
+        queue.push(i.to_i64())
+    }
+    let first = halves_of(original)
+    let second = halves_of(current)
+    let paired = first.any({ h => h.upper != "" || h.head != "" }) || second.any({ h => h.upper != "" || h.head != "" })
+    let next: u64 = 0
+    while paired && next < queue.len() {
+        let i = queue[next]
+        next += 1
+        for turn in 0..2u64 {
+            let indices = if turn == 0 { original.indices.view_of() } else { current.indices.view_of() }
+            let halves = if turn == 0 { first.view_of() } else { second.view_of() }
+            let own = halves[indices[i.to_u64()].to_u64() - 1]
+            let found: Vec<i64> = []
+            if i + plane < total {
+                let above = halves[indices[(i + plane).to_u64()].to_u64() - 1]
+                if above.upper != "" || above.head != "" { found.push(i + plane) }
+            }
+            if own.upper != "" {
+                let other = if is_truthy(own.upper) { i - plane } else { i + plane }
+                if other >= 0 && other < total {
+                    let mate = halves[indices[other.to_u64()].to_u64() - 1]
+                    if mate.block == own.block && is_other_half(mate.upper, own.upper) { found.push(other) }
+                }
+            }
+            if own.head != "" {
+                // The direction of a bed points from its foot to its head.
+                let step: i64 = if is_truthy(own.head) { -1 } else { 1 }
+                let (dx, dz): (i64, i64) = match own.direction {
+                    "0" => (0, step),
+                    "1" => (-step, 0),
+                    "2" => (0, -step),
+                    "3" => (step, 0),
+                    _ => (0, 0),
+                }
+                let x = i % width + dx
+                let row = i % plane + dz * width
+                if x >= 0 && x < width && row >= 0 && row < plane {
+                    let other = i + dx + dz * width
+                    let mate = halves[indices[other.to_u64()].to_u64() - 1]
+                    if mate.block == own.block && mate.direction == own.direction && is_other_half(mate.head, own.head) {
+                        found.push(other)
+                    }
+                }
+            }
+            for other in found {
+                if chosen[other.to_u64()] { continue }
+                chosen[other.to_u64()] = true
+                queue.push(other)
+            }
+        }
+    }
+    let out = original.clone()
+    for i in 0..chosen.len() { if !chosen[i] { out.indices[i] = 0 } }
+    out
+}

@@ -1,0 +1,113 @@
+/// Replays drawing commands from standard input and writes the results to standard output, for
+/// `foundation.ts` to compare with the TypeScript renderer. Not part of the bridge.
+///
+/// Numbers are little-endian; coordinates travel as raw `f64` so that both sides see the same bits.
+namespace bridge.parity
+
+struct Input { data: std.bytes.Bytes, at: u64 = 0 }
+
+fn Input.take(mut i: Input, n: u64) -> [u8] {
+    let from = i.at
+    i.at += n
+    std.bytes.Bytes.view_range(i.data, from, from + n)
+}
+
+fn Input.byte(mut i: Input) -> u8 { i.take(1)[0] }
+
+fn Input.word(mut i: Input) -> u64 {
+    let x: u64 = 0
+    for b in i.take(8) { x = (x >> 8) | (b.to_u64() << 56) }
+    x
+}
+
+fn Input.num(mut i: Input) -> f64 { std.f64.from_bits(i.word()) }
+
+fn Input.int(mut i: Input) -> i64 { i.num().to_i64() }
+
+fn Input.color(mut i: Input) -> bridge.render.Rgb { bridge.render.rgb(i.byte(), i.byte(), i.byte()) }
+
+fn Input.text(mut i: Input) -> str {
+    let n = i.word()
+    std.text.from_utf8_lossy(i.take(n))
+}
+
+fn put_color(mut out: std.bytes.Bytes, c: bridge.render.Rgb) {
+    out.push_byte(c.r)
+    out.push_byte(c.g)
+    out.push_byte(c.b)
+}
+
+fn put_blob(mut out: std.bytes.Bytes, blob: [u8]) {
+    out.push_u64_le(blob.len())
+    out.push_bytes(blob)
+}
+
+fn put_style(mut out: std.bytes.Bytes, id: str) {
+    put_color(mut out, bridge.render.block_color(id))
+    put_color(mut out, bridge.render.block_side_color(id))
+    put_color(mut out, bridge.render.terrain_side_color(id))
+    for top_half in [false, true] {
+        out.push_byte(match bridge.render.block_shape(id, top_half) {
+            .Cube => 0,
+            .SlabBottom => 1,
+            .SlabTop => 2,
+            .Flat => 3,
+            .Plant => 4,
+            .Post => 5,
+            .None => 6,
+        })
+    }
+    out.push_byte(if bridge.render.is_translucent(id) { 1 } else { 0 })
+    out.push_byte(if bridge.render.is_water(id) { 1 } else { 0 })
+}
+
+fn replay(mut i: Input, mut out: std.bytes.Bytes) {
+    let cv = bridge.render.Canvas.new(0, 0, bridge.render.rgb(0, 0, 0))
+    while i.at < i.data.len() {
+        match i.byte() {
+            'N' => { cv = bridge.render.Canvas.new(i.int(), i.int(), i.color()) },
+            'P' => cv.pixel(i.int(), i.int(), i.color(), i.num()),
+            'R' => cv.fill_rect(i.num(), i.num(), i.num(), i.num(), i.color(), i.num()),
+            'G' => {
+                let pts: Vec<bridge.render.Pt> = []
+                for _ in 0..i.word() { pts.push(bridge.render.Pt { x: i.num(), y: i.num() }) }
+                cv.fill_polygon(pts, i.color(), i.num())
+            },
+            'C' => cv.fill_circle(i.num(), i.num(), i.num(), i.color(), i.num()),
+            'L' => cv.line(i.num(), i.num(), i.num(), i.num(), i.color(), i.num()),
+            'T' => cv.text(i.num(), i.num(), i.text(), i.color(), i.num()),
+            'B' => cv.label(i.num(), i.num(), i.text(), i.color(), i.num(), i.color(), i.num()),
+            'g' => put_color(mut out, cv.get(i.int(), i.int())),
+            'E' => {
+                put_blob(mut out, cv.data)
+                put_blob(mut out, cv.to_png())
+            },
+            's' => put_style(mut out, i.text()),
+            'h' => put_color(mut out, bridge.render.shade(i.color(), i.num())),
+            'm' => put_color(mut out, bridge.render.mix(i.color(), i.color(), i.num())),
+            'r' => out.push_u64_le(bridge.render.js_round(i.num()).to_bits()),
+            'w' => out.push_u64_le(bridge.render.text_width(i.text(), i.num()).to_bits()),
+            'H' => out.push_u64_le(bridge.render.text_height(i.num()).to_bits()),
+            _ => assert false,
+        }
+    }
+}
+
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let i = Input { data }
+    let out = std.bytes.Bytes.new()
+    replay(mut i, mut out)
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("parity: $kind $path")
+            return 1
+        },
+    }
+    0
+}

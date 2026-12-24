@@ -1,0 +1,581 @@
+/// Tool dispatch, the helpers every tool family shares, and the two smallest tools.
+namespace bridge
+
+const BLOCK_QUERY_DESCRIPTION: str = "Read exact block types and permutation states. Ops: get(one block at x,y,z), get_many(1–512 locations [{x,y,z}], ordered, no chunk loading), find(search from→to, volume ≤4096, for blockType), read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. Use format:rle to omit advisory cells and regions. For spatial summaries and building-site checks use scan."
+const BLOCK_QUERY_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"op":{"type":"string","const":"get_many"},"locations":{"minItems":1,"maxItems":512,"type":"array","items":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false}}},"required":["op","locations"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"read"},"format":{"type":"string","enum":["full","rle"]},"bounds":{"type":"object","properties":{"min":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false},"max":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false}},"required":["min","max"],"additionalProperties":false},"palette":{"maxItems":24,"type":"array","items":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"}}},"required":["op","bounds"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"get"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["op","x","y","z"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"find"},"from":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false},"to":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false},"blockType":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"}},"required":["op","from","to","blockType"],"additionalProperties":false}]}"#
+
+const MAX_LOCATIONS: u64 = 512
+const MAX_FIND_VOLUME: f64 = 4096.0
+/// The reach of `get_many`, narrower than the other ops as in the TypeScript bridge.
+const WORLD_EDGE: i64 = 30_000_000
+const MIN_Y: i64 = -64
+const MAX_Y: i64 = 319
+
+/// What a tool call did. `data` is JSON text, empty when there is none.
+/// A tool may also `fail` with one, which ends the call with that result.
+pub struct Outcome {
+    pub success: bool
+    pub message: str
+    pub data: str = ""
+    pub code: str = ""
+    /// PNG files in base64, sent beside the result.
+    pub images: Vec<str> = []
+    /// `unknown` when the pack took the work but never confirmed it.
+    pub outcome: str = ""
+    pub retryable: Option<bool> = .None
+    /// Its share of [[State.sequence_bytes]], which whoever delivers the result gives back.
+    pub held: u64 = 0
+    /// Whether it has no message at all, like how a goal stands.
+    pub is_wordless: bool = false
+}
+
+/// A failure the caller must not blindly repeat.
+fn failed(message: str) -> Outcome {
+    Outcome { success: false, message: message.clone(), code: "TOOL_ERROR", retryable: .Some(false) }
+}
+
+fn done(message: str, data: Fields) -> Outcome {
+    Outcome { success: true, message: message.clone(), data: data.json() }
+}
+
+/// The shared result object: `{"success":..,"message":..,"data":..,"code":..}`.
+pub fn Outcome.envelope(o: Outcome) -> str { o.with_code(o.code) }
+
+/// The result as a part of another one. Only whole results name the code of an ordinary failure.
+fn Outcome.nested(o: Outcome) -> str { o.with_code(if o.code == "TOOL_ERROR" { "" } else { o.code.clone() }) }
+
+/// The first members of the result object. `message` is JSON text.
+fn Outcome.head(o: Outcome, message: str) -> str { if o.is_wordless { "{\"success\":${o.success}" } else { "{\"success\":${o.success},\"message\":$message" } }
+
+fn Outcome.with_code(o: Outcome, code: str) -> str {
+    let out = o.head(std.json.encode(o.message))
+    if o.data.len() > 0 { out.push(",\"data\":${o.data}") }
+    if o.outcome.len() > 0 { out.push(",\"outcome\":\"${o.outcome}\"") }
+    if o.retryable is .Some(again) { out.push(",\"retryable\":$again") }
+    if code.len() > 0 { out.push(",\"code\":\"$code\"") }
+    out.push("}")
+    out
+}
+
+/// The pack's reply to one task. `data` is JSON text, `null` when there is none.
+struct Answer {
+    failed: bool
+    message: str
+    data: str
+    /// The whole reply.
+    raw: str
+}
+
+fn Answer.read(raw: str) -> Answer fails { std.json.Bad } {
+    let reply = std.json.Cursor.new(raw)
+    let data = if member(reply, "data") is .Some(value) { std.text.from_utf8_lossy(value.raw()?) } else { "null" }
+    Answer {
+        failed: reply.field("statusCode")?.as_f64()? < 0.0
+        message: reply.field("statusMessage")?.as_str()?
+        data
+        raw: raw.clone()
+    }
+}
+
+/// The ID of the task that the reply is for.
+fn Answer.id(a: Answer) -> str { text_member(std.json.Cursor.new(a.raw), "id") ?? "" }
+
+/// The members of the reply's data, none when it is `null`.
+fn Answer.fields(a: Answer) -> Fields fails { std.json.Bad } {
+    let found = Fields {}
+    if a.data != "null" { found.merge(a.data)? }
+    found
+}
+
+const BAD_RESULT: str = "The pack returned an invalid result"
+const RESULT_GONE: str = "Native operation responded, but its result exceeded retention capacity; request smaller reads or reconcile world state"
+const NO_WORLD: str = "World not available. Ensure Minecraft is connected."
+
+fn is_online(hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { s => s.alive(now) })
+}
+
+/// Ends the call when no pack is connected.
+fn need_world(hub: Shared<Mutex<State>>, retryable: Option<bool>) needs { std.sys.Clock } fails { Outcome } {
+    if !is_online(hub) { fail Outcome { success: false, message: NO_WORLD, code: "TOOL_ERROR", retryable } }
+}
+
+/// Runs a task and returns the pack's reply, which may itself report a failure.
+/// `label` starts the message when no usable reply arrives.
+fn ask(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    let raw = try { run_task(hub, fields)? } catch {
+        NotConnected {} => fail not_connected(label),
+        Busy {} => fail too_busy(label),
+        NoAnswer { sent, lost, why, code } => fail unanswered(label, NoAnswer { sent, lost, why, code }),
+    }
+    read_answer(label, raw)?
+}
+
+/// [[ask]] for a call that must stay in one world.
+fn ask_on(hub: Shared<Mutex<State>>, link: Link, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    ask_as(hub, .Some(link), "", label, fields)?
+}
+
+/// [[ask_on]] for a task that belongs to `owner`, or to the call of this thread when empty.
+fn ask_as(hub: Shared<Mutex<State>>, link: Option<Link>, owner: str, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    let raw = try { run_task_as(hub, link, owner, fields)? } catch {
+        NotConnected {} => fail not_connected(label),
+        WorldChanged {} => fail not_started("$label$WORLD_CHANGED", "WORLD_CHANGED", false),
+        Busy {} => fail too_busy(label),
+        gone => fail unanswered(label, gone),
+    }
+    read_answer(label, raw)?
+}
+
+/// A task that the pack never ran. `again` says whether the same call may work later.
+fn not_started(message: str, code: str, again: bool) -> Outcome {
+    Outcome { success: false, message: message.clone(), code: code.clone(), outcome: "not_started", retryable: .Some(again) }
+}
+
+fn not_connected(label: str) -> Outcome { not_started("${label}Pack not connected", "PACK_NOT_CONNECTED", true) }
+
+fn too_busy(label: str) -> Outcome { failed("$label$BACKPRESSURE") }
+
+fn unanswered(label: str, how: NoAnswer) -> Outcome {
+    let message = "$label${how.why}"
+    if how.why == TASK_TOO_LARGE || how.why == BACKPRESSURE { return failed(message) }
+    if !how.sent { return not_started(message, how.code, how.code != "WORLD_CHANGED") }
+    Outcome { success: false, message, code: how.code.clone(), outcome: "unknown", retryable: .Some(false) }
+}
+
+/// Why a reply holds no result, if it says that its task did not run or that its result is gone.
+fn undelivered(raw: str) -> Option<str> {
+    let reply = std.json.Cursor.new(raw)
+    if !is_set(reply, "notStarted") && !is_set(reply, "detailUnavailable") { return .None }
+    let _ = read_answer("", raw) catch { Outcome { message, .. } => return .Some(message) }
+    .None
+}
+
+/// Reads the pack's reply, unless it says that the task did not run or that its result is gone.
+fn read_answer(label: str, raw: str) -> Answer fails { Outcome } {
+    let got = Answer.read(raw) catch { std.json.Bad { .. } => fail failed("$label$BAD_RESULT") }
+    let reply = std.json.Cursor.new(raw)
+    if is_set(reply, "notStarted") { fail not_started("$label${with_receipt(got.message, got.id())}", "PACK_BATCH_INTERRUPTED", false) }
+    if is_set(reply, "detailUnavailable") {
+        fail Outcome {
+            success: false
+            message: "$label${with_receipt(RESULT_GONE, got.id())}"
+            code: "RESULT_DETAIL_UNAVAILABLE"
+            outcome: "unknown"
+            retryable: .Some(false)
+        }
+    }
+    got
+}
+
+/// Like `ask`, but a failure that the pack reports also ends the call.
+fn ask_ok(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    let got = ask(hub, label, fields)?
+    if got.failed { fail failed("$label${got.message}") }
+    got
+}
+
+/// The reply's data, or a failure: missing data is never turned into a made-up value.
+fn need_data(got: Answer, label: str) -> str fails { Outcome } {
+    if got.data == "null" {
+        let why = if got.message.len() > 0 { got.message.clone() } else { "Missing native result data" }
+        fail failed("${label}PACK_DATA_UNAVAILABLE: $why")
+    }
+    got.data.clone()
+}
+
+fn command_task(command: str) -> str {
+    let text: str = std.json.encode(command)
+    "\"type\":\"cmd\",\"cmd\":$text"
+}
+
+/// The part of an object after its opening brace and before its closing one, ready for `run_task`.
+fn task_fields(f: Fields) -> str {
+    let whole = f.json()
+    whole[1..whole.len() - 1].clone()
+}
+
+/// What a command reports while no pack is connected.
+fn no_pack(hub: Shared<Mutex<State>>) -> Outcome {
+    let port = Shared.with_mutex(hub, { s => s.pack_port })
+    Outcome {
+        success: false
+        message: "Minecraft behavior pack is not connected. Deploy the behavior pack in BDS and ensure it can reach port $port."
+        code: "TOOL_ERROR"
+    }
+}
+
+/// Runs one Minecraft command and reports it as `execute_command` does.
+fn run_command(hub: Shared<Mutex<State>>, command: str) -> Outcome needs { std.sys.Clock } {
+    if !is_online(hub) { return no_pack(hub) }
+    let text: str = std.json.encode(command)
+    let got = ask(hub, "", command_task(command)) catch {
+        Outcome { message, code, outcome, retryable, .. } => {
+            if outcome.len() == 0 && (message == BACKPRESSURE || message == TASK_TOO_LARGE) {
+                return Outcome { success: false, message: "Command execution failed: $message", code }
+            }
+            return Outcome { success: false, message, code, outcome, retryable, data: "{\"command\":$text}" }
+        },
+    }
+    command_outcome(got, command) catch { std.json.Bad { .. } => failed(BAD_RESULT) }
+}
+
+fn command_outcome(got: Answer, command: str) -> Outcome fails { std.json.Bad } {
+    let count = number_in(got.data, "successCount")
+    let failing = got.failed || count == .Some(0.0)
+    let data = Fields {}
+    data.merge(got.raw)?
+    data.set_str("command", command)
+    let counted: str = ""
+    if count is .Some(n) {
+        data.set("successCount", js_number(n))
+        counted = ", successCount ${js_number(n)}"
+    }
+    if !failing {
+        return done(if got.message.len() > 0 { got.message.clone() } else { "Command executed successfully" }, data)
+    }
+    let status = js_number(number_in(got.raw, "statusCode") ?? 0.0)
+    let why = if got.message.len() > 0 { got.message.clone() } else { "unknown error" }
+    Outcome { success: false, message: "Command failed (status $status$counted): $why", data: data.json(), code: "TOOL_ERROR" }
+}
+
+fn execute_command(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs }
+{
+    // Unlike the other tools, this one ignores members it does not know.
+    run_command(hub, need(args.text("command")?, "command")?)
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// A member of an object, or `None` when it is absent.
+fn member(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { Option.Some(c.field(key)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// A number member of the object in `text`, or `None` when there is no such number.
+fn number_in(text: str, key: str) -> Option<f64> {
+    try { Option.Some(std.json.Cursor.new(text).field(key)?.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// A block position.
+@derive(Copy, Eq)
+struct Cell { x: i64, y: i64, z: i64 }
+
+fn Cell.json(c: Cell) -> str { "{\"x\":${c.x},\"y\":${c.y},\"z\":${c.z}}" }
+
+/// How many cells the box between two inclusive corners holds. Floating point cannot overflow here.
+fn volume(a: Cell, b: Cell) -> f64 {
+    span(a.x, b.x) * span(a.y, b.y) * span(a.z, b.z)
+}
+
+fn span(a: i64, b: i64) -> f64 {
+    let gap = if a > b { a - b } else { b - a }
+    gap.to_f64() + 1.0
+}
+
+/// Reads the required members x, y and z. `reach` limits x and z in both directions.
+fn read_cell(args: Fields, reach: i64) -> Cell fails { BadArgs } {
+    Cell {
+        x: need(args.whole("x", -reach, reach)?, "x")?
+        y: need(args.whole("y", MIN_Y, MAX_Y)?, "y")?
+        z: need(args.whole("z", -reach, reach)?, "z")?
+    }
+}
+
+/// Reads a member that is itself a strict `{x,y,z}` object.
+fn read_corner(args: Fields, name: str) -> Cell fails { BadArgs } {
+    let raw: str = need(args.raw(name), name)?
+    let corner = read_args(raw, name)?
+    corner.only(["x", "y", "z"])?
+    read_cell(corner, SAFE_INT)?
+}
+
+fn read_block_id(args: Fields, name: str) -> str fails { BadArgs } {
+    let id = need(args.text(name)?, name)?
+    if !is_block_id(id, false) { fail BadArgs { why: "$name: Invalid string: must be a block ID such as minecraft:stone" } }
+    id
+}
+
+fn with_namespace(id: str) -> str { if id.contains(":") { id.clone() } else { "minecraft:$id" } }
+
+const QUERY_ERROR: str = "Block query error: "
+
+fn block_query(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock } fails { BadArgs, Outcome }
+{
+    match need(args.word("op", ["get", "get_many", "find", "read"])?, "op")? {
+        "get" => get_block(hub, args)?,
+        "get_many" => get_blocks(hub, args)?,
+        "read" => read_blocks(hub, args)?,
+        _ => find_blocks(hub, args)?,
+    }
+}
+
+fn get_block(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["op", "x", "y", "z"])?
+    let at = read_cell(args, SAFE_INT)?
+    need_world(hub, .Some(false))?
+    let got = ask(hub, QUERY_ERROR, "\"type\":\"blockQueryOp\",\"op\":\"get\",\"x\":${at.x},\"y\":${at.y},\"z\":${at.z}")?
+    get_outcome(got, at, wall_ms()) catch { std.json.Bad { .. } => failed("$QUERY_ERROR$BAD_RESULT") }
+}
+
+fn get_outcome(got: Answer, at: Cell, now: i64) -> Outcome fails { std.json.Bad } {
+    if got.failed { return failed(if got.message.len() > 0 { got.message.clone() } else { "block_query get failed" }) }
+    let data = Fields {}
+    data.set_str("op", "get")
+    let found = got.fields()?
+    data.merge(found.json())?
+    let name = found.text("block") catch { BadArgs { .. } => .None } ?? ""
+    let is_text = (found.raw("block") ?? "").starts_with("\"")
+    let loaded = is_text && found.raw("loaded") != .Some("false") && found.raw("unloaded") != .Some("true")
+    if !loaded { data.set("block", "null") }
+    data.set("loaded", "$loaded")
+    data.set("timestamp", "$now")
+    let place = "Block at ${at.x},${at.y},${at.z}"
+    if loaded { return done("$place: $name", data) }
+    Outcome {
+        success: false
+        message: "$place: unknown (chunk unloaded). Load this region and retry."
+        data: data.json()
+        code: "TOOL_ERROR"
+    }
+}
+
+/// Reads up to 512 places with one task, which names each place once.
+fn get_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["op", "locations"])?
+    let wanted = read_locations(need(args.raw("locations"), "locations")?)?
+    need_world(hub, .Some(false))?
+    let once: Vec<Cell> = []
+    let list: str = ""
+    for at in wanted {
+        if once.contains(at) { continue }
+        if once.len() > 0 { list.push(",") }
+        list.push(at.json())
+        once.push(at)
+    }
+    let got = read_places(hub, wanted.len(), "\"type\":\"blockQueryOp\",\"op\":\"scan\",\"locations\":[$list]")?
+    if got.failed {
+        let why = if got.message.len() > 0 { got.message.clone() } else { "Block scan failed" }
+        return failed("$QUERY_ERROR$why")
+    }
+    locations_outcome(wanted, once, got.data) catch { std.json.Bad { .. } => failed("$QUERY_ERROR$BAD_RESULT") }
+}
+
+/// Reads single places with one task. It counts as a scan, so that it takes turns with the others.
+fn read_places(hub: Shared<Mutex<State>>, count: u64, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    let lost = failed("$QUERY_ERROR$WORLD_CHANGED")
+    let raw: Option<Landed> = .None
+    try {
+        let epoch = connected_epoch(hub)?
+        let room = enter_scan(hub, epoch, count)?
+        defer room.leave(hub)
+        let _ = send_reads(hub, epoch, [Request { task: task.clone(), permits: 1 }], false, { _i, _slot, end =>
+            raw = .Some(end.clone())
+            Verdict.More
+        })?
+    } catch { NotConnected {} | WorldChanged {} => fail lost }
+    match raw ?? fail lost {
+        .Answer(text) => read_answer(QUERY_ERROR, text)?,
+        .Failure(how) => fail unanswered(QUERY_ERROR, how),
+    }
+}
+
+fn read_locations(raw: str) -> Vec<Cell> fails { BadArgs } {
+    let cells: Vec<Cell> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { fail BadArgs { why: "locations: Invalid input: expected array" } }
+        while list.next_elem()? is .Some(item) {
+            if cells.len() == MAX_LOCATIONS { fail BadArgs { why: "locations: Too big: expected array to have <=512 items" } }
+            let place = read_args(item.raw()?, "locations.${cells.len()}")?
+            place.only(["x", "y", "z"])?
+            cells.push(read_cell(place, WORLD_EDGE)?)
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadArgs { why: "locations: Invalid JSON" },
+        BadArgs { why } => fail BadArgs { why },
+    }
+    if cells.len() == 0 { fail BadArgs { why: "locations: Too small: expected array to have >=1 items" } }
+    cells
+}
+
+/// Lists every wanted place in order. A place is unknown when the pack left it out, described it
+/// badly, or described it in two different ways.
+fn locations_outcome(wanted: Vec<Cell>, once: Vec<Cell>, data: str) -> Outcome fails { std.json.Bad } {
+    // For each place in `once`: nothing yet, a block, or "bad".
+    let seen: Vec<str> = []
+    for _ in once { seen.push("") }
+    let blocks = member(std.json.Cursor.new(data), "blocks")
+    if blocks is .Some(list) && list.kind()? is .Array {
+        while list.next_elem()? is .Some(item) {
+            if item.kind()? != .Object { continue }
+            let record = Fields {}
+            record.merge(item.raw()?)?
+            let at = read_place(record) ?? continue
+            let i = once.find_index({ c => c == at }) ?? continue
+            let block = read_sample(record, at) ?? "bad"
+            seen[i] = if seen[i].len() > 0 && seen[i] != block { "bad" } else { block.clone() }
+        }
+    }
+    let observed: u64 = 0
+    let out: str = ""
+    for at in wanted {
+        let block: str = "bad"
+        if once.find_index({ c => c == at }) is .Some(i) && seen[i].len() > 0 { block = seen[i].clone() }
+        if out.len() > 0 { out.push(",") }
+        if block == "bad" {
+            out.push("{\"x\":${at.x},\"y\":${at.y},\"z\":${at.z},\"block\":null,\"states\":{},\"loaded\":false}")
+        } else {
+            observed += 1
+            out.push(block)
+        }
+    }
+    let requested = wanted.len()
+    let unknown = requested - observed
+    let complete = unknown == 0
+    Outcome {
+        success: complete
+        message: "Read $observed/$requested locations. $unknown unknown."
+        data: "{\"op\":\"get_many\",\"blocks\":[$out],\"coverage\":{\"requested\":$requested,\"observed\":$observed,\"unknown\":$unknown,\"complete\":$complete}}"
+        code: if complete { "" } else { "TOOL_ERROR" }
+    }
+}
+
+/// The whole coordinates of a reported block, or `None`.
+fn read_place(record: Fields) -> Option<Cell> {
+    try {
+        Option.Some(Cell {
+            x: need(record.whole("x", -SAFE_INT, SAFE_INT)?, "x")?
+            y: need(record.whole("y", -SAFE_INT, SAFE_INT)?, "y")?
+            z: need(record.whole("z", -SAFE_INT, SAFE_INT)?, "z")?
+        })
+    } catch { BadArgs { .. } => .None }
+}
+
+/// A reported block as JSON text with its states sorted, or `None` when it is not a loaded block.
+fn read_sample(record: Fields, at: Cell) -> Option<str> {
+    if (record.raw("loaded") ?? "true") != "true" || (record.raw("unloaded") ?? "false") != "false" { return .None }
+    let id = record.text("block") catch { BadArgs { .. } => return .None } ?? return .None
+    if !is_block_id(id, true) { return .None }
+    let is_air = id == "minecraft:air" || id == "minecraft:cave_air" || id == "minecraft:void_air"
+    let raw = record.raw("states") ?? if is_air { "{}" } else { return .None }
+    let states = read_states(raw, "states") catch { BadArgs { .. } => return .None }
+    let name: str = std.json.encode(id)
+    .Some("{\"x\":${at.x},\"y\":${at.y},\"z\":${at.z},\"block\":$name,\"states\":${states.sorted().json()},\"loaded\":true}")
+}
+
+/// Reads block states: strings, finite numbers and booleans by name.
+fn read_states(raw: str, at: str) -> Fields fails { BadArgs } {
+    let given = read_args(raw, at)?
+    if is_among(given.names, "") { fail BadArgs { why: "$at: Invalid key in record" } }
+    state_values(given, at)?
+}
+
+/// The checked values of block states under any names.
+fn state_values(given: Fields, at: str) -> Fields fails { BadArgs } {
+    let states = Fields {}
+    for name in given.names {
+        let value = given.raw(name) ?? "null"
+        let c = std.json.Cursor.new(value)
+        let clean = try {
+            match c.kind()? {
+                .Str => plain_json_text(value),
+                .Bool => value.clone(),
+                .Number => js_number(c.as_f64()?),
+                _ => fail BadArgs { why: "$at.$name: Invalid input: expected string, number or boolean" },
+            }
+        } catch {
+            std.json.Bad { .. } => fail BadArgs { why: "$at.$name: Invalid input" },
+            BadArgs { why } => fail BadArgs { why },
+        }
+        states.set(name, clean)
+    }
+    states
+}
+
+fn find_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    args.only(["op", "from", "to", "blockType"])?
+    let from = read_corner(args, "from")?
+    let to = read_corner(args, "to")?
+    let kind = read_block_id(args, "blockType")?
+    if volume(from, to) > MAX_FIND_VOLUME { fail BadArgs { why: "find volume exceeds 4096. Shrink the box." } }
+    need_world(hub, .Some(false))?
+    let got = ask(hub, QUERY_ERROR, "\"type\":\"blockQueryOp\",\"op\":\"find\",\"from\":${from.json()},\"to\":${to.json()},\"blockType\":\"${with_namespace(kind)}\"")?
+    find_outcome(got, kind, wall_ms()) catch { std.json.Bad { .. } => failed("$QUERY_ERROR$BAD_RESULT") }
+}
+
+fn find_outcome(got: Answer, kind: str, now: i64) -> Outcome fails { std.json.Bad } {
+    if got.failed { return failed(if got.message.len() > 0 { got.message.clone() } else { "block_query find failed" }) }
+    let data = Fields {}
+    data.set_str("op", "find")
+    data.merge(got.fields()?.json())?
+    data.set("timestamp", "$now")
+    let unknown = number_in(got.data, "unknown") ?? 0.0
+    let message: str = "Found ${js_number(number_in(got.data, "count") ?? 0.0)} $kind block(s)"
+    if unknown > 0.0 {
+        message.push("; incomplete search: ${js_number(unknown)} unloaded blocks are unknown. Load the region and retry.")
+    }
+    let complete = unknown == 0.0
+    Outcome { success: complete, message, data: data.json(), code: if complete { "" } else { "TOOL_ERROR" } }
+}
+
+/// Runs a tool for `caller`, or answers `None` when the caller has no tool of that name.
+pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor, caller: Caller) -> Option<Outcome>
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { BadArgs }
+{
+    let raw = args.raw() catch { std.json.Bad { .. } => fail BadArgs { why: "arguments: Invalid JSON" } }
+    let given = read_args(raw, "arguments")?
+    // Not a part of [[run_tool]], so that no sequence can start a run.
+    let told_by: Option<Outcome> = if name == "embodied_agent" && caller.role == .Admin { .Some(embodied_agent(hub, given, caller)?) } else { run_tool(hub, name, given, caller)? }
+    let .Some(result) = told_by else { return .None }
+    let told = result.clone()
+    if !told.success && caller.role != .Player { told.message = with_hint(told.message) }
+    .Some(told)
+}
+
+/// [[call_tool]] without the advice on failures. A tool checks its arguments before it looks for a
+/// pack, so on a hub without one this only checks them. Sequences rely on that.
+fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Caller) -> Option<Outcome>
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
+{
+    if !caller.may_use(name) { return .None }
+    if caller.role == .Player { return .Some(player_mode(hub, name, given, caller)?) }
+    let result = try {
+        match name {
+            "agent" => agent(hub, given, caller)?,
+            "agent_goal" => agent_goal(hub, given, caller)?,
+            "observe" => observe_player(hub, given, caller)?,
+            "execute_command" => execute_command(hub, given)?,
+            "world" => world(hub, given)?,
+            "effects" => effects(hub, given)?,
+            "sounds" => sounds(hub, given)?,
+            "blocks" => blocks(hub, given)?,
+            "block_query" => block_query(hub, given)?,
+            "look" => look(hub, given, caller)?,
+            "minecraft_wiki" => minecraft_wiki(hub, given, caller)?,
+            "scan" => {
+                let text = given.json()
+                scan(hub, std.json.Cursor.new(text), caller.controller)?
+            },
+            "entities" => entities(hub, given)?,
+            "biome" => biome(hub, given)?,
+            "player" => player(hub, given, caller)?,
+            "persistent_data" => persistent_data(hub, given)?,
+            "build_shape" => build_shape(hub, given)?,
+            "schematic" => schematic(hub, given)?,
+            "system" => system(hub, given)?,
+            "camera" => camera(hub, given)?,
+            "batch" => batch(hub, given)?,
+            "jobs" => jobs(hub, given, caller)?,
+            "sequence" => sequence(hub, given, caller)?,
+            _ => return .None,
+        }
+    } catch {
+        BadArgs { why } => fail BadArgs { why },
+        early => early,
+    }
+    .Some(result)
+}

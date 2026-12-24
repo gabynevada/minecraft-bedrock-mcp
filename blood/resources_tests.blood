@@ -1,0 +1,97 @@
+/// Unit tests for kept results, receipts and addresses. `parity/resources.ts` compares them with the
+/// TypeScript bridge.
+namespace bridge
+
+priv fn kept(id: str, text: str, expires_ms: i64) -> KeptResult {
+    KeptResult { id: id.clone(), owner: ADMIN_OWNER, text: UnitText.of(text.clone()), images: [], bytes: text.len(), expires_ms }
+}
+
+/// The JSON text inside a resource.
+priv fn inner(resource: str) -> str { text_member(std.json.Cursor.new(resource), "text") ?? "" }
+
+test "places in a text count as in JavaScript, even within a character" {
+    let t = UnitText.of("a😀é")
+    assert t.units == 4 && t.json(0, 4) == "\"a😀é\"" && t.json(3, 4) == "\"é\""
+    assert t.json(2, 4) == r#""\ude00é""#
+    assert json_start("a😀é", 2) == r#""a\ud83d""# && json_start("a😀é", 3) == "\"a😀\"" && json_start("ab", 9) == "\"ab\""
+    let long = UnitText.of("é${"😀".repeat(20_000)}x")
+    assert long.units == 40_002 && long.json(40_001, 40_002) == "\"x\"" && long.json(16_385, 16_387) == "\"😀\"" && long.json(32_769, 32_770) == "\"\""
+}
+
+test "a page never splits a character and says where the next one begins" {
+    let s = State.new("secret", "run")
+    s.keep_result(kept("r", "a${"😀".repeat(9000)}", 100), 0)
+    let first = inner(s.read_result(ADMIN_OWNER, "r", "data-0", 0)?)
+    // 16,383 of them take too many bytes, so the page has half as many.
+    assert first.ends_with("\"next\":\"minecraft://results/r/data-8191\"}")
+    for part in ["data-99999", "data-01", "image-0", "x"] {
+        assert try { let _ = s.read_result(ADMIN_OWNER, "r", part, 0)?; false } catch { NoResource { .. } => true }
+    }
+    // It is gone once its time is over.
+    assert s.read_result(ADMIN_OWNER, "r", "index", 99)?.contains("json-text-pages")
+    assert try { let _ = s.read_result(ADMIN_OWNER, "r", "index", 100)?; false } catch { NoResource { .. } => true }
+}
+
+test "old results make room for new ones" {
+    let s = State.new("secret", "run")
+    for i in 0..17 { s.keep_result(kept("$i", "x", 100), 0) }
+    assert s.results.len() == 16 && s.results[0].id == "1"
+    let big = kept("big", "x", 100)
+    big.bytes = KEPT_BYTES - 3
+    s.keep_result(move big, 0)
+    assert s.results.len() == 4 && s.results[3].id == "big"
+}
+
+test "a result that is too large to keep says so and has no address" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
+        defer Shared.release_mutex(move hub)
+        let d = deliver(hub, Outcome { success: true, message: "m", data: "\"${"x".repeat(KEPT_BYTES)}\"", outcome: "completed" }, ADMIN_OWNER)
+        assert d.uri == "" && d.envelope.contains("\"delivery\":{\"data\":\"unavailable\",\"imagesReturned\":0,\"imagesTotal\":0,\"reason\":\"Result exceeds")
+        assert d.envelope.starts_with(r#"{"success":true,"message":"m","outcome":"completed""#)
+        let few = deliver(hub, Outcome { success: true, message: "m", images: ["AA", "AA", "AA", "AA", "AA"] }, ADMIN_OWNER)
+        assert few.images.len() == 4 && few.envelope.contains("\"data\":\"inline\",\"imagesReturned\":4,\"imagesTotal\":5,\"uri\"")
+    }
+}
+
+test "a receipt follows its task to the end, however late" {
+    let r = Receipts {}
+    r.start("t", "me", .Some("g"), false, 5)
+    r.settle("t", .Unknown)
+    assert (r.read("t", "me", 5) ?? "") == r#"{"id":"t","generation":"g","outcome":"unknown","createdAt":5,"expiresAt":300005}"#
+    r.complete("t", .Some("other"), r#"{"id":"t","statusCode":0}"#)
+    r.complete("t", .Some("g"), r#"{"id":"t","statusCode":0}"#)
+    r.settle("t", .Unknown)
+    assert (r.read("t", "me", 300_004) ?? "").ends_with(r#""outcome":"completed","createdAt":5,"expiresAt":300005,"result":{"id":"t","statusCode":0}}"#)
+    assert r.read("t", "me", 300_005) is .None && r.bytes == 0
+}
+
+test "reads give up their receipts first, and changes in doubt last" {
+    let r = Receipts {}
+    r.start("doubt", "me", .None, false, 0)
+    r.settle("doubt", .Unknown)
+    r.start("change", "me", .None, false, 0)
+    r.start("read", "me", .None, true, 0)
+    for i in 0..MAX_RECEIPTS - 2 { r.start("$i", "me", .None, false, 0) }
+    assert r.find("read") is .None && r.find("change") is .Some(_)
+    r.start("more", "me", .None, false, 0)
+    assert r.find("change") is .None && r.find("doubt") is .Some(0) && r.kept.len() == MAX_RECEIPTS
+}
+
+test "addresses are read as a browser reads them" {
+    let same = ["minecraft://results/a/index", "minecraft://blocks/a:b"]
+    for uri in same { assert (normal_uri(uri) ?? "") == uri }
+    assert normal_uri(" MineCraft://a/./b/../c d\n") == .Some("minecraft://a/c%20d")
+    assert normal_uri("minecraft://a:/x{?{") == .Some("minecraft://a/x%7B?{")
+    for bad in ["", "x", "1:2", "minecraft://a b/x", "minecraft://a:99999/x", "minecraft://a\\b"] { assert normal_uri(bad) is .None }
+    assert uri_parts("minecraft://results/a/b", "minecraft://results/", 2) == .Some(["a", "b"])
+    assert uri_parts("minecraft://results/a/", "minecraft://results/", 2) is .None && uri_parts("minecraft://results/a,b/c", "minecraft://results/", 2) is .None
+}
+
+test "timings keep the last calls of each action" {
+    let s = State.new("secret", "run")
+    for i in 0..130u64 { s.time_tool("scan.survey", i.to_f64(), 10, i == 0) }
+    s.time_tool("a.b", 0.5, 1, false)
+    assert s.timings_json() == r#"[{"operation":"a.b","calls":1,"failures":0,"responseBytes":1,"recentSamples":1,"p50Ms":0.5,"p95Ms":0.5},{"operation":"scan.survey","calls":130,"failures":1,"responseBytes":1300,"recentSamples":128,"p50Ms":66,"p95Ms":123}]"#
+    assert action_label(std.json.Cursor.new(r#"{"action":null,"op":"get"}"#)) == "get" && action_label(std.json.Cursor.new(r#"{"action":"A b"}"#)) == "execute"
+}

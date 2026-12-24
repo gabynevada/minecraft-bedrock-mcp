@@ -1,0 +1,316 @@
+/// The `batch` tool: many commands in one call. They run as one job inside the pack, as in
+/// `src/tools/core/batch.ts` and `JobService.commands` of `src/jobs/service.ts`. `jobs.blood` has the
+/// requests about a job.
+namespace bridge
+
+const BATCH_DESCRIPTION: str = "Run many raw Minecraft commands in ONE call (server-side, throttled, chunk-loaded). Pass `commands` as an array of command strings (no leading slash). Block-affecting commands with absolute coordinates are kept chunk-loaded automatically. Returns a per-command success tally plus failures. Use this instead of issuing many execute_command calls (e.g. hundreds of fill/summon)."
+const BATCH_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"commands":{"minItems":1,"maxItems":1000,"type":"array","items":{"type":"string","maxLength":8192,"description":"A single Minecraft command (no leading \"/\")"},"description":"Array of Minecraft command strings to run in order (no leading \"/\"). Example: [\"fill 0 64 0 9 64 9 stone\",\"summon zombie 5 65 5\"]"},"stop_on_error":{"type":"boolean","description":"Stop at the first failing command instead of running the rest (default: false)"}},"required":["commands"]}"#
+
+const MAX_COMMANDS: u64 = 1000
+const MAX_COMMAND_CHARS: u64 = 8192
+/// The most commands in one task, and the most of their JSON text in the pack's own measure: three
+/// bytes for each JavaScript character.
+const JOB_PAGE: u64 = 512
+const JOB_PAGE_BYTES: u64 = 200_000
+/// Only smaller batches list the result of every command.
+const BATCH_DETAIL: u64 = 25
+/// Seconds between two looks at a job when the pack does not report its end, and the longest wait
+/// for that report in milliseconds.
+const JOB_POLL: f64 = 0.1
+const JOB_WAIT_MS: u64 = 1000
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+fn read_commands(args: Fields) -> Vec<str> fails { BadArgs } {
+    let _ = need(args.raw("commands"), "commands")?
+    player_strings(args, "commands")?
+    let out: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(args.raw("commands") ?? "[]")
+        while list.next_elem()? is .Some(item) { out.push(item.as_str()?) }
+    } catch { std.json.Bad { .. } => fail BadArgs { why: "commands: Invalid JSON" } }
+    if out.len() == 0 { fail BadArgs { why: "commands: Too small: expected array to have >=1 items" } }
+    if out.len() > MAX_COMMANDS { fail BadArgs { why: "commands: Too big: expected array to have <=$MAX_COMMANDS items" } }
+    for i in 0..out.len() { check_command(out[i], "commands.$i")? }
+    out
+}
+
+/// Refuses a command that is too long for a job. `at` names it in the message.
+fn check_command(command: str, at: str) fails { BadArgs } {
+    if is_longer(command, MAX_COMMAND_CHARS) { fail BadArgs { why: "$at: Too big: expected string to have <=$MAX_COMMAND_CHARS characters" } }
+    // The schema counts characters, but the job counts as JavaScript does.
+    if utf16_len(command) > MAX_COMMAND_CHARS { fail BadArgs { why: "$at: Command exceeds $MAX_COMMAND_CHARS characters" } }
+}
+
+/// What JavaScript's `\s` and `trim` count as space.
+fn is_js_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 0x20 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+/// The words of a command, without its slash.
+fn command_words(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    let first = true
+    for c in command.chars() {
+        let is_slash = first && c == '/'
+        first = false
+        if is_slash { continue }
+        if !is_js_space(c) { word.push_scalar(c) } else if word.len() > 0 {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if word.len() > 0 { out.push(word) }
+    out
+}
+
+/// An absolute coordinate: `^-?\d+(\.\d+)?$`. Relative ones and selectors give `None`.
+fn absolute_number(word: str) -> Option<f64> {
+    let digits: u64 = 0
+    let points: u64 = 0
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c >= '0' && c <= '9' { digits += 1 } else if c == '.' && digits > 0 && points == 0 {
+            points = 1
+            digits = 0
+        } else if !(c == '-' && i == 0) { return .None }
+    }
+    if digits == 0 { return .None }
+    let value = std.num.parse_f64(word) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// The box around every absolute position in commands that change blocks or summon, or `None`.
+fn commands_box(commands: Vec<str>) -> Option<AreaBox> {
+    let points: Vec<bridge.render.Vec3> = []
+    for command in commands {
+        let words = command_words(command)
+        if words.len() == 0 { continue }
+        let at: Vec<u64> = match std.text.lower(words[0]) {
+            "setblock" => [1],
+            "fill" => [1, 4],
+            "clone" => [1, 4, 7],
+            "summon" => [2],
+            "structure" => [3],
+            _ => [],
+        }
+        for i in at {
+            let x = absolute_number(words.get_cloned(i) ?? "") ?? continue
+            let y = absolute_number(words.get_cloned(i + 1) ?? "") ?? continue
+            let z = absolute_number(words.get_cloned(i + 2) ?? "") ?? continue
+            points.push(bridge.render.Vec3 { x: x.floor(), y: y.floor(), z: z.floor() })
+        }
+    }
+    if points.len() == 0 { .None } else { .Some(AreaBox.around(points)) }
+}
+
+// ── The job ────────────────────────────────────────────────────────────────
+
+/// A job in the pack that this call made.
+struct PackJob {
+    link: Link
+    id: str
+    generation: str
+    /// `"job_id":..,"generation":..`.
+    key: str
+    /// Whether the pack says when a job ends.
+    reports: bool
+}
+
+fn PackJob.request(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str, operations: str) -> Outcome needs { std.sys.Clock } {
+    JobRequest { action: action.clone(), key: j.key.clone(), more: more.clone(), operations: operations.clone() }.send(hub, j.link)
+}
+
+/// Ends the job, even when the client has hung up. Whether that worked, the pack can still be asked.
+fn PackJob.cancel(j: PackJob, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+    raise_shield(hub)
+    defer lower_shield(hub)
+    let _ = j.request(hub, "cancel", "", "")
+}
+
+/// Asks how the job stands, once it has probably ended or a second has passed.
+fn PackJob.look(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str) -> Outcome needs { std.sys.Clock } {
+    await_job_end(hub, j.link, Caller {}.scope(), j.id, j.generation, JOB_WAIT_MS)
+    j.request(hub, action, more, "")
+}
+
+/// One command as the pack's job takes it.
+fn command_operation(command: str) -> str { "{\"type\":\"command\",\"command\":${quoted(command)}}" }
+
+/// Splits the commands into pages that fit one task each.
+fn command_pages(commands: Vec<str>) -> Vec<str> {
+    let pages: Vec<str> = []
+    let page: str = ""
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for command in commands {
+        let operation = command_operation(command)
+        let size = utf16_len(operation) * 3
+        if count == JOB_PAGE || (count > 0 && bytes + size > JOB_PAGE_BYTES) {
+            pages.push("[$page]")
+            page = ""
+            count = 0
+            bytes = 0
+        }
+        if count > 0 { page.push(",") }
+        page.push(operation)
+        count += 1
+        bytes += size
+    }
+    pages.push("[$page]")
+    pages
+}
+
+/// The state that the pack gives a job, or empty.
+fn job_state(o: Outcome) -> str { std.json.Cursor.new(o.detail("state")).as_str() ?? "" }
+
+fn has_ended(state: str) -> bool { state == "completed" || state == "failed" || state == "cancelled" }
+
+/// A job exists, so a request that failed says nothing about the commands that the pack has.
+fn PackJob.interrupted(j: PackJob, why: Outcome) -> Outcome {
+    let told = why.clone()
+    told.outcome = "unknown"
+    told.retryable = .Some(false)
+    told.data = "{${j.key}}"
+    told
+}
+
+/// Runs the commands in order as one job and waits for its end.
+fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bool) -> Outcome needs { std.sys.Clock } {
+    // Refused as a whole, before a running job has the first ones.
+    if commands.any({ c => utf16_len(c) > MAX_COMMAND_CHARS }) {
+        return Outcome { success: false, message: "Command exceeds $MAX_COMMAND_CHARS characters", code: "TOOL_ERROR" }
+    }
+    let able = JobRequest { action: "capabilities" }.send(hub, link)
+    if !able.success { return able }
+    let generation = std.json.Cursor.new(able.detail("generation")).as_str() catch { std.json.Bad { .. } => return failed("$BAD_RESULT") }
+    let time = std.json.Cursor.new(able.detail("server_time")).as_f64() catch { std.json.Bad { .. } => return failed("$BAD_RESULT") }
+    let id = "${js_number(time)}_${uuid_from(fresh_bytes(hub))}"
+    let reports = Shared.with_mutex(hub, { s => s.features.job_events })
+    let j = PackJob { link, id, generation, key: "\"job_id\":\"$id\",\"generation\":${quoted(generation)}", reports }
+    let pages = command_pages(commands)
+    let whole = able.detail("submit_commands") == "true" && pages.len() == 1
+    let about = ",\"kind\":\"commands\",\"on_error\":\"${if stop { "stop" } else { "continue" }}\""
+    let made = j.request(hub, if whole { "submit" } else { "create" }, about, if whole { pages[0].clone() } else { "" })
+    if !made.success {
+        // A submission without an answer may have started work.
+        if whole && made.message.starts_with(JOB_ERROR) {
+            j.cancel(hub)
+            return made
+        }
+        // Without a job no command runs. A full scheduler has room again later.
+        if made.outcome == "" { made.outcome = "not_started" }
+        if made.retryable is .None { made.retryable = .Some(made.message.contains("JOB_CAPACITY")) }
+        return made
+    }
+    let result = try { j.finish(hub, commands, if whole { [] } else { pages }, made)? } catch {
+        lost => {
+            j.cancel(hub)
+            return lost
+        },
+    }
+    result
+}
+
+/// Uploads the pages of a job, waits until it ends and reports it.
+fn PackJob.finish(j: PackJob, hub: Shared<Mutex<State>>, commands: Vec<str>, pages: Vec<str>, made: Outcome) -> Outcome
+    needs { std.sys.Clock } fails { Outcome }
+{
+    let state = made.clone()
+    let whole = pages.len() == 0
+    for i in 0..pages.len() {
+        loop {
+            state = j.request(hub, "append", ",\"sequence\":$i", pages[i])
+            if state.success || state.message != "BACKPRESSURE" { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        if !state.success {
+            let now = j.request(hub, "status", "", "")
+            let stands = job_state(now)
+            // A job that stopped at a failing command takes no more pages.
+            if !now.success || (stands != "failed" && stands != "cancelled") { fail j.interrupted(state) }
+            state = now
+            break
+        }
+    }
+    let stands = job_state(state)
+    if !whole && stands != "failed" && stands != "cancelled" { state = j.request(hub, "seal", "", "") }
+    while state.success && !has_ended(job_state(state)) {
+        let small = whole && commands.len() <= BATCH_DETAIL
+        if !j.reports { let _ = j.link.sleep(hub, JOB_POLL) }
+        state = if small {
+            j.look(hub, "results", "")
+        } else if j.reports {
+            j.look(hub, "status", ",\"wait_ms\":1000")
+        } else {
+            j.look(hub, "status", "")
+        }
+    }
+    if !state.success { fail j.interrupted(state) }
+    let details = state.clone()
+    if commands.len() <= BATCH_DETAIL && state.detail("results") == "" { details = j.request(hub, "results", "", "") }
+    job_outcome(commands, state, details) catch { std.json.Bad { .. } => failed(BAD_RESULT) }
+}
+
+/// What a list of the pack's receipts says about the commands: `failures`, or the results of `all`.
+fn receipt_rows(commands: Vec<str>, list: str, all: bool) -> str fails { std.json.Bad } {
+    let usual = if all { "\"ok\"" } else { "\"failed\"" }
+    let rows: Vec<str> = []
+    let items = std.json.Cursor.new(if list.len() > 0 { list.clone() } else { "[]" })
+    while items.next_elem()? is .Some(item) {
+        let index = item.field("index")?.as_u64()?
+        let row = Fields {}
+        row.set("i", "$index")
+        if index < commands.len() { row.set_str("command", commands[index]) }
+        if all { row.set("success", "${item.field("success")?.as_bool()?}") }
+        row.set("status", if member(item, "message") is .Some(told) { quoted(told.as_str()?) } else { usual })
+        rows.push(row.json())
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// The result of a job that ended.
+fn job_outcome(commands: Vec<str>, state: Outcome, details: Outcome) -> Outcome fails { std.json.Bad } {
+    let job = std.json.Cursor.new(state.data)
+    let total = commands.len()
+    let good = job.field("succeeded")?.as_u64()?
+    let bad = job.field("failed")?.as_u64()?
+    let ran = job.field("completed")?.as_u64()?
+    let success = job_state(state) == "completed"
+    let data = Fields {}
+    data.set("total", "$total")
+    data.set("succeeded", "$good")
+    data.set("failed", "$bad")
+    data.set("skipped", "${std.num.max(total, ran) - ran}")
+    data.set("stoppedEarly", "${ran < total}")
+    data.set("connectionLost", "false")
+    data.set("failures", receipt_rows(commands, state.detail("failures"), false)?)
+    data.set("job_id", state.detail("job_id"))
+    if total <= BATCH_DETAIL { data.set("results", receipt_rows(commands, details.detail("results"), true)?) }
+    let result = done("Batch: $good/$total commands succeeded, $bad failed.", data)
+    if !success {
+        result.success = false
+        result.code = "TOOL_ERROR"
+        result.retryable = .Some(false)
+        result.outcome = "partial"
+    }
+    result
+}
+
+fn batch(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    let commands = read_commands(args)?
+    let stop = args.flag("stop_on_error")? ?? false
+    need_world(hub, .None)?
+    let link = current_link(hub)
+    let .Some(box) = commands_box(commands) else { return run_batch(hub, link, commands, stop) }
+    let area = box.hold(hub, link) catch { WorldChanged {} => fail not_started("Batch error: $WORLD_CHANGED", "WORLD_CHANGED", false) }
+    let result = run_batch(hub, link, commands, stop)
+    area.release(hub)
+    let data = Fields {}
+    if result.data.len() > 0 { data.merge(result.data) catch { std.json.Bad { .. } => fail failed(BAD_RESULT) } }
+    data.set("chunkLoaded", "${area.held}")
+    result.data = data.json()
+    result
+}
