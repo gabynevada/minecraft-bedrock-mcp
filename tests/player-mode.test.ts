@@ -480,3 +480,20 @@ test("interaction guards cannot designate a player, mix targets or supply world 
     );
   }
 });
+
+test("chat counts its characters as the pack does", () => {
+  const agents = {} as Parameters<typeof playerTools>[0];
+  const chat = playerTools(agents).find((tool) => tool.name === "chat")!;
+  for (const [message, accepted] of [
+    ["a".repeat(160), true],
+    ["🙂".repeat(80), true],
+    ["a".repeat(161), false],
+    ["🙂".repeat(81), false],
+  ] as const) {
+    expect(chat.nativeInputSchema.safeParse({ message }).success).toBe(
+      accepted
+    );
+    const input = { action: "chat", agent_id: id, message } as const;
+    expect(playerPolicyError(input, id) === undefined).toBe(accepted);
+  }
+});
