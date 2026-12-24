@@ -1,0 +1,163 @@
+/// What a combat goal reports about itself (`TacticalProgress` in `src/controller/tactical.ts`).
+///
+/// Its members come in the order in which they were first set, as in a JavaScript object, so that
+/// the status has the same text on both bridges.
+namespace bridge.goal
+
+/// Attempts at the same thing, until a moment.
+pub struct Retry { pub attempts: u64 = 0, pub started_at: f64 = 0.0, pub deadline: f64 = 0.0, pub reason: str = "" }
+
+/// The most events and fights that a status keeps.
+const MAX_EVENTS: u64 = 64
+const MAX_FIGHTS: u64 = 8
+const SHIELD_COUNTS: [str; 10] = ["offered", "selected", "started", "completed", "native_shield_started", "native_shield_completed", "gaps", "valid_windows", "dispatched", "results"]
+
+pub struct Progress {
+    members: bridge.Fields = bridge.Fields {}
+    pub reassessment: Option<Retry> = .None
+    pub combat_recovery: Option<Retry> = .None
+    pub landing_recovery: Option<Retry> = .None
+    /// Lists whose places the members only mark, because they grow with every step.
+    events: Vec<str> = []
+    fights: Vec<str> = []
+    shields: bridge.Fields = bridge.Fields {}
+    discards: bridge.Fields = bridge.Fields {}
+}
+
+/// The progress of a goal that starts.
+pub fn Progress.new(fight: Fight) -> Progress {
+    let p = Progress {}
+    p.set("phase", "\"starting\"")
+    if fight == .Protect {
+        p.set("observed_damage", "0")
+        p.set("questions", "0")
+        return p
+    }
+    p.set("questions", "0")
+    p.set("quarry", "[]")
+    p.set("kills", "0")
+    p.set("killed", "[]")
+    p.set("observed_self_damage", "0")
+    p.set("observed_quarry_damage", "0")
+    p
+}
+
+fn Retry.json(r: Retry) -> str {
+    let out: str = "{\"attempts\":${r.attempts}"
+    add_number(mut out, "started_at", r.started_at)
+    add_number(mut out, "deadline", r.deadline)
+    add_filled(mut out, "reason", r.reason)
+    "$out}"
+}
+
+/// Sets a member to some JSON.
+pub fn Progress.set(mut p: Progress, name: str, json: str) { p.members.set(name, json) }
+
+pub fn Progress.set_text(mut p: Progress, name: str, text: str) { p.members.set_str(name, text) }
+
+/// The JSON of a member that was set.
+pub fn Progress.get(p: Progress, name: str) -> Option<str> { p.members.raw(name) }
+
+/// A counter, which is 0 until something is added.
+pub fn Progress.count(p: Progress, name: str) -> f64 {
+    let raw = p.members.view(name) ?? return 0.0
+    std.num.parse_f64(raw) ?? std.f64.NAN
+}
+
+pub fn Progress.add(mut p: Progress, name: str, by: f64) {
+    let sum = p.count(name) + by
+    p.set(name, bridge.json_number(sum))
+}
+
+/// Removes a member. If it returns, it comes last.
+pub fn Progress.drop(mut p: Progress, name: str) {
+    match name {
+        "reassessment" => p.reassessment = .None,
+        "combat_recovery" => p.combat_recovery = .None,
+        "landing_recovery" => p.landing_recovery = .None,
+        _ => {},
+    }
+    let i = p.members.names.find_index({ n => n == name }) ?? return
+    let _ = p.members.names.remove(i) ?? return
+    let _ = p.members.values.remove(i) ?? return
+}
+
+/// Counts one more attempt of a retry window, which opens for `ms` with the first.
+pub fn Progress.try_again(mut p: Progress, name: str, ms: f64, reason: str, now: f64) -> Retry {
+    let first = Retry { started_at: now, deadline: now + ms }
+    let r = match name {
+        "reassessment" => p.reassessment.clone(),
+        "combat_recovery" => p.combat_recovery.clone(),
+        _ => p.landing_recovery.clone(),
+    } ?? first
+    r.attempts += 1
+    r.reason = reason.clone()
+    p.set(name, r.json())
+    match name {
+        "reassessment" => p.reassessment = .Some(r.clone()),
+        "combat_recovery" => p.combat_recovery = .Some(r.clone()),
+        _ => p.landing_recovery = .Some(r.clone()),
+    }
+    r
+}
+
+fn Progress.keep_event(mut p: Progress, move json: str) {
+    if p.events.len() == 0 { p.set("recent_events", "") }
+    if p.events.len() >= MAX_EVENTS { let _ = p.events.remove(0) ?? "" }
+    p.events.push(move json)
+}
+
+fn Progress.keep_fight(mut p: Progress, move json: str) {
+    if p.fights.len() == 0 { p.set("recent_combat", "") }
+    if p.fights.len() >= MAX_FIGHTS { let _ = p.fights.remove(0) ?? "" }
+    p.fights.push(move json)
+}
+
+fn list_json(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// Makes room for the counters of shield holds, all 0.
+fn Progress.open_shields(mut p: Progress) {
+    if p.shields.names.len() > 0 { return }
+    for name in SHIELD_COUNTS { p.shields.set(name, "0") }
+    p.set("shield_metrics", "")
+}
+
+fn count_up(mut f: bridge.Fields, name: str) {
+    let n = std.num.parse_u64(f.raw(name) ?? "0") ?? 0
+    f.set(name, "${n + 1}")
+}
+
+fn Progress.count_shield(mut p: Progress, name: str) {
+    p.open_shields()
+    count_up(mut p.shields, name)
+}
+
+fn Progress.count_discard(mut p: Progress, reason: str) {
+    p.open_shields()
+    count_up(mut p.discards, reason)
+}
+
+/// The whole progress, for the status of the goal.
+pub fn Progress.json(p: Progress) -> str {
+    let out: str = "{"
+    for i in 0..p.members.names.len() {
+        let name = p.members.names[i]
+        let value: str = match name {
+            "recent_events" => list_json(p.events),
+            "recent_combat" => list_json(p.fights),
+            "shield_metrics" => {
+                let all = p.shields.clone()
+                all.set("discards", p.discards.json())
+                all.json()
+            },
+            _ => p.members.values[i].clone(),
+        }
+        add(mut out, name, value)
+    }
+    "$out}"
+}
+
+/// Adds a member to an object if it was set.
+fn Progress.pass(p: Progress, mut out: str, name: str) {
+    if name == "recent_combat" { if p.fights.len() > 0 { add(mut out, name, list_json(p.fights)) } } else if p.members.view(name) is .Some(raw) { add(mut out, name, raw) }
+}

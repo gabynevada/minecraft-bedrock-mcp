@@ -1,0 +1,349 @@
+/// The arguments of the `agent_goal` tool, checked as the schemas in `src/controller/goals.ts` do.
+/// What is left out gets its default, and the JSON of each part has its members in the order of the
+/// TypeScript bridge.
+namespace bridge.goal
+
+pub const GOAL_DESCRIPTION: str = "Run bounded physical goals for your character: follow, farm, retreat, protect or hunt. Start requires request_id, one character selector and goal. Acceptance returns goal_id, not completion; use wait/status. One goal owns each character: direct actions/jobs fail CONTROL_IN_USE until pause/cancel. Farm requires behavior.allow_block_breaking:true. Protect/hunt require Jev credentials and decision:jev (default); no rules fallback. Other goals default to auto; rules never calls a model. Default limits: 60s, 100 actions, 300 model calls; ordinary maximum 5min/1000 actions, persistent protect up to 24h/100000. Paused time counts. Goals survive disconnects, but only persistent protect recovers after bridge restart. Update behavior while paused; resume revalidates. Follow completes at distance. Agent credentials may hunt only owned characters. See minecraft://help/agent-goal for combat, perception, navigation and recovery rules."
+
+pub const GOAL_SCHEMA: str = r##"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"anyOf":[{"anyOf":[{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema2"},"limits":{"$ref":"#/$defs/__schema9"},"goal":{"$ref":"#/$defs/__schema13"},"decision":{"$ref":"#/$defs/__schema15"},"agent":{"$ref":"#/$defs/__schema16"},"agent_id":{"not":{}}},"required":["action","request_id","goal","agent"],"additionalProperties":false},{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema2"},"limits":{"$ref":"#/$defs/__schema9"},"goal":{"$ref":"#/$defs/__schema13"},"decision":{"$ref":"#/$defs/__schema15"},"agent":{"not":{}},"agent_id":{"type":"string","minLength":1,"maxLength":80}},"required":["action","request_id","goal","agent_id"],"additionalProperties":false}]},{"anyOf":[{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema17"},"limits":{"$ref":"#/$defs/__schema9"},"goal":{"$ref":"#/$defs/__schema18"},"decision":{"$ref":"#/$defs/__schema19"},"agent":{"$ref":"#/$defs/__schema16"},"agent_id":{"not":{}}},"required":["action","request_id","behavior","goal","agent"],"additionalProperties":false},{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema17"},"limits":{"$ref":"#/$defs/__schema9"},"goal":{"$ref":"#/$defs/__schema18"},"decision":{"$ref":"#/$defs/__schema19"},"agent":{"not":{}},"agent_id":{"type":"string","minLength":1,"maxLength":80}},"required":["action","request_id","behavior","goal","agent_id"],"additionalProperties":false}]},{"anyOf":[{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema20"},"limits":{"$ref":"#/$defs/__schema9"},"goal":{"$ref":"#/$defs/goalHunt"},"decision":{"$ref":"#/$defs/__schema40"},"agent":{"$ref":"#/$defs/__schema16"},"agent_id":{"not":{}}},"required":["action","request_id","goal","agent"],"additionalProperties":false},{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema20"},"limits":{"$ref":"#/$defs/__schema9"},"goal":{"$ref":"#/$defs/goalHunt"},"decision":{"$ref":"#/$defs/__schema40"},"agent":{"not":{}},"agent_id":{"type":"string","minLength":1,"maxLength":80}},"required":["action","request_id","goal","agent_id"],"additionalProperties":false}]},{"anyOf":[{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema41"},"limits":{"$ref":"#/$defs/__schema9"},"goal":{"$ref":"#/$defs/goalOrdinaryProtection"},"decision":{"$ref":"#/$defs/__schema59"},"agent":{"$ref":"#/$defs/__schema16"},"agent_id":{"not":{}}},"required":["action","request_id","goal","agent"],"additionalProperties":false},{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema41"},"limits":{"$ref":"#/$defs/__schema9"},"goal":{"$ref":"#/$defs/goalOrdinaryProtection"},"decision":{"$ref":"#/$defs/__schema59"},"agent":{"not":{}},"agent_id":{"type":"string","minLength":1,"maxLength":80}},"required":["action","request_id","goal","agent_id"],"additionalProperties":false}]},{"anyOf":[{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema60"},"limits":{"$ref":"#/$defs/__schema61"},"goal":{"$ref":"#/$defs/goalPersistentProtection"},"decision":{"$ref":"#/$defs/__schema70"},"agent":{"$ref":"#/$defs/__schema16"},"agent_id":{"not":{}}},"required":["action","request_id","goal","agent"],"additionalProperties":false},{"type":"object","properties":{"action":{"$ref":"#/$defs/__schema0"},"request_id":{"$ref":"#/$defs/__schema1"},"behavior":{"$ref":"#/$defs/__schema60"},"limits":{"$ref":"#/$defs/__schema61"},"goal":{"$ref":"#/$defs/goalPersistentProtection"},"decision":{"$ref":"#/$defs/__schema70"},"agent":{"not":{}},"agent_id":{"type":"string","minLength":1,"maxLength":80}},"required":["action","request_id","goal","agent_id"],"additionalProperties":false}]}]},{"type":"object","properties":{"action":{"type":"string","const":"list"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"wait"},"goal_id":{"type":"string","format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"},"wait_ms":{"default":10000,"type":"integer","minimum":0,"maximum":10000}},"required":["action","goal_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","enum":["status","pause","resume","cancel"]},"goal_id":{"type":"string","format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"}},"required":["action","goal_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"update"},"goal_id":{"type":"string","format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"},"behavior":{"$ref":"#/$defs/goalBehavior"}},"required":["action","goal_id","behavior"],"additionalProperties":false}],"$defs":{"__schema0":{"type":"string","const":"start"},"__schema1":{"type":"string","minLength":1,"maxLength":128},"__schema2":{"default":{},"$ref":"#/$defs/goalBehavior"},"goalBehavior":{"type":"object","properties":{"avoid_water":{"$ref":"#/$defs/__schema3"},"allow_block_breaking":{"$ref":"#/$defs/__schema4"},"threat_response":{"$ref":"#/$defs/__schema5"},"threat_distance":{"$ref":"#/$defs/__schema6"},"threat_types":{"$ref":"#/$defs/__schema7"}},"additionalProperties":false},"__schema3":{"default":true,"type":"boolean","const":true},"__schema4":{"default":false,"type":"boolean"},"__schema5":{"default":"ignore","type":"string","enum":["ignore","retreat"]},"__schema6":{"default":6,"type":"number","minimum":3,"maximum":16},"__schema7":{"default":["zombie","husk","skeleton","creeper"],"minItems":1,"maxItems":16,"type":"array","items":{"$ref":"#/$defs/__schema8"}},"__schema8":{"type":"string","pattern":"^[a-z_]+$"},"__schema9":{"default":{},"$ref":"#/$defs/goalOrdinaryLimits"},"goalOrdinaryLimits":{"type":"object","properties":{"duration_ms":{"$ref":"#/$defs/__schema10"},"max_actions":{"$ref":"#/$defs/__schema11"},"max_model_calls":{"$ref":"#/$defs/__schema12"}},"additionalProperties":false},"__schema10":{"default":60000,"type":"integer","minimum":100,"maximum":300000},"__schema11":{"default":100,"type":"integer","minimum":1,"maximum":1000},"__schema12":{"default":300,"type":"integer","minimum":0,"maximum":10000},"__schema13":{"anyOf":[{"type":"object","properties":{"type":{"type":"string","const":"follow"},"entity_id":{"type":"string","minLength":1},"distance":{"default":3,"type":"number","minimum":2,"maximum":8}},"required":["type","entity_id"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"retreat"},"entity_types":{"default":["zombie","husk","skeleton","creeper"],"minItems":1,"maxItems":16,"type":"array","items":{"$ref":"#/$defs/__schema14"}},"distance":{"default":6,"type":"number","minimum":3,"maximum":16}},"required":["type"],"additionalProperties":false}]},"__schema14":{"type":"string","pattern":"^[a-z_]+$"},"__schema15":{"default":"auto","type":"string","enum":["auto","rules","jev"]},"__schema16":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"},"__schema17":{"type":"object","properties":{"avoid_water":{"$ref":"#/$defs/__schema3"},"allow_block_breaking":{"type":"boolean","const":true},"threat_response":{"$ref":"#/$defs/__schema5"},"threat_distance":{"$ref":"#/$defs/__schema6"},"threat_types":{"$ref":"#/$defs/__schema7"}},"required":["allow_block_breaking"],"additionalProperties":false},"__schema18":{"type":"object","properties":{"type":{"type":"string","const":"farm"},"position":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false}},"required":["type","position"],"additionalProperties":false},"__schema19":{"default":"auto","type":"string","enum":["auto","rules","jev"]},"__schema20":{"default":{},"$ref":"#/$defs/goalCombatBehavior"},"goalCombatBehavior":{"type":"object","properties":{"avoid_water":{"$ref":"#/$defs/__schema3"},"allow_block_breaking":{"$ref":"#/$defs/__schema4"},"threat_response":{"$ref":"#/$defs/__schema21"},"threat_distance":{"$ref":"#/$defs/__schema6"},"threat_types":{"$ref":"#/$defs/__schema7"}},"additionalProperties":false},"__schema21":{"default":"ignore","type":"string","const":"ignore"},"goalHunt":{"type":"object","properties":{"type":{"$ref":"#/$defs/__schema22"},"players":{"$ref":"#/$defs/__schema23"},"tracking":{"$ref":"#/$defs/__schema25"},"head_start_ms":{"$ref":"#/$defs/__schema27"},"until":{"$ref":"#/$defs/__schema28"},"respawn_grace_ms":{"$ref":"#/$defs/__schema30"},"arena":{"$ref":"#/$defs/__schema32"},"allow_retaliation":{"$ref":"#/$defs/__schema34"},"aggression_ttl_ms":{"$ref":"#/$defs/__schema36"},"give_up_after_ms":{"$ref":"#/$defs/__schema37"},"announce":{"$ref":"#/$defs/__schema39"}},"required":["type","players"],"additionalProperties":false},"__schema22":{"type":"string","const":"hunt"},"__schema23":{"minItems":1,"maxItems":8,"type":"array","items":{"$ref":"#/$defs/__schema24"},"description":"Exact names of the players to hunt"},"__schema24":{"type":"string","minLength":1,"maxLength":128},"__schema25":{"default":"sight","description":"Perception only, plus hearing within 8 blocks","$ref":"#/$defs/__schema26"},"__schema26":{"type":"string","const":"sight"},"__schema27":{"default":10000,"type":"integer","minimum":0,"maximum":120000},"__schema28":{"default":"all_killed","description":"first_kill or all_killed complete the goal; limit hunts until the goal limit","$ref":"#/$defs/__schema29"},"__schema29":{"type":"string","enum":["first_kill","all_killed","limit"]},"__schema30":{"default":30000,"description":"A respawned quarry cannot be attacked for this long","$ref":"#/$defs/__schema31"},"__schema31":{"type":"integer","minimum":0,"maximum":300000},"__schema32":{"description":"Pursuit, search and strikes stay inside this cylinder","$ref":"#/$defs/__schema33"},"__schema33":{"type":"object","properties":{"center":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false},"radius":{"type":"number","minimum":8,"maximum":256}},"required":["center","radius"],"additionalProperties":false},"__schema34":{"default":"mobs","description":"Self-defense against non-quarry attackers that hit the hunter","$ref":"#/$defs/__schema35"},"__schema35":{"type":"string","enum":["none","mobs","mobs_and_players"]},"__schema36":{"default":30000,"type":"integer","minimum":1000,"maximum":300000},"__schema37":{"description":"Escalate QUARRY_LOST after this long without sight","$ref":"#/$defs/__schema38"},"__schema38":{"type":"integer","minimum":10000,"maximum":3600000},"__schema39":{"default":true,"type":"boolean"},"__schema40":{"default":"jev","type":"string","const":"jev"},"__schema41":{"default":{},"$ref":"#/$defs/goalCombatBehavior"},"goalOrdinaryProtection":{"anyOf":[{"$ref":"#/$defs/__schema42"},{"$ref":"#/$defs/__schema58"}]},"__schema42":{"type":"object","properties":{"type":{"$ref":"#/$defs/__schema43"},"player":{"type":"string","minLength":1,"maxLength":128},"player_entity_id":{"not":{}},"follow_distance":{"$ref":"#/$defs/__schema44"},"max_chase_distance":{"$ref":"#/$defs/__schema45"},"aggression_ttl_ms":{"$ref":"#/$defs/__schema46"},"lost_contact_timeout_ms":{"$ref":"#/$defs/__schema48"},"defensive_movement":{"$ref":"#/$defs/__schema49"},"allow_player_retaliation":{"$ref":"#/$defs/__schema51"},"engage_hostiles":{"$ref":"#/$defs/__schema53"},"hostile_radius":{"$ref":"#/$defs/__schema55"},"calm_check_ms":{"$ref":"#/$defs/__schema56"},"persistent":{"default":false,"type":"boolean","const":false},"navigation":{"type":"object","properties":{"recovery":{"type":"string","const":"never"}},"required":["recovery"],"additionalProperties":false},"resupply":{"not":{}}},"required":["type","player"],"additionalProperties":false},"__schema43":{"type":"string","const":"protect"},"__schema44":{"default":3,"type":"number","minimum":2,"maximum":8},"__schema45":{"default":20,"type":"number","minimum":2,"maximum":32},"__schema46":{"default":30000,"description":"How long an attacker stays confirmed after its last hit or sighting, so a hit-and-run attacker is still recognized when it returns.","$ref":"#/$defs/__schema47"},"__schema47":{"type":"integer","minimum":1000,"maximum":300000},"__schema48":{"default":5000,"type":"integer","minimum":1000,"maximum":10000},"__schema49":{"default":false,"description":"Experimental: let Jev pre-arm threat-triggered evasive movement and counterattacks. Forecasts are estimates; retaliation still requires damage evidence.","$ref":"#/$defs/__schema50"},"__schema50":{"type":"boolean"},"__schema51":{"default":true,"description":"Fight back against a player seen or noticed hitting the ward or guardian. The ward and other guardians of the same ward are never targets.","$ref":"#/$defs/__schema52"},"__schema52":{"type":"boolean"},"__schema53":{"default":false,"description":"Treat witnessed hostile monster-family mobs near the ward as confirmed attackers before they strike. Neutral, named and player entities never qualify.","$ref":"#/$defs/__schema54"},"__schema54":{"type":"boolean"},"__schema55":{"default":8,"type":"number","minimum":3,"maximum":16},"__schema56":{"default":15000,"description":"While nothing is happening, rules choose each action; Jev is consulted at most this often. 0 never consults Jev when calm.","$ref":"#/$defs/__schema57"},"__schema57":{"type":"integer","minimum":0,"maximum":300000},"__schema58":{"type":"object","properties":{"type":{"$ref":"#/$defs/__schema43"},"player":{"not":{}},"player_entity_id":{"type":"string","minLength":1,"maxLength":128},"follow_distance":{"$ref":"#/$defs/__schema44"},"max_chase_distance":{"$ref":"#/$defs/__schema45"},"aggression_ttl_ms":{"$ref":"#/$defs/__schema46"},"lost_contact_timeout_ms":{"$ref":"#/$defs/__schema48"},"defensive_movement":{"$ref":"#/$defs/__schema49"},"allow_player_retaliation":{"$ref":"#/$defs/__schema51"},"engage_hostiles":{"$ref":"#/$defs/__schema53"},"hostile_radius":{"$ref":"#/$defs/__schema55"},"calm_check_ms":{"$ref":"#/$defs/__schema56"},"persistent":{"default":false,"type":"boolean","const":false},"navigation":{"type":"object","properties":{"recovery":{"type":"string","const":"never"}},"required":["recovery"],"additionalProperties":false},"resupply":{"not":{}}},"required":["type","player_entity_id"],"additionalProperties":false},"__schema59":{"default":"jev","type":"string","const":"jev"},"__schema60":{"default":{},"$ref":"#/$defs/goalCombatBehavior"},"__schema61":{"default":{},"$ref":"#/$defs/goalPersistentLimits"},"goalPersistentLimits":{"type":"object","properties":{"duration_ms":{"$ref":"#/$defs/__schema62"},"max_actions":{"$ref":"#/$defs/__schema63"},"max_model_calls":{"$ref":"#/$defs/__schema12"}},"additionalProperties":false},"__schema62":{"default":60000,"type":"integer","minimum":100,"maximum":86400000},"__schema63":{"default":100,"type":"integer","minimum":1,"maximum":100000},"goalPersistentProtection":{"type":"object","properties":{"type":{"$ref":"#/$defs/__schema43"},"player":{"$ref":"#/$defs/__schema64"},"player_entity_id":{"$ref":"#/$defs/__schema65"},"follow_distance":{"$ref":"#/$defs/__schema44"},"max_chase_distance":{"$ref":"#/$defs/__schema45"},"aggression_ttl_ms":{"$ref":"#/$defs/__schema46"},"lost_contact_timeout_ms":{"$ref":"#/$defs/__schema48"},"defensive_movement":{"$ref":"#/$defs/__schema49"},"allow_player_retaliation":{"$ref":"#/$defs/__schema51"},"engage_hostiles":{"$ref":"#/$defs/__schema53"},"hostile_radius":{"$ref":"#/$defs/__schema55"},"calm_check_ms":{"$ref":"#/$defs/__schema56"},"persistent":{"$ref":"#/$defs/__schema66"},"navigation":{"$ref":"#/$defs/__schema67"},"resupply":{"$ref":"#/$defs/__schema68"}},"required":["type","player","persistent"],"additionalProperties":false},"__schema64":{"type":"string","minLength":1,"maxLength":128},"__schema65":{"not":{}},"__schema66":{"type":"boolean","const":true},"__schema67":{"type":"object","properties":{"recovery":{"type":"string","enum":["walk_then_teleport","never"]}},"required":["recovery"],"additionalProperties":false},"__schema68":{"description":"Persistent only: chest to restock from after joining or respawning","$ref":"#/$defs/__schema69"},"__schema69":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false},"__schema70":{"default":"jev","type":"string","const":"jev"}}}"##
+
+/// The most time and actions of a goal, and of a persistent one.
+const MAX_GOAL_MS: i64 = 300_000
+const MAX_GOAL_ACTIONS: i64 = 1000
+const MAX_LONG_GOAL_MS: i64 = 86_400_000
+const MAX_LONG_GOAL_ACTIONS: i64 = 100_000
+
+pub enum Goal { Simple(SimpleGoal), Protect(ProtectGoal), Hunt(HuntGoal) }
+
+@derive(Copy) pub struct Limits { pub duration_ms: f64 = 60000.0, pub max_actions: u64 = 100, pub max_model_calls: u64 = 300 }
+
+/// A goal to start.
+pub struct GoalStart {
+    /// Exactly one of these two is set.
+    pub agent: str = ""
+    pub agent_id: str = ""
+    pub request_id: str
+    pub goal: Goal
+    pub conduct: Conduct
+    pub limits: Limits
+    /// Who decides: `auto`, `rules` or `jev`.
+    pub decision: str
+}
+
+/// A request to the tool.
+pub enum GoalRequest {
+    Start(GoalStart),
+    List,
+    Wait { goal_id: str, wait_ms: u64 },
+    /// `status`, `pause`, `resume` or `cancel`.
+    About { action: str, goal_id: str },
+    Update { goal_id: str, conduct: Conduct },
+}
+
+fn bad(why: str) -> bridge.BadArgs { bridge.BadArgs { why: why.clone() } }
+
+/// A text of 1 to `most` characters, if it is there.
+fn some_text(f: bridge.Fields, name: str, most: u64) -> str fails { bridge.BadArgs } {
+    let text = f.text(name)? ?? return ""
+    if text.len() == 0 { fail bad("$name: Too small: expected string to have >=1 characters") }
+    if bridge.is_longer(text, most) { fail bad("$name: Too big: expected string to have <=$most characters") }
+    text
+}
+
+fn is_agent_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '-') { return false }
+    }
+    text.len() > 0 && text.len() <= 32
+}
+
+fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if c != '-' { return false } } else if !(is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    let (version, variant) = (text.byte(14), text.byte(19))
+    let known = version >= '1' && version <= '8' && (variant == '8' || variant == '9' || variant == 'a' || variant == 'b' || variant == 'A' || variant == 'B')
+    known || text == "00000000-0000-0000-0000-000000000000" || text == "ffffffff-ffff-ffff-ffff-ffffffffffff"
+}
+
+fn read_place(f: bridge.Fields, name: str) -> bridge.render.Vec3 fails { bridge.BadArgs } {
+    let raw: str = bridge.need(f.raw(name), name)?
+    let place = bridge.read_args(raw, name)?
+    place.only(["x", "y", "z"])?
+    let edge = bridge.SAFE_INT
+    bridge.render.Vec3 {
+        x: bridge.need(place.whole("x", -edge, edge)?, "x")?.to_f64()
+        y: bridge.need(place.whole("y", -edge, edge)?, "y")?.to_f64()
+        z: bridge.need(place.whole("z", -edge, edge)?, "z")?.to_f64()
+    }
+}
+
+/// The names of entity types, such as `cave_spider`.
+fn read_kinds(f: bridge.Fields, name: str) -> Vec<str> fails { bridge.BadArgs } {
+    let raw = f.raw(name) ?? return ["zombie", "husk", "skeleton", "creeper"]
+    let out = read_texts(raw, name)?
+    if out.len() == 0 || out.len() > 16 { fail bad("$name: Invalid input: expected 1 to 16 items") }
+    for text in out {
+        for i in 0..text.len() { if !((text.byte(i) >= 'a' && text.byte(i) <= 'z') || text.byte(i) == '_') { fail bad("$name: Invalid string: must match pattern /^[a-z_]+$$/") } }
+        if text.len() == 0 { fail bad("$name: Invalid string: must match pattern /^[a-z_]+$$/") }
+    }
+    out
+}
+
+fn read_texts(raw: str, name: str) -> Vec<str> fails { bridge.BadArgs } {
+    let out: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { fail bad("$name: Invalid input: expected array") }
+        while list.next_elem()? is .Some(item) { out.push(item.as_str()?) }
+    } catch {
+        std.json.Bad { .. } => fail bad("$name: Invalid input: expected string"),
+        bridge.BadArgs { why } => fail bad(why),
+    }
+    out
+}
+
+/// A whole number that has a default.
+fn whole_or(f: bridge.Fields, name: str, low: i64, high: i64, other: f64) -> f64 fails { bridge.BadArgs } {
+    if f.whole(name, low, high)? is .Some(n) { n.to_f64() } else { other }
+}
+
+/// `allowed` lists the answers to threats that the goal permits.
+fn read_conduct(raw: str, allowed: [str]) -> Conduct fails { bridge.BadArgs } {
+    let f = bridge.read_args(raw, "behavior")?
+    f.only(["avoid_water", "allow_block_breaking", "threat_response", "threat_distance", "threat_types"])?
+    if !(f.flag("avoid_water")? ?? true) { fail bad("avoid_water: Invalid input: expected true") }
+    Conduct {
+        allow_block_breaking: f.flag("allow_block_breaking")? ?? false
+        retreats: f.word("threat_response", allowed)? == .Some("retreat")
+        threat_distance: f.number("threat_distance", 3.0, 16.0)? ?? 6.0
+        threat_types: read_kinds(f, "threat_types")?
+    }
+}
+
+fn read_limits(raw: str, long: bool) -> Limits fails { bridge.BadArgs } {
+    let f = bridge.read_args(raw, "limits")?
+    f.only(["duration_ms", "max_actions", "max_model_calls"])?
+    Limits {
+        duration_ms: whole_or(f, "duration_ms", 100, if long { MAX_LONG_GOAL_MS } else { MAX_GOAL_MS }, 60000.0)?
+        max_actions: whole_or(f, "max_actions", 1, if long { MAX_LONG_GOAL_ACTIONS } else { MAX_GOAL_ACTIONS }, 100.0)?.to_u64()
+        max_model_calls: whole_or(f, "max_model_calls", 0, 10_000, 300.0)?.to_u64()
+    }
+}
+
+fn read_goal(raw: str) -> Goal fails { bridge.BadArgs } {
+    let f = bridge.read_args(raw, "goal")?
+    match bridge.need(f.word("type", ["follow", "farm", "retreat", "protect", "hunt"])?, "type")? {
+        "follow" => {
+            f.only(["type", "entity_id", "distance"])?
+            .Simple(.Follow { entity_id: f.filled("entity_id")?, distance: f.number("distance", 2.0, 8.0)? ?? 3.0 })
+        },
+        "farm" => {
+            f.only(["type", "position"])?
+            .Simple(.Farm(read_place(f, "position")?))
+        },
+        "retreat" => {
+            f.only(["type", "entity_types", "distance"])?
+            .Simple(.Retreat { kinds: read_kinds(f, "entity_types")?, distance: f.number("distance", 3.0, 16.0)? ?? 6.0 })
+        },
+        "protect" => .Protect(read_protect(f)?),
+        _ => .Hunt(read_hunt_goal(f)?),
+    }
+}
+
+fn read_protect(f: bridge.Fields) -> ProtectGoal fails { bridge.BadArgs } {
+    f.only(["type", "player", "player_entity_id", "follow_distance", "max_chase_distance", "aggression_ttl_ms", "lost_contact_timeout_ms", "defensive_movement", "allow_player_retaliation", "engage_hostiles", "hostile_radius", "calm_check_ms", "persistent", "navigation", "resupply"])?
+    let g = ProtectGoal {
+        player: some_text(f, "player", 128)?
+        player_entity_id: some_text(f, "player_entity_id", 128)?
+        follow_distance: f.number("follow_distance", 2.0, 8.0)? ?? 3.0
+        max_chase_distance: f.number("max_chase_distance", 2.0, 32.0)? ?? 20.0
+        aggression_ttl_ms: whole_or(f, "aggression_ttl_ms", 1000, 300_000, 30000.0)?
+        lost_contact_timeout_ms: whole_or(f, "lost_contact_timeout_ms", 1000, 10_000, 5000.0)?
+        defensive_movement: f.flag("defensive_movement")? ?? false
+        allow_player_retaliation: f.flag("allow_player_retaliation")? ?? true
+        engage_hostiles: f.flag("engage_hostiles")? ?? false
+        hostile_radius: f.number("hostile_radius", 3.0, 16.0)? ?? 8.0
+        calm_check_ms: whole_or(f, "calm_check_ms", 0, 300_000, 15000.0)?
+        persistent: f.flag("persistent")? ?? false
+    }
+    if f.raw("navigation") is .Some(raw) {
+        let navigation = bridge.read_args(raw, "navigation")?
+        navigation.only(["recovery"])?
+        g.recovery = bridge.need(navigation.word("recovery", ["walk_then_teleport", "never"])?, "recovery")?
+    }
+    if f.raw("resupply") is .Some(_) { g.resupply = .Some(read_place(f, "resupply")?) }
+    if (g.player.len() > 0) == (g.player_entity_id.len() > 0) { fail bad("Exactly one player selector required") }
+    if g.max_chase_distance < g.follow_distance { fail bad("Chase leash must cover escort distance") }
+    if g.persistent {
+        if g.player.len() == 0 { fail bad("player: Required for persistent protection") }
+        return g
+    }
+    if g.resupply is .Some(_) { fail bad("resupply requires persistent protection") }
+    if g.recovery == "walk_then_teleport" { fail bad("teleport recovery requires persistent protection") }
+    g
+}
+
+fn read_hunt_goal(f: bridge.Fields) -> HuntGoal fails { bridge.BadArgs } {
+    f.only(["type", "players", "tracking", "head_start_ms", "until", "respawn_grace_ms", "arena", "allow_retaliation", "aggression_ttl_ms", "give_up_after_ms", "announce"])?
+    let players = read_texts(bridge.need(f.raw("players"), "players")?, "players")?
+    if players.len() == 0 || players.len() > 8 { fail bad("players: Invalid input: expected 1 to 8 items") }
+    for i in 0..players.len() {
+        if players[i].len() == 0 || bridge.is_longer(players[i], 128) { fail bad("players.$i: Invalid input: expected 1 to 128 characters") }
+        for j in 0..i { if players[i] == players[j] { fail bad("Player names must be unique") } }
+    }
+    let _ = f.word("tracking", ["sight"])?
+    let g = HuntGoal {
+        players
+        head_start_ms: whole_or(f, "head_start_ms", 0, 120_000, 10000.0)?
+        until: f.word("until", ["first_kill", "all_killed", "limit"])? ?? "all_killed"
+        respawn_grace_ms: whole_or(f, "respawn_grace_ms", 0, 300_000, 30000.0)?
+        allow_retaliation: f.word("allow_retaliation", ["none", "mobs", "mobs_and_players"])? ?? "mobs"
+        aggression_ttl_ms: whole_or(f, "aggression_ttl_ms", 1000, 300_000, 30000.0)?
+        announce: f.flag("announce")? ?? true
+    }
+    if f.whole("give_up_after_ms", 10_000, 3_600_000)? is .Some(ms) { g.give_up_after_ms = .Some(ms.to_f64()) }
+    if f.raw("arena") is .Some(raw) {
+        let arena = bridge.read_args(raw, "arena")?
+        arena.only(["center", "radius"])?
+        g.arena = .Some(Arena { center: read_place(arena, "center")?, radius: bridge.need(arena.number("radius", 8.0, 256.0)?, "radius")? })
+    }
+    g
+}
+
+fn read_start(f: bridge.Fields) -> GoalStart fails { bridge.BadArgs } {
+    f.only(["action", "agent", "agent_id", "request_id", "goal", "behavior", "limits", "decision"])?
+    let agent = f.text("agent")?
+    let agent_id = some_text(f, "agent_id", 80)?
+    if agent is .Some(name) { if !is_agent_name(name) { fail bad("agent: Invalid string: must match pattern /^[A-Za-z0-9_-]{1,32}$$/") } }
+    if agent is .Some(_) == (agent_id.len() > 0) { fail bad("Exactly one of agent and agent_id is required") }
+    let request_id = some_text(f, "request_id", 128)?
+    if request_id.len() == 0 { fail bad("request_id: Required") }
+    let goal = read_goal(bridge.need(f.raw("goal"), "goal")?)?
+    let simple = goal is .Simple(_)
+    let long = if goal is .Protect(g) { g.persistent } else { false }
+    let answers: Vec<str> = if simple { ["ignore", "retreat"] } else { ["ignore"] }
+    let deciders: Vec<str> = if simple { ["auto", "rules", "jev"] } else { ["jev"] }
+    let conduct = read_conduct(f.raw("behavior") ?? "{}", answers)?
+    if goal is .Simple(g) { if g is .Farm(_) && !conduct.allow_block_breaking { fail bad("behavior.allow_block_breaking: Invalid input: expected true") } }
+    let limits = read_limits(f.raw("limits") ?? "{}", long)?
+    let decision = f.word("decision", deciders)? ?? if simple { "auto" } else { "jev" }
+    GoalStart { agent: agent ?? "", agent_id, request_id, goal, conduct, limits, decision }
+}
+
+fn read_goal_id(f: bridge.Fields) -> str fails { bridge.BadArgs } {
+    let id = bridge.need(f.text("goal_id")?, "goal_id")?
+    if !is_uuid(id) { fail bad("goal_id: Invalid UUID") }
+    id
+}
+
+/// Reads the arguments of a call.
+pub fn read_goal_request(args: str) -> GoalRequest fails { bridge.BadArgs } {
+    let f = bridge.read_args(args, "arguments")?
+    let action = bridge.need(f.word("action", ["start", "list", "wait", "status", "pause", "resume", "cancel", "update"])?, "action")?
+    match action {
+        "start" => .Start(read_start(f)?),
+        "list" => {
+            f.only(["action"])?
+            .List
+        },
+        "wait" => {
+            f.only(["action", "goal_id", "wait_ms"])?
+            .Wait { goal_id: read_goal_id(f)?, wait_ms: whole_or(f, "wait_ms", 0, 10_000, 10000.0)?.to_u64() }
+        },
+        "update" => {
+            f.only(["action", "goal_id", "behavior"])?
+            .Update { goal_id: read_goal_id(f)?, conduct: read_conduct(bridge.need(f.raw("behavior"), "behavior")?, ["ignore", "retreat"])? }
+        },
+        _ => {
+            f.only(["action", "goal_id"])?
+            .About { action: action.clone(), goal_id: read_goal_id(f)? }
+        },
+    }
+}
+
+/// Why this goal cannot behave so, or empty.
+pub fn Goal.refuses(g: Goal, conduct: Conduct) -> str {
+    match g {
+        .Simple(simple) => if simple is .Farm(_) && !conduct.allow_block_breaking { "FARM_REQUIRES_BLOCK_BREAKING" } else { "" },
+        .Protect(_) => if conduct.retreats { "PROTECT_REQUIRES_RETALIATION_POLICY" } else { "" },
+        .Hunt(_) => if conduct.retreats { "HUNT_REQUIRES_COMBAT_POLICY" } else { "" },
+    }
+}
+
+// ── For the status ─────────────────────────────────────────────────────────
+
+fn texts_json(list: Vec<str>) -> str { list_json([quote(t) for t in list]) }
+
+pub fn Conduct.json(c: Conduct) -> str {
+    let out: str = "{\"avoid_water\":true"
+    add_flag(mut out, "allow_block_breaking", c.allow_block_breaking)
+    add_text(mut out, "threat_response", if c.retreats { "retreat" } else { "ignore" })
+    add_number(mut out, "threat_distance", c.threat_distance)
+    add(mut out, "threat_types", texts_json(c.threat_types))
+    "$out}"
+}
+
+pub fn Limits.json(l: Limits) -> str { "{\"duration_ms\":${bridge.json_number(l.duration_ms)},\"max_actions\":${l.max_actions},\"max_model_calls\":${l.max_model_calls}}" }
+
+pub fn Goal.kind(g: Goal) -> str {
+    match g {
+        .Simple(simple) => simple.kind(),
+        .Protect(_) => "protect",
+        .Hunt(_) => "hunt",
+    }
+}
+
+pub fn Goal.json(g: Goal) -> str {
+    let out: str = "{"
+    add_text(mut out, "type", g.kind())
+    match g {
+        .Simple(.Follow { entity_id, distance: d }) => {
+            add_text(mut out, "entity_id", entity_id)
+            add_number(mut out, "distance", d)
+        },
+        .Simple(.Farm(place)) => add(mut out, "position", bridge.point_json(place)),
+        .Simple(.Retreat { kinds, distance: d }) => {
+            add(mut out, "entity_types", texts_json(kinds))
+            add_number(mut out, "distance", d)
+        },
+        .Protect(p) => p.put(mut out),
+        .Hunt(h) => h.put(mut out),
+    }
+    "$out}"
+}
+
+fn ProtectGoal.put(g: ProtectGoal, mut out: str) {
+    add_filled(mut out, "player", g.player)
+    add_filled(mut out, "player_entity_id", g.player_entity_id)
+    add_number(mut out, "follow_distance", g.follow_distance)
+    add_number(mut out, "max_chase_distance", g.max_chase_distance)
+    add_number(mut out, "aggression_ttl_ms", g.aggression_ttl_ms)
+    add_number(mut out, "lost_contact_timeout_ms", g.lost_contact_timeout_ms)
+    add_flag(mut out, "defensive_movement", g.defensive_movement)
+    add_flag(mut out, "allow_player_retaliation", g.allow_player_retaliation)
+    add_flag(mut out, "engage_hostiles", g.engage_hostiles)
+    add_number(mut out, "hostile_radius", g.hostile_radius)
+    add_number(mut out, "calm_check_ms", g.calm_check_ms)
+    add_flag(mut out, "persistent", g.persistent)
+    if g.recovery.len() > 0 { add(mut out, "navigation", "{\"recovery\":\"${g.recovery}\"}") }
+    if g.resupply is .Some(place) { add(mut out, "resupply", bridge.point_json(place)) }
+}
+
+fn Arena.json(a: Arena) -> str { "{\"center\":${bridge.point_json(a.center)},\"radius\":${bridge.json_number(a.radius)}}" }
+
+fn HuntGoal.put(g: HuntGoal, mut out: str) {
+    add(mut out, "players", texts_json(g.players))
+    add(mut out, "tracking", "\"sight\"")
+    add_number(mut out, "head_start_ms", g.head_start_ms)
+    add_text(mut out, "until", g.until)
+    add_number(mut out, "respawn_grace_ms", g.respawn_grace_ms)
+    if g.arena is .Some(a) { add(mut out, "arena", a.json()) }
+    add_text(mut out, "allow_retaliation", g.allow_retaliation)
+    add_number(mut out, "aggression_ttl_ms", g.aggression_ttl_ms)
+    add_maybe(mut out, "give_up_after_ms", g.give_up_after_ms)
+    add_flag(mut out, "announce", g.announce)
+}

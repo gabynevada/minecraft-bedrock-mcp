@@ -1,0 +1,435 @@
+/// What a managed player observed, as the pack reports it (`AgentObservation` in
+/// `src/agent/protocol.ts`), and the receipt of one action.
+///
+/// The prompts repeat parts of the observation word for word, so those are kept as JSON too.
+namespace bridge.goal
+
+pub struct Observation {
+    pub generation: str = ""
+    pub tick: f64 = 0.0
+    pub captured_at: f64 = 0.0
+    pub me: Snapshot = Snapshot {}
+    pub eye: bridge.render.Vec3 = NOWHERE
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub blocks: Vec<SeenBlock> = []
+    pub visible: Vec<Seen> = []
+    pub selected_slot: f64 = 0.0
+    pub items: Vec<Item> = []
+    pub shield_equipped: bool = false
+    pub ward: Option<Ward> = .None
+    pub hunt: Option<Hunt> = .None
+    pub hunger: Option<f64> = .None
+    pub on_ground: Option<bool> = .None
+    pub effects: Vec<Effect> = []
+    /// Where a short step is safe.
+    pub steps: Steps = Steps {}
+    pub profile: str = ""
+    items_json: str = "[]"
+    steps_json: str = "{}"
+    /// Empty when there are none.
+    effects_json: str = ""
+}
+
+const NOWHERE: bridge.render.Vec3 = bridge.render.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub struct Snapshot {
+    pub agent_id: Option<str> = .None
+    pub entity_id: Option<str> = .None
+    pub lifecycle: str = ""
+    pub position: Option<bridge.render.Vec3> = .None
+    pub health: Option<f64> = .None
+    /// The state of the action it runs, or empty.
+    pub acting: str = ""
+    pub navigation: Option<Navigation> = .None
+}
+
+pub struct Navigation { pub state: str = "", pub registration: str = "", pub expires_tick: Option<f64> = .None }
+
+@derive(Copy) pub struct Steps { pub forward: bool = false, pub backward: bool = false, pub left: bool = false, pub right: bool = false }
+
+/// `growth` is there if the state of this name is a number.
+pub struct SeenBlock { pub position: bridge.render.Vec3 = NOWHERE, pub block: str = "", pub states: str = "{}", pub growth: Option<f64> = .None, pub distance: f64 = 0.0 }
+
+pub struct Seen {
+    pub id: str = ""
+    pub kind: str = ""
+    pub position: bridge.render.Vec3 = NOWHERE
+    pub distance: f64 = 0.0
+    pub bearing: f64 = 0.0
+    pub health: Option<f64> = .None
+    pub velocity: Option<bridge.render.Vec3> = .None
+    json: str = "{}"
+}
+
+/// `enchantments` and `potion` are JSON.
+pub struct Item {
+    pub slot: f64 = 0.0
+    pub kind: str = ""
+    pub count: f64 = 0.0
+    pub fingerprint: str = ""
+    pub durability: Option<f64> = .None
+    pub enchantments: Option<str> = .None
+    pub potion: Option<str> = .None
+    pub capability: str = ""
+}
+
+pub struct Effect { pub id: str = "", pub duration: f64 = 0.0 }
+
+/// One hit, or the approach of a hostile mob. `attacker_id` is empty when nobody saw who did it.
+pub struct Evidence {
+    pub event_id: str = ""
+    pub tick: f64 = 0.0
+    pub expires_at: f64 = 0.0
+    pub victim_id: str = ""
+    pub attacker_id: str = ""
+    /// Whether the pack named an attacker at all, even with an empty name.
+    has_attacker: bool = false
+    pub cause: str = ""
+    pub damage: f64 = 0.0
+    json: str = "{}"
+}
+
+pub struct Threat { pub source_id: str = "", pub kind: str = "", pub actor: str = "", pub urgency: str = "", pub expires_tick: f64 = 0.0 }
+
+/// The part of an assignment that `protect` and `hunt` share.
+pub struct Watch {
+    pub registration: str = ""
+    /// Why the pack cannot go on, or empty.
+    pub reason: str = ""
+    pub events: Vec<Evidence> = []
+    pub incomplete: bool = false
+    pub threats: Vec<Threat> = []
+    /// When the threats were estimated, if they were.
+    pub forecast_tick: Option<f64> = .None
+    pub self_damage: Option<f64> = .None
+    /// Empty when they were not estimated.
+    incoming_json: str = ""
+}
+
+pub struct Ward {
+    pub entity_id: str = ""
+    pub name: str = ""
+    pub damage: f64 = 0.0
+    pub tracking: Option<Tracking> = .None
+    pub remembered: Vec<Remembered> = []
+    pub watch: Watch = Watch {}
+}
+
+pub struct Tracking { pub state: str = "", pub last_seen_tick: f64 = 0.0, pub last_seen: bridge.render.Vec3 = NOWHERE }
+
+/// An attacker that is out of view.
+pub struct Remembered { pub position: bridge.render.Vec3 = NOWHERE, json: str = "{}" }
+
+pub struct Hunt { pub quarry: Vec<Quarry> = [], pub kills: u64 = 0, pub quarry_damage: f64 = 0.0, pub hunting_from: f64 = 0.0, pub watch: Watch = Watch {} }
+
+pub struct Quarry { pub name: str = "", pub entity_id: str = "", pub state: str = "", pub kills: f64 = 0.0, pub last_seen: Option<Sight> = .None }
+
+@derive(Copy) pub struct Sight { pub position: bridge.render.Vec3 = NOWHERE, pub tick: f64 = 0.0 }
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+fn absent(name: str) -> std.json.Bad { std.json.Bad { at: 0, field: .Some(name.clone()), expected: "a value", found: .Missing } }
+
+/// A member that is neither missing nor null.
+fn part(n: std.json.DocNode, name: str) -> Option<std.json.DocNode> from { n } {
+    let value = n.get(name) ?? return .None
+    if value.is_null() { .None } else { .Some(value) }
+}
+
+fn need_part(n: std.json.DocNode, name: str) -> std.json.DocNode from { n } fails { std.json.Bad } { part(n, name) ?? fail absent(name) }
+fn need_number(n: std.json.DocNode, name: str) -> f64 fails { std.json.Bad } { need_part(n, name)?.as_f64() ?? fail absent(name) }
+fn need_text(n: std.json.DocNode, name: str) -> str fails { std.json.Bad } { need_part(n, name)?.as_str() ?? fail absent(name) }
+
+fn maybe_number(n: std.json.DocNode, name: str) -> Option<f64> fails { std.json.Bad } {
+    let value = part(n, name) ?? return .None
+    .Some(value.as_f64() ?? fail absent(name))
+}
+
+fn maybe_text(n: std.json.DocNode, name: str) -> Option<str> fails { std.json.Bad } {
+    let value = part(n, name) ?? return .None
+    .Some(value.as_str() ?? fail absent(name))
+}
+
+fn maybe_flag(n: std.json.DocNode, name: str) -> Option<bool> fails { std.json.Bad } {
+    let value = part(n, name) ?? return .None
+    .Some(value.as_bool() ?? fail absent(name))
+}
+
+fn maybe_json(n: std.json.DocNode, name: str) -> Option<str> { if part(n, name) is .Some(value) { .Some(tidy_part(value)) } else { .None } }
+
+/// A list that must be there.
+fn need_list(n: std.json.DocNode, name: str) -> std.json.DocNode from { n } fails { std.json.Bad } {
+    let list = need_part(n, name)?
+    if list.is_array() { list } else { fail absent(name) }
+}
+
+fn items_of(list: std.json.DocNode) -> Vec<std.json.DocNode> from { list } {
+    let out: Vec<std.json.DocNode> = []
+    let it = list.elems()
+    while it.next(list) is .Some(item) { out.push(item) }
+    out
+}
+
+fn read_spot(n: std.json.DocNode) -> bridge.render.Vec3 fails { std.json.Bad } {
+    bridge.render.Vec3 { x: need_number(n, "x")?, y: need_number(n, "y")?, z: need_number(n, "z")? }
+}
+
+/// Reads an observation. Members that the protocol makes optional may be missing or null.
+pub fn Observation.read(json: str) -> Observation fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(json)?
+    let n = doc.root()
+    let (camera, inventory, steps) = (need_part(n, "camera")?, need_part(n, "inventory")?, need_part(n, "movement")?)
+    Observation {
+        generation: need_text(n, "generation")?
+        tick: need_number(n, "tick")?
+        captured_at: need_number(n, "captured_at")?
+        me: read_snapshot(need_part(n, "self")?)?
+        eye: read_spot(need_part(camera, "eye")?)?
+        yaw: need_number(camera, "yaw")?
+        pitch: need_number(camera, "pitch")?
+        blocks: [read_seen_block(b)? for b in items_of(need_list(n, "blocks")?)]
+        visible: [read_seen(e)? for e in items_of(need_list(n, "visible")?)]
+        selected_slot: need_number(inventory, "selected_slot")?
+        items: [read_item(i)? for i in items_of(need_list(inventory, "slots")?)]
+        shield_equipped: maybe_flag(inventory, "shield_equipped")? ?? false
+        ward: if part(n, "protection") is .Some(p) { .Some(read_ward(p)?) } else { .None }
+        hunt: if part(n, "hunt") is .Some(h) { .Some(read_hunt(h)?) } else { .None }
+        hunger: maybe_number(n, "hunger")?
+        on_ground: maybe_flag(n, "on_ground")?
+        effects: if part(n, "effects") is .Some(list) { [read_effect(e)? for e in items_of(list)] } else { [] }
+        steps: Steps {
+            forward: maybe_flag(steps, "forward")? ?? false
+            backward: maybe_flag(steps, "backward")? ?? false
+            left: maybe_flag(steps, "left")? ?? false
+            right: maybe_flag(steps, "right")? ?? false
+        }
+        profile: if part(n, "sampling") is .Some(s) { maybe_text(s, "profile")? ?? "" } else { "" }
+        items_json: maybe_json(inventory, "slots") ?? "[]"
+        steps_json: tidy_part(steps)
+        effects_json: maybe_json(n, "effects") ?? ""
+    }
+}
+
+fn read_snapshot(n: std.json.DocNode) -> Snapshot fails { std.json.Bad } {
+    Snapshot {
+        agent_id: maybe_text(n, "agent_id")?
+        entity_id: maybe_text(n, "entity_id")?
+        lifecycle: need_text(n, "lifecycle")?
+        position: if part(n, "position") is .Some(p) { .Some(read_spot(p)?) } else { .None }
+        health: maybe_number(n, "health")?
+        acting: if part(n, "action") is .Some(a) { maybe_text(a, "state")? ?? "" } else { "" }
+        navigation: if part(n, "navigation") is .Some(way) {
+            .Some(Navigation { state: need_text(way, "state")?, registration: maybe_text(way, "registration")? ?? "", expires_tick: maybe_number(way, "expires_tick")? })
+        } else { .None }
+    }
+}
+
+fn read_effect(n: std.json.DocNode) -> Effect fails { std.json.Bad } { Effect { id: need_text(n, "id")?, duration: need_number(n, "duration")? } }
+
+fn read_seen_block(n: std.json.DocNode) -> SeenBlock fails { std.json.Bad } {
+    let states = need_part(n, "states")?
+    SeenBlock {
+        position: read_spot(need_part(n, "position")?)?
+        block: need_text(n, "block")?
+        states: tidy_part(states)
+        growth: if part(states, "growth") is .Some(g) { g.as_f64() } else { .None }
+        distance: need_number(n, "distance")?
+    }
+}
+
+fn read_seen(n: std.json.DocNode) -> Seen fails { std.json.Bad } {
+    Seen {
+        id: need_text(n, "entity_id")?
+        kind: need_text(n, "type")?
+        position: read_spot(need_part(n, "position")?)?
+        distance: need_number(n, "distance")?
+        bearing: need_number(n, "bearing")?
+        health: maybe_number(n, "health")?
+        velocity: if part(n, "velocity") is .Some(v) { .Some(read_spot(v)?) } else { .None }
+        json: tidy_part(n)
+    }
+}
+
+fn read_item(n: std.json.DocNode) -> Item fails { std.json.Bad } {
+    Item {
+        slot: need_number(n, "slot")?
+        kind: need_text(n, "type")?
+        count: need_number(n, "count")?
+        fingerprint: maybe_text(n, "fingerprint")? ?? ""
+        durability: maybe_number(n, "durability")?
+        enchantments: maybe_json(n, "enchantments")
+        potion: maybe_json(n, "potion")
+        capability: maybe_text(n, "capability")? ?? ""
+    }
+}
+
+fn read_evidence(n: std.json.DocNode) -> Evidence fails { std.json.Bad } {
+    let attacker = maybe_text(n, "attacker_id")?
+    Evidence {
+        event_id: need_text(n, "event_id")?
+        tick: need_number(n, "tick")?
+        expires_at: need_number(n, "expires_at")?
+        victim_id: need_text(n, "victim_id")?
+        has_attacker: attacker is .Some(_)
+        attacker_id: attacker ?? ""
+        cause: need_text(n, "cause")?
+        damage: need_number(n, "damage")?
+        json: tidy_part(n)
+    }
+}
+
+fn read_threat(n: std.json.DocNode) -> Threat fails { std.json.Bad } {
+    Threat {
+        source_id: need_text(n, "source_id")?
+        kind: need_text(n, "kind")?
+        actor: need_text(n, "threatened_actor")?
+        urgency: need_text(n, "urgency")?
+        expires_tick: need_number(n, "expires_tick")?
+    }
+}
+
+/// The members that `protect` and `hunt` share.
+fn read_watch(n: std.json.DocNode) -> Watch fails { std.json.Bad } {
+    let w = Watch {
+        registration: need_text(n, "registration")?
+        reason: maybe_text(n, "reason")? ?? ""
+        events: [read_evidence(e)? for e in items_of(need_list(n, "events")?)]
+        incomplete: maybe_flag(n, "incomplete")? ?? false
+        self_damage: maybe_number(n, "observed_self_damage")?
+    }
+    if part(n, "incoming") is .Some(incoming) {
+        w.incoming_json = tidy_part(incoming)
+        w.forecast_tick = .Some(need_number(incoming, "tick")?)
+        w.threats = [read_threat(t)? for t in items_of(need_list(incoming, "threats")?)]
+    }
+    w
+}
+
+fn read_ward(n: std.json.DocNode) -> Ward fails { std.json.Bad } {
+    let w = Ward { entity_id: need_text(n, "player_entity_id")?, name: need_text(n, "player_name")?, damage: need_number(n, "observed_damage")?, watch: read_watch(n)? }
+    if part(n, "tracking") is .Some(t) {
+        w.tracking = .Some(Tracking { state: need_text(t, "state")?, last_seen_tick: need_number(t, "last_seen_tick")?, last_seen: read_spot(need_part(t, "last_seen_position")?)? })
+    }
+    if part(n, "remembered_attackers") is .Some(list) {
+        for item in items_of(list) { w.remembered.push(Remembered { position: read_spot(need_part(item, "position")?)?, json: tidy_part(item) }) }
+    }
+    w
+}
+
+fn read_quarry(n: std.json.DocNode) -> Quarry fails { std.json.Bad } {
+    let q = Quarry { name: need_text(n, "name")?, entity_id: maybe_text(n, "entity_id")? ?? "", state: need_text(n, "state")?, kills: need_number(n, "kills")? }
+    if part(n, "last_seen") is .Some(at) { q.last_seen = .Some(Sight { position: read_spot(need_part(at, "position")?)?, tick: need_number(at, "tick")? }) }
+    q
+}
+
+fn read_hunt(n: std.json.DocNode) -> Hunt fails { std.json.Bad } {
+    Hunt {
+        quarry: [read_quarry(q)? for q in items_of(need_list(n, "quarry")?)]
+        kills: need_list(n, "kills")?.len()
+        quarry_damage: need_number(n, "observed_quarry_damage")?
+        hunting_from: need_number(n, "hunting_from")?
+        watch: read_watch(n)?
+    }
+}
+
+// ── Asking ─────────────────────────────────────────────────────────────────
+
+/// Where the entity with this ID is in `visible`.
+pub fn Observation.find(o: Observation, id: str) -> Option<u64> { o.visible.find_index({ e => e.id == id }) }
+
+fn Observation.is_me(o: Observation, id: str) -> bool { if o.me.entity_id is .Some(mine) { mine == id } else { false } }
+
+fn Observation.health_or_full(o: Observation) -> f64 { o.me.health ?? 20.0 }
+
+/// Whether the threat is one that the character should answer at once.
+fn Threat.presses(t: Threat, tick: f64) -> bool { t.actor == "guardian" && t.urgency == "high" && t.expires_tick >= tick }
+
+/// The assignment: a protection, or else a hunt.
+fn Observation.watch(o: Observation) -> Option<view Watch> from { o } {
+    if o.ward is .Some(w) { return .Some(w.watch) }
+    if o.hunt is .Some(h) { return .Some(h.watch) }
+    .None
+}
+
+/// The JSON of the last `count` events, for the status of a goal.
+pub fn Observation.last_events(o: Observation, count: u64) -> str {
+    let w = o.watch() ?? return "[]"
+    let from = if w.events.len() > count { w.events.len() - count } else { 0 }
+    list_json([w.events[i].json.clone() for i in from..w.events.len()])
+}
+
+// ── Receipts ───────────────────────────────────────────────────────────────
+
+/// What became of one action (`AgentAction`), and where the character then stood.
+pub struct Receipt {
+    pub action_id: str = ""
+    pub state: str = ""
+    /// Why it failed, or empty.
+    pub reason: str = ""
+    pub elapsed_ticks: f64 = 0.0
+    pub position: Option<bridge.render.Vec3> = .None
+    /// The action as JSON.
+    pub json: str = "null"
+    evidence: bridge.Fields = bridge.Fields {}
+}
+
+/// Reads the snapshot that an action returned.
+pub fn Receipt.read(json: str) -> Receipt fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(json)?
+    let n = doc.root()
+    let r = Receipt {}
+    if part(n, "position") is .Some(at) { r.position = .Some(read_spot(at)?) }
+    let action = part(n, "action") ?? return r
+    r.action_id = need_text(action, "action_id")?
+    r.state = need_text(action, "state")?
+    r.reason = maybe_text(action, "reason")? ?? ""
+    r.elapsed_ticks = need_number(action, "elapsed_ticks")?
+    r.json = tidy_part(action)
+    r.evidence.merge(tidy_part(need_part(action, "evidence")?))?
+    r
+}
+
+/// Whether the action has ended.
+fn Receipt.is_settled(r: Receipt) -> bool { r.state != "running" && r.state != "queued" }
+
+/// `Number(evidence[name] ?? 0)`.
+fn Receipt.amount(r: Receipt, name: str) -> f64 {
+    let raw = r.evidence.view(name) ?? return 0.0
+    let c = std.json.Cursor.new(raw)
+    try {
+        match c.kind()? {
+            .Null => 0.0,
+            .Bool => if c.as_bool()? { 1.0 } else { 0.0 },
+            .Number => c.as_f64()?,
+            .Str => number_in(c.as_str()?),
+            _ => std.f64.NAN,
+        }
+    } catch { std.json.Bad { .. } => std.f64.NAN }
+}
+
+fn number_in(text: str) -> f64 {
+    let bare = text.trim()
+    if bare.len() == 0 { 0.0 } else { std.num.parse_f64(bare) ?? std.f64.NAN }
+}
+
+/// The value if it is a finite number, which JSON always is.
+fn Receipt.finite(r: Receipt, name: str) -> Option<f64> { finite_in(r.evidence, name) }
+
+fn finite_in(f: bridge.Fields, name: str) -> Option<f64> {
+    let c = std.json.Cursor.new(f.view(name) ?? return .None)
+    if (c.kind() ?? .Null) == .Number { .Some(c.as_f64() ?? return .None) } else { .None }
+}
+
+/// The value if it is a string.
+fn Receipt.text(r: Receipt, name: str) -> Option<str> { text_in(r.evidence, name) }
+
+fn text_in(f: bridge.Fields, name: str) -> Option<str> {
+    let c = std.json.Cursor.new(f.view(name) ?? return .None)
+    if (c.kind() ?? .Null) == .Str { .Some(c.as_str() ?? return .None) } else { .None }
+}
+
+fn Receipt.is_true(r: Receipt, name: str) -> bool { if r.evidence.view(name) is .Some(raw) { raw == "true" } else { false } }
+
+/// `evidence["outcome"]`, or empty.
+pub fn Receipt.outcome(r: Receipt) -> str { r.text("outcome") ?? "" }

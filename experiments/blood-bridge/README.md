@@ -84,6 +84,15 @@ and `minecraft_wiki`, and every option that the table above lists as missing.
 - `checkpoint.blood`: copies of regions that `schematic` can put back.
 - `export.blood`: structures read from the world, for `capture` and `block_query` `read`.
 - `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
+- `protect_policy.blood`, `hunt_policy.blood`, `reactive_policy.blood`: what a goal of `agent_goal` may
+  do now, and what the decision service gets to know. No tool uses the `goal` files yet; see below.
+- `combat_facts.blood`, `combat_prompts.blood`, `shield_followup.blood`: what these policies share.
+- `tactics.blood`, `goal_progress.blood`, `goal_feedback.blood`: the steps of a fight with their limits,
+  retries and records, and the rest of the goals that needs no managed player.
+- `goal_view.blood`, `goal_order.blood`, `goal_args.blood`, `goal_help.blood`, `goal_json.blood`:
+  observations, actions and answers, the tool's arguments and help, and JSON as JavaScript writes it.
+- `jev.blood`, `decision_payload.blood`, `decision_scheduler.blood`: the client of the decision service,
+  its size limits, and whose turn it is.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
 
@@ -247,6 +256,32 @@ busy M1 Max. Half or more of Blood's time for the first two goes into reading 4 
 In the game both bridges take equally long, 0.2 s for a small house, as with shapes. A request may
 have 4 MiB on both bridges, so a structure without repetition ends at about 650,000 blocks.
 
+## Goals
+
+The deciding part of `agent_goal` is here, in the namespace `bridge.goal`. The managed players and the
+service that runs goals are not, so the tool does not exist yet.
+
+`bun parity/policies.ts` gives both languages the same observations, answers, arguments and times, and
+compares every character of the plans, prompts, requests and records. It asks some 62,000 times in
+25 seconds: what the TypeScript tests ask, and random and changed cases (`--seed=N`). KNOWN in the script
+lists the accepted differences. `--part=plans|sessions|requests|client` runs one part.
+`--part=branches` needs Node, and fails if the cases miss a block of the TypeScript sources that is not
+listed as unreachable. `--part=client` runs both clients against a fake service on this machine: slow,
+broken, oversized, refused and rate-limited answers, and bad certificates. No script calls the real one.
+
+Medians in microseconds from `--part=speed`, one thread, on a busy M1 Max:
+
+| Scene                  | Read, TS → Blood | Plan, TS → Blood | Request, TS → Blood |
+| ---------------------- | ---------------- | ---------------- | ------------------- |
+| One attacker           | 1.8 → 9.4        | 6.2 → 7.8        | 8.5 → 3.8           |
+| 21 attackers, 37 items | 9.7 → 76         | 59 → 82          | 553 → 328           |
+| One quarry             | 1.5 → 6.8        | 4.5 → 4.0        | 3.8 → 2.4           |
+
+The client checks a certificate's chain, name and dates against the roots of the system, and sends
+nothing before that. It does not check whether a certificate was revoked. Blood's TLS was never audited,
+and its authors advise against using it in production. That is one more reason not to deploy this
+bridge with a real key.
+
 ## Known limits
 
 - At most 32 tool calls wait for the game at once. Another 256 may queue. A sequence counts as one
@@ -266,4 +301,6 @@ have 4 MiB on both bridges, so a structure without repetition ends at about 650,
   never change.
 - The `Mcp-Name` header is not compared with the body of the request.
 - Equal reads of a structure at the same time each go to the pack. TypeScript shares one.
+- The decision service must speak TLS 1.3 and answer with at most 8 MiB. Reading the system's roots
+  takes the first request 0.2 s. A name lookup cannot be interrupted.
 - State names that are not ASCII may come in another order. Minecraft has none.
