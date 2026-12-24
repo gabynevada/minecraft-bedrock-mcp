@@ -44,6 +44,7 @@ import {
   Report,
   Script,
   withExecutable,
+  runParts,
 } from "./harness.js";
 import { onFreePorts } from "./ports.js";
 
@@ -651,30 +652,14 @@ const PARTS = ["parts", "runs", "recorded", "pictures", "files", "tool"];
 /** Runs each part in a process of its own, and prints their reports in order. */
 function everything(): Promise<boolean> {
   return buildDriver(async (path) => {
-    const ends = await Promise.all(
-      PARTS.map(async (part) => {
-        const child = Bun.spawn(
-          [
-            process.execPath,
-            import.meta.path,
-            ...process.argv.slice(2),
-            `--part=${part}`,
-          ],
-          {
-            env: { ...process.env, [DRIVER]: path },
-            stdout: "pipe",
-            stderr: "pipe",
-          }
-        );
-        const said = await Promise.all([
-          new Response(child.stdout).text(),
-          new Response(child.stderr).text(),
-        ]);
-        return { said: said.join(""), code: await child.exited };
-      })
+    return runParts(
+      import.meta.path,
+      PARTS.map((name) => ({
+        name,
+        args: [...process.argv.slice(2), `--part=${name}`],
+        env: { ...process.env, [DRIVER]: path },
+      }))
     );
-    for (const { said } of ends) console.log(said.trimEnd());
-    return ends.every((e) => e.code === 0);
   });
 }
 

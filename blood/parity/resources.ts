@@ -13,7 +13,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Task } from "../../src/transport/pack-bridge.js";
 import { randomFrom } from "./build-geometry.js";
 import { difference } from "./delivery.js";
-import { bridgeExecutable, option } from "./harness.js";
+import { bridgeExecutable, option, runParts } from "./harness.js";
 import {
   type Json,
   type JsonObject,
@@ -1108,25 +1108,11 @@ if (chosen) {
   );
   process.exit(failures ? 1 : 0);
 }
-const codes = await Promise.all(
-  PARTS.map(async (name) => {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        import.meta.path,
-        executable,
-        `--part=${name}`,
-        `--seed=${seed}`,
-      ],
-      { stdout: "pipe", stderr: "pipe" }
-    );
-    const [out, err, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    console.log(`${out}${err}`.trimEnd());
-    return code;
-  })
+const clean = await runParts(
+  import.meta.path,
+  PARTS.map((name) => ({
+    name: name,
+    args: [executable, `--part=${name}`, `--seed=${seed}`],
+  }))
 );
-process.exit(codes.every((code) => code === 0) ? 0 : 1);
+process.exit(clean ? 0 : 1);

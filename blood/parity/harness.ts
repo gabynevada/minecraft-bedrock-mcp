@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { copyFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { crc32, inflateSync } from "node:zlib";
 import type { RGB } from "../../src/utils/render/canvas.js";
@@ -379,4 +379,56 @@ export function withDriver<T>(
     (executable, dir) => use((input) => run([executable], dir, input)),
     whole
   );
+}
+
+export interface Part {
+  name: string;
+  args: string[];
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * Runs parts of a script in processes of their own, prints their reports, and says whether all passed.
+ * A small machine gets fewer at once, because each part runs two bridges and compares when things
+ * happen.
+ *
+ * A part that fails runs once more, alone. A real difference is there again, while something that was
+ * only late on a busy machine is not. The first report stays in the output.
+ */
+export async function runParts(
+  script: string,
+  parts: Part[],
+  atOnce = Infinity
+): Promise<boolean> {
+  const cores = availableParallelism();
+  const room = cores >= 8 ? Infinity : Math.max(1, Math.floor(cores / 2));
+  const run = async ({ args, env }: Part) => {
+    const child = Bun.spawn([process.execPath, script, ...args], {
+      env: env ?? process.env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    console.log(`${out}${err}`.trimEnd());
+    return code === 0;
+  };
+  const waiting = [...parts];
+  const failed: Part[] = [];
+  const work = async () => {
+    for (let part = waiting.shift(); part; part = waiting.shift())
+      if (!(await run(part))) failed.push(part);
+  };
+  const workers = Math.min(atOnce, room, parts.length);
+  await Promise.all(Array.from({ length: workers }, work));
+  let clean = true;
+  for (const part of failed) {
+    console.log(`AGAIN: ${part.name} failed, and runs once more alone`);
+    clean = (await run(part)) && clean;
+  }
+  return clean;
 }

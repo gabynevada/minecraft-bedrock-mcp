@@ -31,7 +31,7 @@ import {
   GEOMETRY_PARTS,
   randomFrom,
 } from "./build-geometry.js";
-import { bridgeExecutable, option } from "./harness.js";
+import { bridgeExecutable, option, runParts } from "./harness.js";
 
 interface Case {
   args: JsonObject | string;
@@ -1043,42 +1043,19 @@ const executable = bridgeExecutable(
   process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 
-/** Runs the shapes in processes of their own, a few at a time. */
-async function geometryParts(): Promise<boolean> {
-  const waiting = [...GEOMETRY_PARTS];
-  let clean = true;
-  const worker = async () => {
-    for (let next = waiting.shift(); next; next = waiting.shift()) {
-      const child = Bun.spawn(
-        [
-          process.execPath,
-          import.meta.path,
-          executable,
-          `--part=${next}`,
-          `--cases=${cases}`,
-          `--seed=${seed}`,
-        ],
-        { stdout: "pipe", stderr: "pipe" }
-      );
-      const [out, err, code] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      console.log(`${out}${err}`.trimEnd());
-      clean &&= code === 0;
-    }
-  };
-  await Promise.all([worker(), worker(), worker(), worker()]);
-  return clean;
-}
+const processOf = (name: string) => ({
+  name,
+  args: [executable, `--part=${name}`, `--cases=${cases}`, `--seed=${seed}`],
+});
 
-let clean = true;
+let clean: boolean;
 if (part && GEOMETRY_PARTS.includes(part))
   clean = await compareGeometry(part, cases, seed);
+else if (part === "tool") clean = await compareTool(executable);
 else {
-  assert(!part || part === "tool" || part === "geometry", `no part ${part}`);
-  if (part !== "tool") clean = await geometryParts();
-  if (part !== "geometry") clean = (await compareTool(executable)) && clean;
+  assert(!part || part === "geometry", `no part ${part}`);
+  clean = await runParts(import.meta.path, GEOMETRY_PARTS.map(processOf), 4);
+  if (!part)
+    clean = (await runParts(import.meta.path, [processOf("tool")])) && clean;
 }
 process.exit(clean ? 0 : 1);

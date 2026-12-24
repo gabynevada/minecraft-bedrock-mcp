@@ -48,6 +48,7 @@ import {
   decodePng,
   option,
   withExecutable,
+  runParts,
 } from "./harness.js";
 import { type FakeJev, type Question, reply } from "./jev-service.js";
 import {
@@ -980,28 +981,17 @@ async function main(executable: string): Promise<boolean> {
     assert(PARTS.includes(chosen), `no part ${chosen}`);
     return runPart(chosen, executable);
   }
-  let fine = true;
-  for (const part of PARTS) {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        import.meta.path,
-        `--bridge=${executable}`,
-        `--part=${part}`,
-        `--seed=${seed}`,
-      ],
-      {
-        env: {
-          ...process.env,
-          ...(part === "home" ? { HOME: join(temp, "home") } : {}),
-        },
-        stdout: "inherit",
-        stderr: "inherit",
-      }
-    );
-    fine = (await child.exited) === 0 && fine;
-  }
-  return fine;
+  return runParts(
+    import.meta.path,
+    PARTS.map((name) => ({
+      name,
+      args: [`--bridge=${executable}`, `--part=${name}`, `--seed=${seed}`],
+      ...(name === "home"
+        ? { env: { ...process.env, HOME: join(temp, "home") } }
+        : {}),
+    })),
+    1
+  );
 }
 
 const built = process.argv.find((a) => a.startsWith("--bridge="))?.slice(9);

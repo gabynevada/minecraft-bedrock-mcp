@@ -51,7 +51,12 @@ import {
   timeOver,
 } from "./goal-scenes.js";
 import { FOREVER, GoalWorld, LONG_AGO, type Stage } from "./goal-world.js";
-import { bridgeWithFakeService, option, withExecutable } from "./harness.js";
+import {
+  bridgeWithFakeService,
+  option,
+  withExecutable,
+  runParts,
+} from "./harness.js";
 import {
   certificates,
   FakeJev,
@@ -999,27 +1004,13 @@ async function main(executable: string): Promise<boolean> {
     return runPart(part, executable);
   }
   // Two parts at a time, and the one about many goals alone: more would make the times differ.
-  const left: Part[] = PARTS.filter((part) => part !== "many");
-  let fine = true;
-  const run = async (part: Part) => {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        import.meta.path,
-        `--bridge=${executable}`,
-        `--part=${part}`,
-        `--seed=${seed}`,
-      ],
-      { stdout: "inherit", stderr: "inherit" }
-    );
-    const code = await child.exited;
-    fine &&= code === 0;
-  };
-  const work = async () => {
-    for (let part = left.pop(); part; part = left.pop()) await run(part);
-  };
-  await Promise.all([work(), work()]);
-  await run("many");
+  const processOf = (part: Part) => ({
+    name: part,
+    args: [`--bridge=${executable}`, `--part=${part}`, `--seed=${seed}`],
+  });
+  const others = PARTS.filter((part) => part !== "many").map(processOf);
+  let fine = await runParts(import.meta.path, others, 2);
+  fine = (await runParts(import.meta.path, [processOf("many")])) && fine;
   for (const line of OTHER_DIFFERENCES) console.log(`- ${line}`);
   return fine;
 }

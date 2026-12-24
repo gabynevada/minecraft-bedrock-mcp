@@ -32,7 +32,7 @@ import {
 } from "./agent-bridges.js";
 import { difference, keptResult } from "./delivery.js";
 import { withExactTrig } from "./exact-trig.js";
-import { bridgeExecutable, decodePng, option } from "./harness.js";
+import { bridgeExecutable, decodePng, option, runParts } from "./harness.js";
 import {
   type News,
   PlayerWorld,
@@ -1592,25 +1592,11 @@ if (chosen) {
   assert(part, `no part ${chosen}`);
   process.exit((await runPart(part, executable)) ? 0 : 1);
 }
-const codes = await Promise.all(
-  PARTS.map(async (part) => {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        import.meta.path,
-        executable,
-        `--part=${part}`,
-        `--seed=${seed}`,
-      ],
-      { stdout: "pipe", stderr: "pipe" }
-    );
-    const [out, err, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    console.log(`${out}${err}`.trimEnd());
-    return code;
-  })
+const clean = await runParts(
+  import.meta.path,
+  PARTS.map((part) => ({
+    name: part,
+    args: [executable, `--part=${part}`, `--seed=${seed}`],
+  }))
 );
-process.exit(codes.every((code) => code === 0) ? 0 : 1);
+process.exit(clean ? 0 : 1);

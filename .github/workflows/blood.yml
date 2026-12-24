@@ -26,7 +26,8 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  # Not named `check`, because that is the required check of ci.yml.
+  blood:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

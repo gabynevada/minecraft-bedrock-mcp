@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { isDeepStrictEqual } from "node:util";
 import { difference, keptResult } from "./delivery.js";
-import { bridgeExecutable, option } from "./harness.js";
+import { bridgeExecutable, option, runParts } from "./harness.js";
 import {
   type Json,
   type JsonObject,
@@ -1720,34 +1720,18 @@ const made = mkdtempSync(join(tmpdir(), "parity-wiki-"));
 process.on("exit", () => rmSync(made, { recursive: true, force: true }));
 await makeCertificates(made);
 const { https_proxy: _a, no_proxy: _b, NO_PROXY: _c, ...env } = process.env;
-const codes = await Promise.all(
-  PARTS.filter((name) => !chosen || name === chosen).map(async (name) => {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        import.meta.path,
-        executable,
-        `--part=${name}`,
-        `--seed=${seed}`,
-      ],
-      {
-        stdout: "pipe",
-        stderr: "pipe",
-        env: {
-          ...env,
-          [DIR]: made,
-          // Bun reads this only when a process starts.
-          NODE_EXTRA_CA_CERTS: join(made, "ca.pem"),
-        },
-      }
-    );
-    const [out, err, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    console.log(`${out}${err}`.trimEnd());
-    return code;
-  })
+const parts = PARTS.filter((name) => !chosen || name === chosen);
+const clean = await runParts(
+  import.meta.path,
+  parts.map((name) => ({
+    name,
+    args: [executable, `--part=${name}`, `--seed=${seed}`],
+    env: {
+      ...env,
+      [DIR]: made,
+      // Bun reads this only when a process starts.
+      NODE_EXTRA_CA_CERTS: join(made, "ca.pem"),
+    },
+  }))
 );
-process.exit(codes.length && codes.every((code) => code === 0) ? 0 : 1);
+process.exit(parts.length && clean ? 0 : 1);

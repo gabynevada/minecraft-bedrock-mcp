@@ -18,7 +18,14 @@ import { join } from "node:path";
 import { startHarness } from "../../tests/helpers/harness.js";
 import { type JsonObject, rpc, type Side } from "./bridges.js";
 import { exactAtan2 } from "./exact-trig.js";
-import { option, Output, Report, Script, withDriver } from "./harness.js";
+import {
+  option,
+  Output,
+  Report,
+  Script,
+  withDriver,
+  runParts,
+} from "./harness.js";
 import { onFreePorts } from "./ports.js";
 import {
   askTypeScript,
@@ -675,31 +682,14 @@ async function branches(): Promise<boolean> {
 }
 
 /** Runs each part in a process of its own, and prints their reports in order. */
-async function everything(): Promise<boolean> {
-  const parts = ["plans", "sessions", "requests", "client"].map((part) =>
-    Bun.spawn(
-      [
-        process.execPath,
-        import.meta.path,
-        ...process.argv.slice(2),
-        `--part=${part}`,
-      ],
-      {
-        stdout: "pipe",
-        stderr: "pipe",
-      }
-    )
-  );
-  const ends = await Promise.all(
-    parts.map(async (p) => ({
-      said:
-        (await new Response(p.stdout).text()) +
-        (await new Response(p.stderr).text()),
-      code: await p.exited,
+function everything(): Promise<boolean> {
+  return runParts(
+    import.meta.path,
+    ["plans", "sessions", "requests", "client"].map((name) => ({
+      name,
+      args: [...process.argv.slice(2), `--part=${name}`],
     }))
   );
-  for (const { said } of ends) console.log(said.trimEnd());
-  return ends.every((e) => e.code === 0);
 }
 
 const run = {

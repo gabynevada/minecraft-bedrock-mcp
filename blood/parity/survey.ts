@@ -14,7 +14,7 @@
  */
 import assert from "node:assert/strict";
 import type { Task } from "../../src/transport/pack-bridge.js";
-import { bridgeExecutable, option } from "./harness.js";
+import { bridgeExecutable, option, runParts } from "./harness.js";
 import {
   air,
   block,
@@ -1657,24 +1657,11 @@ if (chosen) {
   );
   process.exit(failed ? 1 : 0);
 }
-const codes = await Promise.all(
-  Object.keys(PARTS).map(async (part) => {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        import.meta.path,
-        ...process.argv.slice(2),
-        `--part=${part}`,
-      ],
-      { stdout: "pipe", stderr: "pipe" }
-    );
-    const [out, err, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    console.log(`${out}${err}`.trimEnd());
-    return code;
-  })
+const clean = await runParts(
+  import.meta.path,
+  Object.keys(PARTS).map((part) => ({
+    name: part,
+    args: [...process.argv.slice(2), `--part=${part}`],
+  }))
 );
-process.exit(codes.every((code) => code === 0) ? 0 : 1);
+process.exit(clean ? 0 : 1);

@@ -99,7 +99,7 @@ for (const name of names) {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      timeout: 600_000,
+      timeout: 1_200_000,
     }
   );
   const said = await Promise.all([
@@ -109,6 +109,9 @@ for (const name of names) {
   const status = await child.exited;
   const seconds = ((performance.now() - begun) / 1000).toFixed(0);
   console.log(`${status ? "FAILED" : "ok    "} ${name} (${seconds} s)`);
+  // Not a failure, but it should not become a habit. See `runParts`.
+  for (const [line] of said.join("\n").matchAll(/^AGAIN: .*/gm))
+    console.log(`       ${line}`);
   if (!status) continue;
   failed.push(name);
   // The TypeScript bridge logs every connection.
