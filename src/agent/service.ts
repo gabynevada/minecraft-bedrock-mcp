@@ -271,11 +271,16 @@ export class AgentService {
     this.controllers.delete(ctx.controllerKey);
     if (!session) return;
     session.closed.abort();
+    // The caller may be bound to a connection that has ended since. The same
+    // world can be back on a new one, and there the player must still go free.
+    const { signal: _signal, worldSignal: _world, ...release } = ctx;
     await Promise.all(
       [...session.agents].map(async ([agent_id, lease]) => {
         if (lease.generation !== this.bridge.agentGeneration) return;
         try {
-          await this.send(ctx, "release", { action: "status", agent_id });
+          await agentContext.run(release, () =>
+            this.send(ctx, "release", { action: "status", agent_id })
+          );
         } catch {
           /* watchdog releases control */
         }
