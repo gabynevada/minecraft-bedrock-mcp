@@ -11,12 +11,11 @@
  */
 import assert from "node:assert/strict";
 import { connect } from "node:net";
-import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { McpHttpServer } from "../../../src/transport/mcp-http.js";
 import type { Task } from "../../../src/transport/pack-bridge.js";
 import { difference } from "./delivery.js";
-import { option } from "./harness.js";
+import { bridgeExecutable, option } from "./harness.js";
 import { onFreePorts } from "./ports.js";
 import {
   type Json,
@@ -2373,9 +2372,8 @@ const WORK: Record<Part, Work[]> = {
   ],
 };
 
-const executable = resolve(
-  process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-    resolve(import.meta.dir, "../bridge")
+const executable = bridgeExecutable(
+  process.argv.slice(2).find((a) => !a.startsWith("--"))
 );
 const chosen = process.argv.find((a) => a.startsWith("--part="))?.slice(7);
 if (chosen) {

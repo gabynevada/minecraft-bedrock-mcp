@@ -152,7 +152,7 @@ fn EmbodiedEntry.play(e: EmbodiedEntry, hub: Shared<Mutex<State>>, dir: str, ser
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
 {
     let serial = e.serial
-    let desk = Shared.new_mutex<Desk>(Desk { run: bridge.embodied.Run.new(e.plan, bridge.embodied.Gear {}, e.begun) })
+    let desk = Shared.new_mutex<Desk>(Desk { run: bridge.embodied.Run.new(e.plan, bridge.embodied.Gear { has_store: e.has_memory }, e.begun) })
     defer Shared.release_mutex(move desk)
     let report = e.carry_out(hub, desk, bridge.embodied.MemoryFile.hosted(dir, e.agent), service, turns)
     Shared.with_mutex(hub, { mut s =>

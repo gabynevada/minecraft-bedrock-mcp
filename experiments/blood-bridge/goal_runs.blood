@@ -30,7 +30,8 @@ struct GoalThread { serial: u64, job: u64, is_goal: bool = true }
 fn State.tend_goals(mut s: State, now: u64, wall: f64) -> Vec<GoalThread> {
     s.expire(now)
     let due: Vec<GoalThread> = []
-    // Nothing may hold up the end: every action and every call that still waits gives up.
+    // Every look and every call that still waits gives up. An action of a goal goes on, because the
+    // player must not be given away in the middle. The pack has only so much time for it.
     if s.stopping { for t in mut s.tickets { t.over = true } }
     for i in 0..s.goals.records.len() {
         let halted = s.goals.records[i].halts.len() > 0
@@ -151,7 +152,7 @@ fn GoalRun.of(r: GoalRecord, key: [u8; 32]) -> GoalRun {
     let looker = r.caller.clone()
     looker.link = .Some(Link { ticket: r.looks, ..link })
     let actor = r.caller.clone()
-    actor.link = .Some(Link { ticket: r.acts, ..link })
+    actor.link = .Some(Link { ticket: 0, drains: true, ..link })
     GoalRun {
         serial: r.serial
         start: r.start.clone()
@@ -198,7 +199,6 @@ fn run_goal(hub: Shared<Mutex<State>>, serial: u64, job: u64, service: Option<br
         let wall = goal_wall()
         Shared.with_mutex(hub, { mut s =>
             s.close_ticket(r.looks)
-            s.close_ticket(r.acts)
             let i = s.goal_at(serial) ?? return
             s.goals.records[i].memory = run.memory.clone()
             s.goals.records[i].runs = false
@@ -304,7 +304,8 @@ fn GoalSight.part(g: GoalSight, path: [str]) -> Option<str> {
 }
 
 /// Runs an action and waits for its end. Fails when nobody knows what became of it. A goal that is
-/// halted still waits, because the player must not be given away in the middle.
+/// halted still waits, even while the bridge stops, because the player must not be given away in the
+/// middle.
 fn GoalRun.act(run: GoalRun, hub: Shared<Mutex<State>>, order: bridge.goal.Order) -> bridge.goal.Receipt needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let lost = "ACTION_UNAVAILABLE"
     let input = Fields {}
@@ -573,12 +574,6 @@ fn GoalRun.assign(run: GoalRun, hub: Shared<Mutex<State>>, fight: bridge.goal.Fi
 /// Ends the standing order after a session. A pack that is away cannot answer, but the order expires
 /// there by itself, and what the session did must not be lost.
 fn GoalRun.revoke(run: GoalRun, hub: Shared<Mutex<State>>, fight: bridge.goal.Fight) needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    let stopping = Shared.with_mutex(hub, { mut s =>
-        if s.stopping { let _ = s.revoke_order(run.actor, run.agent, fight, now) }
-        s.stopping
-    })
-    if stopping { return }
     let _ = try { agent_assign(hub, run.actor, run.agent, order_op(fight), "null")?.success } catch { AgentLost { .. } => false }
 }
 

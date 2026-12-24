@@ -73,4 +73,9 @@ test "the same request gets the same answer for ten minutes" {
 
 test "memories go to the chosen directory or below the home directory" {
     assert memory_dir("", "/home/a") == "/home/a/.bedrock-mcp/players" && memory_dir("mem", "/home/a") == "mem"
+    // Never to the root of the disk.
+    assert memory_dir("", "") == ""
+    let e = test_entry(1, true)?
+    e.has_memory = false
+    assert e.json().contains("\"memory\":\"$NO_MEMORY\"") && !test_entry(1, true)?.json().contains("\"memory\"")
 }

@@ -38,6 +38,7 @@ struct EmbodiedEntry {
     player: BoundPlayer
     /// The ticket that ends its looks when the run is stopped or its time is over.
     window: u64
+    has_memory: bool = true
 }
 
 /// A request that may be sent again.
@@ -49,12 +50,16 @@ struct EmbodiedBook {
     /// The players that a call is changing.
     changing: Vec<str> = []
     asks: Vec<EmbodiedAsk> = []
-    /// Where memories are kept.
+    /// Where memories are kept, or empty for nowhere.
     dir: str = ""
 }
 
-/// Where memories are kept, from the settings.
-fn memory_dir(chosen: str, home: str) -> str { if chosen.len() > 0 { chosen.clone() } else { "$home/.bedrock-mcp/players" } }
+/// Where memories are kept, from the settings, or empty if there is no place. Node would ask the system
+/// for the home directory of the user, which Blood's library cannot.
+fn memory_dir(chosen: str, home: str) -> str { if chosen.len() > 0 { chosen.clone() } else if home.len() > 0 { "$home/.bedrock-mcp/players" } else { "" } }
+
+/// What a bridge without a place for memories says when it starts, and in the state of each run.
+const NO_MEMORY: str = "Neither HOME nor JEV_MEMORY_DIR is set, so embodied agents remember nothing between runs."
 
 fn EmbodiedEntry.json(e: EmbodiedEntry) -> str {
     let out = Fields {}
@@ -65,6 +70,7 @@ fn EmbodiedEntry.json(e: EmbodiedEntry) -> str {
     out.set("plan", e.plan.json)
     out.set_str("state", e.state)
     if e.result.len() > 0 { out.set("result", e.result) }
+    if !e.has_memory { out.set_str("memory", NO_MEMORY) }
     if e.works && e.progress.len() > 0 { out.merge(e.progress) ?? () }
     out.json()
 }
@@ -298,7 +304,7 @@ fn remove_embodied(hub: Shared<Mutex<State>>, agent: str, who: Caller) -> Outcom
         s.embodied.entries.retain({ e => e.agent != agent })
         s.embodied.dir.clone()
     })
-    let is_forgotten = try { bridge.embodied.MemoryFile.hosted(dir, agent).remove()?; true } catch { bridge.goal.Fault { .. } => false }
+    let is_forgotten = dir.len() == 0 || try { bridge.embodied.MemoryFile.hosted(dir, agent).remove()?; true } catch { bridge.goal.Fault { .. } => false }
     embodied_told("{\"agent_id\":${quoted(agent)},\"removed\":true,\"memory_removed\":$is_forgotten}")
 }
 
@@ -317,8 +323,10 @@ fn launch_embodied(hub: Shared<Mutex<State>>, agent: str, plan: bridge.embodied.
 
 fn launch_bound(hub: Shared<Mutex<State>>, mut player: BoundPlayer, agent: str, plan: bridge.embodied.Plan, who: Caller) -> Option<Outcome> needs { std.sys.Clock, std.sys.Fs } {
     let dir = Shared.with_mutex(hub, { s => s.embodied.dir.clone() })
-    let memory = bridge.embodied.MemoryFile.hosted(dir, agent).load() catch { bridge.goal.Fault { reason } => return .Some(agent_refused(if reason == "PLAYER_MEMORY_UNREADABLE" { reason } else { PLAYER_GONE })) }
-    if memory.is_unsure() { return .Some(agent_refused("RESULT_UNKNOWN")) }
+    if dir.len() > 0 {
+        let memory = bridge.embodied.MemoryFile.hosted(dir, agent).load() catch { bridge.goal.Fault { reason } => return .Some(agent_refused(if reason == "PLAYER_MEMORY_UNREADABLE" { reason } else { PLAYER_GONE })) }
+        if memory.is_unsure() { return .Some(agent_refused("RESULT_UNKNOWN")) }
+    }
     // A look needs no right to the player, so nothing is taken yet if it is dead or away.
     let seen = player.look(hub, 0) catch { bridge.goal.Fault { .. } => return .Some(agent_refused(PLAYER_GONE)) }
     if seen.lifecycle != "alive" { return .Some(agent_refused("CHARACTER_NOT_ALIVE")) }
@@ -333,7 +341,7 @@ fn launch_bound(hub: Shared<Mutex<State>>, mut player: BoundPlayer, agent: str, 
     let progress = run.progress_json()
     Shared.with_mutex(hub, { mut s =>
         s.next_id += 1
-        s.list_run(EmbodiedEntry { serial: s.next_id, agent: agent.clone(), name: seen.name.clone(), run_id: run_id.clone(), begun, plan: plan.clone(), progress: progress.clone(), player: player.clone(), window })
+        s.list_run(EmbodiedEntry { serial: s.next_id, agent: agent.clone(), name: seen.name.clone(), run_id: run_id.clone(), begun, plan: plan.clone(), progress: progress.clone(), player: player.clone(), window, has_memory: dir.len() > 0 })
     })
     .None
 }

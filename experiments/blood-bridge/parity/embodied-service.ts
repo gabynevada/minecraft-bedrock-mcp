@@ -17,6 +17,7 @@
  */
 import assert from "node:assert/strict";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -29,18 +30,8 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTask } from "../../../src/agent/protocol.js";
 import type { Task } from "../../../src/transport/pack-bridge.js";
-import {
-  ADMIN,
-  as,
-  ask,
-  both,
-  type Pair,
-  type Side,
-  startPair,
-  TEAM,
-  type Who,
-} from "./agent-bridges.js";
-import { difference, hideReceipts, keptResult } from "./delivery.js";
+import { ADMIN, as, both, type Side, TEAM } from "./agent-bridges.js";
+import { difference, hideReceipts } from "./delivery.js";
 import {
   type Actor,
   calls,
@@ -53,7 +44,17 @@ import {
 } from "./embodied-plays.js";
 import { EmbodiedWorld, type Stage } from "./embodied-stage.js";
 import { decodePng, option, withExecutable } from "./harness.js";
-import { FakeJev, type Question, reply } from "./jev-service.js";
+import { type FakeJev, type Question, reply } from "./jev-service.js";
+import {
+  call,
+  closeLane,
+  type Lane,
+  type LaneSettings,
+  openLane,
+  restarted,
+  SECRETS,
+  sideOf,
+} from "./service-lanes.js";
 import type { Json, JsonObject } from "./two-bridges.js";
 
 const PARTS = [
@@ -75,7 +76,14 @@ const KNOWN: Record<string, { parts: string[]; reason: string }> = {
     reason:
       "When the time of a run ends during a question, the timers of the run and of the question ring within the same millisecond, in either order. If that of the question comes first, the question counts as stale. This is a matter of luck in both languages, and changes nothing but that number.",
   },
+  noHome: {
+    parts: ["home"],
+    reason:
+      "Without HOME, JavaScript asks the system for the home directory of the user. Blood's library cannot. Its bridge then keeps no memories, and says so when it starts and in the state of each run.",
+  },
 };
+const NO_MEMORY =
+  "Neither HOME nor JEV_MEMORY_DIR is set, so embodied agents remember nothing between runs.";
 const seenKnown = new Map<string, number>();
 const note = (name: string) =>
   void seenKnown.set(name, (seenKnown.get(name) ?? 0) + 1);
@@ -92,29 +100,6 @@ function fail(text: string): void {
 
 // ── The fake service ───────────────────────────────────────────────────────
 
-/** For each key, where its questions go. */
-const services = new Map<string, FakeJev>();
-const plainFetch = globalThis.fetch;
-/**
- * The ports of bridges that started again. TypeScript does so in this process, where the old bridge
- * still answers on connections that were kept. The end of a real process ends them.
- */
-const restarted = new Set<string>();
-globalThis.fetch = Object.assign(
-  (input: string | URL | Request, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : input.toString();
-    if (!url.startsWith("https://api.typesafe.ai/"))
-      return plainFetch(
-        input as string,
-        restarted.has(new URL(url).port) ? { ...init, keepalive: false } : init
-      );
-    const key = new Headers(init?.headers).get("authorization")!.slice(7);
-    const { port } = services.get(key)!;
-    return plainFetch(`http://127.0.0.1:${port}/v1/systemone`, init);
-  },
-  plainFetch
-);
-
 /** The name of the character that a question is about. Goals ask in other words. */
 const GOAL = "a goal";
 const askerOf = (state: JsonObject): string =>
@@ -123,7 +108,6 @@ const askerOf = (state: JsonObject): string =>
 
 // ── Comparable records ─────────────────────────────────────────────────────
 
-const SECRETS = /parity-key|parity-admin|parity-team|SECRET-IN-BODY/;
 const UUID =
   /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g;
 const MOMENTS = new Set([
@@ -202,69 +186,8 @@ const isCounted = (task: Task): task is AgentTask =>
 
 const worldOf = (side: Side) => side.pack.world as EmbodiedWorld;
 
-// ── Calls ──────────────────────────────────────────────────────────────────
-
-async function readKept(side: Side, who: Who, index: string) {
-  const read = async (uri: string) => {
-    const { body } = await ask(side, who, "resources/read", `"uri":"${uri}",`);
-    const { contents } = body["result"] as unknown as {
-      contents: Array<{ text: string }>;
-    };
-    return contents[0]!.text;
-  };
-  let text = "";
-  const { first } = JSON.parse(await read(index)) as { first: string };
-  for (let next: string | null = first; next;) {
-    const page = JSON.parse(await read(next)) as {
-      chunk: string;
-      next: string | null;
-    };
-    text += page.chunk;
-    next = page.next;
-  }
-  return JSON.parse(text) as JsonObject;
-}
-
-/** Calls a tool and returns its whole result object, or what refused it. */
-async function call(
-  side: Side,
-  who: Who,
-  name: string,
-  args: JsonObject,
-  signal?: AbortSignal
-): Promise<JsonObject> {
-  const { status, body } = await ask(
-    side,
-    who,
-    "tools/call",
-    `"name":"${name}","arguments":${JSON.stringify(args)},`,
-    signal ? { signal } : {}
-  );
-  const result = body["result"] as unknown as
-    | { structuredContent?: JsonObject; content: Array<{ text: string }> }
-    | undefined;
-  if (!result) return { refused: status, body };
-  if (!result.structuredContent) {
-    // The wording differs. Both must refuse the same arguments, and send nothing.
-    const start = `Input validation error: Invalid arguments for tool ${name}: `;
-    assert(result.content[0]!.text.startsWith(start), result.content[0]!.text);
-    return { invalid: true };
-  }
-  const envelope = result.structuredContent;
-  assert.equal(result.content[0]!.text, JSON.stringify(envelope));
-  const kept = keptResult(envelope);
-  return kept ? readKept(side, who, kept.uri) : envelope;
-}
-
 // ── Playing a scene ────────────────────────────────────────────────────────
 
-interface Lane {
-  pair: Pair;
-  jevs: [FakeJev, FakeJev];
-  dirs: [string, string];
-}
-const sideOf = (lane: Lane, side: Side): 0 | 1 =>
-  side === lane.pair.ts ? 0 : 1;
 /** The questions that a side heard about a character, by its name. */
 const heard = new WeakMap<FakeJev, Map<string, JsonObject[]>>();
 
@@ -611,59 +534,20 @@ async function compareScenes(
 
 // ── Lanes ──────────────────────────────────────────────────────────────────
 
-let lanesMade = 0;
 const temp = mkdtempSync(join(tmpdir(), "embodied-service-"));
-
-/** Starts both bridges with a fake service and a directory each. */
-interface LaneSettings {
-  hasKey?: boolean;
-  env?: Record<string, string>;
-  bloodEnv?: Record<string, string>;
-}
-async function openLane(
-  executable: string,
-  { hasKey = true, env, bloodEnv }: LaneSettings = {}
-): Promise<Lane> {
-  const jevs: Lane["jevs"] = [await FakeJev.start(), await FakeJev.start()];
-  const n = lanesMade++;
-  const key = `parity-key-${n}`;
-  services.set(`${key}-ts`, jevs[0]);
-  services.set(`${key}-blood`, jevs[1]);
-  // One directory above does not exist yet either.
-  const dirs: Lane["dirs"] = [
-    join(temp, `ts${n}`, "players"),
-    join(temp, `blood${n}`, "players"),
-  ];
-  const pair = await startPair(executable, {
-    env: {
-      TYPESAFE_API_KEY: hasKey ? `${key}-ts` : "",
-      TYPESAFE_MODEL: "",
-      JEV_MEMORY_DIR: dirs[0],
-      ...env,
-    },
-    bloodEnv: {
-      TYPESAFE_API_KEY: hasKey ? `${key}-blood` : "",
-      JEV_MEMORY_DIR: dirs[1],
-      PARITY_JEV_URL: `http://127.0.0.1:${jevs[1].port}/v1/systemone`,
-      ...bloodEnv,
-    },
+const openOne = (executable: string, more: Partial<LaneSettings> = {}) =>
+  openLane(executable, {
+    temp,
     world: (generation) => new EmbodiedWorld(generation),
+    ...more,
   });
-  return { pair, jevs, dirs };
-}
-
-async function closeLane({ pair, jevs }: Lane): Promise<void> {
-  await pair.stop();
-  assert.doesNotMatch(pair.log.join(""), SECRETS, "Blood prints a secret");
-  for (const jev of jevs) jev.stop();
-}
 
 async function inLanes(
   executable: string,
   plan: EmbodiedScene[][][]
 ): Promise<void> {
   const lanes: Lane[] = [];
-  for (const _ of plan) lanes.push(await openLane(executable));
+  for (const _ of plan) lanes.push(await openOne(executable));
   // A bridge that stops while it still reads the certificates waits for them.
   await Bun.sleep(1000);
   await Promise.all(
@@ -695,10 +579,10 @@ async function check(name: string, work: () => Promise<void>): Promise<void> {
 
 async function withLane(
   executable: string,
-  settings: LaneSettings,
+  settings: Partial<LaneSettings>,
   work: (lane: Lane) => Promise<void>
 ): Promise<void> {
-  const lane = await openLane(executable, settings);
+  const lane = await openOne(executable, settings);
   await Bun.sleep(500);
   await work(lane);
   await closeLane(lane);
@@ -974,9 +858,39 @@ async function compareHome(executable: string): Promise<void> {
   });
 }
 
+/** Without a place for memories, Blood plays all the same, and writes nothing anywhere. */
+async function compareHomeless(executable: string): Promise<void> {
+  assert(homedir().startsWith(tmpdir()), "TypeScript would use a real home");
+  const settings = {
+    env: { JEV_MEMORY_DIR: "" },
+    bloodEnv: { JEV_MEMORY_DIR: "", HOME: "" },
+  };
+  const lane = await openOne(executable, settings);
+  await Bun.sleep(500);
+  const told = await both(lane.pair, async (side) => {
+    const since = Date.now();
+    const [p] = await cast(lane, side, [slowly({ max_actions: 2 }, 0)]);
+    await p!.start();
+    await p!.ended();
+    await p!.start();
+    await p!.ended();
+    await p!.tool({ action: "remove", agent_id: "AGENT" });
+    return new Cleaner(since).text(p!.results);
+  });
+  await closeLane(lane);
+  const said = `,"memory":"${NO_MEMORY}"`;
+  assert(!told[0]!.includes('"memory":'));
+  // Two starts and two ends.
+  assert.equal(told[1]!.split(said).length, 5, told[1]);
+  assert.equal(told[1]!.replaceAll(said, ""), told[0]);
+  assert(lane.pair.log.join("").includes(NO_MEMORY), "it does not say so");
+  assert(!existsSync("/.bedrock-mcp"), "it wrote to the root of the disk");
+  note("noHome");
+}
+
 /** The bridge stops while runs look, act, ask and pause. Actions still get their ends written down. */
 async function compareStops(executable: string): Promise<void> {
-  const lane = await openLane(executable);
+  const lane = await openOne(executable);
   await Bun.sleep(1000);
   const by = (name: string) => calls.find((s) => s.name === name)!;
   const scenes = [
@@ -1036,9 +950,10 @@ async function runPart(part: string, executable: string): Promise<boolean> {
     random: Array.from({ length: 60 }, (_, i) => randomRun(seed * 1000 + i)),
   };
   if (part === "many") await compareMany(executable);
-  else if (part === "home")
+  else if (part === "home") {
     await check("the home directory", () => compareHome(executable));
-  else await inLanes(executable, spread(lists[part]!, 3));
+    await check("no home directory", () => compareHomeless(executable));
+  } else await inLanes(executable, spread(lists[part]!, 3));
   console.error = error;
   for (const [name, { reason, parts }] of Object.entries(KNOWN)) {
     const count = seenKnown.get(name) ?? 0;

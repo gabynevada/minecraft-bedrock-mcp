@@ -35,7 +35,7 @@ import {
 import { difference } from "./delivery.js";
 import { choose, type Scene, type Service, simple } from "./goal-scenes.js";
 import { GoalWorld, item, type Play, point, seen } from "./goal-world.js";
-import { withExecutable } from "./harness.js";
+import { bridgeExecutable, withExecutable } from "./harness.js";
 import { FakeJev, type Heard, type Question, reply } from "./jev-service.js";
 import { servers } from "./ports.js";
 import type { JsonObject } from "./two-bridges.js";
@@ -932,9 +932,8 @@ async function main(driver: string): Promise<void> {
   const all = [...played, ...more, ...settings, ...lost, ...signals].filter(
     ({ name }) => !only || name.includes(only)
   );
-  const executable = resolve(
-    process.argv.slice(2).find((a) => !a.startsWith("--")) ??
-      resolve(import.meta.dir, "../bridge")
+  const executable = bridgeExecutable(
+    process.argv.slice(2).find((a) => !a.startsWith("--"))
   );
   console.log = console.error = () => {};
   // Two pairs of bridges share the work, and one more is for what takes a minute.
