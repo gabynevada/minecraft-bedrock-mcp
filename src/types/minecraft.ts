@@ -242,12 +242,17 @@ export interface Scoreboard {
   removeObjective(id: string): Promise<boolean>;
   getScore(player: string, objectiveId: string): Promise<number>;
   setScore(player: string, objectiveId: string, score: number): Promise<number>;
-  addScore(player: string, objectiveId: string, score: number): Promise<number>;
+  /** Resolves to the new score, if one player was named and it could be read. */
+  addScore(
+    player: string,
+    objectiveId: string,
+    score: number
+  ): Promise<number | undefined>;
   removeScore(
     player: string,
     objectiveId: string,
     score: number
-  ): Promise<number>;
+  ): Promise<number | undefined>;
   resetScore(player: string, objectiveId?: string): Promise<void>;
   setDisplay(
     displaySlot: { toString(): string },

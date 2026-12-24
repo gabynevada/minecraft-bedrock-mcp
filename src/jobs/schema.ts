@@ -68,7 +68,14 @@ const agentOperation = z.strictObject({
   type: z.literal("agent"),
   input: agentJobStepSchema,
 });
-export const commandSchema = z.string().max(JOB_LIMITS.commandCharacters);
+export const commandSchema = z
+  .string()
+  .max(JOB_LIMITS.commandCharacters)
+  // `max` counts an emoji once, but the pack counts it twice.
+  .refine(
+    (command) => command.length <= JOB_LIMITS.commandCharacters,
+    `Command exceeds ${JOB_LIMITS.commandCharacters} characters`
+  );
 const operation = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("command"), command: commandSchema }),
   z.strictObject({ type: z.literal("set"), position: point, block, states }),

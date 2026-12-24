@@ -430,6 +430,48 @@ describe("build tools", () => {
 });
 
 describe("scoreboard (system tool)", () => {
+  test("quotes names that need it and reports the new score", async () => {
+    const score = async (action: string, more: Record<string, unknown>) => {
+      h.pack.clearLog();
+      const out = await h.client.callTool("system", {
+        category: "scoreboard",
+        action,
+        ...more,
+      });
+      expect(out.isError).toBe(false);
+      const { structuredContent } = out.raw.result as {
+        structuredContent: { data: { result?: unknown } };
+      };
+      return structuredContent.data.result;
+    };
+    const ann = { objective_id: "coins", player_name: "Ann Lee" };
+    await score("create_objective", {
+      objective_id: "coins",
+      display_name: 'Ann\'s "coins"',
+    });
+    expect(h.pack.commands).toEqual([
+      'scoreboard objectives add coins dummy "Ann\'s \\"coins\\""',
+    ]);
+    await score("set_score", { ...ann, score: 10 });
+    expect(h.pack.commands).toEqual([
+      'scoreboard players set "Ann Lee" coins 10',
+    ]);
+    expect(await score("add_score", { ...ann, score: 5 })).toBe(15);
+    expect(await score("remove_score", { ...ann, score: 3 })).toBe(12);
+    // Selectors stay as they are, and have no single score.
+    for (const player_name of ["@a", "*"]) {
+      const result = await score("add_score", {
+        ...ann,
+        player_name,
+        score: 1,
+      });
+      expect(result).toBeUndefined();
+      expect(h.pack.commands).toEqual([
+        `scoreboard players add ${player_name} coins 1`,
+      ]);
+    }
+  });
+
   test("create_objective → set_score → get_score round-trips", async () => {
     const create = await h.client.callTool("system", {
       category: "scoreboard",
@@ -465,4 +507,52 @@ describe("scoreboard (system tool)", () => {
     expect(list.isError).toBe(false);
     expect(list.text.toLowerCase()).toContain("kills");
   });
+});
+
+test("a title may start, stay and end without delay", async () => {
+  h.pack.clearLog();
+  const out = await h.client.callTool("system", {
+    category: "screen",
+    action: "show_title",
+    player_name: "Gaby",
+    title: "Now",
+    fade_in: 0,
+    stay: 0,
+    fade_out: 0,
+  });
+  expect(out.isError).toBe(false);
+  expect(h.pack.commands[0]).toEndWith("times 0 0 0");
+});
+
+test("an animated camera is cleared after its animation, not with the request", async () => {
+  h.pack.clearLog();
+  const out = await h.client.callTool("camera", {
+    action: "smooth_move",
+    player_name: "Gaby",
+    x: 0,
+    y: 80,
+    z: 0,
+    duration: 0.1,
+  });
+  expect(out.isError).toBe(false);
+  await Bun.sleep(300);
+  expect(h.pack.commands).toHaveLength(1);
+  await Bun.sleep(600);
+  expect(h.pack.commands).toHaveLength(2);
+  expect(h.pack.commands[1]).toBe('camera "Gaby" clear');
+});
+
+test("batch takes any first word, and no more than the pack accepts", async () => {
+  const word = await h.client.callTool("batch", { commands: ["constructor"] });
+  expect(word.isError).toBe(false);
+  h.pack.clearLog();
+  // An emoji is two of the characters that the pack counts.
+  const long = await h.client.callTool("sequence", {
+    steps: [
+      { tool: "execute_command", arguments: { command: "say first" } },
+      { tool: "batch", arguments: { commands: ["\u{1f600}".repeat(4097)] } },
+    ],
+  });
+  expect(long.isError).toBe(true);
+  expect(h.pack.commands).toEqual([]);
 });
