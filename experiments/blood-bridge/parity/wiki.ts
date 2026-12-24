@@ -1124,6 +1124,19 @@ async function slow(pair: Pair): Promise<void> {
     failures++;
     console.log(`MISMATCH ${name} took ${a.took} and ${b.took} ms`);
   };
+  // Blood reads the certificates of the system for the first question, which takes a while.
+  await time("the first", get("get_page"), [json(stone)]);
+  const speed = await both(pair, async (side) => {
+    const times: number[] = [];
+    for (let i = 0; i < 21; i++) {
+      const started = performance.now();
+      answers.set("0", [json(stone)]);
+      await call(side, { action: "get_page", title: "~0~" }, "~0~");
+      times.push(performance.now() - started);
+    }
+    return times.sort((a, b) => a - b)[10]!.toFixed(1);
+  });
+  console.log(`one question: TypeScript ${speed[0]} ms, Blood ${speed[1]} ms`);
   await Promise.all(
     Object.entries(cases).map(([name, [args, plan]]) => time(name, args, plan))
   );

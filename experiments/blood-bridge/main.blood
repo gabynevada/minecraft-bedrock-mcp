@@ -51,24 +51,36 @@ fn bind_address() -> Option<u32> needs { std.sys.Env } {
 }
 
 /// Ends every wait in the tools and every stream once the MCP server stops, so that it need not wait
-/// for them.
-fn pass_stop_on(hub: Shared<Mutex<State>>, handle: http.ServerHandle) needs { std.sys.Clock } {
-    while !handle.is_stopping() && !handle.is_done() { std.sys.Clock.sleep(std.time.millis(STOP_CHECK_MS)) }
+/// for them. Until then, it wakes the server when the wiki needs the certificates.
+fn pass_stop_on(hub: Shared<Mutex<State>>, handle: http.ServerHandle, shelf: Shared<Mutex<RootShelf>>) needs { std.sys.Clock } {
+    while !handle.is_stopping() && !handle.is_done() {
+        if Shared.with_mutex(shelf, { s => s.is_waited_for() }) { handle.wake() }
+        std.sys.Clock.sleep(std.time.millis(STOP_CHECK_MS))
+    }
     Shared.with_mutex(hub, { mut s => s.stopping = true })
     handle.wake()
 }
 
+/// Reads the certificates on the main thread, between two requests. This happens once, and holds up
+/// the requests that arrive meanwhile.
+layer RootReader(shelf: Shared<Mutex<RootShelf>>): http.Ticker needs { SystemRoots, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        fill_shelf(shelf)
+        .Continue
+    }
+}
+
 /// Serves MCP until a signal arrives. Returns why it stopped early, or nothing.
-fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http.ServerHandle, pool: http.WorkerPool, signals: std.sys.SignalWatcher, access: Access) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http.ServerHandle, pool: http.WorkerPool, signals: std.sys.SignalWatcher, access: Access, shelf: Shared<Mutex<RootShelf>>) -> str
+    needs { SystemRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
     provide { http.SseHub.None, McpWorker(hub, access) } {
         scope {
             let workers = fork { pool.run() }
-            let watcher = fork { pass_stop_on(hub, handle) }
+            let watcher = fork { pass_stop_on(hub, handle, shelf) }
             defer pool.close()
             let ended: str = provide { http.WorkerLane.FromPool(pool) } {
-                provide { McpRoutes(hub, access), http.Ticker.None, http.PipeLane.None } {
+                provide { McpRoutes(hub, access), RootReader(shelf), http.PipeLane.None } {
                     try {
                         srv.run_on_signals(signals)?
                         ""
@@ -127,8 +139,8 @@ fn remove_leftovers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
 }
 
 /// Serves until SIGINT or SIGTERM. Returns why serving stopped early, or nothing.
-fn run(token: str, pack_address: u32, limits: Limits, route: WikiRoute) -> str
-    needs { http.Tls, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded }
+fn run(token: str, pack_address: u32, limits: Limits, route: WikiRoute, shelf: Shared<Mutex<RootShelf>>) -> str
+    needs { http.Tls, SystemRoots, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded }
 {
     let pack_port = port_arg("--port=", 8059)
     let mcp_port = port_arg("--mcp-port=", read_port((std.sys.Env.var("MCP_PORT") ?? "").trim()) ?? 8060)
@@ -163,7 +175,7 @@ fn run(token: str, pack_address: u32, limits: Limits, route: WikiRoute) -> str
     scope {
         let pack = fork { serve_pack(hub, listener, pack_pool, stop) }
         let wiki = fork { provide { PatientTls(hub) } { serve_wiki(hub, route, WIKI_THREADS, stop) } }
-        let fault = serve_mcp(hub, move srv, handle, pool, signals, access)
+        let fault = serve_mcp(hub, move srv, handle, pool, signals, access, shelf)
         remove_leftovers(hub)
         stop.store(true, .Release)
         let said = pack.join_ok()
@@ -189,20 +201,24 @@ pub fn main() -> u8 needs { std.sys.Host } {
         .Ok(route) => route,
         .Err(why) => return refuse_start(why),
     }
-    let roots = match read_roots() {
-        .Ok(roots) => roots,
+    let more = match read_more_roots() {
+        .Ok(more) => more,
         .Err(why) => return refuse_start(why),
     }
-    provide { std.tasks.PoolTasks, WikiRoots(roots) } {
-        provide { http.tls.Live } {
-            let fault = try { run(token, pack_address, limits, route)? } catch {
-                std.sys.IoError { path, kind } => "$kind $path",
-                std.os.Errno { .. } => "the system gave no random bytes",
-                http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
+    let shelf = Shared.new_mutex<RootShelf>(RootShelf { more })
+    defer Shared.release_mutex(move shelf)
+    provide { std.tasks.PoolTasks, NativeRoots } {
+        provide { WikiRoots(shelf) } {
+            provide { http.tls.Live } {
+                let fault = try { run(token, pack_address, limits, route, shelf)? } catch {
+                    std.sys.IoError { path, kind } => "$kind $path",
+                    std.os.Errno { .. } => "the system gave no random bytes",
+                    http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
+                }
+                if fault.len() == 0 { return 0 }
+                std.sys.Stdio.eprintln("Blood bridge: $fault")
+                1
             }
-            if fault.len() == 0 { return 0 }
-            std.sys.Stdio.eprintln("Blood bridge: $fault")
-            1
         }
     }
 }

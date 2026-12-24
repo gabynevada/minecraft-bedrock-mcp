@@ -231,6 +231,8 @@ const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
       "",
     ],
   ],
+  // wiki.ts compares its calls.
+  minecraft_wiki: [],
   entities: [],
   biome: [],
   player: [],

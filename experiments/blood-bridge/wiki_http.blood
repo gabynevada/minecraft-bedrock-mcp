@@ -84,7 +84,7 @@ fn State.file_page(mut s: State, id: u64, move reply: WikiReply) {
 
 // ── The threads ────────────────────────────────────────────────────────────
 
-/// Hands questions to threads until `stop` is set.
+/// Hands questions to threads, `threads` at most, until `stop` is set.
 fn serve_wiki(hub: Shared<Mutex<State>>, route: WikiRoute, threads: u64, stop: Atomic<bool>)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
 {
@@ -92,11 +92,14 @@ fn serve_wiki(hub: Shared<Mutex<State>>, route: WikiRoute, threads: u64, stop: A
     Shared.with_mutex(hub, { mut s => s.wiki_open = true })
     scope {
         let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..threads { running.push_linear(fork { read_pages(hub, route, jobs) }) }
         while !stop.load(.Acquire) {
-            for job in Shared.with_mutex(hub, { mut s => s.new_wiki_jobs() }) {
-                if jobs.send(job.clone()) is .Err(_) { break }
-            }
+            let (new, open) = Shared.with_mutex(hub, { mut s =>
+                let new = s.new_wiki_jobs()
+                (new, s.wiki.fold(0u64, { n, a => if a.taken && a.reply.is_none() { n + 1 } else { n } }))
+            })
+            // Threads start when they are needed, and stay.
+            while running.len() < std.num.min(open, threads) { running.push_linear(fork { read_pages(hub, route, jobs) }) }
+            for job in new { if jobs.send(job.clone()) is .Err(_) { break } }
             std.sys.Clock.sleep(std.time.nanos(WIKI_CHECK_NS))
         }
         std.sync.Channel.close(jobs)
@@ -115,21 +118,56 @@ fn read_pages(hub: Shared<Mutex<State>>, route: WikiRoute, jobs: std.sync.Channe
     }
 }
 
-/// The roots of the system, and those in the file that `NODE_EXTRA_CA_CERTS` names. They are read
-/// once, when the bridge starts, because macOS wants that on the main thread. A system without any
-/// costs only the wiki.
-fn read_roots() -> Result<std.sys.RootSource, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots } {
-    let file = std.sys.Env.var("NODE_EXTRA_CA_CERTS") ?? ""
-    let more: str = if file.len() == 0 { "" } else {
-        std.sys.Fs.read_text(file) catch { _ => return .Err("NODE_EXTRA_CA_CERTS names a file that cannot be read: $file") }
+/// The certificates to trust, once a question needs them. Reading those of macOS takes a quarter of
+/// a second and 15 MB, and must happen on the main thread.
+struct RootShelf {
+    /// Certificates to trust besides those of the system, as PEM.
+    more: str
+    wanted: bool = false
+    roots: Option<std.sys.RootSource> = .None
+}
+
+fn RootShelf.is_waited_for(s: RootShelf) -> bool { s.wanted && s.roots.is_none() }
+
+/// Reads the certificates of the system. A service of its own, because [[WikiRoots]] stands in for
+/// the usual one.
+service SystemRoots {
+    fn load() -> std.sys.RootSource fails { std.sys.IoError };
+}
+
+layer NativeRoots: SystemRoots needs { std.sys.TlsRoots } {
+    fn load() -> std.sys.RootSource fails { std.sys.IoError } { std.sys.TlsRoots.system_roots()? }
+}
+
+/// Asks the main thread for the certificates, and waits for them.
+layer WikiRoots(shelf: Shared<Mutex<RootShelf>>): std.sys.TlsRoots needs { std.sys.Clock } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        loop {
+            let found = Shared.with_mutex(shelf, { mut s =>
+                s.wanted = true
+                s.roots.clone()
+            })
+            if found is .Some(roots) { return roots.clone() }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
     }
-    let known = std.sys.TlsRoots.system_roots() catch {
+}
+
+/// Puts the certificates on the shelf when somebody wants them: those of the system, and `more`.
+/// A system without any trusts nobody else.
+fn fill_shelf(shelf: Shared<Mutex<RootShelf>>) needs { SystemRoots, std.sys.Stdio } {
+    if !Shared.with_mutex(shelf, { s => s.is_waited_for() }) { return }
+    let known = SystemRoots.load() catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("The certificates of the system cannot be read: $kind $path")
             std.sys.RootSource.Pem { bytes: std.bytes.Bytes.new() }
         },
     }
-    .Ok(match known {
+    Shared.with_mutex(shelf, { mut s => s.roots = .Some(add_roots(known, s.more)) })
+}
+
+fn add_roots(known: std.sys.RootSource, more: str) -> std.sys.RootSource {
+    match known {
         .Pem { bytes } => {
             let all = bytes.clone()
             all.push_str("\n$more")
@@ -140,11 +178,14 @@ fn read_roots() -> Result<std.sys.RootSource, str> needs { std.sys.Env, std.sys.
             for cert in read_pem(more) { all.push(cert.clone()) }
             .Der { certs: all, ca_only, denied: denied.clone() }
         },
-    })
+    }
 }
 
-layer WikiRoots(roots: std.sys.RootSource): std.sys.TlsRoots {
-    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { roots.clone() }
+/// The text of the file that `NODE_EXTRA_CA_CERTS` names, or empty.
+fn read_more_roots() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let file = std.sys.Env.var("NODE_EXTRA_CA_CERTS") ?? ""
+    if file.len() == 0 { return .Ok("") }
+    .Ok(std.sys.Fs.read_text(file) catch { _ => return .Err("NODE_EXTRA_CA_CERTS names a file that cannot be read: $file") })
 }
 
 /// How long to wait at once, before looking whether the bridge shuts down.
