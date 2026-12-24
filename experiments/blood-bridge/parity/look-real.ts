@@ -28,6 +28,8 @@ if (first) {
   writeFileSync(join(dir, "owner.txt"), name);
   for (const step of [
     "gamerule domobspawning false",
+    // Grass under a block would turn to dirt between two runs.
+    "gamerule randomtickspeed 0",
     "tickingarea add -64 -64 -64 80 -20 80 look true",
   ])
     await command(step);

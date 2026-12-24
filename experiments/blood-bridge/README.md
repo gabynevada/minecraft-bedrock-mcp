@@ -117,9 +117,9 @@ comparison of the languages.
 
 |                                   | Blood  | TypeScript |
 | --------------------------------- | ------ | ---------- |
-| Executable                        | 2.7 MB | 71 MB      |
+| Executable                        | 3.2 MB | 71 MB      |
 | Startup                           | 3 ms   | 30 ms      |
-| Memory after the run below        | 10 MB  | 52 MB      |
+| Memory after the run below        | 13 MB  | 58 MB      |
 | One block read, Bedrock 1.26.71.1 | 101 ms | 104 ms     |
 | Eight block reads at once         | 99 ms  | 101 ms     |
 | One command                       | 202 ms | 200 ms     |
