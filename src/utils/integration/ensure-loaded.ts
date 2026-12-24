@@ -286,15 +286,23 @@ export async function withLoadedWrite<T>(
   const connection = world.connectionSignal;
   let started = false;
   let finished: { value: T } | undefined;
+  let failed: { error: unknown } | undefined;
   try {
     return await withLoadedRegion(world, region, async (context) => {
       started = true;
-      const value = await write(context);
-      finished = { value };
-      return value;
+      try {
+        const value = await write(context);
+        finished = { value };
+        return value;
+      } catch (error) {
+        failed = { error };
+        throw error;
+      }
     });
   } catch (error) {
     if (finished) return finished.value;
+    // The work's own error knows more than the end of the connection.
+    if (failed && connection?.aborted) throw failed.error;
     if (started || !connection?.aborted) throw error;
     throw new PackTaskError(
       "World connection changed",

@@ -195,6 +195,28 @@ function createInputSchema() {
   ]);
 }
 
+const MAX_REDIRECTS = 20;
+
+/** Follows redirects, but never from https to an address that anyone on the way
+ * can read and change. */
+async function fetchSecurely(
+  address: string,
+  init: RequestInit
+): Promise<Response> {
+  let url = address;
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    const response = await fetch(url, { ...init, redirect: "manual" });
+    const next = response.headers.get("location");
+    if (response.status < 300 || response.status > 399 || next === null)
+      return response;
+    await response.body?.cancel();
+    url = new URL(next, url).href;
+    if (!url.startsWith("https://"))
+      throw new Error(`A redirect to ${url} is not safe`);
+  }
+  throw new Error(`More than ${MAX_REDIRECTS} redirects`);
+}
+
 /**
  * Minecraft Wiki search tool
  * Uses the MediaWiki API to search for information on the Minecraft Wiki
@@ -356,7 +378,7 @@ export class MinecraftWikiTool extends BaseTool {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 8000);
     try {
-      const response = await fetch(url, {
+      const response = await fetchSecurely(url, {
         method: "GET",
         headers: {
           "User-Agent": "Minecraft-Bedrock-MCP-Server/1.0",
