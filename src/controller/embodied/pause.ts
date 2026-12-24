@@ -16,6 +16,8 @@ export class RunPause {
   pause(): Promise<void> {
     if (this.finished) return Promise.resolve();
     const request = (this.request ??= pauseRequest());
+    // The run may still be on its way to a stop that was resumed already.
+    if (!request.waiting) request.resume = Promise.withResolvers();
     this.interrupt.abort();
     return request.paused.promise;
   }

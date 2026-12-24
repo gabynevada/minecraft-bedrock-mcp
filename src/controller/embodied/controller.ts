@@ -781,12 +781,15 @@ export class EmbodiedAgentController {
               : undefined
           );
           if (receipt === "completed") {
-            if (
-              window.closed &&
-              ["craft", "mine", "place", "equip", "use", "interact"].includes(
-                command.tool
-              )
-            )
+            const mustVerify = [
+              "craft",
+              "mine",
+              "place",
+              "equip",
+              "use",
+              "interact",
+            ].includes(command.tool);
+            if (window.closed && mustVerify)
               throw new Error("VERIFY_INTERRUPTED");
             // Bedrock can reject repeated hits inside its damage interval.
             if (command.tool === "attack")
@@ -799,7 +802,25 @@ export class EmbodiedAgentController {
             if (skill === "check_flank") flankChecks++;
             if (skill === "recover_view") cameraRecoveries++;
             defense?.completed(skill, command);
-            if (!window.closed) current = await observe(inline, earliestSample);
+            if (!window.closed) {
+              try {
+                current = await observe(inline, earliestSample);
+              } catch (error) {
+                // A stop or the time limit can cut this look short. The action
+                // is confirmed all the same, as if the run had ended before it.
+                const reason = error instanceof Error ? error.message : "";
+                if (
+                  mustVerify ||
+                  !window.closed ||
+                  [
+                    "CHARACTER_NOT_ALIVE",
+                    "CHARACTER_CHANGED",
+                    "CONTROL_BUSY",
+                  ].includes(reason)
+                )
+                  throw error;
+              }
+            }
             if (
               skill === "recover_view" &&
               current &&
