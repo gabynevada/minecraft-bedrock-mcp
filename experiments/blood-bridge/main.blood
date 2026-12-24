@@ -72,15 +72,15 @@ layer RootReader(shelf: Shared<Mutex<RootShelf>>): http.Ticker needs { SystemRoo
 }
 
 /// Serves MCP until a signal arrives. Returns why it stopped early, or nothing.
-fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http.ServerHandle, pool: http.WorkerPool, signals: std.sys.SignalWatcher, access: Access, shelf: Shared<Mutex<RootShelf>>) -> str
+fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http.ServerHandle, crew: Crew, signals: std.sys.SignalWatcher, access: Access, shelf: Shared<Mutex<RootShelf>>) -> str
     needs { SystemRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
     provide { http.SseHub.None, McpWorker(hub, access) } {
         scope {
-            let workers = fork { pool.run() }
+            let workers = fork { crew.run() }
             let watcher = fork { keep_house(hub, handle, shelf) }
-            defer pool.close()
-            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+            defer crew.close()
+            let ended: str = provide { CrewLane(crew) } {
                 provide { McpRoutes(hub, access), RootReader(shelf), http.PipeLane.None } {
                     try {
                         srv.run_on_signals(signals)?
@@ -91,7 +91,7 @@ fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http
                     }
                 }
             }
-            pool.close()
+            crew.close()
             watcher.join_ok()
             workers.join_ok()
             ended
@@ -173,12 +173,8 @@ fn run(token: str, route: WikiRoute, shelf: Shared<Mutex<RootShelf>>) -> str
     })
     // A small machine has fewer threads. Requests then wait for one.
     let workers = std.num.min(settings.max_requests + SPARE_WORKERS, http.WorkerPool.max_workers())
-    let pool = http.WorkerPool.new(http.WorkerConfig {
-        offload: http.OffloadOptions { max_in_flight: workers + MCP_QUEUE },
-        workers,
-        max_response_bytes: MCP_REPLY_LIMIT,
-    })?
-    defer pool.release()
+    let crew = Crew.new(workers, workers + MCP_QUEUE, MCP_REPLY_LIMIT)
+    defer crew.release()
     let pack_pool = http.WorkerPool.new(http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: PACK_THREADS + PACK_QUEUE },
         workers: PACK_THREADS,
@@ -195,7 +191,7 @@ fn run(token: str, route: WikiRoute, shelf: Shared<Mutex<RootShelf>>) -> str
     scope {
         let pack = fork { serve_pack(hub, listener, pack_pool, stop) }
         let wiki = fork { provide { PatientTls(hub) } { serve_wiki(hub, route, WIKI_THREADS, stop) } }
-        let fault = serve_mcp(hub, move srv, handle, pool, signals, access, shelf)
+        let fault = serve_mcp(hub, move srv, handle, crew, signals, access, shelf)
         close_controllers(hub)
         remove_leftovers(hub)
         stop.store(true, .Release)
