@@ -22,11 +22,17 @@ import {
   ScriptedWorld,
   type JsonObject,
   type Reply,
+  type Script,
 } from "./two-bridges.js";
 
 interface Running {
   result: AgentAction;
-  until: number;
+  /** When it ends, on the clock of its player. */
+  due: number;
+  /** How often a bridge has asked about it. */
+  looks: number;
+  /** Something other than time ends it now. */
+  over?: true;
   /** Why it fails in the end. */
   reason: string | null;
   ticks: number;
@@ -44,6 +50,10 @@ export interface FakeAgent {
   history: Map<string, { signature: string; result: AgentAction }>;
   queue: AgentInput[];
   current?: Running | undefined;
+  /** The player's own clock, in milliseconds. See {@link AgentWorld.pace}. */
+  clock: number;
+  /** Until when calls wait for which action, on that clock. */
+  waits: Map<string, number>;
   batch?:
     | { result: AgentAction; steps: AgentInput[]; results: AgentAction[] }
     | undefined;
@@ -110,15 +120,38 @@ export class AgentWorld extends ScriptedWorld {
   renewsAll = false;
   /** Whether the pack settles only once no job has work left. */
   finishesJobs = false;
+  /**
+   * What makes time pass for an action. The real clock would have it end during one look of a bridge
+   * and between two looks of the other, whenever the machine is late.
+   *
+   * - `waits`: a call that waits for it, as soon as the pack is idle, if the call waits long enough.
+   *   An action that nobody waits for goes on until something stops it.
+   * - `held`: nothing. It goes on until something else ends it, such as a stop or an event.
+   * - `clock`: the real clock, for what is about time itself.
+   */
+  pace: "waits" | "held" | "clock" = "waits";
+  /** How often a bridge must ask about an action before it can end. */
+  looksNeeded = 0;
+  /** How long a call waits that does not say so. A step of a sequence waits 31 seconds. */
+  usualWait = 1000;
+  /** How many tasks of the call got no answer, by the script. */
+  silenced = 0;
   /** Which player had its lease renewed, and when. */
   readonly renewals: Array<{ agent: string; at: number }> = [];
   private made = 0;
 
   /** A script counts the tasks of a call, and renewals belong to none. */
   override perform(task: Task): TaskResult & Reply {
-    return task.type === "agentOp" && task.op === "lease"
-      ? this.executeTask(task)
-      : super.perform(task);
+    if (task.type === "agentOp" && task.op === "lease")
+      return this.executeTask(task);
+    const result = super.perform(task);
+    if (result.silent) this.silenced++;
+    return result;
+  }
+
+  override begin(script: Script | undefined): void {
+    super.begin(script);
+    this.silenced = 0;
   }
 
   generation: string;
@@ -166,11 +199,12 @@ export class AgentWorld extends ScriptedWorld {
         }
         const actor = context as AgentTask;
         const slow = op.type === "build" && op.block.includes("slow");
-        const until = Date.now() + (slow ? 60_000 : 40);
+        // As with actions, a job goes by its own steps and not by the clock.
+        let polls = 0;
         if (op.type === "build")
           return {
             poll: () =>
-              Date.now() < until
+              slow || ++polls < 4
                 ? undefined
                 : op.block.includes("nothing")
                   ? { success: false, message: "INVALID_BLOCK" }
@@ -183,10 +217,12 @@ export class AgentWorld extends ScriptedWorld {
         return {
           poll: () => {
             if (why) return { success: false, message: "OPERATION_FORBIDDEN" };
-            action ??= this.start(this.agents.get(actor.identity)!, {
-              ...op.input,
-              request_id: `${actor.owner}:${index}`,
-            });
+            if (!action) {
+              const m = this.agents.get(actor.identity)!;
+              const request_id = `${actor.owner}:${index}`;
+              m.waits.set(request_id, Infinity);
+              action = this.start(m, { ...op.input, request_id });
+            }
             if (["queued", "running"].includes(action.state)) return undefined;
             return {
               success: action.state === "completed",
@@ -267,14 +303,17 @@ export class AgentWorld extends ScriptedWorld {
     m.owner = "";
   }
 
-  /** Waits until no player does anything any more. */
-  async calm(): Promise<void> {
-    while (
-      [...this.agents.values()].some(
-        (m) => m.current || m.batch || m.queue.length
-      )
-    )
-      await Bun.sleep(5);
+  /** Lets every player finish all that it does. */
+  calm(): void {
+    for (const m of this.agents.values()) this.advance(m, true);
+  }
+
+  /** Whether a player does something that no wait will end, or the script swallowed a task. */
+  isStuck(): boolean {
+    if (this.silenced) return true;
+    return [...this.agents.values()].some(
+      (m) => m.current && !this.isDue(m, m.current, false)
+    );
   }
 
   /** Takes every player from its controller, as after 15 silent seconds. */
@@ -320,9 +359,11 @@ export class AgentWorld extends ScriptedWorld {
     }
     const { ms, reason, evidence } = this.planned(m, input);
     Object.assign(result.evidence, evidence);
+    if (this.pace === "clock") m.clock = Date.now();
     m.current = {
       result,
-      until: Date.now() + ms,
+      due: m.clock + ms,
+      looks: 0,
       reason: reason ?? null,
       ticks: Math.ceil(ms / 50),
     };
@@ -384,21 +425,30 @@ export class AgentWorld extends ScriptedWorld {
     this.roster.push({ name: m.playerName, here: false });
   }
 
-  /** Lets time pass for every player. */
-  tickAgents(): void {
-    const now = Date.now();
-    for (const m of this.agents.values()) {
-      if (m.owner && now - m.renewed > this.leaseMs) {
-        this.cancelAll(m, "LEASE_EXPIRED");
-        m.owner = "";
-      }
-      if (m.current && now >= m.current.until)
-        this.finish(
-          m,
-          m.current.reason ? "failed" : "completed",
-          m.current.reason ?? ""
-        );
-      if (!m.current && m.batch) {
+  /** Whether an action may end now. `all` has everything end. */
+  private isDue(m: FakeAgent, run: Running, all: boolean): boolean {
+    if (all || run.over) return true;
+    if (this.pace === "held" || run.looks < this.looksNeeded) return false;
+    if (this.pace === "clock") return Date.now() >= run.due;
+    for (const [id, until] of m.waits)
+      if (until >= run.due && this.isOpen(m, id)) return true;
+    return false;
+  }
+
+  private isOpen(m: FakeAgent, id: string): boolean {
+    const state = m.history.get(id)?.result.state;
+    return state === "queued" || state === "running";
+  }
+
+  /** Ends and begins whatever may end and begin now. */
+  private advance(m: FakeAgent, all = false): void {
+    for (;;) {
+      if (m.current) {
+        if (!this.isDue(m, m.current, all)) return;
+        const { reason, due, over } = m.current;
+        if (!over) m.clock = Math.max(m.clock, due);
+        this.finish(m, reason ? "failed" : "completed", reason ?? "");
+      } else if (m.batch) {
         const { batch } = m;
         const last = batch.results.at(-1);
         const failed = last && last.state !== "completed";
@@ -417,9 +467,20 @@ export class AgentWorld extends ScriptedWorld {
           const request_id = `${batch.result.action_id}:${n}`;
           batch.results.push(this.start(m, { ...step, request_id }, true));
         }
+      } else if (m.queue.length) this.start(m, m.queue.shift()!, true);
+      else return;
+    }
+  }
+
+  /** Lets time pass for every player. Leases always go by the clock. */
+  tickAgents(): void {
+    const now = Date.now();
+    for (const m of this.agents.values()) {
+      if (m.owner && now - m.renewed > this.leaseMs) {
+        this.cancelAll(m, "LEASE_EXPIRED");
+        m.owner = "";
       }
-      if (!m.current && !m.batch && m.queue.length)
-        this.start(m, m.queue.shift()!, true);
+      this.advance(m);
     }
   }
 
@@ -493,6 +554,8 @@ export class AgentWorld extends ScriptedWorld {
       renewed: Date.now(),
       history: new Map(),
       queue: [],
+      clock: 0,
+      waits: new Map(),
       yaw: 45,
       createId: input.request_id,
       createSignature: JSON.stringify({ ...input, wait_ms: undefined }),
@@ -603,13 +666,20 @@ export class AgentWorld extends ScriptedWorld {
     }
     let action: AgentAction | undefined;
     if (reading.includes(input.action)) {
-      if (input.action_id)
+      if (input.action_id) {
         action =
           m.history.get(input.action_id)?.result ?? refuse("ACTION_EXPIRED");
+        if (m.current) m.current.looks++;
+      }
     } else {
       if (m.owner && m.owner !== task.owner) refuse("CONTROL_IN_USE");
       m.owner = task.owner;
       m.renewed = Date.now();
+      if (input.request_id)
+        m.waits.set(
+          input.request_id,
+          m.clock + (input.wait_ms ?? this.usualWait)
+        );
       action = this.start(m, input);
     }
     const failed = action?.state === "failed" || action?.state === "cancelled";
@@ -696,7 +766,6 @@ export class AgentWorld extends ScriptedWorld {
     if (task.type === "blockQueryOp" && task.op === "view")
       return this.view(task);
     if (task.type !== "agentOp") return super.executeTask(task);
-    this.tickAgents();
     try {
       return { id: task.id, ...this.handle(task) };
     } catch (error) {
@@ -729,7 +798,8 @@ export class AgentPack extends Pack {
   private reports: Promise<unknown> = Promise.resolve();
 
   protected override tick(): void {
-    this.world?.tickAgents();
+    // While the pack works on tasks, no time passes for its players.
+    if (!this.busy) this.world?.tickAgents();
     super.tick();
     if (!this.registered || !this.world) return;
     const changes = this.world.changes.splice(0) as unknown as JsonObject[];
@@ -777,6 +847,19 @@ export class AgentPack extends Pack {
     await Bun.sleep(12);
     await this.reports;
     await super.settle();
+  }
+
+  /**
+   * Waits until a call can get no further by itself: see {@link AgentWorld.isStuck}. A call that has
+   * sent nothing for a while waits for something else.
+   */
+  async stuck(isOver: () => boolean): Promise<void> {
+    const isWaiting = () => {
+      const last = this.seen.at(-1);
+      if (this.busy || !last) return false;
+      return this.world.isStuck() || Date.now() - last.at > 600;
+    };
+    while (!isOver() && !isWaiting()) await Bun.sleep(2);
   }
 
   /** Starts the world again: its players are gone, and so is everything that ran. */

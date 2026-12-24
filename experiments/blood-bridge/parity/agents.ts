@@ -18,6 +18,7 @@ import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { MinecraftPackMCPServer } from "../../../src/server-pack.js";
 import type { Task } from "../../../src/transport/pack-bridge.js";
+import type { AgentWorld } from "./agent-world.js";
 import {
   ADMIN,
   as,
@@ -145,11 +146,16 @@ interface Case {
   /** How many tasks TypeScript sends, without renewals. */
   sends?: number;
   script?: Script;
-  /** Happens to each side just before the call, or so many milliseconds into it. */
+  /** Happens to each side just before the call, or so many milliseconds after the call can get no
+   * further by itself: its action is held, or the script swallowed a task. */
   before?: (side: Side) => unknown;
   during?: [number, (side: Side) => unknown];
-  /** Hangs up so many milliseconds into the call. */
+  /** Hangs up so many milliseconds after that moment. */
   hangUp?: number;
+  /** What ends its action, if not that it waits: see AgentWorld.pace. After `during`, waits do. */
+  pace?: AgentWorld["pace"];
+  /** How often a bridge must look before an action can end. */
+  looks?: number;
   /** The number of looks at a running action is a matter of luck. */
   manyLooks?: true;
 }
@@ -201,22 +207,37 @@ async function call(side: Side, c: Case): Promise<Result> {
   pack.seen.length = 0;
   pack.world.begin(c.script);
   await c.before?.(side);
+  pack.world.pace = c.pace ?? "waits";
+  pack.world.looksNeeded = c.looks ?? 0;
+  pack.world.usualWait = c.tool === "sequence" ? 31_000 : 1000;
   const started = Date.now();
   const args = typeof c.args === "string" ? c.args : JSON.stringify(c.args);
+  let isOver = false;
+  const after = async (ms: number) => {
+    await pack.stuck(() => isOver);
+    await Bun.sleep(ms);
+  };
   const during = c.during
-    ? Bun.sleep(c.during[0]).then(() => c.during![1](side))
+    ? after(c.during[0])
+        .then(() => c.during![1](side))
+        .then(() => {
+          if (c.hangUp === undefined) pack.world.pace = "waits";
+        })
     : undefined;
+  const hangUp = new AbortController();
+  if (c.hangUp !== undefined) void after(c.hangUp).then(() => hangUp.abort());
   const answer = await ask(
     side,
     c.who,
     "tools/call",
     `"name":"${c.tool}","arguments":${args},`,
-    c.hangUp === undefined ? {} : { signal: AbortSignal.timeout(c.hangUp) }
+    c.hangUp === undefined ? {} : { signal: hangUp.signal }
   ).catch((error: unknown) => {
     if (c.hangUp === undefined) throw error;
     return undefined;
   });
   const elapsed = Date.now() - started;
+  isOver = true;
   await during;
   if (!answer) await Bun.sleep(80);
   await pack.settle();
@@ -606,8 +627,8 @@ const actionCases = (who: Who, name: string): Case[] => {
     ),
     agent(who, { ...me, action: "status", action_id: "r1" }),
     no(who, { ...me, action: "status", action_id: "never" }, "ACTION_EXPIRED"),
-    // Waits that end before the action, with it, and never begin.
-    ...[0, 1, 100, 600].flatMap((wait_ms, i) => [
+    // Waits that never begin, that run out before the action ends, and that see its end.
+    ...[0, 40, 100, 600].flatMap((wait_ms, i) => [
       agent(who, {
         ...me,
         action: "move",
@@ -621,13 +642,18 @@ const actionCases = (who: Who, name: string): Case[] => {
       agent(who, { ...me, action: "stop" }),
     ]),
     // Longer than the time after which a bridge asks again anyway.
-    agent(who, {
-      ...me,
-      action: "move",
-      forward: 0,
-      duration_ms: 1400,
-      wait_ms: 3000,
-    }),
+    agent(
+      who,
+      {
+        ...me,
+        action: "move",
+        forward: 0,
+        duration_ms: 1400,
+        wait_ms: 3000,
+      },
+      "success",
+      { looks: 1 }
+    ),
     // Queued behind another action, and stopped.
     agent(who, {
       ...me,
@@ -831,8 +857,9 @@ const controlCases: Case[] = [
     "failure",
     {
       says: "SESSION_CLOSED",
+      pace: "held",
       during: [
-        250,
+        100,
         (side) =>
           ask(
             side,
@@ -889,6 +916,7 @@ const controlCases: Case[] = [
     },
     "success",
     {
+      pace: "held",
       during: [100, ({ pack }) => pack.world.hurt("agent_fake1_a")],
     }
   ),
@@ -935,13 +963,18 @@ async function compareIdle(executable: string): Promise<void> {
     agent(T1, { action: "list" }, "refused"),
     agent(A1, jump("Ann")),
     // A long call keeps its controller, though nothing comes from it meanwhile.
-    agent(A1, {
-      action: "move",
-      agent: "Ann",
-      forward: 1,
-      duration_ms: 1300,
-      wait_ms: 3000,
-    }),
+    agent(
+      A1,
+      {
+        action: "move",
+        agent: "Ann",
+        forward: 1,
+        duration_ms: 1500,
+        wait_ms: 3000,
+      },
+      "success",
+      { pace: "clock" }
+    ),
     // The request of another one closes those that did nothing: here the one of Abe.
     agent(as(ADMIN, "four"), jump("Abe"), "success"),
     agent(A2, jump("Abe"), "failure", { says: "CONTROL_IN_USE" }),
@@ -1216,7 +1249,9 @@ const viewCases: Case[] = [
       step("agent", { action: "inventory", agent: "Ann" }),
       step("look", { agent: "Ann", quality: "low" }),
       step("player", { action: "get_location", agent: "Ann" })
-    )
+    ),
+    "success",
+    { looks: 1 }
   ),
   tool(
     "sequence",
@@ -1756,7 +1791,7 @@ const silentCases: Case[][] = [
   // The pack stops polling, so the next task never leaves the bridge.
   [
     create(ADMIN, "Ann"),
-    no(ADMIN, move({ duration_ms: 1100 }), "outcome not_started", {
+    no(ADMIN, move(), "outcome not_started", {
       script: onTask(0, { pause: 12_600 }),
     }),
   ],
@@ -1792,7 +1827,8 @@ const troubleCases = (who: Who): Case[] => [
     })
   ),
   no(who, move({ duration_ms: 900 }), "REQUEST_CANCELLED", {
-    during: [300, ({ pack }) => pack.drop()],
+    pace: "held",
+    during: [100, ({ pack }) => pack.drop()],
   }),
   no(who, { action: "list" }, "Pack disconnected", {
     script: onTask(0, { drop: true }),
@@ -1801,7 +1837,8 @@ const troubleCases = (who: Who): Case[] => [
   agent(who, jump("Ann")),
   // Another world does not know the action, and has nobody in it.
   no(who, move({ duration_ms: 900 }), "REQUEST_CANCELLED", {
-    during: [300, ({ pack }) => pack.restartWorld("parity-next")],
+    pace: "held",
+    during: [100, ({ pack }) => pack.restartWorld("parity-next")],
   }),
   no(who, { action: "status", agent: "Ann" }, "NOTHING", {
     script: onTask(0, refuse("NOTHING")),
@@ -1813,14 +1850,12 @@ const troubleCases = (who: Who): Case[] => [
 const hangUpCases: Case[] = [
   create(ADMIN, "Ann"),
   // The client leaves while its action runs, while it is queued, and before it ends in a sequence.
-  agent(ADMIN, move({ duration_ms: 1500 }), "same", { hangUp: 300 }),
+  agent(ADMIN, move(), "same", { hangUp: 100, pace: "held" }),
   agent(ADMIN, { action: "status", agent: "Ann" }),
-  agent(
-    ADMIN,
-    { ...move({ duration_ms: 1500 }), request_id: "named" },
-    "same",
-    { hangUp: 300 }
-  ),
+  agent(ADMIN, { ...move(), request_id: "named" }, "same", {
+    hangUp: 100,
+    pace: "held",
+  }),
   no(
     ADMIN,
     { action: "status", agent: "Ann", action_id: "named" },
@@ -1834,7 +1869,7 @@ const hangUpCases: Case[] = [
     ADMIN,
     { action: "jump", agent_id: "agent_fake1_a", wait_ms: 5000 },
     "same",
-    { hangUp: 250 }
+    { hangUp: 100, pace: "held" }
   ),
   agent(ADMIN, { action: "status", agent: "Ann", action_id: "first" }, "same"),
   agent(ADMIN, { action: "status", agent: "Ann" }, "same", {
@@ -1844,20 +1879,20 @@ const hangUpCases: Case[] = [
   tool(
     "sequence",
     ADMIN,
-    seq(step("agent", move({ duration_ms: 800 })), step("agent", jump("Ann"))),
+    seq(step("agent", move()), step("agent", jump("Ann"))),
     "same",
-    { hangUp: 300 }
+    { hangUp: 100, pace: "held" }
   ),
   tool(
     "sequence",
     ADMIN,
     seq(
       step("agent", jump("Ann")),
-      { type: "wait", wait_time: 0.8 },
+      { type: "wait", wait_time: 3 },
       step("agent", jump("Ann"))
     ),
     "same",
-    { hangUp: 400 }
+    { hangUp: 0 }
   ),
   agent(ADMIN, { action: "status", agent: "Ann" }),
 ];
@@ -1877,21 +1912,20 @@ const teamHangUpCases: Case[] = [
       ] as Array<[string, JsonObject]>
     ).map(([name, args]) =>
       tool(name, TEAM, args, "same", {
-        hangUp: 150,
+        hangUp: 60,
         script: onTask(n, { silent: true }),
       })
     )
   ),
-  ...[60, 160, 260, 420].flatMap((hangUp) => [
-    agent(TEAM, { ...move({ duration_ms: 900 }), agent: "Tim" }, "same", {
-      hangUp,
-    }),
+  ...[0, 60, 160, 400].flatMap((hangUp) => [
+    agent(TEAM, { ...move(), agent: "Tim" }, "same", { hangUp, pace: "held" }),
     agent(TEAM, { action: "status", agent: "Tim" }),
     // What another controller asks meanwhile goes on.
-    agent(TEAM, { ...move({ duration_ms: 500 }), agent: "Tim" }, "same", {
-      hangUp,
+    agent(TEAM, { ...move(), agent: "Tim" }, "same", {
+      hangUp: hangUp + 60,
+      pace: "held",
       during: [
-        20,
+        0,
         (side) =>
           ask(
             side,
@@ -1917,7 +1951,7 @@ const lookHangUpCases: Case[] = [
       ] as Array<[string, JsonObject]>
     ).map(([name, args]) =>
       tool(name, ADMIN, args, "same", {
-        hangUp: 150,
+        hangUp: 60,
         script: onTask(n, { silent: true }),
       })
     )
@@ -1927,8 +1961,10 @@ const lookHangUpCases: Case[] = [
 
 const oldPackCases = (who: Who): Case[] => [
   create(who, "Ann"),
-  agent(who, jump("Ann"), "same", { manyLooks: true }),
-  agent(who, move({ duration_ms: 500 }), "same", { manyLooks: true }),
+  agent(who, jump("Ann")),
+  agent(who, move()),
+  // It asks again and again until the action has ended.
+  agent(who, move({ duration_ms: 500 }), "success", { looks: 3 }),
   agent(who, move({ duration_ms: 700, wait_ms: 200 }), "same", {
     manyLooks: true,
   }),
@@ -2812,7 +2848,7 @@ function randomCases(count: number, seed: number, drops: boolean): Case[] {
       ...(next() < 0.35 ? { script } : {}),
       ...pick<Partial<Case>>([
         { before: ({ pack }) => pack.world.expireLeases() },
-        // Something else can still run when the call comes, or nothing.
+        // Something that nobody waited for can still run when the call comes, or nothing.
         {},
         ...Array.from({ length: 5 }, () => ({
           before: ({ pack }: Side) => pack.world.calm(),
