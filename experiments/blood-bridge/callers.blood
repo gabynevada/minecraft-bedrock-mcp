@@ -58,7 +58,7 @@ fn Caller.access(c: Caller) -> str {
 fn Caller.may_use(c: Caller, tool: str) -> bool {
     match c.role {
         .Admin => tool != "observe",
-        .Agent => tool == "agent" || tool == "observe" || tool == "jobs",
+        .Agent => tool == "agent" || tool == "agent_goal" || tool == "observe" || tool == "jobs",
         // The tools of `src/tools/core/player-mode.ts` are missing.
         .Player => false,
     }

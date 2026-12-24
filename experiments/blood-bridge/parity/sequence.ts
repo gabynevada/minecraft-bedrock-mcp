@@ -104,7 +104,7 @@ const KNOWN: Record<
   },
   unsupported: {
     reason:
-      "Blood lacks the tool agent_goal. It refuses a sequence with such a step before anything runs.",
+      "Blood lacks the tool embodied_agent. It refuses a sequence with such a step before anything runs.",
     parts: ["steps"],
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts the arguments");
@@ -1373,10 +1373,12 @@ const unsupportedCases: Case[] = [
     step("player", { action: "get_info", agent: "a" }),
     step("player", { action: "get_info", agent_id: "a" }),
     step("look", { agent: "a" }),
+    step("agent_goal", { action: "list" }),
+    { tool: "agent_goal", type: "list" },
+    // Nothing asks the wiki here. See wiki.ts.
+    step("minecraft_wiki", { action: "search", query: "a" }),
   ].map((second) => afterFailure(second)),
-  // Nothing asks the wiki here. See wiki.ts.
-  afterFailure(step("minecraft_wiki", { action: "search", query: "a" })),
-  afterFailure(step("agent_goal", { action: "list" }), {
+  afterFailure(step("embodied_agent", { action: "list" }), {
     known: ["unsupported"],
   }),
 ];

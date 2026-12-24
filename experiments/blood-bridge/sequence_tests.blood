@@ -18,7 +18,7 @@ test "every step is checked before the first one runs" {
     let good = r#"{"tool":"world","type":"get_time"}"#
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"world\",\"type\":\"set_time\"}]}") == "Invalid world step: time: Required"
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"nope\",\"arguments\":{}}]}") == "Tool 'nope' not found in registry"
-    assert said("sequence", "{\"steps\":[$good,{\"tool\":\"agent_goal\",\"arguments\":{}}]}") == "Tool 'agent_goal' is not supported by this bridge"
+    assert said("sequence", "{\"steps\":[$good,{\"tool\":\"embodied_agent\",\"arguments\":{}}]}") == "Tool 'embodied_agent' is not supported by this bridge"
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"blocks\",\"type\":\"sequence\"}]}") == "Nested sequences are not supported"
     assert said("sequence", "{\"steps\":[$good]}").starts_with("Sequence failed: 1/1 steps executed, 1 failed.\nStep 1: World not available")
 }

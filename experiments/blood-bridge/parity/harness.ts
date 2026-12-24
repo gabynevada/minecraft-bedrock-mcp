@@ -269,14 +269,14 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
 
 /**
  * Builds a package from the renderer, the geometry and some files of `parity/` outside the
- * checkout, and gives its executable to `use`. `entry` is the function to run. With `whole`, the
- * package has the rest of the bridge too.
+ * checkout, and gives the path of its executable to `use`. `entry` is the function to run. With
+ * `whole`, the package has the rest of the bridge too.
  * Blood 0.0.20 only builds the entry point that the manifest names.
  */
-export async function withDriver<T>(
+export async function withExecutable<T>(
   entry: string,
   drivers: string[],
-  use: (run: (input: Uint8Array) => Promise<Uint8Array>) => Promise<T>,
+  use: (executable: string, dir: string) => Promise<T>,
   whole = false
 ): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "blood-parity-"));
@@ -309,8 +309,23 @@ export async function withDriver<T>(
         : 'Package {\n    name: "bridge"\n    entry: "bridge.root.main"\n    toolchain: "0.0.20"\n}\n'
     );
     await run(["blood", "build", "-o", join(dir, "driver")], dir);
-    return await use((input) => run([join(dir, "driver")], dir, input));
+    return await use(join(dir, "driver"), dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** `withExecutable` for a program that reads its input once and answers. */
+export function withDriver<T>(
+  entry: string,
+  drivers: string[],
+  use: (run: (input: Uint8Array) => Promise<Uint8Array>) => Promise<T>,
+  whole = false
+): Promise<T> {
+  return withExecutable(
+    entry,
+    drivers,
+    (executable, dir) => use((input) => run([executable], dir, input)),
+    whole
+  );
 }

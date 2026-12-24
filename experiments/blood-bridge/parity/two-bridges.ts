@@ -4,7 +4,6 @@
  * the connection. `sequence.ts` compares what both bridges make of that.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { ReadInbox } from "../../../behavior-pack/src/task-results.js";
 import { JobEngine } from "../../../src/jobs/engine.js";
 import type { JobOperation } from "../../../src/jobs/protocol.js";
@@ -18,6 +17,7 @@ import {
 } from "../../../src/transport/task-protocol.js";
 import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
 import { startHarness } from "../../../tests/helpers/harness.js";
+import { onFreePorts, startNative } from "./ports.js";
 
 export type Json =
   | null
@@ -443,68 +443,19 @@ export function newWorld(setup: Setup): ScriptedWorld {
   return world;
 }
 
-async function freePorts(): Promise<[number, number]> {
-  // Hold both probes open together so the ports differ.
-  const probes = [createServer(), createServer()];
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, fail) => {
-          probe.once("error", fail);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(
-    probes.map((probe) => new Promise((done) => probe.close(done)))
-  );
-  return [ports[0]!, ports[1]!];
-}
-
-/** Every Blood bridge of this process. None may outlive it, whatever goes wrong. */
-const servers = new Set<Bun.Subprocess>();
-process.on("exit", () => {
-  for (const server of servers) server.kill("SIGKILL");
-});
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
-  process.on(signal, () => process.exit(1));
-
-async function startBlood(executable: string, token: string) {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const [packPort, mcpPort] = await freePorts();
-    const server = Bun.spawn(
-      [executable, `--port=${packPort}`, `--mcp-port=${mcpPort}`],
-      {
-        env: { ...process.env, MCP_BRIDGE_TOKEN: token },
-        stdout: "ignore",
-        stderr: "ignore",
-      }
-    );
-    servers.add(server);
-    // It ends at once when another process has just taken one of its ports.
-    for (let i = 0; i < 200 && server.exitCode === null; i++) {
-      const ready = await fetch(`http://127.0.0.1:${packPort}/api/status`).then(
-        (r) => r.ok,
-        () => false
-      );
-      if (ready) return { server, packPort, mcpPort };
-      await Bun.sleep(25);
-    }
-    server.kill("SIGKILL");
-    servers.delete(server);
-  }
-  throw new Error("Blood did not start");
-}
-
 export async function startPair(executable: string, setup: Setup) {
-  const harness = await startHarness({ pollIntervalMs: 5 });
+  const harness = await onFreePorts(0, () =>
+    startHarness({ pollIntervalMs: 5 })
+  );
   await harness.pack.stop();
   const token = "parity-token";
-  const { server, packPort, mcpPort } = await startBlood(executable, token);
+  const { server, ports } = await onFreePorts(2, async (ports) => ({
+    ...(await startNative(executable, ports, {
+      ...process.env,
+      MCP_BRIDGE_TOKEN: token,
+    })),
+    ports: ports as [number, number],
+  }));
   const side = (
     name: Side["name"],
     [pack, mcp]: [number, number],
@@ -525,7 +476,7 @@ export async function startPair(executable: string, setup: Setup) {
     // startHarness puts its token here.
     process.env["MCP_BRIDGE_TOKEN"]!
   );
-  const blood = side("Blood", [packPort, mcpPort], token);
+  const blood = side("Blood", ports, token);
   await Promise.all([ts.pack.settle(), blood.pack.settle()]);
   const disconnect = () => Promise.all([ts.pack.stop(), blood.pack.stop()]);
   const stop = async () => {
@@ -533,7 +484,6 @@ export async function startPair(executable: string, setup: Setup) {
     await harness.stop();
     server.kill("SIGTERM");
     assert.equal(await server.exited, 0, "Blood did not shut down cleanly");
-    servers.delete(server);
   };
   return { ts, blood, server, disconnect, stop };
 }

@@ -84,7 +84,7 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
         let tools = listed.field("result")?.field("tools")?
         let names: Vec<str> = []
         while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
-        assert names == ["agent", "execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "minecraft_wiki", "scan", "entities", "biome", "player", "persistent_data", "build_shape", "schematic", "system", "camera", "batch", "jobs", "sequence"]
+        assert names == ["agent", "agent_goal", "execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "minecraft_wiki", "scan", "entities", "biome", "player", "persistent_data", "build_shape", "schematic", "system", "camera", "batch", "jobs", "sequence"]
         assert answer(hub, rpc("nope", ""), Caller {}).status == 404
         assert answer(hub, "{", Caller {}).status == 400
         assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#, Caller {}).status == 400

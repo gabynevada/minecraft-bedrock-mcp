@@ -12,7 +12,9 @@ struct BadUri {}
 /// A resource that could not be read. `why` is the whole message.
 struct ResourceFailed { why: str }
 
-const RESOURCE_LIST: str = r#"[{"uri":"minecraft://diagnostics/tools","name":"tool-performance","title":"Tool execution measurements","mimeType":"application/json","description":"Bounded per-action handler counts, errors, response bytes and recent latency. Excludes SDK input rejections and contains no arguments or player identities."}]"#
+const GOAL_HELP_URI: str = "minecraft://help/agent-goal"
+const GOAL_HELP_RESOURCE: str = r#"{"uri":"minecraft://help/agent-goal","name":"agent-goal-help","title":"Physical goal policies and constraints","mimeType":"text/plain"}"#
+const TIMINGS_RESOURCE: str = r#"{"uri":"minecraft://diagnostics/tools","name":"tool-performance","title":"Tool execution measurements","mimeType":"application/json","description":"Bounded per-action handler counts, errors, response bytes and recent latency. Excludes SDK input rejections and contains no arguments or player identities."}"#
 const RESOURCE_TEMPLATES: str = r#"[{"name":"operation-receipt","uriTemplate":"minecraft://operations/{id}","title":"Operation reconciliation receipt","mimeType":"application/json","description":"Read the receipt URI in an uncertain-operation error before considering another mutation. Scoped to its authenticated caller, retained up to five minutes in bridge memory; completed means a native response arrived, so inspect result.statusCode. Missing/expired never proves nonexecution."},{"name":"tool-result","uriTemplate":"minecraft://results/{id}/{part}","title":"Retained exact tool results","mimeType":"application/json","description":"Authenticated, expiring exact JSON pages and images. Read the URI returned in result.delivery.uri; follow its index and page next links. Retention lasts up to five minutes and may evict older results."},{"name":"block-metadata","uriTemplate":"minecraft://blocks/{block}","title":"Runtime block states","mimeType":"application/json","description":"A runtime block ID's default states and valid values. Use namespace:block IDs; lists come from minecraft://block-catalog/_/0."},{"name":"block-catalog","uriTemplate":"minecraft://block-catalog/{prefix}/{offset}","title":"Runtime block ID search","mimeType":"application/json","description":"Search IDs by substring, 64 per page. Use _ for all IDs and offset 0 initially; follow nextOffset."}]"#
 
 // ── Addresses ──────────────────────────────────────────────────────────────
@@ -145,13 +147,19 @@ fn uri_parts(uri: str, start: str, count: u64) -> Option<Vec<str>> {
 // ── Reading ────────────────────────────────────────────────────────────────
 
 /// The resources that a caller can list.
-fn resource_list(caller: Caller) -> str { if caller.role == .Admin { RESOURCE_LIST } else { "[]" } }
+fn resource_list(caller: Caller) -> str {
+    match caller.role {
+        .Admin => json_list([GOAL_HELP_RESOURCE, TIMINGS_RESOURCE]),
+        .Agent => json_list([GOAL_HELP_RESOURCE]),
+        .Player => "[]",
+    }
+}
 
 /// Whether a caller can see the resources that begin like this. Others do not exist for it.
 fn Caller.may_read(c: Caller, uri: str) -> bool {
     match c.role {
         .Admin => true,
-        .Agent => uri.starts_with("minecraft://results/") || uri.starts_with("minecraft://operations/"),
+        .Agent => uri == GOAL_HELP_URI || uri.starts_with("minecraft://results/") || uri.starts_with("minecraft://operations/"),
         .Player => uri.starts_with("minecraft://results/"),
     }
 }
@@ -193,6 +201,7 @@ fn read_resource(hub: Shared<Mutex<State>>, given: str, caller: Caller) -> str n
     if uri == "minecraft://diagnostics/tools" {
         return resource_json(uri, "application/json", Shared.with_mutex(hub, { s => s.timings_json() }))
     }
+    if uri == GOAL_HELP_URI { return resource_json(uri, "text/plain", bridge.goal.GOAL_HELP) }
     if uri_parts(uri, "minecraft://operations/", 1) is .Some(parts) {
         let receipt = Shared.with_mutex(hub, { mut s => s.receipts.read(parts[0], caller.owner(), now_ms) })
         let found = receipt ?? fail NoResource { what: "Operation receipt unavailable or expired; do not infer nonexecution" }

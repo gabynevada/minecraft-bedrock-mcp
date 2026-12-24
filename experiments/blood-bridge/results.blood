@@ -128,7 +128,7 @@ struct Delivery {
 
 /// The members of a result in the order of the schema. `message` is JSON text.
 fn Outcome.ordered(o: Outcome, message: str, data: str, delivery: str) -> str {
-    let out: str = "{\"success\":${o.success},\"message\":$message"
+    let out = o.head(message)
     if data.len() > 0 { out.push(",\"data\":$data") }
     if o.code.len() > 0 { out.push(",\"code\":\"${o.code}\"") }
     if o.outcome.len() > 0 { out.push(",\"outcome\":\"${o.outcome}\"") }

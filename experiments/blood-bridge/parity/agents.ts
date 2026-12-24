@@ -14,14 +14,30 @@
  * Every accepted difference is in KNOWN with its reason. One that no longer shows up fails its part.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { MinecraftPackMCPServer } from "../../../src/server-pack.js";
 import type { Task } from "../../../src/transport/pack-bridge.js";
-import { AgentPack, AgentWorld } from "./agent-world.js";
+import {
+  ADMIN,
+  as,
+  ask,
+  both,
+  named,
+  OTHER,
+  type Pair,
+  type PairSetup,
+  PLAYER,
+  ready,
+  type Side,
+  startPair,
+  TEAM,
+  UUID,
+  type Who,
+} from "./agent-bridges.js";
 import { difference, hideReceipts, keptResult } from "./delivery.js";
 import { decodePng, option, withDriver } from "./harness.js";
+import { asTaken, isTaken, onFreePorts, servers } from "./ports.js";
 import {
   defensiveMobs,
   gameplayPolicyError,
@@ -53,10 +69,9 @@ const PARTS = [
 type Part = (typeof PARTS)[number];
 
 const KNOWN: Record<string, { parts: readonly Part[]; reason: string }> = {
-  goalTools: {
+  missingTools: {
     parts: ["lists"],
-    reason:
-      "Blood lacks agent_goal and embodied_agent, and the text minecraft://help/agent-goal. Nobody can see or call them.",
+    reason: "Blood lacks embodied_agent. Nobody can see or call it.",
   },
   playerTools: {
     parts: ["lists"],
@@ -95,242 +110,7 @@ function same(what: string, ts: unknown, blood: unknown): boolean {
   return false;
 }
 
-// ── Bridges ────────────────────────────────────────────────────────────────
-
-/** Callers: an endpoint and a token, and maybe a controller and a profile of their own. */
-interface Who {
-  path: string;
-  token: string;
-  controller?: string;
-  profile?: string;
-}
-const ADMIN: Who = { path: "/mcp", token: "parity-admin" };
-const TEAM: Who = { path: "/mcp/agent", token: "parity-team" };
-const OTHER: Who = { path: "/mcp/agent", token: "parity-other" };
-const PLAYER: Who = { path: "/mcp/player", token: "parity-player" };
-const as = (who: Who, controller: string): Who => ({ ...who, controller });
-
-const ENV: Record<string, string> = {
-  MCP_AGENT_MODE: "manual",
-  MCP_AGENT_SPAWN: '{"x":1.50,"y":64,"z":-2}',
-  MCP_AGENT_PROFILES:
-    '{"builder":{"spawn":{"x":5,"y":70,"z":5},"gamemode":"creative"},"idle":{"mode":"off","spawn":{"x":0,"y":0,"z":0}}}',
-  MCP_AGENT_CREDENTIALS:
-    '{"team":{"token":"parity-team","max_agents":3,"spawn":{"x":9,"y":65,"z":9}},"other":{"token":"parity-other"}}',
-  MCP_PLAYER_CREDENTIALS: '{"agent_fake1_a":{"token":"parity-player"}}',
-};
-
-interface Side {
-  name: "TypeScript" | "Blood";
-  packPort: number;
-  port: number;
-  pack: AgentPack;
-  /** The names of random IDs, in the order in which they came. */
-  ids: Map<string, string>;
-  start(): Promise<void>;
-  /** Ends the bridge as a signal would. */
-  stop(): Promise<void>;
-}
-
-async function freePorts(count: number): Promise<number[]> {
-  // Hold all probes open together so the ports differ.
-  const probes = Array.from({ length: count }, () => createServer());
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, reject) => {
-          probe.once("error", reject);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(probes.map((p) => new Promise((done) => p.close(done))));
-  return ports;
-}
-
-const servers = new Set<Bun.Subprocess>();
-process.on("exit", () => {
-  for (const server of servers) server.kill("SIGKILL");
-});
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
-  process.on(signal, () => process.exit(1));
-
-async function ready(port: number): Promise<void> {
-  for (let i = 0; i < 200; i++) {
-    const up = await fetch(`http://127.0.0.1:${port}/api/status`).then(
-      (r) => r.ok,
-      () => false
-    );
-    if (up) return;
-    await Bun.sleep(25);
-  }
-  throw new Error("a bridge did not start");
-}
-
-interface PairSetup extends Setup {
-  generation?: string;
-}
-interface Pair {
-  ts: Side;
-  blood: Side;
-  setup: PairSetup;
-  stop(): Promise<void>;
-}
-
-async function startPair(
-  executable: string,
-  setup: PairSetup = {}
-): Promise<Pair> {
-  const ports = await freePorts(4);
-  const env = { ...ENV, MCP_ALLOWED_HOSTS: "", ...setup.env };
-  const side = (
-    name: Side["name"],
-    packPort: number,
-    port: number,
-    run: () => Promise<() => Promise<void>>
-  ): Side => {
-    let end: (() => Promise<void>) | undefined;
-    return {
-      name,
-      packPort,
-      port,
-      pack: undefined as unknown as AgentPack,
-      ids: new Map(),
-      start: async () => {
-        end = await run();
-        await ready(packPort);
-      },
-      stop: async () => {
-        await end?.();
-      },
-    };
-  };
-  const ts = side("TypeScript", ports[0]!, ports[1]!, async () => {
-    // The bridge in this process reads its settings when it is made.
-    for (const [key, value] of Object.entries(env)) process.env[key] = value;
-    const server = new MinecraftPackMCPServer();
-    // As main() does it.
-    const list = (name: string) =>
-      process.env[name]
-        ?.split(",")
-        .map((part) => part.trim())
-        .filter(Boolean);
-    const hosts = list("MCP_ALLOWED_HOSTS");
-    await server.start(
-      ports[0]!,
-      ports[1]!,
-      ADMIN.token,
-      undefined,
-      hosts?.length ? hosts : undefined
-    );
-    return () => server.stopForTest();
-  });
-  const blood = side("Blood", ports[2]!, ports[3]!, async () => {
-    const child = Bun.spawn(
-      [executable, `--port=${ports[2]}`, `--mcp-port=${ports[3]}`],
-      {
-        env: { ...process.env, ...env, MCP_BRIDGE_TOKEN: ADMIN.token },
-        stdout: "ignore",
-        stderr: "ignore",
-      }
-    );
-    servers.add(child);
-    return async () => {
-      child.kill("SIGTERM");
-      assert.equal(await child.exited, 0, "Blood did not shut down cleanly");
-      servers.delete(child);
-    };
-  });
-  for (const s of [ts, blood]) {
-    await s.start();
-    const world = new AgentWorld(setup.generation ?? "parity-world");
-    // What a request finds then does not depend on time.
-    world.promptJobs = true;
-    const url = `http://127.0.0.1:${s.packPort}`;
-    s.pack = new AgentPack(url, world, setup);
-  }
-  await Promise.all([ts.pack.settle(), blood.pack.settle()]);
-  const stop = async () => {
-    for (const s of [ts, blood]) {
-      await s.stop();
-      await s.pack.stop();
-    }
-  };
-  return { ts, blood, setup, stop };
-}
-
-const both = <T>({ ts, blood }: Pair, work: (side: Side) => Promise<T>) =>
-  Promise.all([work(ts), work(blood)]);
-
 // ── Requests ───────────────────────────────────────────────────────────────
-
-interface Answer {
-  status: number;
-  headers: Record<string, string | null>;
-  body: JsonObject;
-}
-
-async function ask(
-  side: Side,
-  who: Who,
-  method: string,
-  params: string,
-  more: RequestInit & { extra?: Record<string, string> } = {}
-): Promise<Answer> {
-  const name = /^"(?:name|uri)":"([^"]*)",/.exec(params)?.[1];
-  const response = await fetch(`http://127.0.0.1:${side.port}${who.path}`, {
-    method: "POST",
-    signal: AbortSignal.timeout(50_000),
-    body: `{"jsonrpc":"2.0","id":1,"method":"${method}","params":{${params}"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"parity","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}`,
-    ...more,
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      Authorization: `Bearer ${who.token}`,
-      "MCP-Protocol-Version": "2026-07-28",
-      "Mcp-Method": method,
-      ...(name ? { "Mcp-Name": name } : {}),
-      ...(who.controller ? { "X-MCP-Controller-Id": who.controller } : {}),
-      ...(who.profile ? { "X-MCP-Agent-Id": who.profile } : {}),
-      ...more.extra,
-    },
-  });
-  const text = await response.text();
-  const line = text.trimStart().startsWith("{")
-    ? text
-    : (text
-        .split(/\r?\n/)
-        .find((l) => l.startsWith("data:") && l.length > 6)
-        ?.slice(5) ?? "{}");
-  const headers = Object.fromEntries(
-    ["www-authenticate", "allow", "retry-after"].map((h) => [
-      h,
-      response.headers.get(h),
-    ])
-  );
-  const body = JSON.parse(line) as JsonObject;
-  // Each bridge has a name of its own.
-  const meta = (body["result"] as JsonObject | undefined)?.["_meta"];
-  if (meta) (body["result"] as JsonObject)["_meta"] = Object.keys(meta);
-  return { status: response.status, headers, body };
-}
-
-const UUID =
-  /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g;
-
-/** Gives every random ID the name of its first appearance on that side. */
-function named<T>(side: Side, value: T): T {
-  if (value === undefined) return value;
-  const text = JSON.stringify(value).replace(UUID, (id) => {
-    if (!side.ids.has(id)) side.ids.set(id, `ID${side.ids.size}`);
-    return side.ids.get(id)!;
-  });
-  return JSON.parse(text) as T;
-}
 
 /** Replaces the times that differ, after checking them. */
 function settleTimes(value: Json, since: number): Json {
@@ -2480,29 +2260,38 @@ async function compareSettings(executable: string): Promise<void> {
     MCP_MAX_CONTROLLERS: "",
   };
   for (const [good, given] of settings) {
-    const [a, b, c, d] = await freePorts(4);
     const env = { ...none, ...given };
     for (const [key, value] of Object.entries(env)) process.env[key] = value;
-    const server = new MinecraftPackMCPServer();
-    const started = await server.start(a!, b!, ADMIN.token).then(
-      () => true,
-      () => false
-    );
-    if (started) await server.stopForTest();
-    const child = Bun.spawn([executable, `--port=${c}`, `--mcp-port=${d}`], {
-      env: { ...process.env, ...env, MCP_BRIDGE_TOKEN: ADMIN.token },
-      stdout: "ignore",
-      stderr: "pipe",
+    const started = await onFreePorts(2, async ([a, b]) => {
+      const server = new MinecraftPackMCPServer();
+      try {
+        await server.start(a!, b!, ADMIN.token);
+      } catch (error) {
+        if (isTaken(error)) throw error;
+        return false;
+      }
+      await server.stopForTest();
+      return true;
     });
-    servers.add(child);
-    const up = await Promise.race([
-      child.exited.then(() => false),
-      ready(c!).then(() => true),
-    ]);
-    child.kill("SIGTERM");
-    const said = await new Response(child.stderr).text();
-    const code = await child.exited;
-    servers.delete(child);
+    const { said, code, up } = await onFreePorts(2, async ([c, d]) => {
+      const child = Bun.spawn([executable, `--port=${c}`, `--mcp-port=${d}`], {
+        env: { ...process.env, ...env, MCP_BRIDGE_TOKEN: ADMIN.token },
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      servers.add(child);
+      const up = await Promise.race([
+        child.exited.then(() => false),
+        ready(c!).then(() => true),
+      ]);
+      child.kill("SIGTERM");
+      const said = await new Response(child.stderr).text();
+      const code = await child.exited;
+      servers.delete(child);
+      const taken = asTaken(said);
+      if (taken) throw taken;
+      return { said, code, up };
+    });
     assert.equal(started, good, JSON.stringify(given));
     assert(!said.includes("s3cret") && !said.includes(ADMIN.token), said);
     assert.equal(code, up ? 0 : 1);
@@ -2737,14 +2526,14 @@ const stable = (v: Json): string =>
   );
 
 async function compareLists(pair: Pair): Promise<void> {
-  const MISSING = ["agent_goal", "embodied_agent"];
+  const MISSING = ["embodied_agent"];
   for (const who of [ADMIN, TEAM, PLAYER]) {
     const [a, b] = await both(pair, (side) => ask(side, who, "tools/list", ""));
     const [theirs, ours] = [a, b].map(
       ({ body }) => (body["result"] as { tools: JsonObject[] }).tools
     );
     let wanted = theirs!.filter((t) => !MISSING.includes(t["name"] as string));
-    if (wanted.length < theirs!.length) note("goalTools");
+    if (wanted.length < theirs!.length) note("missingTools");
     if (who === PLAYER) {
       assert.equal(wanted.length, 21);
       note("playerTools");
@@ -2763,7 +2552,15 @@ async function compareLists(pair: Pair): Promise<void> {
     for (const other of wanted) {
       const mine = ours!.find((t) => t["name"] === other["name"])!;
       // Other scripts compare the remaining tools.
-      const about = ["agent", "observe", "jobs", "look", "player", "sequence"];
+      const about = [
+        "agent",
+        "agent_goal",
+        "observe",
+        "jobs",
+        "look",
+        "player",
+        "sequence",
+      ];
       if (!about.includes(other["name"] as string)) continue;
       const { inputSchema: x, ...plainA } = other;
       const { inputSchema: y, ...plainB } = mine;
@@ -2789,15 +2586,6 @@ async function compareLists(pair: Pair): Promise<void> {
       "server/discover",
     ]) {
       const [c, d] = await both(pair, (side) => ask(side, who, method, ""));
-      const result = c.body["result"] as JsonObject;
-      if (method === "resources/list") {
-        const all = result["resources"] as JsonObject[];
-        result["resources"] = all.filter(
-          (r) => r["name"] !== "agent-goal-help"
-        );
-        if (all.length > (result["resources"] as Json[]).length)
-          note("goalTools");
-      }
       same(`${who.path} ${method}`, c, d);
     }
   }

@@ -17,6 +17,7 @@ import { McpHttpServer } from "../../../src/transport/mcp-http.js";
 import type { Task } from "../../../src/transport/pack-bridge.js";
 import { difference } from "./delivery.js";
 import { option } from "./harness.js";
+import { onFreePorts } from "./ports.js";
 import {
   type Json,
   type JsonObject,
@@ -1657,17 +1658,17 @@ async function access(pair: Pair): Promise<void> {
           startPair(executable, {})
         );
     const bloodPort = Number(new URL(blood.blood.url).port);
-    const probe = Bun.serve({ port: 0, fetch: () => new Response() });
-    const own = probe.port!;
-    await probe.stop(true);
-    const server = new McpHttpServer({
-      port: own,
-      token: "parity-token",
-      registerTools: () => {},
-      allowedHosts: list("MCP_ALLOWED_HOSTS"),
-      ...(origins ? { allowedOrigins: list("MCP_ALLOWED_ORIGINS") } : {}),
+    const { own, server } = await onFreePorts(1, async (ports) => {
+      const server = new McpHttpServer({
+        port: ports[0]!,
+        token: "parity-token",
+        registerTools: () => {},
+        allowedHosts: list("MCP_ALLOWED_HOSTS"),
+        ...(origins ? { allowedOrigins: list("MCP_ALLOWED_ORIGINS") } : {}),
+      });
+      server.start();
+      return { own: ports[0]!, server };
     });
-    server.start();
     const ask = async (to: number, host: string, origin?: string) => {
       const headers = headersOf(blood.blood, "server/discover");
       const response = await fetch(`http://127.0.0.1:${to}/mcp`, {

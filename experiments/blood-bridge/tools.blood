@@ -25,6 +25,8 @@ pub struct Outcome {
     pub retryable: Option<bool> = .None
     /// Its share of [[State.sequence_bytes]], which whoever delivers the result gives back.
     pub held: u64 = 0
+    /// Whether it has no message at all, like how a goal stands.
+    pub is_wordless: bool = false
 }
 
 /// A failure the caller must not blindly repeat.
@@ -42,9 +44,11 @@ pub fn Outcome.envelope(o: Outcome) -> str { o.with_code(o.code) }
 /// The result as a part of another one. Only whole results name the code of an ordinary failure.
 fn Outcome.nested(o: Outcome) -> str { o.with_code(if o.code == "TOOL_ERROR" { "" } else { o.code.clone() }) }
 
+/// The first members of the result object. `message` is JSON text.
+fn Outcome.head(o: Outcome, message: str) -> str { if o.is_wordless { "{\"success\":${o.success}" } else { "{\"success\":${o.success},\"message\":$message" } }
+
 fn Outcome.with_code(o: Outcome, code: str) -> str {
-    let message: str = std.json.encode(o.message)
-    let out: str = "{\"success\":${o.success},\"message\":$message"
+    let out = o.head(std.json.encode(o.message))
     if o.data.len() > 0 { out.push(",\"data\":${o.data}") }
     if o.outcome.len() > 0 { out.push(",\"outcome\":\"${o.outcome}\"") }
     if o.retryable is .Some(again) { out.push(",\"retryable\":$again") }
@@ -538,6 +542,7 @@ fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Caller)
     let result = try {
         match name {
             "agent" => agent(hub, given, caller)?,
+            "agent_goal" => agent_goal(hub, given, caller)?,
             "observe" => observe_player(hub, given, caller)?,
             "execute_command" => execute_command(hub, given)?,
             "world" => world(hub, given)?,

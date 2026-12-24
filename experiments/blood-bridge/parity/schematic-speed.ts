@@ -7,44 +7,28 @@
  * No game takes part. Rounds alternate between the bridges, and times are medians.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { randomFrom } from "./build-geometry.js";
 import { option } from "./harness.js";
+import { onFreePorts, startNative } from "./ports.js";
 
 const ROUNDS = option("rounds", 9);
 const paths = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 assert(paths.length === 2, "Name the Blood and the TypeScript executable");
 const TOKEN = "speed-token";
 
-async function freePort(): Promise<number> {
-  const probe = createServer();
-  await new Promise<void>((done) => probe.listen(0, "127.0.0.1", done));
-  const { port } = probe.address() as { port: number };
-  await new Promise((done) => probe.close(done));
-  return port;
-}
-
 async function start(path: string) {
-  const [pack, mcp] = [await freePort(), await freePort()];
-  const server = Bun.spawn(
-    [resolve(path), `--port=${pack}`, `--mcp-port=${mcp}`],
-    {
-      env: { ...process.env, MCP_BRIDGE_TOKEN: TOKEN },
-      stdout: "ignore",
-      stderr: "ignore",
-    }
-  );
+  const {
+    server,
+    ports: [pack, mcp],
+  } = await onFreePorts(2, async (ports) => ({
+    ...(await startNative(resolve(path), ports, {
+      ...process.env,
+      MCP_BRIDGE_TOKEN: TOKEN,
+    })),
+    ports,
+  }));
   const base = `http://127.0.0.1:${pack}`;
-  for (let i = 0; ; i++) {
-    const up = await fetch(`${base}/api/status`).then(
-      (r) => r.ok,
-      () => false
-    );
-    if (up) break;
-    assert(i < 200, `${path} did not start`);
-    await Bun.sleep(25);
-  }
   await fetch(`${base}/api/hello`, {
     method: "POST",
     body: JSON.stringify({ packVersion: "1", worldName: "Speed", players: [] }),

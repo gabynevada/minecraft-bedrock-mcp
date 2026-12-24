@@ -27,14 +27,8 @@ import {
 const PARTS = ["lists", "receipts", "results", "addresses", "room"] as const;
 type Part = (typeof PARTS)[number];
 
-const KNOWN = {
-  goalHelp: {
-    part: "lists",
-    reason:
-      "TypeScript serves minecraft://help/agent-goal, which explains the tool agent_goal. Blood has no such tool, does not list the text and calls it not found.",
-  },
-} as const;
-const seen = new Set<keyof typeof KNOWN>();
+const KNOWN: Record<string, { part: Part; reason: string }> = {};
+const seen = new Set<string>();
 
 let failures = 0;
 let checks = 0;
@@ -171,19 +165,17 @@ async function lists(pair: Pair): Promise<void> {
     const [ts, blood] = await both(pair, (side) =>
       ask(side, "resources/list", params)
     );
-    const result = ts.body["result"] as JsonObject;
-    const all = result["resources"] as JsonObject[];
-    result["resources"] = all.filter((r) => r["name"] !== "agent-goal-help");
-    if (all.length === (result["resources"] as Json[]).length + 1)
-      seen.add("goalHelp");
     same("resources/list", ts, blood);
     const [a, b] = await both(pair, (side) =>
       ask(side, "resources/templates/list", params)
     );
     same("resources/templates/list", a, b);
   }
-  const help = await read(pair.blood, "minecraft://help/agent-goal");
-  assert.match(JSON.stringify(help.body), /Resource not found: minecraft:/);
+  const help = await both(pair, (side) =>
+    read(side, "minecraft://help/agent-goal")
+  );
+  assert.match(JSON.stringify(help[0].body), /Run bounded physical goals/);
+  same("minecraft://help/agent-goal", ...help);
 
   // Timings, after calls whose results have the same length on both bridges.
   const calls: Array<[string, JsonObject, Script?]> = [
@@ -1109,7 +1101,7 @@ if (chosen) {
   for (const [key, { part: where, reason }] of Object.entries(KNOWN)) {
     if (where !== name) continue;
     console.log(`accepted: ${key}: ${reason}`);
-    if (seen.has(key as keyof typeof KNOWN)) continue;
+    if (seen.has(key)) continue;
     failures++;
     console.log(`MISMATCH the difference ${key} no longer occurs`);
   }

@@ -1,12 +1,12 @@
 /** Two bridges side by side, each with its own simulated pack and world, for the
  * scripts that send both the same calls. */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import type { Task, TaskResult } from "../../../src/transport/pack-bridge.js";
 import { FakePack } from "../../../tests/helpers/fake-pack.js";
 import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
 import { startHarness } from "../../../tests/helpers/harness.js";
 import { hideReceipts, keptResult } from "./delivery.js";
+import { onFreePorts, startNative } from "./ports.js";
 
 export type Json =
   | null
@@ -147,67 +147,14 @@ export async function reconnected(side: Side): Promise<void> {
   assert.fail(`${side.name}: the pack did not come back`);
 }
 
-async function freePorts(): Promise<[number, number]> {
-  // Hold both probes open together so the ports differ.
-  const probes = [createServer(), createServer()];
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, fail) => {
-          probe.once("error", fail);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(
-    probes.map((probe) => new Promise((done) => probe.close(done)))
-  );
-  return [ports[0]!, ports[1]!];
-}
-
-/** Another process can take a free port before it is used, so try a few times. */
-async function withPorts<T>(start: () => Promise<T>): Promise<T> {
-  for (let tries = 1; ; tries++) {
-    try {
-      return await start();
-    } catch (error) {
-      if (tries === 5) throw error;
-      await Bun.sleep(50 * tries);
-    }
-  }
-}
-
-async function startBlood(executable: string, token: string) {
-  const [packPort, mcpPort] = await freePorts();
-  const server = Bun.spawn(
-    [executable, `--port=${packPort}`, `--mcp-port=${mcpPort}`],
-    {
-      env: { ...process.env, MCP_BRIDGE_TOKEN: token },
-      stdout: "ignore",
-      stderr: "ignore",
-    }
-  );
-  for (let i = 0; ; i++) {
-    const ready = await fetch(`http://127.0.0.1:${packPort}/api/status`).then(
-      (r) => r.ok,
-      () => false
-    );
-    assert(i < 200 && server.exitCode === null, "Blood did not start");
-    if (ready) return { packPort, mcpPort, server };
-    await Bun.sleep(25);
-  }
-}
-
 export async function startPair(
   executable: string,
   change: Capabilities,
   World = ScriptedWorld
 ) {
-  const harness = await withPorts(() => startHarness({ pollIntervalMs: 5 }));
+  const harness = await onFreePorts(0, () =>
+    startHarness({ pollIntervalMs: 5 })
+  );
   await harness.pack.stop();
   const ts = await connect(
     "TypeScript",
@@ -219,9 +166,14 @@ export async function startPair(
     World
   );
   const token = "parity-token";
-  const { packPort, mcpPort, server } = await withPorts(() =>
-    startBlood(executable, token)
-  );
+  const { packPort, mcpPort, server } = await onFreePorts(2, async (ports) => ({
+    ...(await startNative(executable, ports, {
+      ...process.env,
+      MCP_BRIDGE_TOKEN: token,
+    })),
+    packPort: ports[0]!,
+    mcpPort: ports[1]!,
+  }));
   const blood = await connect("Blood", packPort, mcpPort, token, change, World);
   const disconnect = () => Promise.all([ts.pack.stop(), blood.pack.stop()]);
   const stop = async () => {

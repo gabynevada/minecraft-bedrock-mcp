@@ -140,9 +140,17 @@ fn read_settings() -> AgentSettings needs { std.sys.Env } fails { BadSetting } {
     settings
 }
 
-/// Serves until SIGINT or SIGTERM. Returns why serving stopped early, or nothing.
-fn run(token: str, route: WikiRoute) -> str
-    needs { http.Tls, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded, BadSetting }
+/// Has [[KnownRoots]] read the certificates. The first question to the decision service would otherwise
+/// wait for them, longer than a decision may take on a busy machine. If that fails, the question tries
+/// again.
+fn read_roots(needed: bool) needs { std.sys.TlsRoots } {
+    if needed { let _ = try { std.sys.TlsRoots.system_roots()?; true } catch { std.sys.IoError { .. } => false } }
+}
+
+/// Serves until SIGINT or SIGTERM. `service` decides for goals, if there is one. Returns why serving
+/// stopped early, or nothing.
+fn run(token: str, route: WikiRoute, service: Option<bridge.goal.Jev>) -> str
+    needs { http.Tls, http.Client, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded, BadSetting }
 {
     let pack_port = port_arg("--port=", 8059)
     let mcp_port = port_arg("--mcp-port=", read_port(setting("MCP_PORT").trim()) ?? 8060)
@@ -159,6 +167,7 @@ fn run(token: str, route: WikiRoute) -> str
     Shared.with_mutex(hub, { mut s =>
         s.pack_port = pack_port
         s.settings = settings.clone()
+        s.goals.has_service = service is .Some(_)
     })
     // A small machine has fewer threads. Requests then wait for one.
     let workers = std.num.min(settings.max_requests + SPARE_WORKERS, http.WorkerPool.max_workers())
@@ -176,11 +185,20 @@ fn run(token: str, route: WikiRoute) -> str
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: mcp_port, config: http.Config { max_body: MCP_BODY_LIMIT }, tick_ms: .Some(STREAM_TICK_MS) })?
     defer handle.release()
     let stop: Atomic<bool> = Atomic.new<bool>(false)
+    let closing: Atomic<bool> = Atomic.new<bool>(false)
+    // Everything that asks the decision service shares its turns.
+    let turns = Shared.new_mutex<bridge.goal.DecisionScheduler>(bridge.goal.DecisionScheduler {})
+    defer Shared.release_mutex(move turns)
     std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp, /mcp/agent, /mcp/player)")
     scope {
         let pack = fork { serve_pack(hub, listener, pack_pool, stop) }
         let wiki = fork { provide { PatientTls(hub) } { serve_wiki(hub, route, WIKI_THREADS, stop) } }
+        let roots = fork { read_roots(service is .Some(_)) }
+        let goals = fork { run_goals(hub, service, turns, closing) }
         let fault = serve_mcp(hub, move srv, handle, crew, signals, access)
+        closing.store(true, .Release)
+        goals.join_ok()
+        roots.join_ok()
         close_controllers(hub)
         remove_leftovers(hub)
         stop.store(true, .Release)
@@ -198,25 +216,29 @@ fn refuse_start(why: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Host } {
     let token = std.sys.Env.var("MCP_BRIDGE_TOKEN") ?? ""
     if token.trim().len() == 0 { return refuse_start("MCP_BRIDGE_TOKEN is not set.") }
-    let route = match read_route() {
-        .Ok(route) => route,
-        .Err(why) => return refuse_start(why),
-    }
     let more = match read_more_roots() {
         .Ok(more) => more,
         .Err(why) => return refuse_start(why),
     }
-    provide { std.tasks.PoolTasks, KnownRoots(more) } {
-        provide { http.tls.Live } {
-            let fault = try { run(token, route)? } catch {
-                std.sys.IoError { path, kind } => "$kind $path",
-                std.os.Errno { .. } => "the system gave no random bytes",
-                BadSetting { name, why } => "$name $why",
-                http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
-            }
-            if fault.len() == 0 { return 0 }
-            std.sys.Stdio.eprintln("Blood bridge: $fault")
-            1
-        }
+    let service = bridge.goal.Jev.configured(std.sys.Env.var("TYPESAFE_API_KEY"), std.sys.Env.var("TYPESAFE_MODEL"))
+    provide { std.tasks.PoolTasks, KnownRoots(more), http.DnsLookup } {
+        provide { http.tls.Live, http.Client.Live } { serve(token, service) }
     }
+}
+
+/// [[run]] as the exit status of a program.
+fn serve(token: str, service: Option<bridge.goal.Jev>) -> u8 needs { http.Tls, http.Client, std.sys.Host, std.tasks.Tasks } {
+    let route = match read_route() {
+        .Ok(route) => route,
+        .Err(why) => return refuse_start(why),
+    }
+    let fault = try { run(token, route, service)? } catch {
+        std.sys.IoError { path, kind } => "$kind $path",
+        std.os.Errno { .. } => "the system gave no random bytes",
+        BadSetting { name, why } => "$name $why",
+        http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
+    }
+    if fault.len() == 0 { return 0 }
+    std.sys.Stdio.eprintln("Blood bridge: $fault")
+    1
 }

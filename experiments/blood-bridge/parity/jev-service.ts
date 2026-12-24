@@ -29,7 +29,11 @@ const ANSWER = {
 };
 const GOOD = JSON.stringify(ANSWER);
 
-function http(status: number, body: string, headers: string[] = []): string {
+export function http(
+  status: number,
+  body: string,
+  headers: string[] = []
+): string {
   const all = [
     "Content-Type: application/json",
     `Content-Length: ${Buffer.byteLength(body)}`,
@@ -43,7 +47,7 @@ const CHUNKED =
   "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function reply(s: Socket, path: string): Promise<void> {
+async function replyAt(s: Socket, path: string): Promise<void> {
   const [, name, value] = path.split("/") as [string, string, string?];
   const n = Number(value);
   switch (name) {
@@ -146,16 +150,18 @@ export class FakeJev {
   /** For each path, how many requests are open, and the most that were at once. */
   readonly open = new Map<string, { now: number; most: number }>();
   private readonly sockets = new Set<Socket>();
+  /** Answers instead of the paths above: a whole HTTP response, or nothing to stay silent. */
+  answer: ((request: Heard) => Promise<string | undefined>) | undefined;
   private constructor(
     private readonly server: Server,
     readonly port: number
   ) {}
 
-  static async start(tls?: TlsOptions): Promise<FakeJev> {
+  static async start(tls?: TlsOptions, at = 0): Promise<FakeJev> {
     const found: { service?: FakeJev } = {};
     const serve = (s: Socket) => found.service!.serve(s);
     const server = tls ? createTlsServer(tls, serve) : createServer(serve);
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => server.listen(at, "127.0.0.1", r));
     const { port } = server.address() as { port: number };
     return (found.service = new FakeJev(server, port));
   }
@@ -188,7 +194,11 @@ export class FakeJev {
       const open = this.open.get(path) ?? { now: 0, most: 0 };
       this.open.set(path, open);
       open.most = Math.max(open.most, ++open.now);
-      void reply(s, path).finally(() => open.now--);
+      const heard = this.heard.at(-1)!;
+      const said = this.answer
+        ? this.answer(heard).then((text) => void (text && s.write(text)))
+        : replyAt(s, path);
+      void said.finally(() => open.now--);
     });
   }
 
@@ -196,6 +206,59 @@ export class FakeJev {
     this.server.close();
     for (const s of this.sockets) s.destroy();
   }
+}
+
+// ── Scripted answers ───────────────────────────────────────────────────────
+
+/** An answer: choices by question, or a broken one. */
+export type Answered =
+  | { pick: Record<string, string>; tokens?: number; late?: number }
+  | { status: number }
+  | { body: string }
+  | { silent: true };
+export interface Question {
+  type: string;
+  instructions: string;
+  criteria: Record<string, string>;
+}
+
+/** The HTTP response for a scripted answer to some questions, or nothing for silence. */
+export function reply(
+  answer: Answered,
+  questions: Record<string, Question>
+): string | undefined {
+  if ("silent" in answer) return undefined;
+  if ("status" in answer)
+    return http(answer.status, '{"error":"SECRET-IN-BODY"}');
+  if ("body" in answer && answer.body !== "unsure")
+    return http(200, answer.body);
+  const answers = Object.fromEntries(
+    Object.entries(questions).map(([id, { criteria }]) => {
+      const names = Object.keys(criteria);
+      const choice = ("pick" in answer && answer.pick[id]) || names[0]!;
+      const unsure = "body" in answer;
+      const rest = names.length > 1 ? 0.25 / (names.length - 1) : 0;
+      return [
+        id,
+        {
+          type: "choice",
+          choice,
+          confidence: unsure ? 0.5 : 0.75,
+          probabilities: Object.fromEntries(
+            names.map((n) => [
+              n,
+              names.length === 1 ? 1 : n === choice ? 0.75 : rest,
+            ])
+          ),
+        },
+      ];
+    })
+  );
+  const input_tokens = ("pick" in answer && answer.tokens) || 100;
+  return http(
+    200,
+    JSON.stringify({ model: "jev-parity", answers, usage: { input_tokens } })
+  );
 }
 
 // ── Certificates ───────────────────────────────────────────────────────────

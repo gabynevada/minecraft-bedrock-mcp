@@ -1,0 +1,555 @@
+/// The `agent_goal` tool: goals that the bridge pursues by itself, and what clients can do with them.
+/// Ported from `src/controller/goals.ts`. `goal_runs.blood` pursues them.
+///
+/// A goal belongs to the principal that started it, not to a connection. It has a controller of its
+/// own, which owns the player while the goal runs. Calls that change a goal take turns.
+namespace bridge
+
+/// The most goals that are remembered, those that may still go on, and calls that wait for one goal.
+const MAX_GOALS: u64 = 1024
+const MAX_ACTIVE_GOALS: u64 = 64
+const MAX_GOAL_WAITERS: u64 = 64
+/// How long a goal that ended is remembered.
+const KEEP_GOAL_MS: f64 = 600_000.0
+/// How often a call looks whether a goal has changed.
+const GOAL_LOOK_NS: u64 = 2_000_000
+const CONTROL_LIMIT: str = "CONTROL_LIMIT"
+const MODEL_CALL_LIMIT: str = "MODEL_CALL_LIMIT"
+/// How long a join, a respawn or a visit to a chest may take.
+const REVIVE_WAIT_MS: u64 = 10_000
+
+/// What a goal remembers from one run to the next.
+struct GoalMemory {
+    plain: bridge.goal.Memory = bridge.goal.Memory {}
+    threats: bridge.goal.RetreatMemory = bridge.goal.RetreatMemory {}
+    /// Only of `protect` and `hunt`.
+    progress: Option<bridge.goal.Progress> = .None
+}
+
+/// A wish to stop a goal, which has to wait for its turn.
+struct GoalHalt { turn: u64, state: str, begun: bool = false }
+
+struct GoalRecord {
+    /// Names the goal inside the bridge, as its ID does outside.
+    serial: u64
+    id: str
+    /// Who may use it.
+    owner: str
+    /// The goal as a caller, with a controller of its own.
+    caller: Caller
+    agent: str
+    generation: str
+    start: bridge.goal.GoalStart
+    state: str = "running"
+    reason: str = "STARTING"
+    created_at: f64
+    expires_at: f64
+    phase: str
+    actions: u64 = 0
+    decisions: u64 = 0
+    input_tokens: f64 = 0.0
+    budget: bridge.goal.ModelBudget
+    /// The progress of `protect` and `hunt` as JSON, or empty.
+    detail: str = ""
+    memory: GoalMemory = GoalMemory {}
+    /// When it ended, in milliseconds of `Date.now()`.
+    ended_at: Option<f64> = .None
+    /// What a halted goal becomes: `paused`, `cancelled` or `limit`. Empty for one that nobody halted.
+    requested: str = ""
+    /// The ticket that ends its looks and waits when it is halted, and the one that ends its actions
+    /// when the bridge stops.
+    looks: u64 = 0
+    acts: u64 = 0
+    /// Whether it wants a thread, and whether one pursues it.
+    is_due: bool = false
+    runs: bool = false
+    /// Whether it ends when its time is over.
+    is_timed: bool = false
+    /// Counts its pauses and its end, for the calls that wait for them.
+    stops: u64 = 0
+    waiters: u64 = 0
+    /// The next turn to give out, and whose turn it is.
+    next_turn: u64 = 0
+    turn: u64 = 0
+    halts: Vec<GoalHalt> = []
+}
+
+/// A request to start a goal. The same one again gets the same goal.
+struct GoalClaim { key: str, print: str, result: Option<Outcome> = .None, settled_at: f64 = 0.0, goal: str = "" }
+
+/// Every goal of the bridge.
+struct GoalBook {
+    records: Vec<GoalRecord> = []
+    claims: Vec<GoalClaim> = []
+    /// Whether the decision service is configured.
+    has_service: bool = false
+    /// Threads that are done with their goals.
+    done: Vec<u64> = []
+    /// Set once every goal was told that the bridge stops.
+    stopped: bool = false
+}
+
+fn goal_wall() -> f64 needs { std.sys.Clock } { bridge.goal.now().wall }
+
+fn has_goal_ended(state: str) -> bool { is_among(["completed", "needs_plan", "cancelled", "limit"], state) }
+
+/// The kind of fight that a goal is, if it is one.
+fn goal_fight(g: bridge.goal.Goal) -> Option<bridge.goal.Fight> {
+    match g {
+        .Simple(_) => .None,
+        .Protect(_) => .Some(.Protect),
+        .Hunt(_) => .Some(.Hunt),
+    }
+}
+
+// ── Records ────────────────────────────────────────────────────────────────
+
+fn GoalRecord.json(r: GoalRecord) -> str {
+    let out = Fields {}
+    out.set_str("goal_id", r.id)
+    out.set_str("agent_id", r.agent)
+    out.set_str("generation", r.generation)
+    out.set_str("state", r.state)
+    out.set_str("reason", r.reason)
+    out.set("goal", r.start.goal.json())
+    out.set("behavior", r.start.conduct.json())
+    out.set("limits", r.start.limits.json())
+    out.set_str("decision", r.start.decision)
+    out.set("created_at", json_number(r.created_at))
+    out.set("expires_at", json_number(r.expires_at))
+    out.set_str("phase", r.phase)
+    out.set("actions", "${r.actions}")
+    out.set("decisions", "${r.decisions}")
+    out.set("model_calls", "${r.budget.calls}")
+    out.set("model_attempts", "${r.budget.attempts}")
+    out.set("input_tokens", json_number(r.input_tokens))
+    if r.detail.len() > 0 { out.set(if goal_fight(r.start.goal) == .Some(.Protect) { "protection" } else { "hunt" }, r.detail) }
+    out.json()
+}
+
+fn GoalRecord.told(r: GoalRecord) -> Outcome { Outcome { success: true, message: "", data: r.json(), is_wordless: true } }
+
+/// Notes that the goal is over. One that needs a plan leaves an escalation, whatever ended it.
+fn GoalRecord.end(mut r: GoalRecord, state: str, reason: str, wall: f64) {
+    r.state = state.clone()
+    r.reason = reason.clone()
+    r.stops += 1
+    r.is_timed = false
+    r.ended_at = .Some(wall)
+    let fight = goal_fight(r.start.goal) ?? return
+    if state != "needs_plan" { return }
+    let p = std.mem.replace(mut r.memory.progress, .None) ?? bridge.goal.Progress.new(fight)
+    if p.get("escalation") is .None {
+        p.set("escalation", "{\"reason\":${quoted(reason)},\"created_at\":${json_number(wall)},\"required_action\":\"inspect_and_replan\"}")
+    }
+    if fight == .Protect { p.set_text("coverage", "impaired") }
+    p.set_text("phase", "escalated")
+    r.phase = "escalated"
+    r.detail = p.json()
+    r.memory.progress = .Some(move p)
+}
+
+fn State.goal_at(s: State, serial: u64) -> Option<u64> { s.goals.records.find_index({ r => r.serial == serial }) }
+
+/// The goal with an ID, if `owner` may use it.
+fn State.find_goal(s: State, id: str, owner: str) -> Option<u64> { s.goals.records.find_index({ r => r.id == id && r.owner == owner }) }
+
+/// Forgets goals that ended long ago, and the requests that started them.
+fn State.prune_goals(mut s: State, wall: f64) {
+    let edge = wall - KEEP_GOAL_MS
+    s.goals.records.retain({ r => (r.ended_at ?? wall) >= edge })
+    let known: Vec<str> = [r.id.clone() for r in s.goals.records]
+    s.goals.claims.retain({ c => c.result is .None || c.settled_at >= edge || (c.goal.len() > 0 && known.contains(c.goal)) })
+}
+
+/// Asks for a thread that pursues the goal.
+fn State.launch_goal(mut s: State, i: u64, wall: f64) {
+    let looks = s.open_ticket(0)
+    let acts = s.open_ticket(0)
+    let r = s.goals.records[i].clone()
+    r.looks = looks
+    r.acts = acts
+    r.state = "running"
+    r.reason = "RUNNING"
+    r.requested = ""
+    r.budget.is_spent = false
+    r.is_due = true
+    r.runs = true
+    if goal_fight(r.start.goal) is .Some(fight) && r.actions < r.start.limits.max_actions && wall < r.expires_at && r.memory.progress is .None {
+        let p = bridge.goal.Progress.new(fight)
+        if is_persistent(r.start.goal) { p.set("guardian", FRESH_GUARDIAN) }
+        r.detail = p.json()
+        r.memory.progress = .Some(move p)
+    }
+    s.goals.records[i] = move r
+}
+
+/// Tells a goal to stop: a paused one at once, a running one when its thread is done. Returns the
+/// task that takes back the pack's standing order, if there is one.
+fn State.halt_goal(mut s: State, i: u64, state: str, now: u64, wall: f64) -> Option<str> {
+    let r = s.goals.records[i].clone()
+    if has_goal_ended(r.state) { return .None }
+    if r.state == "paused" {
+        if state != "paused" { s.goals.records[i].end(state, if state == "limit" { CONTROL_LIMIT } else { "CANCELLED" }, wall) }
+        return .None
+    }
+    s.goals.records[i].requested = state.clone()
+    s.goals.records[i].state = if state == "paused" { "pausing" } else { "cancelling" }
+    cancel_ticket(mut s, r.looks)
+    let fight = goal_fight(r.start.goal) ?? return .None
+    s.revoke_order(r.caller, r.agent, fight, now)
+}
+
+fn order_op(fight: bridge.goal.Fight) -> str { if fight == .Protect { "protect" } else { "hunt" } }
+
+/// Ends the standing order of a player, without a call that waits for it.
+fn State.revoke_order(mut s: State, caller: Caller, agent: str, fight: bridge.goal.Fight, now: u64) -> Option<str> {
+    if !s.has_controller(caller) { return .None }
+    let more: str = if fight == .Protect { ",\"protection\":null" } else { ",\"hunt\":null" }
+    s.send_errand_with(caller, order_op(fight), status_input(selector_of("agent_id", agent)), more, now)
+}
+
+// ── Turns ──────────────────────────────────────────────────────────────────
+
+/// Waits until no other call changes the goal. [[end_goal_turn]] must follow.
+fn wait_goal_turn(hub: Shared<Mutex<State>>, serial: u64) needs { std.sys.Clock } {
+    let mine = Shared.with_mutex(hub, { mut s =>
+        let i = s.goal_at(serial) ?? return 0
+        s.goals.records[i].next_turn += 1
+        s.goals.records[i].next_turn - 1
+    })
+    loop {
+        let ready = Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn == mine } else { true } })
+        if ready { return }
+        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+    }
+}
+
+fn end_goal_turn(hub: Shared<Mutex<State>>, serial: u64) {
+    Shared.with_mutex(hub, { mut s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn += 1 } })
+}
+
+/// Halts a goal and waits until its player is free.
+fn halt_and_wait(hub: Shared<Mutex<State>>, serial: u64, state: str) needs { std.sys.Clock } {
+    let (now, wall) = (std.sys.Clock.now(), goal_wall())
+    let task = Shared.with_mutex(hub, { mut s => if s.goal_at(serial) is .Some(i) { s.halt_goal(i, state, now, wall) } else { Option<str>.None } })
+    if task is .Some(id) { wait_errands(hub, [id.clone()], false) }
+    while Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].runs } else { false } }) {
+        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+    }
+}
+
+// ── The tool ───────────────────────────────────────────────────────────────
+
+fn agent_goal(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
+    let request = bridge.goal.read_goal_request(args.json())?
+    let wall = goal_wall()
+    let stopping = Shared.with_mutex(hub, { mut s =>
+        if !s.stopping { s.prune_goals(wall) }
+        s.stopping
+    })
+    if stopping { return agent_refused("SERVER_STOPPING") }
+    let owner = caller.owner()
+    match request {
+        .Start(start) => claim_goal(hub, start, caller),
+        .List => {
+            let list = Shared.with_mutex(hub, { s => json_list([r.json() for r in s.goals.records if r.owner == owner]) })
+            Outcome { success: true, message: "", data: "{\"goals\":$list}", is_wordless: true }
+        },
+        .Wait { goal_id, wait_ms } => wait_for_goal(hub, goal_id, wait_ms, caller),
+        .About { action, goal_id } => if action == "status" { goal_status(hub, goal_id, owner) } else { change_goal(hub, goal_id, action, .None, caller) },
+        .Update { goal_id, conduct } => change_goal(hub, goal_id, "update", .Some(conduct), caller),
+    }
+}
+
+fn no_goal() -> Outcome { agent_refused("GOAL_NOT_FOUND") }
+
+fn goal_status(hub: Shared<Mutex<State>>, id: str, owner: str) -> Outcome {
+    Shared.with_mutex(hub, { s => if s.find_goal(id, owner) is .Some(i) { s.goals.records[i].told() } else { no_goal() } })
+}
+
+fn goal_told(hub: Shared<Mutex<State>>, serial: u64) -> Outcome {
+    Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].told() } else { no_goal() } })
+}
+
+/// Whether nobody waits for a call any more, or its connection to the world is over.
+fn State.has_left(s: State, caller: Caller) -> bool {
+    let link = caller.link ?? return s.stopping
+    s.stopping || s.is_over(link.ticket) || (link.connected && s.epoch != link.epoch)
+}
+
+/// Waits until a goal pauses or ends. It takes no turn, so that the goal can still be stopped.
+fn wait_for_goal(hub: Shared<Mutex<State>>, id: str, ms: u64, caller: Caller) -> Outcome needs { std.sys.Clock } {
+    let owner = caller.owner()
+    let begun = std.sys.Clock.now()
+    // Whether the call waits, and the stops that it knows of.
+    let found = Shared.with_mutex(hub, { mut s =>
+        let i = s.find_goal(id, owner) ?? return Result<(u64, u64, bool), Outcome>.Err(no_goal())
+        let r = s.goals.records[i].clone()
+        let waits = ms > 0 && !has_goal_ended(r.state) && r.state != "paused" && !s.has_left(caller)
+        if waits && r.waiters >= MAX_GOAL_WAITERS { return Result<(u64, u64, bool), Outcome>.Err(agent_refused("GOAL_WAITER_CAPACITY")) }
+        if waits { s.goals.records[i].waiters += 1 }
+        Result<(u64, u64, bool), Outcome>.Ok((r.serial, r.stops, waits))
+    })
+    let (serial, stops, waits) = match found {
+        .Err(refused) => return refused.clone(),
+        .Ok(place) => place,
+    }
+    while waits {
+        let now = std.sys.Clock.now()
+        waits = Shared.with_mutex(hub, { mut s =>
+            s.expire(now)
+            let i = s.goal_at(serial) ?? return false
+            if now < begun + ms * 1_000_000 && s.goals.records[i].stops == stops && !s.has_left(caller) { return true }
+            s.goals.records[i].waiters -= 1
+            false
+        })
+        if waits { std.sys.Clock.sleep(std.time.nanos(LOOK_AGAIN_NS)) }
+    }
+    if Shared.with_mutex(hub, { s => s.has_left(caller) }) { return agent_refused(REQUEST_CANCELLED) }
+    goal_told(hub, serial)
+}
+
+/// The caller for work that goes on when its client hangs up. Its ticket ends the work when the bridge
+/// stops. Always paired with [[end_detached]].
+fn detached(hub: Shared<Mutex<State>>, caller: Caller) -> (Caller, u64) needs { std.sys.Clock } {
+    raise_shield(hub)
+    let link = caller.own_link(hub)
+    link.ticket = Shared.with_mutex(hub, { mut s => s.open_ticket(0) })
+    let who = caller.clone()
+    who.link = .Some(link)
+    (who, link.ticket)
+}
+
+fn end_detached(hub: Shared<Mutex<State>>, ticket: u64) {
+    Shared.with_mutex(hub, { mut s => s.close_ticket(ticket) })
+    lower_shield(hub)
+}
+
+/// Pauses, updates, resumes or cancels a goal, once it is the call's turn.
+fn change_goal(hub: Shared<Mutex<State>>, id: str, action: str, conduct: Option<bridge.goal.Conduct>, caller: Caller) -> Outcome needs { std.sys.Clock } {
+    let owner = caller.owner()
+    let serial = Shared.with_mutex(hub, { s => if s.find_goal(id, owner) is .Some(i) { Option.Some(s.goals.records[i].serial) } else { Option<u64>.None } }) ?? return no_goal()
+    wait_goal_turn(hub, serial)
+    let result = match action {
+        "pause" => {
+            halt_and_wait(hub, serial, "paused")
+            goal_told(hub, serial)
+        },
+        "cancel" => {
+            halt_and_wait(hub, serial, "cancelled")
+            goal_told(hub, serial)
+        },
+        "resume" => {
+            let (who, ticket) = detached(hub, caller)
+            let done = resume_goal(hub, serial, who)
+            end_detached(hub, ticket)
+            done
+        },
+        _ => Shared.with_mutex(hub, { mut s =>
+            let i = s.goal_at(serial) ?? return no_goal()
+            if s.goals.records[i].state != "paused" { return agent_refused("PAUSE_GOAL_BEFORE_UPDATE") }
+            let wanted = conduct.clone() ?? bridge.goal.Conduct {}
+            let why = s.goals.records[i].start.goal.refuses(wanted)
+            if why.len() > 0 { return agent_refused(why) }
+            s.goals.records[i].start.conduct = wanted
+            s.goals.records[i].told()
+        }),
+    }
+    end_goal_turn(hub, serial)
+    result
+}
+
+fn resume_goal(hub: Shared<Mutex<State>>, serial: u64, who: Caller) -> Outcome needs { std.sys.Clock } {
+    let r = Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { Option.Some(s.goals.records[i].clone()) } else { Option<GoalRecord>.None } }) ?? return no_goal()
+    if r.state == "running" { return r.told() }
+    if r.state != "paused" { return agent_refused("GOAL_NOT_PAUSED") }
+    if goal_wall() >= r.expires_at {
+        halt_and_wait(hub, serial, "limit")
+        return goal_told(hub, serial)
+    }
+    let lost = "GOAL_OPERATION_UNAVAILABLE"
+    let me = goal_self(hub, who, selector_of("agent_id", r.agent)) ?? return agent_refused(lost)
+    if me.generation != r.generation {
+        let wall = goal_wall()
+        Shared.with_mutex(hub, { mut s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].end("needs_plan", "WORLD_OR_CHARACTER_CHANGED", wall) } })
+        return goal_told(hub, serial)
+    }
+    Shared.with_mutex(hub, { mut s => s.open_controller(r.caller) })
+    let handoff = agent_delegate(hub, who, selector_of("agent_id", r.agent), r.caller) catch {
+        AgentLost { .. } => {
+            close_controller(hub, r.caller.controller)
+            return agent_refused(lost)
+        },
+    }
+    if !handoff.success {
+        close_controller(hub, r.caller.controller)
+        return handoff
+    }
+    let wall = goal_wall()
+    Shared.with_mutex(hub, { mut s => if s.goal_at(serial) is .Some(i) { s.launch_goal(i, wall) } })
+    goal_told(hub, serial)
+}
+
+// ── Starting ───────────────────────────────────────────────────────────────
+
+/// How a player stands, as far as a goal needs to know.
+struct GoalSelf { agent: str, generation: str, lifecycle: str }
+
+/// Asks how a player stands. There is no answer for one that is not in the world.
+fn goal_self(hub: Shared<Mutex<State>>, who: Caller, selector: Fields) -> Option<GoalSelf> needs { std.sys.Clock } {
+    let result = agent_execute(hub, who, status_input(selector))
+    let c = std.json.Cursor.new(result.data)
+    if !result.success || (text_member(c, "player_name") ?? "").len() == 0 { return .None }
+    .Some(GoalSelf { agent: text_member(c, "agent_id") ?? "", generation: text_member(c, "generation") ?? "", lifecycle: text_member(c, "lifecycle") ?? "" })
+}
+
+/// Everything that a request to start a goal says, so that two can be compared.
+fn goal_print(g: bridge.goal.GoalStart) -> str {
+    change_key([g.agent.clone(), g.agent_id.clone(), g.goal.json(), g.conduct.json(), g.limits.json(), g.decision.clone()])
+}
+
+/// Where a request to start a goal stands.
+enum ClaimState { Mine, Shared, Refused(str) }
+
+/// Starts a goal, or returns the one that the same request has started already.
+fn claim_goal(hub: Shared<Mutex<State>>, start: bridge.goal.GoalStart, caller: Caller) -> Outcome needs { std.sys.Clock } {
+    let key = change_key([caller.owner(), start.request_id.clone()])
+    let print = goal_print(start)
+    let claim = Shared.with_mutex(hub, { mut s =>
+        if s.goals.claims.find_index({ c => c.key == key }) is .Some(i) {
+            return if s.goals.claims[i].print == print { ClaimState.Shared } else { ClaimState.Refused("REQUEST_ID_CONFLICT") }
+        }
+        if s.goals.claims.len() >= MAX_GOALS { return ClaimState.Refused("GOAL_CAPACITY") }
+        s.goals.claims.push(GoalClaim { key: key.clone(), print: print.clone() })
+        ClaimState.Mine
+    })
+    match claim {
+        .Refused(why) => return agent_refused(why),
+        .Shared => return shared_claim(hub, key),
+        .Mine => {},
+    }
+    let (who, ticket) = detached(hub, caller)
+    let result = start_goal(hub, start, who)
+    end_detached(hub, ticket)
+    let wall = goal_wall()
+    Shared.with_mutex(hub, { mut s =>
+        if s.goals.claims.find_index({ c => c.key == key }) is .Some(i) {
+            s.goals.claims[i].settled_at = wall
+            s.goals.claims[i].goal = text_member(std.json.Cursor.new(result.data), "goal_id") ?? ""
+            s.goals.claims[i].result = .Some(result.clone())
+        }
+    })
+    result
+}
+
+/// Waits for the first request, and tells how its goal stands now.
+fn shared_claim(hub: Shared<Mutex<State>>, key: str) -> Outcome needs { std.sys.Clock } {
+    loop {
+        let told = Shared.with_mutex(hub, { s =>
+            let i = s.goals.claims.find_index({ c => c.key == key }) ?? return Option<Outcome>.Some(no_goal())
+            let first = s.goals.claims[i].result.clone() ?? return Option<Outcome>.None
+            let id = s.goals.claims[i].goal
+            if s.goals.records.find_index({ r => r.id == id }) is .Some(at) { .Some(s.goals.records[at].told()) } else { .Some(first) }
+        })
+        if told is .Some(result) { return result.clone() }
+        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+    }
+}
+
+fn is_persistent(g: bridge.goal.Goal) -> bool { if g is .Protect(p) { p.persistent } else { false } }
+
+fn start_goal(hub: Shared<Mutex<State>>, start: bridge.goal.GoalStart, who: Caller) -> Outcome needs { std.sys.Clock } {
+    let why = start.goal.refuses(start.conduct)
+    if why.len() > 0 { return agent_refused(why) }
+    if start.decision == "jev" && !Shared.with_mutex(hub, { s => s.goals.has_service }) { return agent_refused("JEV_NOT_CONFIGURED") }
+    let selector = if start.agent.len() > 0 { selector_of("agent", start.agent) } else { selector_of("agent_id", start.agent_id) }
+    // A persistent goal may begin with a player that is away or dead.
+    if is_persistent(start.goal) {
+        let _ = revive(hub, who, selector) catch { bridge.goal.Fault { reason } => return agent_refused(reason) }
+    }
+    let me = goal_self(hub, who, selector) ?? return agent_refused("GOAL_START_UNAVAILABLE")
+    let (id, key) = (uuid_from(fresh_bytes(hub)), uuid_from(fresh_bytes(hub)))
+    let wall = goal_wall()
+    let added = Shared.with_mutex(hub, { mut s => s.add_goal(start, who, me, id, key, wall) })
+    let (serial, goal) = match added {
+        .Err(refusal) => return agent_refused(refusal),
+        .Ok(place) => place.clone(),
+    }
+    // The goal is listed already, so its first turn belongs to this call.
+    let result = hand_to_goal(hub, serial, goal, who, me.agent)
+    end_goal_turn(hub, serial)
+    result
+}
+
+/// Lists a new goal and opens its controller. Returns its number and who it is, or why it cannot be.
+fn State.add_goal(mut s: State, start: bridge.goal.GoalStart, who: Caller, me: GoalSelf, id: str, key: str, wall: f64) -> Result<(u64, Caller), str> {
+    if s.stopping { return .Err("SERVER_STOPPING") }
+    if me.agent.len() == 0 || me.lifecycle != "alive" { return .Err("NOT_JOINED") }
+    if s.goals.records.any({ r => r.agent == me.agent && !has_goal_ended(r.state) }) { return .Err("GOAL_ALREADY_EXISTS") }
+    let active = s.goals.records.filter({ r => !has_goal_ended(r.state) }).len()
+    if s.goals.records.len() >= MAX_GOALS || active >= MAX_ACTIVE_GOALS { return .Err("GOAL_CAPACITY") }
+    let caller = who.clone()
+    caller.controller = key.clone()
+    caller.link = .Some(Link { epoch: s.epoch, connected: s.connected, roams: true })
+    caller.step = ""
+    s.next_id += 1
+    let serial = s.next_id
+    s.goals.records.push(GoalRecord {
+        serial
+        id: id.clone()
+        owner: who.owner()
+        caller: caller.clone()
+        agent: me.agent.clone()
+        generation: me.generation.clone()
+        start: start.clone()
+        created_at: wall
+        expires_at: wall + start.limits.duration_ms
+        phase: start.goal.kind()
+        budget: bridge.goal.ModelBudget { most: start.limits.max_model_calls }
+        next_turn: 1
+    })
+    s.open_controller(caller)
+    .Ok((serial, caller))
+}
+
+/// Gives the player to a new goal and lets it begin.
+fn hand_to_goal(hub: Shared<Mutex<State>>, serial: u64, goal: Caller, who: Caller, agent: str) -> Outcome needs { std.sys.Clock } {
+    let handoff = agent_delegate(hub, who, selector_of("agent_id", agent), goal) catch { AgentLost { .. } => agent_refused("HANDOFF_RESULT_UNKNOWN") }
+    let stopping = Shared.with_mutex(hub, { s => s.stopping })
+    if !handoff.success || stopping { close_controller(hub, goal.controller) }
+    let wall = goal_wall()
+    Shared.with_mutex(hub, { mut s =>
+        let i = s.goal_at(serial) ?? return no_goal()
+        if !handoff.success {
+            s.goals.records[i].end("needs_plan", handoff.message, wall)
+            return Outcome { data: s.goals.records[i].json(), ..handoff.clone() }
+        }
+        if stopping { s.goals.records[i].end("cancelled", "SERVER_STOPPING", wall) } else {
+            s.launch_goal(i, wall)
+            s.goals.records[i].is_timed = true
+        }
+        s.goals.records[i].told()
+    })
+}
+
+/// Brings a player that is away or dead back into the world. Returns `join` or `respawn`, or nothing
+/// when it was there. Ported from `src/controller/persistent.ts`, like the rest of recovery.
+fn revive(hub: Shared<Mutex<State>>, who: Caller, selector: Fields) -> str needs { std.sys.Clock } fails { bridge.goal.Fault } {
+    let state = agent_execute(hub, who, status_input(selector))
+    if !state.success || state.data.len() == 0 { fail bridge.goal.Fault { reason: state.message } }
+    let action: str = match text_member(std.json.Cursor.new(state.data), "lifecycle") ?? "" {
+        "absent" => "join",
+        "dead" => "respawn",
+        _ => return "",
+    }
+    let input = Fields {}
+    input.set_str("action", action)
+    for i in 0..selector.names.len() { input.set(selector.names[i], selector.values[i]) }
+    input.set_str("request_id", uuid_from(fresh_bytes(hub)))
+    input.set("wait_ms", "$REVIVE_WAIT_MS")
+    let result = agent_execute(hub, who, input)
+    if result.outcome == "unknown" { fail bridge.goal.Fault { reason: "RESULT_UNKNOWN" } }
+    if !result.success { fail bridge.goal.Fault { reason: result.message } }
+    action
+}
