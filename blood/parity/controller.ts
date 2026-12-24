@@ -794,6 +794,21 @@ async function compare(
   }
 }
 
+/**
+ * The tasks, with the `cancel` of an action before a `stop` that came right with it. A program hangs up
+ * its action and asks for the `stop` on another connection, so a bridge may hear of either first.
+ */
+function cancelFirst(tasks: JsonObject[]): JsonObject[] {
+  const list = [...tasks];
+  for (let i = 1; i < list.length; i++) {
+    const [one, next] = [list[i - 1]!, list[i]!];
+    if ((one["input"] as JsonObject | undefined)?.["action"] !== "stop")
+      continue;
+    if (next["op"] === "cancel") list.splice(i - 1, 2, next, one);
+  }
+  return list;
+}
+
 /** Fails when the programs did not do the same, or not what the case says. */
 function check(c: Case, ts: Done, blood: Done): void {
   totals.messages += ts.sent.length;
@@ -810,7 +825,9 @@ function check(c: Case, ts: Done, blood: Done): void {
   );
   assert.equal(blood.status, ts.status, `status: ${blood.out} ${blood.err}`);
   for (const part of ["out", "sent", "questions", "tasks", "owner"] as const) {
-    const [a, b] = [ts, blood].map((done) => steady(done[part]));
+    const [a, b] = [ts, blood].map((done) =>
+      steady(part === "tasks" ? cancelFirst(done.tasks) : done[part])
+    );
     assert(isDeepStrictEqual(a, b), `${part}${difference(a, b)}`);
   }
   if (!ts.err && !blood.err) return;

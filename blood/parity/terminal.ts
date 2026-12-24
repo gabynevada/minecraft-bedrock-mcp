@@ -65,6 +65,8 @@ export interface Sent {
   left?: true;
 }
 export interface Ended {
+  /** When its first message came, on the steady clock. */
+  began: number | undefined;
   /** The exit status, as a shell has it. */
   status: number;
   out: string;
@@ -118,11 +120,13 @@ export async function runTerminal(o: Options): Promise<Ended> {
   let asked = 0;
   o.jev.answer = (heard) => o.answer(++asked, heard, signal);
   const sent: Sent[] = [];
+  let began: number | undefined;
   const release = new AbortController();
   const proxy = createServer((request, response) => {
     void serve(request, response);
   });
   const serve = async (request: IncomingMessage, response: ServerResponse) => {
+    began ??= performance.now();
     let text = "";
     for await (const part of request.setEncoding("utf8"))
       text += part as string;
@@ -211,7 +215,7 @@ export async function runTerminal(o: Options): Promise<Ended> {
     const status = child.signalCode
       ? 128 + (child.signalCode === "SIGINT" ? 2 : 15)
       : code;
-    return { status, out, err, sent, questions, port };
+    return { began, status, out, err, sent, questions, port };
   } finally {
     proxy.closeAllConnections();
     proxy.close();

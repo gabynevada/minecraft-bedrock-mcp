@@ -636,7 +636,6 @@ async function run(
   const placeholder = join(dir, "memory", "OWNED");
   let signalled = false;
   const trouble = c.trouble;
-  const started = performance.now();
   const ended = await runTerminal({
     command: [
       ...programs(driver, "embodied")[program],
@@ -690,7 +689,8 @@ async function run(
       return reply(answer, questions);
     },
   });
-  const took = performance.now() - started;
+  // Without its start, which takes Bun more than a second on a slow machine.
+  const took = ended.began ? performance.now() - ended.began : 0;
   assert(!c.actSignals || signalled, "no signal was sent");
   await side.pack.settle();
   assertDiscreet([ended.out, ended.err], [PLAYER.token, ADMIN.token]);
