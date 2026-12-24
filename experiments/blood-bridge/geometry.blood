@@ -357,15 +357,18 @@ fn spiral_point(start: Point, axis: Axis, radius: f64, spin: f64, turn: (f64, f6
     }
 }
 
-/// How a spiral grows along its axis. A left-handed one is the mirror image of a right-handed one.
+/// How a spiral grows along its axis. A left-handed one turns clockwise, seen from the end it grows
+/// towards.
 @derive(Copy) pub struct Growth { pub axis: Axis, pub side: Side, pub left: bool }
 
 /// A spiral that starts beside `start` and is `height` blocks long.
 pub fn helix(start: Point, height: f64, radius: f64, turns: f64, growth: Growth) -> Vec<Point> {
     let axis = growth.axis
     let length = if growth.side == .Positive { height } else { -height }
-    // Growing the other way mirrors the spiral, so it turns the other way too.
-    let spin = if growth.left == (growth.side == .Positive) { -1.0 } else { 1.0 }
+    // Turning from cosine to sine is right-handed along +x and +z, and left-handed along +y. Growing
+    // the other way swaps the hands.
+    let turns_left = (axis == .Y) == (growth.side == .Positive)
+    let spin = if growth.left == turns_left { 1.0 } else { -1.0 }
     let along = std.f64.TAU * radius * turns
     let count = std.f64.max(height * 2.0, bridge.render.js_round((along * along + height * height).sqrt()))
     let seen = Seen.sized(count.to_u64() + 1)

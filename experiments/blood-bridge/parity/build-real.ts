@@ -44,8 +44,6 @@ interface Site {
   high: Point;
   /** What to expect, when it is not a complete build. */
   fails?: boolean;
-  /** Set when a failed build leaves blocks behind. */
-  partly?: boolean;
 }
 
 const FLOOR = -60;
@@ -207,7 +205,7 @@ const others: Site[] = [
       direction: "negative",
       clockwise: false,
     },
-    "helix, down and to the left"
+    "helix, down and right-handed"
   ),
   around(
     "paraboloid",
@@ -230,24 +228,22 @@ const others: Site[] = [
     { radius: 4, height: 1 },
     "paraboloid of one layer"
   ),
-  // Both bridges accept a height of 320, one more than the highest block. The
-  // pack refuses that layer, after the lower ones were placed.
-  {
-    what: "paraboloid through the top of the world",
+  // The highest block is at 319. One more is refused before anything is placed.
+  ...([316, 317] as const).map((centerY): Site => ({
+    what: `paraboloid up to ${centerY + 3}`,
     shape: "paraboloid",
     params: {
       centerX: 66,
-      centerY: 317,
+      centerY,
       centerZ: 20,
       radius: 3,
       height: 4,
       direction: "negative",
     },
-    low: [62, 316, 16],
+    low: [62, 315, 16],
     high: [70, 319, 24],
-    fails: true,
-    partly: true,
-  },
+    fails: centerY > 316,
+  })),
   around(
     "cylinder",
     [100, FLOOR + 8, 44],
@@ -388,7 +384,7 @@ for (const site of [...row, ...others]) {
   assert(scanned.success, `${site.what}: ${scanned.message.slice(0, 300)}`);
   const { content: _images, ...scan } = scanned;
   built[site.what] = { result, blocks, scan: comparableScan(scan) };
-  if (site.fails) assert.equal(blocks.length > 0, !!site.partly, site.what);
+  if (site.fails) assert.equal(blocks.length, 0, site.what);
   else {
     const whole = result.data!["requestedBlocks"] as number;
     assert.equal(blocks.length, whole, `${site.what}: not every block stands`);

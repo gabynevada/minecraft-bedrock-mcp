@@ -125,9 +125,9 @@ and is no faster than zlib.
 `build_shape` sends the same fills in the same order as the TypeScript bridge.
 
 `bun parity/build.ts` compares every position and fill of 5,286 shapes, 1,298 rotations and 608
-point sets, then 1,567 calls on fake worlds, in about a minute. The only positions that differ
+point sets, then 1,573 calls on fake worlds, in about a minute. The only positions that differ
 are on a few rings, where JavaScript's sine is one bit off. The script proves that for each.
-`parity/build-real.ts` builds 25 shapes on a real server and compares results and blocks.
+`parity/build-real.ts` builds 26 shapes on a real server and compares results and blocks.
 
 Medians in milliseconds from `parity/build-speed.ts`, one thread, on a busy M1 Max:
 

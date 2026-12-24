@@ -24,8 +24,7 @@ const TASK_ID_BYTES: u64 = 46
 /// How far from the origin most shapes may reach.
 const SHAPE_EDGE: f64 = 30_000_000.0
 const SHAPE_LOW: f64 = -64.0
-/// One more than the highest block, as in TypeScript.
-const SHAPE_HIGH: f64 = 320.0
+const SHAPE_HIGH: f64 = 319.0
 /// The waits before each try in an area that may still be loading, in milliseconds.
 const WRITE_WAITS: [i64; 5] = [0, 800, 1500, 2500, 4000]
 
@@ -242,6 +241,8 @@ fn Work.send_singly(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, mu
 struct Attempt {
     /// The fill that failed, if one did.
     failed_at: Option<u64> = .None
+    /// The whole area, when no single fill failed but the world went away.
+    lost_in: Option<geometry.Cuboid> = .None
     why: str = ""
     unsure: bool = false
     /// Nothing was written, because the pack found the area not loaded.
@@ -326,8 +327,9 @@ fn Work.write_all(w: Work, hub: Shared<Mutex<State>>, guarded: bool) -> Attempt 
     let a = Attempt {}
     try { w.write_batches(hub, guarded, mut a)? } catch {
         NotLoaded {} => a.not_loaded = true,
-        Stopped { why, unsure } => {
-            a.failed_at = .Some(std.num.min(a.done, w.fills.len() - 1))
+        // Losing the world after the last receipt takes nothing back.
+        Stopped { why, unsure } => if a.done < w.fills.len() {
+            a.failed_at = .Some(a.done)
             a.why = why.clone()
             a.unsure = unsure
         },
@@ -364,6 +366,18 @@ fn Work.settle_area(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid) n
     if !ready && now < until { std.sys.Clock.sleep(std.time.nanos(until - now)) }
 }
 
+/// The result of a try after which the world went away. That must not hide what was placed, or that
+/// blocks may have been.
+fn Attempt.cut_short(mut a: Attempt, area: geometry.Cuboid, wanted: f64) fails { Stopped } {
+    if a.unsure { return }
+    if a.placed == 0.0 { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+    if a.failed_at is .None && a.placed < wanted {
+        a.failed_at = .Some(0)
+        a.lost_in = .Some(area)
+        a.why = WORLD_CHANGED
+    }
+}
+
 /// Writes while `area` is held loaded. New chunks can take seconds to come up, so an incomplete
 /// result is tried again, from the first fill on.
 fn Work.write_held(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid, wanted: f64) -> Attempt
@@ -373,10 +387,11 @@ fn Work.write_held(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid, wa
     let last = Attempt {}
     for wait_ms in WRITE_WAITS {
         if wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(wait_ms)) }
-        if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
-        last = w.write_all(hub, false)
-        // A lost connection must not hide that blocks may have been placed.
-        if !last.unsure && w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+        if !w.world_changed(hub) { last = w.write_all(hub, false) }
+        if w.world_changed(hub) {
+            last.cut_short(area, wanted)?
+            break
+        }
         if last.is_final(wanted) { break }
     }
     last
@@ -399,7 +414,7 @@ fn Work.write_loaded(w: Work, hub: Shared<Mutex<State>>, wanted: f64) -> Attempt
     if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(name) }) }
     let result = try {
         let a = if added == .Some(true) { w.write_held(hub, area, wanted)? } else { w.write_all(hub, false) }
-        if !a.unsure && w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+        if w.world_changed(hub) { a.cut_short(area, wanted)? }
         Result<Attempt, Stopped>.Ok(a)
     } catch { why => .Err(why) }
     // An unanswered add may still have worked, and removing a missing area does no harm.
@@ -451,7 +466,7 @@ fn point_words(p: geometry.Point) -> str { "{x:${show_number(p.x)}, y:${show_num
 
 /// Reports a write that stopped early.
 fn stopped_outcome(plan: geometry.Plan, a: Attempt, at: u64, about: Fields) -> Outcome fails { std.json.Bad } {
-    let fill = plan.fills[at]
+    let fill = a.lost_in ?? plan.fills[at]
     let placed = js_number(a.placed)
     let wanted = js_number(plan.blocks)
     let total = plan.fills.len()
@@ -609,7 +624,7 @@ fn is_safe(x: f64) -> bool { x.abs() <= SAFE_INT.to_f64() }
 fn build_cube(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["x1", "y1", "z1", "x2", "y2", "z2", "material", "hollow", "direction"])?
     for name in ["y1", "y2"] {
-        if size_param(args, name, SHAPE_LOW, SHAPE_HIGH)? == SHAPE_HIGH { fail BadArgs { why: "$name: Too big: expected number to be <320" } }
+        if size_param(args, name, SHAPE_LOW, SHAPE_HIGH + 1.0)? == SHAPE_HIGH + 1.0 { fail BadArgs { why: "$name: Too big: expected number to be <320" } }
     }
     let from = read_spot(args, "x1", "y1", "z1")?
     let to = read_spot(args, "x2", "y2", "z2")?
@@ -621,7 +636,7 @@ fn build_cube(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sy
     let turned = geometry.orient(mut corners, direction, .None)
     let valid = is_safe(from.x) && is_safe(from.z) && is_safe(to.x) && is_safe(to.z)
         && geometry.Cuboid { from, to }.volume() <= MAX_FILL_VOLUME
-        && corners.all({ p => p.y >= SHAPE_LOW && p.y < SHAPE_HIGH && is_safe(p.x) && is_safe(p.z) })
+        && corners.all({ p => p.y >= SHAPE_LOW && p.y <= SHAPE_HIGH && is_safe(p.x) && is_safe(p.z) })
     if !valid { fail BadArgs { why: "Cube must use safe coordinates, Y -64..319 and at most 32768 cells" } }
     need_world(hub, .Some(false))?
     let about = about_build("cube", [
@@ -637,7 +652,7 @@ fn build_line(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sy
     let to = read_spot(args, "x2", "y2", "z2")?
     let block = read_material(args)?
     for y in [from.y, to.y] {
-        if y < SHAPE_LOW || y > SHAPE_HIGH { fail refused("Y coordinates must be between -64 and 320") }
+        if y < SHAPE_LOW || y > SHAPE_HIGH { fail refused("Y coordinates must be between -64 and 319") }
     }
     if !in_world(from, to) { fail failed("Line extends beyond valid coordinates") }
     let dx = to.x - from.x
@@ -658,8 +673,8 @@ fn build_sphere(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.
     let hollow = args.flag("hollow")? ?? false
     let direction = args.word("direction", DIRECTION_WORDS)? ?? "+y"
     need_world(hub, .None)?
-    if center.y - radius < SHAPE_LOW || center.y + radius > SHAPE_HIGH {
-        fail refused("Sphere extends beyond valid Y coordinates (-64 to 320)")
+    if center.y - radius.floor() < SHAPE_LOW || center.y + radius.floor() > SHAPE_HIGH {
+        fail refused("Sphere extends beyond valid Y coordinates (-64 to 319)")
     }
     let c = center
     if !in_world(geometry.Point { x: c.x - radius, y: c.y, z: c.z - radius }, geometry.Point { x: c.x + radius, y: c.y, z: c.z + radius }) {
@@ -742,7 +757,7 @@ fn build_helix(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.s
     let turns = size_param(args, "turns", 0.5, 20.0)?
     let block = read_material_lower(args)?
     let clockwise = args.flag("clockwise")? ?? true
-    let usual = if clockwise { "right" } else { "left" }
+    let usual = if clockwise { "left" } else { "right" }
     let axis = read_axis(args)?
     let direction = args.word("direction", ["positive", "negative"])? ?? "positive"
     let chirality = args.word("chirality", ["right", "left"])? ?? usual
@@ -750,7 +765,7 @@ fn build_helix(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.s
     check_column(center, axis, 0.0, if direction == "negative" { -height } else { height }, radius, "Helix")?
     let about = about_build("helix", [
         ("center", corner_json(center)), ("radius", js_number(radius)), ("height", js_number(height)), ("turns", js_number(turns)),
-        ("material", quoted(block)), ("clockwise", "${chirality == "right"}"), ("axis", quoted(axis)), ("direction", quoted(direction)),
+        ("material", quoted(block)), ("clockwise", "${chirality == "left"}"), ("axis", quoted(axis)), ("direction", quoted(direction)),
         ("chirality", quoted(chirality)),
     ])
     let growth = geometry.Growth { axis: axis_of(axis), side: side_of(direction), left: chirality == "left" }

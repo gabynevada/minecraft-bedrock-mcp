@@ -78,6 +78,8 @@ test "a spiral grows and turns as it is told" {
         assert left[i].z == -right[i].z && left[i].y == right[i].y
         // Two mirrors undo each other.
         assert down[i].z == right[i].z && down[i].y == -right[i].y
+        // A left-handed one starts from east to south, which is clockwise from above.
+        assert i != 2 || left[i].z > 0.0
     }
 }
 

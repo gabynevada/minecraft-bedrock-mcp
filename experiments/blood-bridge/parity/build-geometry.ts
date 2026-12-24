@@ -48,7 +48,7 @@ export interface Shape {
   hollow?: boolean;
   /** Grows or opens to the negative side of its axis. */
   negative?: boolean;
-  /** Turns the other way. */
+  /** A left-handed screw. */
   left?: boolean;
 }
 
@@ -84,7 +84,15 @@ export function positionsOf(s: Shape): Position[] {
     case "torus":
       return calculateTorusPositions(a, n, m, hollow, axis);
     case "helix":
-      return calculateHelixPositions(a, n, m, k, axis, side, s.left);
+      return calculateHelixPositions(
+        a,
+        n,
+        m,
+        k,
+        axis,
+        side,
+        s.left ? "left" : "right"
+      );
     case "bezier":
       return calculateBezierPositions(a, b, controls, n);
     case "paraboloid":

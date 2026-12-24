@@ -30,11 +30,13 @@ type JsonObject = { [key: string]: Json };
 
 /** What the pack answers instead of its usual reply, given how many tasks of the
  * same type came before in this call. "silence" never answers, and "restart"
- * drops the connection while the caller waits. */
+ * drops the connection while the caller waits. `restartAfter` drops it that
+ * many milliseconds after the answer. */
+type Reply = Partial<TaskResult> & { restartAfter?: number };
 type Script = (
   task: Task,
   nth: number
-) => Partial<TaskResult> | "silence" | "restart" | undefined;
+) => Reply | "silence" | "restart" | undefined;
 
 interface Case {
   args: JsonObject | string;
@@ -142,7 +144,9 @@ class ScriptedWorld extends FakeWorld {
     // A reply for an unknown task is ignored, so the caller waits until it gives up.
     if (typeof reply === "string")
       return { id: "nobody", statusCode: 0, statusMessage: "" };
-    return { id: task.id, statusCode: 0, statusMessage: "", ...reply };
+    const { restartAfter, ...result } = reply;
+    if (restartAfter) setTimeout(() => this.restart(), restartAfter);
+    return { id: task.id, statusCode: 0, statusMessage: "", ...result };
   }
 }
 
@@ -539,8 +543,11 @@ const validCases: Case[] = [
   // The ends of the world.
   ok(make("cube", { y1: -64, y2: 319.9 })),
   ok(make("line", { y1: -64, y2: -60 })),
-  ok(make("line", { y1: 320, y2: 315 })),
-  ok(make("sphere", { centerY: 317, radius: 3 })),
+  ok(make("line", { y1: 319, y2: 315 })),
+  ok(make("sphere", { centerY: 316, radius: 3 })),
+  ok(make("sphere", { centerY: 316, radius: 3.9 })),
+  ok(make("sphere", { centerY: -61, radius: 3.9 })),
+  ok(make("cylinder", { centerY: 319, height: 1 })),
   ok(make("cylinder", { centerY: -64 })),
   ok(make("helix", { centerX: 29_999_996, centerZ: -29_999_996 })),
   ok(make("helix", { centerY: -55, direction: "negative" })),
@@ -551,10 +558,10 @@ const validCases: Case[] = [
   ok(make("torus", { axis: "x", centerX: -29_999_998 })),
   ok(make("torus", { axis: "z", centerY: -56 })),
   ok(make("paraboloid", { centerY: -64 })),
-  ok(make("paraboloid", { centerY: 315 })),
+  ok(make("paraboloid", { centerY: 314 })),
   ok(make("paraboloid", { axis: "z", centerZ: 29_999_995 })),
   ok(make("hyperboloid", { centerY: -64 })),
-  ok(make("hyperboloid", { centerY: 312 })),
+  ok(make("hyperboloid", { centerY: 311 })),
   // The ends reach five blocks from the axis, the same as the diagonal of 3 and 4.
   ok(
     make("hyperboloid", {
@@ -577,9 +584,9 @@ const refusedCases: Case[] = [
   fails(make("line", { z1: -29_999_999, z2: -30_000_001 })),
   fails(make("line", { x1: 30_000_001, x2: 30_000_200 })),
   fails(make("line", { x1: 30_000_001, y2: 321 })),
-  fails(make("line", { y2: 321 })),
+  fails(make("line", { y2: 320 })),
   fails(make("line", { y1: -64.1, y2: -60 })),
-  fails(make("sphere", { centerY: 318, radius: 3 })),
+  fails(make("sphere", { centerY: 317, radius: 3 })),
   fails(make("sphere", { centerY: -61.5, radius: 3 })),
   fails(make("sphere", { centerX: 1e17 })),
   fails(make("sphere", { centerX: 123_456_789_012 })),
@@ -601,7 +608,7 @@ const refusedCases: Case[] = [
   fails(make("torus", { majorRadius: 4, minorRadius: 4 })),
   fails(make("torus", { majorRadius: 4.4, minorRadius: 4 })),
   fails(make("torus", { majorRadius: 50, minorRadius: 20 })),
-  fails(make("helix", { centerY: 312 })),
+  fails(make("helix", { centerY: 311 })),
   fails(make("helix", { centerY: -56, direction: "negative" })),
   fails(make("helix", { axis: "x", centerX: 29_999_992 })),
   fails(
@@ -618,13 +625,13 @@ const refusedCases: Case[] = [
       controlPoints: Array.from({ length: 11 }, () => ({ x: 1, y: 2, z: 3 })),
     })
   ),
-  fails(make("paraboloid", { centerY: 316 })),
+  fails(make("paraboloid", { centerY: 315 })),
   fails(make("paraboloid", { axis: "x", centerY: -60 })),
   fails(make("paraboloid", { axis: "z", centerZ: 29_999_996 })),
   fails(make("paraboloid", { centerX: 1e300 })),
   fails(make("paraboloid", { centerY: -65 })),
   fails(make("paraboloid", { radius: 50, height: 50 })),
-  fails(make("hyperboloid", { centerY: 313 })),
+  fails(make("hyperboloid", { centerY: 312 })),
   fails(make("hyperboloid", { centerY: -65 })),
   fails(make("hyperboloid", { axis: "x", centerY: -60 })),
   fails(make("hyperboloid", { centerZ: 1e300 })),
@@ -973,6 +980,27 @@ const slowCases: Case[] = [
   fails(box, {
     script: (task, n) =>
       task.type === "blockQueryOp" ? "restart" : batch(notLoaded)(task, n),
+  }),
+  // It is lost before another try, when some blocks are confirmed or none are.
+  ...[1, 0].map((placed) =>
+    fails(big, {
+      script: (task, n) =>
+        task.type === "blockWriteBatchOp"
+          ? {
+              ...receipts(good(task.operations.length, placed)),
+              ...(n === 0 ? { restartAfter: 400 } : {}),
+            }
+          : undefined,
+    })
+  ),
+  fails(big, {
+    script: batch({
+      ...receipts([
+        { success: true, placed: 1 },
+        { success: false, error: "Odd block" },
+      ]),
+      restartAfter: 400,
+    }),
   }),
 ];
 
