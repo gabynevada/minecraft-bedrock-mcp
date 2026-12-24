@@ -2518,7 +2518,15 @@ async function pictures(pair: Pair): Promise<void> {
         r["success"] === false ? (r["message"] as string) : "drawn"
       );
     };
-    const all = await draw(Array.from({ length: 16 }, (_, i) => 16 + i));
+    // More than ten are only drawn when one is finished before all calls have come. That says nothing
+    // about the limit, so the calls are made again.
+    let all: string[] = [];
+    for (let tries = 0; tries < 8; tries++) {
+      all = await draw(Array.from({ length: 16 }, (_, i) => 16 + i));
+      const drawn = all.filter((said) => said === "drawn").length;
+      assert(drawn >= 10, `${side.name} drew only ${drawn} pictures`);
+      if (drawn === 10) break;
+    }
     return {
       // Which calls come first is luck.
       many: all.sort((x, y) => (x < y ? -1 : 1)),
