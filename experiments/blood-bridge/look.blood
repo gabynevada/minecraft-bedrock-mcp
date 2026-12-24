@@ -114,51 +114,38 @@ struct Pose { eye: bridge.render.Vec3, yaw: f64 = 0.0, pitch: f64 = 0.0, player:
 /// A failure on the way to a picture. Unlike other tools, this one does not say whether to try again.
 fn look_failed(why: str) -> Outcome { Outcome { success: false, message: "$LOOK_ERROR$why", code: "TOOL_ERROR" } }
 
-/// The eyes of a managed player, which its own state gives.
-fn managed_pose(hub: Shared<Mutex<State>>, state: AgentState) -> Pose needs { std.sys.Clock } fails { Outcome } {
-    if state.dimension != "minecraft:overworld" { fail agent_refused("UNSUPPORTED_VIEW_DIMENSION: look currently renders the overworld") }
-    if state.head is .Some(eye) && state.facing is .Some((yaw, pitch)) && Shared.with_mutex(hub, { s => s.players.any({ p => p.name == state.player }) }) {
-        return Pose { eye, yaw, pitch, player: state.player.clone() }
-    }
-    // An older pack, or a player that is gone.
-    let pose = player_pose(hub, .Some(state.player.clone()))?
-    if state.head is .Some(eye) { pose.eye = eye }
-    if state.facing is .Some((yaw, pitch)) {
-        pose.yaw = yaw
-        pose.pitch = pitch
-    }
-    pose
-}
-
-fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { std.sys.Clock } fails { Outcome } {
+/// The name of a player who is online: the wanted one, or the usual one.
+fn seeing_player(hub: Shared<Mutex<State>>, wanted: Option<str>) -> str fails { Outcome } {
     let found = Shared.with_mutex(hub, { s =>
         match wanted {
             .Some(name) => if s.players.any({ p => p.name == name }) { name.clone() } else { "" },
             .None => s.local_name(),
         }
     })
-    if found.len() == 0 {
-        if wanted is .Some(name) { fail Outcome { success: false, message: "Player $name not found", code: "TOOL_ERROR", retryable: .Some(false) } }
-        fail failed("No player online to look through. Pass x, y, z (the camera's eye position) and aim with yaw/pitch or look_at_x/y/z.")
-    }
-    let name: str = std.json.encode(found)
-    let data = try { need_data(ask_ok(hub, "", "\"type\":\"playerOp\",\"op\":\"query\",\"playerName\":$name")?, "")? } catch {
-        Outcome { message, .. } => fail look_failed(message),
-    }
-    try {
-        let pose = std.json.Cursor.new(data)
-        let feet = pose.field("location")?
-        Pose {
-            eye: bridge.render.Vec3 {
-                x: feet.field("x")?.as_f64()?
-                y: feet.field("y")?.as_f64()? + EYE_HEIGHT
-                z: feet.field("z")?.as_f64()?
-            }
-            yaw: number_in(data, "yRot") ?? 0.0
-            pitch: number_in(data, "xRot") ?? 0.0
-            player: found
-        }
-    } catch { std.json.Bad { .. } => fail look_failed(BAD_RESULT) }
+    if found.len() > 0 { return found }
+    if wanted is .Some(name) { fail Outcome { success: false, message: "Player $name not found", code: "TOOL_ERROR", retryable: .Some(false) } }
+    fail failed("No player online to look through. Pass x, y, z (the camera's eye position) and aim with yaw/pitch or look_at_x/y/z.")
+}
+
+/// Asks the pack for the data of one reading operation on a player.
+fn ask_player(hub: Shared<Mutex<State>>, link: Link, player: str, op: str) -> str needs { std.sys.Clock } fails { Outcome } {
+    let got = ask_on(hub, link, "", "\"type\":\"playerOp\",\"op\":\"$op\",\"playerName\":${quoted(player)}")?
+    if got.failed { fail failed(got.message) }
+    need_data(got, "")?
+}
+
+/// A player's eyes. The state of a managed player usually gives them already.
+fn player_pose(hub: Shared<Mutex<State>>, link: Link, player: str, head: Option<bridge.render.Vec3>, facing: Option<(f64, f64)>) -> Pose needs { std.sys.Clock } fails { Outcome } {
+    // Older packs only know the location.
+    let pose: str = if facing is .Some(_) { "" } else { ask_player(hub, link, player, "query") ?? "" }
+    let (yaw, pitch): (f64, f64) = facing ?? (number_in(pose, "yRot") ?? 0.0, number_in(pose, "xRot") ?? 0.0)
+    if head is .Some(eye) { return Pose { eye, yaw, pitch, player: player.clone() } }
+    let known = member(std.json.Cursor.new(pose), "location")
+    let feet: str = if known is .None {
+        ask_player(hub, link, player, "getLocation") catch { Outcome { message, .. } => fail look_failed(message) }
+    } else { "" }
+    let at = read_vec(known ?? std.json.Cursor.new(feet)) ?? fail look_failed(BAD_RESULT)
+    Pose { eye: bridge.render.Vec3 { x: at.x, y: at.y + EYE_HEIGHT, z: at.z }, yaw, pitch, player: player.clone() }
 }
 
 /// Casts the rays, and says plainly what went wrong if that fails.
@@ -209,13 +196,15 @@ fn look(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome need
     if asked.managed.names.len() > 0 { return look_as(hub, asked, caller, agent_state(hub, caller, asked.managed)?, false)? }
     need_world(hub, .None)?
     // A position wins over a player.
-    let pose = if asked.eye is .Some(eye) { Pose { eye } } else { player_pose(hub, asked.player)? }
+    let pose = if asked.eye is .Some(eye) { Pose { eye } } else { player_pose(hub, caller.own_link(hub), seeing_player(hub, asked.player)?, .None, .None)? }
     look_from(hub, asked, pose, ADMIN_OWNER, .None)?
 }
 
 /// Looks through a managed player's eyes. `strictly` shows nothing that the player itself cannot see.
 fn look_as(hub: Shared<Mutex<State>>, asked: LookArgs, caller: Caller, state: AgentState, strictly: bool) -> Outcome needs { std.sys.Clock } fails { Outcome } {
-    let pose = managed_pose(hub, state)?
+    if state.dimension != "minecraft:overworld" { fail agent_refused("UNSUPPORTED_VIEW_DIMENSION: look currently renders the overworld") }
+    let player = seeing_player(hub, .Some(state.player.clone()))?
+    let pose = player_pose(hub, caller.own_link(hub), player, state.head, state.facing)?
     look_from(hub, asked, pose, caller.owner(), if strictly { .Some((caller.clone(), state.clone())) } else { .None })?
 }
 

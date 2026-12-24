@@ -541,7 +541,8 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
     assert.deepEqual([ts.tasks, blood.tasks], [[], []], "a task ran");
     note("stepWording");
   }
-  const rows = ({ tasks }: Result) => tasks.map((t) => t["rowStart"] ?? null);
+  const rows = ({ tasks }: Result) =>
+    tasks.flatMap((t) => (t["op"] === "view" ? [t["rowStart"]] : []));
   if (!isDeepStrictEqual(rows(ts), rows(blood))) {
     for (const { tasks } of [ts, blood])
       tasks.sort((a, b) =>
@@ -549,6 +550,12 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
           ? (a["rowStart"] as number) - (b["rowStart"] as number)
           : 0
       );
+    // A failure names the receipt of the task by its place.
+    for (const r of [ts, blood])
+      if (r.envelope)
+        r.envelope = JSON.parse(
+          JSON.stringify(r.envelope).replace(/receipt of task \d+/g, "receipt")
+        ) as JsonObject;
     // A lost connection leaves only the first ones.
     if (/World connection changed/.test(message))
       for (const { tasks } of [ts, blood])
@@ -1143,6 +1150,8 @@ async function compareRenewals(pair: Pair): Promise<void> {
     create(O1, "Kay"),
   ]);
   const names = async (side: Side) => {
+    // One round tells a bridge which of its leases others took over.
+    await Bun.sleep(3400);
     side.pack.world.renewals.length = 0;
     await Bun.sleep(6400);
     const { renewals } = side.pack.world;
@@ -1291,6 +1300,17 @@ const viewCases: Case[] = [
     distance: 20,
   }),
   tool("look", ADMIN, { agent: "ANN" }),
+  // An ordinary player's eyes, on a pack that says too little, and whose answers get lost.
+  ...[
+    onTask(0, refuse("no query")),
+    onTask(0, { data: { yRot: 5 } }),
+    onTask(0, { data: null }),
+    onTask(0, { drop: true }),
+    ((task) =>
+      task.type === "playerOp" ? refuse("no players") : undefined) as Script,
+  ].map((script) =>
+    tool("look", ADMIN, { quality: "low" }, "same", { script })
+  ),
   // Rows that the pack refuses, does not begin, or whose rays are gone.
   ...[
     refuse(""),
@@ -1693,7 +1713,7 @@ const jobCases = (who: Who, name: string): Case[] => {
           { input: { yaw: 5, wait_ms: 3, action: "turn" }, type: "agent" },
           {
             type: "agent",
-            input: { duration_ms: 60, forward: 1, action: "move" },
+            input: { duration_ms: 600, forward: 1, action: "move" },
           },
           { face: "North", type: "build", ...cell(3) },
           { type: "agent", input: { action: "respawn" } },
@@ -1736,7 +1756,7 @@ const jobCases = (who: Who, name: string): Case[] => {
       jobOf("blueprint", own("d2"), {
         ...me,
         wait_ms: 60,
-        blocks: Array.from({ length: 9 }, (_, i) => cell(i)),
+        blocks: [cell(1, { block: "slow" }), cell(2)],
       })
     ),
     jobsCall(who, jobOf("cancel", own("d2"))),
@@ -2837,7 +2857,7 @@ function randomCases(count: number, seed: number, drops: boolean): Case[] {
     typeof input["duration_ms"] === "number"
       ? {
           ...input,
-          duration_ms: pick([80, 120, 160]),
+          duration_ms: pick([100, 130, 160]),
           ...(input["item_use"] === "bow" ? { duration_ms: 1200 } : {}),
         }
       : input;
@@ -2951,7 +2971,7 @@ function randomCases(count: number, seed: number, drops: boolean): Case[] {
       args = {
         ...args,
         request_id: `r${upTo(9)}`,
-        wait_ms: pick([0, 25, 900]),
+        wait_ms: pick([0, 20, 900]),
       };
     const trouble = upTo(2 ** 31);
     const when = upTo(5);
@@ -3326,8 +3346,12 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
     lanes.map(async (lane, i) => {
       const pair = pairs[i]!;
       try {
-        for (const { pack } of [pair.ts, pair.blood])
-          pack.world.renewsAll = part === "random";
+        if (part === "random")
+          for (const { pack } of [pair.ts, pair.blood]) {
+            // Only a call may change who owns a player, not the time.
+            pack.world.renewsAll = true;
+            pack.world.leaseMs = Infinity;
+          }
         if (lane.cases) await compare(pair, lane.name, lane.cases);
         await lane.after?.(pair);
         if (lane.offline) {

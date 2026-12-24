@@ -16,8 +16,9 @@ const MCP_REPLY_LIMIT: u64 = 41_943_040
 const STOP_CHECK_MS: i64 = 20
 /// How often the pack's server looks whether it should stop.
 const TICK_MS: u64 = 200
-/// The most requests of clients that run at once. `MCP_MAX_IN_FLIGHT` can lower it.
-const MCP_WORKERS: u64 = 128
+/// Threads for the requests of clients: as many as may run at once, unless `MCP_MAX_IN_FLIGHT` lowers
+/// that, and some to tell others at once that there is no room.
+const MCP_WORKERS: u64 = 136
 /// How many more get far enough to be told that there is no room.
 const MCP_QUEUE: u64 = 256
 /// The largest MCP request, as in the TypeScript bridge. It holds a structure of some 600,000 runs.
@@ -120,7 +121,7 @@ fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? ""
 fn read_settings() -> AgentSettings needs { std.sys.Env } fails { BadSetting } {
     let settings = AgentSettings.read(setting("MCP_AGENT_MODE"), setting("MCP_AGENT_SPAWN"), setting("MCP_AGENT_PROFILES"))?
     settings.idle_ns = whole_setting("MCP_CONTROLLER_IDLE_MS", setting("MCP_CONTROLLER_IDLE_MS"), 2_147_483_647, 60_000)? * 1_000_000
-    settings.max_requests = whole_setting("MCP_MAX_IN_FLIGHT", setting("MCP_MAX_IN_FLIGHT"), 4096, 128)?
+    settings.max_requests = std.num.min(whole_setting("MCP_MAX_IN_FLIGHT", setting("MCP_MAX_IN_FLIGHT"), 4096, 128)?, 128)
     settings.max_controllers = whole_setting("MCP_MAX_CONTROLLERS", setting("MCP_MAX_CONTROLLERS"), 4096, 32)?
     settings
 }

@@ -19,6 +19,8 @@ const STEP_WAIT_MS: u64 = 31_000
 /// How long to wait before asking again, with and without reports of the pack.
 const REPORT_WAIT_MS: u64 = 1000
 const ASK_AGAIN_MS: u64 = 150
+/// How often a wait looks for a report. The game makes them every 50 ms, and many calls can wait.
+const LOOK_AGAIN_MS: i64 = 4
 
 /// Whether the pack did what was asked is not known. `error` is the text of the JavaScript error, and
 /// `code` its code or empty.
@@ -210,15 +212,16 @@ fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action:
 fn wait_for_change(hub: Shared<Mutex<State>>, caller: Caller, agent: str, after: u64, ms: u64, action: str) needs { std.sys.Clock } {
     let key = player_key(agent, caller.controller, action)
     let until = std.sys.Clock.now() + std.num.min(ms, REPORT_WAIT_MS) * 1_000_000
-    while std.sys.Clock.now() < until && !has_stopped(hub, caller) {
+    while std.sys.Clock.now() < until {
         let waits = Shared.with_mutex(hub, { s =>
+            if s.stopping || (caller.link is .Some(l) && (!l.is_same(s) || s.is_over(l.ticket))) { return false }
             let i = s.find_controller(caller.controller) ?? return false
             if !s.controllers[i].leases.any({ l => l.agent == agent }) { return false }
             // Without reports, only the time can tell.
             !s.features.agent_events || (s.connected && s.changes.last(key) == after)
         })
         if !waits { return }
-        std.sys.Clock.sleep(std.time.millis(1))
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
     }
 }
 

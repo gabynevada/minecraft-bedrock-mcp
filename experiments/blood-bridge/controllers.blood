@@ -300,6 +300,7 @@ fn State.end_request(mut s: State, caller: Caller, now: u64) {
 
 /// What must happen now and then, whether or not anyone calls.
 fn State.keep_house(mut s: State, now: u64) {
+    s.expire(now)
     s.drop_errands(now)
     if now >= s.renew_at_ns {
         s.renew_at_ns = now + RENEW_EVERY_NS

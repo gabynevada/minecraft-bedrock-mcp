@@ -72,10 +72,10 @@ function plan(input: AgentInput): { ms: number; reason?: string } {
         : { ms: 130 };
     case "mine":
       return input.position!.y === 0
-        ? { ms: 60, reason: "NO_BLOCK" }
-        : { ms: 90 };
+        ? { ms: 100, reason: "NO_BLOCK" }
+        : { ms: 110 };
     case "attack":
-      return input.entity_id ? { ms: 70 } : { ms: 0, reason: "NO_TARGET" };
+      return input.entity_id ? { ms: 100 } : { ms: 0, reason: "NO_TARGET" };
     case "behavior":
     case "equip":
     case "rename":
@@ -89,7 +89,7 @@ function plan(input: AgentInput): { ms: number; reason?: string } {
     case "chat":
       return { ms: 0 };
     default:
-      return { ms: 50 };
+      return { ms: 100 };
   }
 }
 
@@ -157,7 +157,8 @@ export class AgentWorld extends ScriptedWorld {
           return { poll: () => done, cancel: () => {} };
         }
         const actor = context as AgentTask;
-        const until = Date.now() + 40;
+        const slow = op.type === "build" && op.block.includes("slow");
+        const until = Date.now() + (slow ? 60_000 : 40);
         if (op.type === "build")
           return {
             poll: () =>
@@ -498,6 +499,7 @@ export class AgentWorld extends ScriptedWorld {
     if (Date.now() > task.expires) refuse("REQUEST_EXPIRED");
     if (task.profile.mode === "off") refuse("AGENT_DISABLED");
     const { input, access, op } = task;
+    if (op === "lease" && this.renewsAll) return ok("Lease renewed");
     if (access?.role === "agent") {
       const why = access.playerId
         ? playerPolicyError(input, access.playerId, op)
@@ -581,9 +583,8 @@ export class AgentWorld extends ScriptedWorld {
     }
     if (op === "lease") {
       this.renewals.push({ agent: m.identity, at: Date.now() });
-      if (m.owner !== task.owner) {
-        if (!this.renewsAll) refuse("CONTROL_IN_USE");
-      } else m.renewed = Date.now();
+      if (m.owner !== task.owner) refuse("CONTROL_IN_USE");
+      m.renewed = Date.now();
       return ok("Lease renewed", this.snapshot(m));
     }
     let action: AgentAction | undefined;
