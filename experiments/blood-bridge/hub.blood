@@ -67,6 +67,8 @@ pub struct Features {
     /// Entities that are spawned, found and removed as a group.
     pub entity_groups: bool = false
     pub biomes: bool = false
+    /// `defaults`, which gives the usual states of several blocks at once.
+    pub material_defaults: bool = false
     /// `blockWriteBatchOp`, which writes several boxes in one task.
     pub bulk_writes: bool = false
     /// Such a task may hold more boxes when all of them are small.
@@ -149,6 +151,9 @@ pub struct State {
     cameras: Vec<CameraHold> = []
     /// Set when the bridge shuts down, which ends every wait.
     pub stopping: bool = false
+    checkpoints: Vec<Checkpoint> = []
+    /// The usual states of blocks, oldest first. See [[look_up_defaults]].
+    usual_states: Vec<UsualStates> = []
 }
 
 pub fn State.new(move token: str, move run: str) -> State { State { token, run } }
@@ -174,6 +179,8 @@ pub fn State.disconnect(mut s: State) {
     s.mixed = []
     s.ended_jobs = []
     s.cameras.retain({ c => c.clear_at is .None })
+    s.checkpoints = []
+    s.usual_states = []
     s.players = []
     s.local = .None
 }

@@ -22,7 +22,7 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `effects`         | `add`, `list`, `remove`, `clear`               |                                               |
 | `sounds`          | `play_player`, `play_world`                    |                                               |
 | `blocks`          | Every action                                   |                                               |
-| `block_query`     | `get`, `get_many`, `find`                      | `read`                                        |
+| `block_query`     | Every op                                       |                                               |
 | `look`            | Any player's eyes or a free camera             | Managed-player selectors                      |
 | `scan`            | `inspect` with `bounds`                        | `survey`, `validate_site`, snapshots, `plans` |
 | `entities`        | Every op; a spawn must set `owned:true`        | Other spawns (pack jobs)                      |
@@ -30,6 +30,7 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `player`          | Every action                                   | Managed-player selectors                      |
 | `persistent_data` | `get`, `set`, `delete`, `list_keys`            |                                               |
 | `build_shape`     | Every shape, `build` and `describe`            |                                               |
+| `schematic`       | Every action                                   |                                               |
 | `system`          | Every scoreboard and screen action, `sequence` |                                               |
 | `camera`          | Every action                                   |                                               |
 | `batch`           | Up to 1,000 commands                           |                                               |
@@ -57,7 +58,12 @@ A sequence checks every step before it runs the first. It refuses `agent`, `agen
   `locate` calls in the hub.
 - `player.blood`, `persistent.blood`: the `player` and `persistent_data` tools.
 - `geometry.blood`, `optimizer.blood`: the blocks of each shape, and merging them into fills.
-- `build.blood`, `build_schema.blood`: `build_shape` and its bulk writes.
+- `build.blood`, `build_schema.blood`: `build_shape`, and the bulk writes that `schematic` shares.
+- `schematic.blood`, `schematic_args.blood`: the `schematic` tool and its argument checks.
+- `bricks.blood`: settles overlaps between boxes and merges many blocks into fills at once.
+- `block_states.blood`: the usual states of blocks, and turning them with a structure.
+- `checkpoint.blood`: copies of regions that `schematic` can put back.
+- `export.blood`: structures read from the world, for `capture` and `block_query` `read`.
 - `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
@@ -90,7 +96,7 @@ comparison of the languages.
 
 |                                   | Blood  | TypeScript |
 | --------------------------------- | ------ | ---------- |
-| Executable                        | 0.9 MB | 71 MB      |
+| Executable                        | 2.7 MB | 71 MB      |
 | Startup                           | 3 ms   | 30 ms      |
 | Memory after the run below        | 10 MB  | 52 MB      |
 | One block read, Bedrock 1.26.71.1 | 101 ms | 104 ms     |
@@ -161,6 +167,31 @@ Medians in milliseconds from `parity/build-speed.ts`, one thread, on a busy M1 M
 In the game both bridges take equally long, 0.2 s for a small shape, because the game's ticks
 set the pace.
 
+## Structures
+
+`schematic` sends the same tasks in the same order as the TypeScript bridge, and `block_query` `read`
+returns the same structures. Results over 32 KB are sent inline, not as a resource.
+
+`bun parity/schematic.ts` sends the same calls to both bridges, with a fake world each: about 2,300
+calls in half a minute, with partial and failed writes, lost answers, dropped connections and older
+packs. `--seed` changes the random ones, and `--part` runs one part. KNOWN in the script lists the
+accepted differences. `parity/schematic-real.ts` runs 35 steps on a real server.
+
+Medians in milliseconds from `parity/schematic-speed.ts`, from a `plan` request to its result, on a
+busy M1 Max. Half or more of Blood's time for the first two goes into reading 4 MB of JSON.
+
+| Structure                             | Fills   | TS → Blood |
+| ------------------------------------- | ------- | ---------- |
+| 658,503 blocks, no two alike together | 658,503 | 529 → 81   |
+| 1.95 million blocks in 560,000 runs   | 423,473 | 552 → 94   |
+| 1.95 million blocks in 39,000 runs    | 44,354  | 1698 → 47  |
+| 8,000 boxes that overlap              | 23,074  | 471 → 19   |
+| 8,000 boxes far apart                 | 8,012   | 569 → 17   |
+| 200 boxes                             | 355     | 73 → 6     |
+
+In the game both bridges take equally long, 0.2 s for a small house, as with shapes. A request may
+have 4 MiB on both bridges, so a structure without repetition ends at about 650,000 blocks.
+
 ## Known limits
 
 - At most 32 tool calls wait for the game at once. Another 256 may queue. A sequence counts as one
@@ -168,10 +199,12 @@ set the pace.
 - A sequence goes on when its caller hangs up. The TypeScript bridge stops it.
 - Scans share the pack in the order they ask. The TypeScript bridge also shares fairly between
   callers, limits how many scans run at once and stops when the caller hangs up.
-- There is no `jobs` tool, and events of managed players are ignored. Only `build_shape` writes
-  blocks in bulk.
+- There is no `jobs` tool, and events of managed players are ignored. Only `build_shape` and
+  `schematic` write blocks in bulk.
 - A call notices between its steps that the connection was lost. Within a step, only batches, block
   writes, scans, builds, cameras and owned spawns do. Other steps with several tasks, such as
   `get_location`, could end in the next world.
 - Results over 32 KB are sent inline, because there are no resources to hold them. A sequence keeps
   up to 31 MB of results, as in the TypeScript bridge, but there is no limit for all calls together.
+- Equal reads of a structure at the same time each go to the pack. TypeScript shares one.
+- State names that are not ASCII may come in another order. Minecraft has none.

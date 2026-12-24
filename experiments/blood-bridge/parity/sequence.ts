@@ -159,7 +159,7 @@ const KNOWN: Record<
   },
   unsupported: {
     reason:
-      "Blood lacks some tools (agent, agent_goal, jobs, schematic, minecraft_wiki) and options (managed players, block_query read, scan plans, spawns that are not owned). It refuses a sequence with such a step before anything runs.",
+      "Blood lacks some tools (agent, agent_goal, jobs, minecraft_wiki) and options (managed players, scan plans, spawns that are not owned). It refuses a sequence with such a step before anything runs.",
     parts: ["steps"],
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts the arguments");
@@ -1425,14 +1425,9 @@ const unsupportedCases: Case[] = [
   step("agent", { action: "list" }),
   step("agent_goal", { action: "list" }),
   step("jobs", { action: "capabilities" }),
-  step("schematic", {
-    action: "discard_checkpoint",
-    checkpoint_id: "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
-  }),
   step("minecraft_wiki", { action: "search", query: "a" }),
   step("player", { action: "get_info", agent: "a" }),
   step("player", { action: "get_info", agent_id: "a" }),
-  step("block_query", { op: "read", bounds: { min: at, max: at } }),
   step("scan", {
     action: "inspect",
     bounds: { min: at, max: at },
@@ -1457,6 +1452,44 @@ unsupportedCases.push(
     known: ["unsupported"],
   }))
 );
+
+/** Structures and exact reads as steps, given both ways. */
+const structure: JsonObject = {
+  origin: at,
+  regions: [{ x: 0, y: 0, z: 0, x2: 2, y2: 1, z2: 1, block: "gold_block" }],
+};
+const bounds = { min: at, max: { x: at.x + 2, y: at.y + 1, z: at.z + 1 } };
+const structureCases: Case[] = [
+  ok(
+    "sequence",
+    seq(
+      step("schematic", { action: "plan", ...structure }),
+      step("schematic", structure),
+      step("schematic", { action: "capture", bounds }),
+      step("block_query", { op: "read", bounds, format: "rle" }),
+      { tool: "block_query", type: "read", bounds },
+      { tool: "schematic", type: "capture", bounds },
+      { tool: "schematic", type: "place", ...structure },
+      { tool: "schematic", type: "execute", ...structure }
+    ),
+    { expect: "same" }
+  ),
+  ...[
+    step("schematic", {
+      action: "discard_checkpoint",
+      checkpoint_id: "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+    }),
+    step("schematic", { action: "capture", bounds, on_error: "stop" }),
+    step("schematic", { origin: at }),
+    step("schematic", { ...structure, regions: [] }),
+    step("block_query", { op: "read" }),
+    { tool: "schematic", type: "nope", ...structure },
+  ].map((bad): Case => ({
+    tool: "sequence",
+    args: seq(run("say a"), bad, run("say b")),
+    expect: "same",
+  })),
+];
 
 /** The `sequence` actions of the tools. */
 const own = (tool: string, steps: Json[], more: JsonObject = {}): JsonObject =>
@@ -2158,6 +2191,7 @@ const lanesOf: Record<Part, () => Lane[]> = {
     ...chunks("sequence", stepCases, 4),
     { groups: [["refused sequences", refusedCases]] },
     { groups: [["not in Blood", unsupportedCases]] },
+    { groups: [["structures", structureCases]] },
     { groups: [["the tools' own sequences", ownCases]] },
   ],
   lost: () => [

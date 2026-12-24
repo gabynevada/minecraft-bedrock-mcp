@@ -31,6 +31,7 @@ fn tool_list() -> str {
         tool_entry("player", PLAYER_DESCRIPTION, with_sequence(PLAYER_SCHEMA), false),
         tool_entry("persistent_data", PERSIST_DESCRIPTION, PERSIST_SCHEMA, false),
         tool_entry("build_shape", BUILD_DESCRIPTION, build_schema(), false),
+        tool_entry("schematic", SCHEMATIC_DESCRIPTION, SCHEMATIC_SCHEMA, false),
         tool_entry("system", SYSTEM_DESCRIPTION, system_schema(), false),
         tool_entry("camera", CAMERA_DESCRIPTION, camera_schema(), false),
         tool_entry("batch", BATCH_DESCRIPTION, BATCH_SCHEMA, false),
@@ -57,10 +58,9 @@ fn tool_reply(id: str, done: Outcome) -> Reply {
     rpc_result(id, "\"content\":[{\"type\":\"text\",\"text\":$text}$images],\"structuredContent\":$envelope,\"isError\":${!done.success}")
 }
 
-fn call(hub: Shared<Mutex<State>>, id: str, root: std.json.Cursor) -> Reply
+fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor) -> Reply
     needs { std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad }
 {
-    let params = root.field("params")?
     let name = params.field("name")?.as_str()?
     let args = member(params, "arguments") ?? std.json.Cursor.new("{}")
     let done = try { call_tool(hub, name, args)? } catch {
@@ -83,14 +83,16 @@ pub fn answer(hub: Shared<Mutex<State>>, body: [u8]) -> Reply needs { std.sys.Cl
         if root.kind()? != .Object { return rpc_error(400, "null", -32600, "Invalid request") }
         let method = root.field("method")?.as_str()?
         if member(root, "id") is .Some(given) { id = std.text.from_utf8_lossy(given.raw()?) }
-        let meta = root.field("params")?.field("_meta")?
+        // Large, so it is only read once.
+        let params = root.field("params")?
+        let meta = params.field("_meta")?
         if meta.field("io.modelcontextprotocol/protocolVersion")?.as_str()? != PROTOCOL {
             return rpc_error(400, id, -32022, "Unsupported protocol version")
         }
         match method {
             "server/discover" => rpc_result(id, "\"supportedVersions\":[\"$PROTOCOL\"],\"capabilities\":{\"tools\":{}},\"ttlMs\":0,\"cacheScope\":\"private\""),
             "tools/list" => rpc_result(id, "\"tools\":${tool_list()},\"ttlMs\":0,\"cacheScope\":\"private\""),
-            "tools/call" => call(hub, id, root)?,
+            "tools/call" => call(hub, id, params)?,
             _ => rpc_error(404, id, -32601, "Method not found"),
         }
     } catch {

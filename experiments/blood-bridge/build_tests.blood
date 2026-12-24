@@ -5,7 +5,7 @@ namespace bridge
 priv fn spot(x: f64, y: f64, z: f64) -> geometry.Point { geometry.Point { x, y, z } }
 
 priv fn some_work(fills: Vec<geometry.Cuboid>, features: Features) -> Work {
-    Work { hub_epoch: 0, features, fills: fills.clone(), block: "minecraft:stone", block_json: "\"minecraft:stone\"" }
+    Work { hub_epoch: 0, features, fills: fills.clone(), materials: [Material.of("minecraft:stone", "")] }
 }
 
 /// `n` separate fills of `length` blocks.

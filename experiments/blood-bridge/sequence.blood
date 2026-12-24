@@ -19,7 +19,7 @@ const SUMMARY_UNITS: u64 = 4096
 /// Seconds between two attempts at a step.
 const RETRY_WAIT: f64 = 0.5
 /// Tools of the TypeScript bridge that this one lacks.
-const MISSING_TOOLS: [str; 5] = ["agent", "agent_goal", "jobs", "schematic", "minecraft_wiki"]
+const MISSING_TOOLS: [str; 4] = ["agent", "agent_goal", "jobs", "minecraft_wiki"]
 
 // ── Schemas ────────────────────────────────────────────────────────────────
 
@@ -149,7 +149,7 @@ fn type_member(tool: str) -> TypeMember {
     match tool {
         "effects" | "entities" | "block_query" | "biome" | "sounds" => .Always("op"),
         "world" | "player" | "blocks" | "system" | "camera" | "scan" => .Always("action"),
-        "build_shape" => .UnlessExecute("action"),
+        "build_shape" | "schematic" => .UnlessExecute("action"),
         _ => .Unknown,
     }
 }

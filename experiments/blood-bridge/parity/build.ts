@@ -12,12 +12,22 @@
  * KNOWN with its reason, and one that no longer shows up fails the run too.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { resolve } from "node:path";
-import type { Task, TaskResult } from "../../../src/transport/pack-bridge.js";
-import { FakePack } from "../../../tests/helpers/fake-pack.js";
-import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
-import { startHarness } from "../../../tests/helpers/harness.js";
+import type { TaskResult } from "../../../src/transport/pack-bridge.js";
+import {
+  call,
+  type Capabilities,
+  type Json,
+  type JsonObject,
+  type Pair,
+  plainSchema,
+  readRetained,
+  type Result,
+  rpc,
+  type Script,
+  type Side,
+  startPair,
+} from "./bridges.js";
 import {
   compareGeometry,
   GEOMETRY_PARTS,
@@ -25,34 +35,12 @@ import {
 } from "./build-geometry.js";
 import { option } from "./harness.js";
 
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-type JsonObject = { [key: string]: Json };
-
-/** What the pack answers instead of its usual reply, given how many tasks of the
- * same type came before in this call. "silence" never answers, and "restart"
- * drops the connection while the caller waits. `restartAfter` drops it that
- * many milliseconds after the answer. */
-type Reply = Partial<TaskResult> & { restartAfter?: number };
-type Script = (
-  task: Task,
-  nth: number
-) => Reply | "silence" | "restart" | undefined;
-
 interface Case {
   args: JsonObject | string;
   /** `same` only requires that both bridges agree; generated cases use it. */
   expect: "success" | "failure" | "invalid" | "same";
   script?: Script;
   known?: keyof typeof KNOWN;
-}
-
-interface Result {
-  /** Set when the arguments were refused. */
-  invalid?: true;
-  envelope?: JsonObject;
-  tasks: JsonObject[];
-  /** Every block of the world, in the order in which it was first written. */
-  world: string[];
 }
 
 const KNOWN = {
@@ -115,268 +103,6 @@ const KNOWN = {
   }
 >;
 
-// ── Bridges and worlds ─────────────────────────────────────────────────────
-
-class ScriptedWorld extends FakeWorld {
-  script: Script | undefined;
-  restart: () => void = () => {};
-  private readonly counts = new Map<string, number>();
-
-  begin(script: Script | undefined): void {
-    this.script = script;
-    this.counts.clear();
-    this.stored.clear();
-  }
-  private get stored(): Map<string, { block: string; states: unknown }> {
-    return (this as unknown as { blocks: Map<string, never> }).blocks;
-  }
-  contents(): string[] {
-    return [...this.stored].map(
-      ([at, { block, states }]) => `${at} ${block} ${JSON.stringify(states)}`
-    );
-  }
-  override executeTask(task: Task): TaskResult {
-    const nth = this.counts.get(task.type) ?? 0;
-    this.counts.set(task.type, nth + 1);
-    const reply = this.script?.(task, nth);
-    if (!reply) return super.executeTask(task);
-    if (reply === "restart") this.restart();
-    // A reply for an unknown task is ignored, so the caller waits until it gives up.
-    if (typeof reply === "string")
-      return { id: "nobody", statusCode: 0, statusMessage: "" };
-    const { restartAfter, ...result } = reply;
-    if (restartAfter) setTimeout(() => this.restart(), restartAfter);
-    return { id: task.id, statusCode: 0, statusMessage: "", ...result };
-  }
-}
-
-interface Side {
-  name: string;
-  url: string;
-  token: string;
-  pack: FakePack;
-  world: ScriptedWorld;
-}
-
-const CURRENT = {
-  biomes: true,
-  blockWriteModes: true,
-  regionReadiness: true,
-  bulkBlockWrites: true,
-  smallWriteBatches: true,
-  guardedWrites: true,
-  regionReads: true,
-  regionRanges: true,
-  uniformRegions: true,
-};
-type Capabilities = Partial<Record<keyof typeof CURRENT, boolean>>;
-
-/** Registers as a pack with other capabilities than FakePack has. */
-async function say(baseUrl: string, change: Capabilities): Promise<void> {
-  const player = { name: "Gaby", uniqueId: "uid-Gaby", isLocalPlayer: true };
-  const response = await fetch(`${baseUrl}/api/hello`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      packVersion: "1.0.0",
-      worldName: "FakeWorld",
-      localPlayer: player,
-      players: [player],
-      capabilities: { ...CURRENT, ...change },
-    }),
-  });
-  assert.equal(response.status, 200);
-}
-
-async function connect(
-  name: string,
-  packPort: number,
-  mcpPort: number,
-  token: string,
-  change: Capabilities
-): Promise<Side> {
-  const baseUrl = `http://127.0.0.1:${packPort}`;
-  const world = new ScriptedWorld({ players: [makePlayer("Gaby")] });
-  world.restart = () => {
-    void fetch(`${baseUrl}/api/disconnect`, { method: "POST", body: "{}" });
-  };
-  const pack = new FakePack({ baseUrl, world, pollIntervalMs: 3 });
-  await pack.start();
-  await say(baseUrl, change);
-  await pack.drain();
-  return { name, url: `http://127.0.0.1:${mcpPort}/mcp`, token, pack, world };
-}
-
-async function freePorts(): Promise<[number, number]> {
-  // Hold both probes open together so the ports differ.
-  const probes = [createServer(), createServer()];
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, fail) => {
-          probe.once("error", fail);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(
-    probes.map((probe) => new Promise((done) => probe.close(done)))
-  );
-  return [ports[0]!, ports[1]!];
-}
-
-async function startPair(executable: string, change: Capabilities) {
-  const harness = await startHarness({ pollIntervalMs: 5 });
-  await harness.pack.stop();
-  const ts = await connect(
-    "TypeScript",
-    harness.packPort,
-    harness.mcpPort,
-    // startHarness puts its token here.
-    process.env["MCP_BRIDGE_TOKEN"]!,
-    change
-  );
-  const [packPort, mcpPort] = await freePorts();
-  const token = "parity-token";
-  const server = Bun.spawn(
-    [executable, `--port=${packPort}`, `--mcp-port=${mcpPort}`],
-    {
-      env: { ...process.env, MCP_BRIDGE_TOKEN: token },
-      stdout: "ignore",
-      stderr: "ignore",
-    }
-  );
-  for (let i = 0; ; i++) {
-    const ready = await fetch(`http://127.0.0.1:${packPort}/api/status`).then(
-      (r) => r.ok,
-      () => false
-    );
-    if (ready) break;
-    assert(i < 200 && server.exitCode === null, "Blood did not start");
-    await Bun.sleep(25);
-  }
-  const blood = await connect("Blood", packPort, mcpPort, token, change);
-  const disconnect = () => Promise.all([ts.pack.stop(), blood.pack.stop()]);
-  const stop = async () => {
-    await disconnect();
-    await harness.stop();
-    server.kill("SIGTERM");
-    assert.equal(await server.exited, 0, "Blood did not shut down cleanly");
-  };
-  return { ts, blood, disconnect, stop };
-}
-type Pair = Awaited<ReturnType<typeof startPair>>;
-
-// ── Calls ──────────────────────────────────────────────────────────────────
-
-async function rpc(side: Side, method: string, params: string): Promise<Json> {
-  const name = /^"(?:name|uri)":"([^"]*)",/.exec(params)?.[1];
-  const response = await fetch(side.url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      Authorization: `Bearer ${side.token}`,
-      "MCP-Protocol-Version": "2026-07-28",
-      "Mcp-Method": method,
-      ...(name ? { "Mcp-Name": name } : {}),
-    },
-    body: `{"jsonrpc":"2.0","id":1,"method":"${method}","params":{${params}"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"parity","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}`,
-  });
-  const text = await response.text();
-  assert.equal(response.status, 200, `${side.name}: ${text}`);
-  const line = text.trimStart().startsWith("{")
-    ? text
-    : text
-        .split(/\r?\n/)
-        .find((l) => l.startsWith("data:") && l.length > 6)!
-        .slice(5);
-  const reply = JSON.parse(line) as { result?: Json };
-  assert(reply.result, `${side.name}: ${line}`);
-  return reply.result;
-}
-
-/** Joins the pages of a result that the TypeScript bridge kept as a resource. */
-async function readRetained(side: Side, index: string): Promise<JsonObject> {
-  const read = async (uri: string) => {
-    const result = (await rpc(side, "resources/read", `"uri":"${uri}",`)) as {
-      contents: Array<{ text: string }>;
-    };
-    return JSON.parse(result.contents[0]!.text) as JsonObject;
-  };
-  let text = "";
-  let next: Json = (await read(index))["first"]!;
-  while (typeof next === "string") {
-    const page = await read(next);
-    text += page["chunk"] as string;
-    next = page["next"]!;
-  }
-  return JSON.parse(text) as JsonObject;
-}
-
-async function call(side: Side, c: Case): Promise<Result> {
-  side.pack.clearLog();
-  side.world.begin(c.script);
-  const args = typeof c.args === "string" ? c.args : JSON.stringify(c.args);
-  const result = (await rpc(
-    side,
-    "tools/call",
-    `"name":"build_shape","arguments":${args},`
-  )) as {
-    isError?: boolean;
-    structuredContent?: JsonObject;
-    content: Array<{ text: string }>;
-  };
-  const names: string[] = [];
-  const tasks = side.pack.tasksSeen
-    .map((task) => structuredClone(task) as unknown as JsonObject)
-    // The TypeScript bridge greets a pack that comes back.
-    .filter(({ cmd }) => typeof cmd !== "string" || !cmd.startsWith("say §"));
-  for (const task of tasks) {
-    delete task["id"];
-    if (typeof task["cmd"] !== "string") continue;
-    // The names of ticking areas differ, but each must be removed again.
-    task["cmd"] = task["cmd"].replace(/\bmcpld_[a-z0-9]+_[a-z0-9]+$/, (n) => {
-      if (!names.includes(n)) names.push(n);
-      return `AREA_${names.indexOf(n)}`;
-    });
-  }
-  const world = side.world.contents();
-  const envelope = result.structuredContent;
-  if (!envelope) {
-    assert.equal(result.isError, true, `${side.name} gave no result object`);
-    assert.match(
-      result.content[0]!.text,
-      /^Input validation error: Invalid arguments for tool build_shape: /
-    );
-    return { invalid: true, tasks, world };
-  }
-  assert.deepEqual(JSON.parse(result.content[0]!.text), envelope);
-  assert.equal(result.isError, envelope["success"] !== true);
-  return { envelope, tasks, world };
-}
-
-/** Replaces references with what they point to. */
-function plainSchema(node: Json, defs: JsonObject): Json {
-  if (Array.isArray(node)) return node.map((item) => plainSchema(item, defs));
-  if (!node || typeof node !== "object") return node;
-  const { $ref, $defs: _defs, ...own } = node;
-  const target =
-    typeof $ref === "string"
-      ? defs[$ref.slice($ref.lastIndexOf("/") + 1)]!
-      : undefined;
-  return {
-    ...(target ? (plainSchema(target, defs) as JsonObject) : {}),
-    ...Object.fromEntries(
-      Object.entries(own).map(([key, value]) => [key, plainSchema(value, defs)])
-    ),
-  };
-}
-
 async function compareListing({ ts, blood }: Pair): Promise<void> {
   const [theirs, ours] = await Promise.all(
     [ts, blood].map(async (side) => {
@@ -393,11 +119,7 @@ async function compareListing({ ts, blood }: Pair): Promise<void> {
   assert.deepEqual(b, a, "input schema");
   assert.deepEqual(ours!["annotations"], theirs!["annotations"]);
   assert.equal(ours!["title"], theirs!["title"]);
-  // Blood has no schematic tool to point to.
-  const extra = " Use schematic for mixed materials and block states.";
-  const text = theirs!["description"] as string;
-  assert(text.endsWith(extra));
-  assert.equal(ours!["description"], text.slice(0, -extra.length));
+  assert.equal(ours!["description"], theirs!["description"]);
 }
 
 // ── Written cases ──────────────────────────────────────────────────────────
@@ -1215,7 +937,8 @@ async function compare(
   for (const c of cases) {
     const args = typeof c.args === "string" ? c.args : JSON.stringify(c.args);
     try {
-      const [a, b] = await Promise.all([call(ts, c), call(blood, c)]);
+      const run = (side: Side) => call(side, "build_shape", c.args, c.script);
+      const [a, b] = await Promise.all([run(ts), run(blood)]);
       const kind = a.invalid
         ? "invalid"
         : a.envelope!["success"] === true
@@ -1332,8 +1055,7 @@ async function compareTool(executable: string): Promise<boolean> {
     if (!count) failures.push(`Known difference ${name} no longer occurs`);
   }
   console.log(
-    "- The tool description does not point to `schematic`, which Blood lacks.\n" +
-      "- Ticking-area names differ. The script checks that each bridge removes what it added."
+    "- Ticking-area names differ. The script checks that each bridge removes what it added."
   );
   for (const failure of failures) console.error(`\nMISMATCH ${failure}`);
   const total = kinds.success + kinds.failure + kinds.invalid;

@@ -38,6 +38,20 @@ pub fn Fields.raw(f: Fields, name: str) -> Option<str> {
     .None
 }
 
+/// [[Fields.raw]] without a copy, for long values.
+pub fn Fields.view(f: Fields, name: str) -> Option<view str> from { f } {
+    f.values.get_view(f.names.find_index({ n => n == name }) ?? return .None)
+}
+
+fn Fields.need_view(f: Fields, name: str) -> view str from { f } fails { BadArgs } {
+    match f.view(name) {
+        .Some(text) => text,
+        .None => fail BadArgs { why: "$name: Required" },
+    }
+}
+
+fn Fields.has_any(f: Fields, names: [str]) -> bool { f.names.any({ n => index_in(names, n).is_some() }) }
+
 /// Copies every member of the object in `text`, like `{...f, ...text}`.
 pub fn Fields.merge(mut f: Fields, text: [u8]) fails { std.json.Bad } {
     let c = std.json.Cursor.new(text)
@@ -170,6 +184,7 @@ fn is_id_part(part: str, slash: bool) -> bool {
 /// Writes a finite number the way JavaScript's `String(x)` does: `1`, `0.000001`, `1e-7`, `1e+21`.
 pub fn js_number(x: f64) -> str {
     if x == 0.0 { return "0" }
+    if x.abs() < 1.0e15 && std.f64.trunc(x) == x { return "${x.to_i64()}" }
     // Blood prints the same shortest digits, but places the point and the exponent differently.
     let shown: str = "$x"
     let out: str = ""
@@ -222,11 +237,82 @@ pub fn js_number(x: f64) -> str {
     out
 }
 
-/// The same members in byte order of their names.
+/// The JSON text of a string as `JSON.stringify` writes it, given any JSON text of it.
+fn plain_json_text(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let value = std.json.Cursor.new(raw).as_str() catch { std.json.Bad { .. } => return raw.clone() }
+    std.json.encode(value)
+}
+
+/// The order of ASCII characters in `localeCompare`. Those left out do not count.
+const LOCALE_ORDER: str = "\t\n\u{b}\u{c}\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// The rank of every byte in [[LOCALE_ORDER]], from 1. A capital ranks as its small letter, and bytes
+/// beyond ASCII come last, in their own order.
+const LOCALE_RANKS: [u16; 256] = locale_ranks()
+
+fn locale_ranks() -> [u16; 256] {
+    let ranks: [u16; 256] = [0; 256]
+    for i in 0..LOCALE_ORDER.len() { ranks[LOCALE_ORDER.byte(i).to_u64()] = i.to_u16() + 1 }
+    let (big, small): (u64, u64) = ('A', 'a')
+    for c in 0..26u64 { ranks[big + c] = ranks[small + c] }
+    for c in 128..256u64 { ranks[c] = c.to_u16() }
+    ranks
+}
+
+/// Compares two names as `a.localeCompare(b)` does, if they are ASCII: small letters come before
+/// capitals, but only between names that are otherwise the same.
+fn compare_names(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    let capitals: Ordering = .Equal
+    loop {
+        while i < a.len() && LOCALE_RANKS[a.byte(i).to_u64()] == 0 { i += 1 }
+        while j < b.len() && LOCALE_RANKS[b.byte(j).to_u64()] == 0 { j += 1 }
+        if i == a.len() || j == b.len() { break }
+        let one = a.byte(i)
+        let other = b.byte(j)
+        if one != other {
+            let order = LOCALE_RANKS[one.to_u64()].cmp(LOCALE_RANKS[other.to_u64()])
+            if order != .Equal { return order }
+            if capitals == .Equal { capitals = other.cmp(one) }
+        }
+        i += 1
+        j += 1
+    }
+    if i < a.len() { return .Greater }
+    if j < b.len() { return .Less }
+    capitals
+}
+
+/// The number that a member name is to JavaScript, which lists such members first.
+fn array_index(name: str) -> Option<u64> {
+    if name.len() == 0 || name.len() > 10 || (name.len() > 1 && name.byte(0) == '0') { return .None }
+    let n: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < 4_294_967_295 { .Some(n) } else { .None }
+}
+
+/// The members in the order that a JavaScript object gives them.
+fn Fields.listed(f: Fields) -> Fields {
+    if !f.names.any({ n => array_index(n).is_some() }) { return f.clone() }
+    let first = f.names.filter({ n => array_index(n).is_some() })
+    first.sort_by({ a, b => (array_index(a) ?? 0).cmp(array_index(b) ?? 0) })
+    let out = Fields {}
+    for name in first { out.set(name, f.raw(name) ?? "null") }
+    for name in f.names { if array_index(name).is_none() { out.set(name, f.raw(name) ?? "null") } }
+    out
+}
+
+/// The same members in the order in which TypeScript sorts the states of a block.
 pub fn Fields.sorted(f: Fields) -> Fields {
     let names = f.names.clone()
-    names.sort()
+    names.sort_by({ a, b => compare_names(a, b) })
     let out = Fields {}
     for name in names { out.set(name, f.raw(name) ?? "null") }
-    out
+    out.listed()
 }

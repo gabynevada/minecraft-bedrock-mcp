@@ -1,0 +1,278 @@
+/// Block states for `schematic`: the usual ones of each block, and how they turn with a structure.
+/// Ported from `src/scan/materials.ts` and `src/tools/core/schematic-transform.ts`.
+///
+/// A state is a member of a [[Fields]]. Its JSON text is the one that `JSON.stringify` writes, so
+/// that equal texts mean equal values.
+namespace bridge
+
+/// Something that went wrong before or during a placement.
+struct Halted { why: str }
+
+// ── Usual states ───────────────────────────────────────────────────────────
+
+/// How many blocks one task may ask about, how many such tasks may wait at once, and how many
+/// answers are kept.
+const DEFAULTS_BATCH: u64 = 64
+const DEFAULTS_WINDOW: u64 = 4
+const MAX_USUAL_STATES: u64 = 512
+/// How much of [[POLL_BUDGET]] such a task takes.
+const DEFAULTS_COST: u64 = 10
+
+/// The states that a block has unless told otherwise.
+struct UsualStates { block: str, states: Fields }
+
+/// Finds the usual states of every block, in the order given. Asks the pack for those it does not
+/// know, and keeps them until the world goes away.
+fn look_up_defaults(w: Work, hub: Shared<Mutex<State>>, blocks: Vec<str>) -> Map<str, Fields> needs { std.sys.Clock } fails { Halted } {
+    let known: Map<str, Fields> = Map.new<str, Fields>()
+    let missing: Vec<str> = []
+    Shared.with_mutex(hub, { h =>
+        for block in blocks {
+            if known.contains(block) || missing.contains(block) { continue }
+            match h.usual_states.find_index({ u => u.block == block }) {
+                .Some(i) => known.insert(block.clone(), h.usual_states[i].states.clone()),
+                .None => missing.push(block.clone()),
+            }
+        }
+    })
+    let size = if w.features.material_defaults { DEFAULTS_BATCH } else { 1 }
+    let found: Vec<UsualStates> = []
+    let at: u64 = 0
+    while at < missing.len() {
+        // A window at a time. All of it is awaited, even after a failure.
+        let ids: Vec<Result<str, Unconfirmed>> = []
+        let batches: Vec<Vec<str>> = []
+        while ids.len() < DEFAULTS_WINDOW && at < missing.len() {
+            let batch = missing.slice(at, std.num.min(at + size, missing.len()))
+            at += batch.len()
+            let task = defaults_task(batch, w.features.material_defaults)
+            ids.push(try { Result<str, Unconfirmed>.Ok(w.start(hub, task, DEFAULTS_COST)?) } catch { why => .Err(why) })
+            batches.push(move batch)
+        }
+        let problem = ""
+        for i in 0..ids.len() {
+            try {
+                let id = match ids[i] {
+                    .Ok(id) => id.clone(),
+                    .Err(why) => fail why.clone(),
+                }
+                let got = w.finish(hub, id)?
+                let states = read_defaults(got, batches[i], w.features.material_defaults) ?? fail Unconfirmed {
+                    why: "Runtime defaults unavailable for ${std.text.join(batches[i], ", ")}; transformation/checkpoint placement refused"
+                }
+                for k in 0..states.len() { found.push(UsualStates { block: batches[i][k].clone(), states: states[k].clone() }) }
+            } catch { Unconfirmed { why } => if problem.len() == 0 { problem = why.clone() } }
+        }
+        if w.world_changed(hub) { fail Halted { why: WORLD_CHANGED } }
+        if problem.len() > 0 { fail Halted { why: problem } }
+    }
+    Shared.with_mutex(hub, { mut h =>
+        for u in found {
+            // Answers from a world that has gone since are used, but not kept.
+            if h.epoch != w.hub_epoch { break }
+            if h.usual_states.any({ old => old.block == u.block }) { continue }
+            if h.usual_states.len() >= MAX_USUAL_STATES { h.usual_states.drop_front(1) }
+            h.usual_states.push(u.clone())
+        }
+    })
+    for u in move found { known.insert(u.block.clone(), u.states.clone()) }
+    known
+}
+
+fn defaults_task(batch: Vec<str>, together: bool) -> str {
+    let names = std.text.join(batch.map({ block => std.json.encode(block) }), ",")
+    if together { return "\"type\":\"blockQueryOp\",\"op\":\"defaults\",\"blockTypes\":[$names]" }
+    "\"type\":\"blockQueryOp\",\"op\":\"describe\",\"blockType\":$names"
+}
+
+/// The states in the answer about `batch`, or `None` when it is not a valid one.
+fn read_defaults(got: Answer, batch: Vec<str>, together: bool) -> Option<Vec<Fields>> {
+    if number_in(got.raw, "statusCode") != .Some(0.0) { return .None }
+    let doc = std.json.Doc.parse(got.data) catch { std.json.Bad { .. } => return .None }
+    let data = doc.root()
+    if !together {
+        if data.get("block") is .Some(id) && !id.is_null() && id.as_str() != .Some(batch[0].clone()) { return .None }
+        return .Some([usual_states_in(data.get("example")?)?])
+    }
+    let rows = data.get("defaults")?
+    if !rows.is_array() || rows.len() != batch.len() { return .None }
+    let out: Vec<Fields> = []
+    let items = rows.elems()
+    while items.next(rows) is .Some(row) {
+        if row.get("block")?.as_str() != .Some(batch[out.len()].clone()) { return .None }
+        out.push(usual_states_in(row)?)
+    }
+    .Some(out)
+}
+
+fn usual_states_in(row: std.json.DocNode) -> Option<Fields> {
+    let states = row.get("states")?
+    if !states.is_object() { return .None }
+    let found = read_states(std.text.from_utf8_lossy(states.raw_bytes()), "states") catch { BadArgs { .. } => return .None }
+    .Some(found.sorted())
+}
+
+// ── Values ─────────────────────────────────────────────────────────────────
+
+/// `typeof` of a state: `s`, `n` or `b`.
+fn state_type(value: str) -> u8 {
+    match value.byte(0) {
+        '"' => 's',
+        't' | 'f' => 'b',
+        _ => 'n',
+    }
+}
+
+/// `String(value)` of a state.
+fn state_text(value: str) -> str { std.json.Cursor.new(value).as_str() catch { std.json.Bad { .. } => value.clone() } }
+
+/// Whether JavaScript takes a state for true.
+fn is_truthy(value: str) -> bool { value != "false" && value != "0" && value != "\"\"" }
+
+/// The place of a state that is a whole number below `count`.
+fn state_index(value: Option<str>, count: u64) -> Option<u64> {
+    let n = std.num.parse_u64(value?) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if n < count { .Some(n) } else { .None }
+}
+
+fn index_in(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+// ── Doors ──────────────────────────────────────────────────────────────────
+
+const CLOCKWISE: [str; 4] = ["north", "east", "south", "west"]
+const CARDINAL: str = "minecraft:cardinal_direction"
+
+fn is_door(block: str) -> bool { block.ends_with("_door") }
+
+/// What each `direction` of a door means. New games also give a cardinal direction, and the usual
+/// pair says which number goes with which.
+fn door_directions(states: Fields) -> Option<Vec<str>> {
+    let direction = state_index(states.raw("direction"), 4)?
+    let given = states.raw(CARDINAL)?
+    if state_type(given) != 's' { return .None }
+    let cardinal = index_in(CLOCKWISE, state_text(given))?
+    let offset = cardinal + 4 - direction
+    .Some(Vec.from_fn<str>(4, { i => CLOCKWISE[(offset + i) % 4].clone() }))
+}
+
+/// The usual states with those supplied. Either name for the direction of a door sets the other too.
+fn merge_states(block: str, usual: Fields, supplied: Fields) -> Fields fails { Halted } {
+    for i in 0..supplied.names.len() {
+        let name = supplied.names[i]
+        let expected = usual.raw(name) ?? ""
+        if expected == "" || state_type(expected) != state_type(supplied.values[i]) {
+            fail Halted { why: "Unknown or incorrectly typed state $name on $block" }
+        }
+    }
+    let merged = usual.clone()
+    for i in 0..supplied.names.len() { merged.set(supplied.names[i], supplied.values[i]) }
+    if !is_door(block) { return merged }
+    let directions = door_directions(usual) ?? return merged
+    let cardinal = state_text(merged.raw(CARDINAL) ?? "\"\"")
+    let known = index_in(directions, cardinal)
+    let direction = state_index(merged.raw("direction"), 4)
+    if direction is .None || known is .None { fail Halted { why: "Invalid door direction alias on $block" } }
+    let facing = direction ?? 0
+    let by_name = supplied.raw(CARDINAL) is .Some(_)
+    let by_number = supplied.raw("direction") is .Some(_)
+    if by_name && by_number && directions[facing] != cardinal {
+        fail Halted { why: "Conflicting direction and $CARDINAL on $block" }
+    }
+    if by_name && !by_number { merged.set("direction", "${known ?? 0}") } else { merged.set_str(CARDINAL, directions[facing]) }
+    merged
+}
+
+// ── Turning ────────────────────────────────────────────────────────────────
+
+/// States that stay as they are when a structure turns.
+const FIXED_STATES: [str; 25] = [
+    "upside_down_bit", "upper_block_bit", "open_bit", "door_hinge_bit", "minecraft:vertical_half", "vertical_half",
+    "top_slot_bit", "waterlogged", "waterlogged_bit", "persistent_bit", "update_bit", "powered_bit", "age", "age_bit",
+    "moisturized_amount", "growth", "lit", "active", "active_bit", "infiniburn_bit", "color", "stone_slab_type",
+    "stone_slab_type_2", "stone_slab_type_3", "stone_slab_type_4",
+]
+
+/// The direction that `name` becomes.
+fn turn_direction(q: geometry.Quarter, name: str) -> Option<str> {
+    let (x, z): (i64, i64) = match name {
+        "east" => (1, 0),
+        "west" => (-1, 0),
+        "south" => (0, 1),
+        "north" => (0, -1),
+        "up" | "down" => return .Some(name.clone()),
+        _ => return .None,
+    }
+    let (a, b) = q.vector(x, z)
+    .Some(if a > 0 { "east" } else if a < 0 { "west" } else if b > 0 { "south" } else { "north" })
+}
+
+/// Turns a direction that is a number, given what the numbers mean.
+fn turn_facing(q: geometry.Quarter, value: str, names: [str], key: str, block: str) -> str fails { Halted } {
+    let i = state_index(.Some(value.clone()), names.len()) ?? fail Halted { why: "Unsupported $key value on $block" }
+    let turned = turn_direction(q, names[i]) ?? names[i].clone()
+    "${index_in(names, turned) ?? i}"
+}
+
+/// Turns the states of a block. One whose meaning is not known stops the placement before any block
+/// is written.
+fn turn_states(q: geometry.Quarter, block: str, states: Fields) -> Fields fails { Halted } {
+    if !block.starts_with("minecraft:") { fail Halted { why: "Transforms do not support custom block $block" } }
+    let out = states.clone()
+    let stairs = block.ends_with("_stairs")
+    let door = is_door(block)
+    let mirrored = q.mirror_x || q.mirror_z
+    for i in 0..states.names.len() {
+        let key = states.names[i]
+        let value = states.values[i]
+        let turned: str = match key {
+            "pillar_axis" => match state_text(value) {
+                "x" => if q.quarters % 2 == 1 { "\"z\"" } else { value.clone() },
+                "z" => if q.quarters % 2 == 1 { "\"x\"" } else { value.clone() },
+                "y" => value.clone(),
+                _ => fail Halted { why: "Unsupported pillar axis on $block" },
+            },
+            "minecraft:cardinal_direction" | "cardinal_direction" | "minecraft:facing_direction" => {
+                let name = state_text(value)
+                std.json.encode(turn_direction(q, name) ?? fail Halted { why: "Unsupported direction $name on $block" })
+            },
+            "facing_direction" => turn_facing(q, value, ["down", "up", "north", "south", "west", "east"], key, block)?,
+            "weirdo_direction" if stairs => turn_facing(q, value, ["east", "west", "south", "north"], key, block)?,
+            "minecraft:corner" if stairs => turn_corner(value, mirrored, block)?,
+            "direction" if door => {
+                let usual: Vec<str> = ["east", "south", "west", "north"]
+                turn_facing(q, value, door_directions(states) ?? move usual, key, block)?
+            },
+            "door_hinge_bit" if mirrored => match value {
+                "true" => "false",
+                "false" => "true",
+                _ => fail Halted { why: "Unsupported door hinge value on $block" },
+            },
+            _ => {
+                if index_in(FIXED_STATES, key) is .None && !key.ends_with("_type") {
+                    fail Halted {
+                        why: "Transform unsupported for state $key on $block; place without a transform or provide a supported block"
+                    }
+                }
+                value.clone()
+            },
+        }
+        out.values[i] = move turned
+    }
+    out
+}
+
+/// Left and right are relative to where stairs face, so only a mirror swaps them.
+fn turn_corner(value: str, mirrored: bool, block: str) -> str fails { Halted } {
+    let other = match value {
+        "\"none\"" => "none",
+        "\"inner_left\"" => "inner_right",
+        "\"inner_right\"" => "inner_left",
+        "\"outer_left\"" => "outer_right",
+        "\"outer_right\"" => "outer_left",
+        _ => fail Halted { why: "Unsupported stair corner ${state_text(value)} on $block" },
+    }
+    if mirrored { quoted(other) } else { value.clone() }
+}

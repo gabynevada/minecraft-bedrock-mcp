@@ -235,7 +235,7 @@ const KNOWN_DIFFERENCES = {
   },
   unsupported: {
     reason:
-      "block_query `read`, spawns without owned:true (which run as pack jobs) and the managed-player selectors `agent` and `agent_id` are out of scope. Blood neither advertises nor accepts them.",
+      "Spawns without owned:true (which run as pack jobs) and the managed-player selectors `agent` and `agent_id` are out of scope. Blood neither advertises nor accepts them.",
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts this call");
       assert(blood.invalid, "Blood refuses this call");
@@ -263,12 +263,7 @@ const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
   effects: [],
   sounds: [],
   blocks: [],
-  block_query: [
-    [
-      ", read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. Use format:rle to omit advisory cells and regions. For spatial summaries and building-site checks use scan.",
-      ".",
-    ],
-  ],
+  block_query: [],
   look: [
     [
       " Use it to check a room from inside, a view from a window, or how a build looks from where someone will stand. For overhead/plan/elevation views use `scan`.",
@@ -651,17 +646,12 @@ function membersOf(schema: JsonObject): JsonObject {
   return all;
 }
 
-/** Whether a branch is for a bulk read or a managed player. */
+/** Whether a branch is for a managed player. */
 function isUnsupported(branch: Json): boolean {
-  const { properties, required } = (branch ?? {}) as {
-    properties?: Record<string, JsonObject>;
-    required?: Json[];
-  };
-  const op = (properties?.["action"] ?? properties?.["op"])?.["const"];
+  const { required } = (branch ?? {}) as { required?: Json[] };
   return (
-    op === "read" ||
-    (Array.isArray(required) &&
-      (required.includes("agent") || required.includes("agent_id")))
+    Array.isArray(required) &&
+    (required.includes("agent") || required.includes("agent_id"))
   );
 }
 
@@ -713,10 +703,9 @@ async function compareTools(ts: Side, blood: Side): Promise<number> {
   const list = async (side: Side) =>
     ((await rpc(side, "tools/list", "")) as { tools: JsonObject[] }).tools;
   const [theirs, all] = await Promise.all([list(ts), list(blood)]);
-  // scan.ts and build.ts compare those tools. sequence.ts compares the calls of the last four.
-  const ours = all.filter(
-    (tool) => tool["name"] !== "scan" && tool["name"] !== "build_shape"
-  );
+  // Scripts of their own compare these. sequence.ts compares the calls of the last four.
+  const elsewhere = ["scan", "build_shape", "schematic"];
+  const ours = all.filter((tool) => !elsewhere.includes(words(tool["name"])));
   assert.deepEqual(
     new Set(ours.map((tool) => tool["name"])),
     new Set(Object.keys(DESCRIPTION_EDITS))
@@ -1309,11 +1298,6 @@ const queryCases: Case[] = [
     "block_query",
     { op: "find", from: at, to: at, blockType: "stone" },
     { script: only("blockQueryOp", refuse("")) }
-  ),
-  ok(
-    "block_query",
-    { op: "read", bounds: { min: at, max: at } },
-    { known: "unsupported" }
   ),
   ...invalid(
     "block_query",

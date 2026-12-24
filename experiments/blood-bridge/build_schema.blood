@@ -1,7 +1,7 @@
 /// The advertised schemas and descriptions of `build_shape`, as the TypeScript bridge gives them.
 namespace bridge
 
-const BUILD_DESCRIPTION: str = "Build geometric shapes with optimized placement and chunk loading. Choose shape and pass its parameters in params. action:\"describe\" returns the selected shape's exact parameter schema without changing the world. Default action is build. Example: {shape:\"sphere\",params:{centerX:0,centerY:70,centerZ:0,radius:4,material:\"stone\"}}. Cube/line use x1,y1,z1,x2,y2,z2; other shapes have shape-specific radii, heights or control points."
+const BUILD_DESCRIPTION: str = "Build geometric shapes with optimized placement and chunk loading. Choose shape and pass its parameters in params. action:\"describe\" returns the selected shape's exact parameter schema without changing the world. Default action is build. Example: {shape:\"sphere\",params:{centerX:0,centerY:70,centerZ:0,radius:4,material:\"stone\"}}. Cube/line use x1,y1,z1,x2,y2,z2; other shapes have shape-specific radii, heights or control points. Use schematic for mixed materials and block states."
 
 /// The shapes, in the order of the schema.
 const SHAPES: [str; 10] = ["cube", "line", "sphere", "cylinder", "ellipsoid", "torus", "helix", "bezier", "paraboloid", "hyperboloid"]
