@@ -128,6 +128,16 @@ export async function prepareCombatant(
     recovery.next_resupply_at = Date.now() + RESUPPLY_COOLDOWN_MS;
   }
 }
+/** End a registration after a session. A pack that is away cannot answer, but
+ * the registration expires there by itself, and the session's own result with
+ * its action count must not be lost. */
+export async function revoke(end: () => Promise<unknown>): Promise<void> {
+  try {
+    await end();
+  } catch {
+    /* It expires with its lease. */
+  }
+}
 export interface Totals {
   actions: number;
   decisions: number;
@@ -158,7 +168,6 @@ export async function runSessions(
     try {
       result = await o.session(total);
     } catch (e) {
-      if (!o.persistent) throw e;
       if (run.signal.aborted)
         return {
           state: "cancelled",
@@ -166,6 +175,7 @@ export async function runSessions(
           ...total,
           elapsedMs: Date.now() - started,
         };
+      if (!o.persistent) throw e;
       result = {
         state: "needs_plan",
         reason: e instanceof Error ? e.message : o.unavailable,
