@@ -101,17 +101,16 @@ fn Edit.write(e: Edit, hub: Shared<Mutex<State>>, link: Link) -> f64 needs { std
     number_in(need_data(got, BLOCKS_ERROR)?, "placed") ?? fail failed("$BLOCKS_ERROR$BAD_RESULT")
 }
 
+/// The connection was lost before anything was written.
+fn edit_not_started() -> Outcome { not_started("$BLOCKS_ERROR$WORLD_CHANGED", "WORLD_CHANGED", false) }
+
 /// Writes while the area is held. New chunks can take seconds to come up, so a write that the pack
 /// refused is tried again. One with an unknown effect never is, and neither is one without an area.
 fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>, link: Link, held: bool) -> f64 needs { std.sys.Clock } fails { Outcome } {
     let last = failed("")
     for wait_s in [0.0f64, 0.8, 1.5, 2.5, 4.0] {
-        if !link.sleep(hub, wait_s) { fail failed("$BLOCKS_ERROR$WORLD_CHANGED") }
-        try {
-            let placed = e.write(hub, link)?
-            if link.is_over(hub) { fail failed("$BLOCKS_ERROR$WORLD_CHANGED") }
-            return placed
-        } catch { refused => last = refused }
+        if !link.sleep(hub, wait_s) { fail if wait_s == 0.0 { edit_not_started() } else { failed("$BLOCKS_ERROR$WORLD_CHANGED") } }
+        try { return e.write(hub, link)? } catch { refused => last = refused }
         if !held || last.outcome == "unknown" { break }
     }
     fail last
@@ -121,7 +120,7 @@ fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>, link: Link, held: bool) -
 /// Without the area the write still goes ahead, once.
 fn Edit.run(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } fails { Outcome } {
     let link = current_link(hub)
-    let area = AreaBox.between(e.from, e.to).hold(hub, link) catch { WorldChanged {} => fail failed("$BLOCKS_ERROR$WORLD_CHANGED") }
+    let area = AreaBox.between(e.from, e.to).hold(hub, link) catch { WorldChanged {} => fail edit_not_started() }
     let result = try { Result<f64, Outcome>.Ok(e.write_held(hub, link, area.held)?) } catch {
         why => .Err(why),
     }

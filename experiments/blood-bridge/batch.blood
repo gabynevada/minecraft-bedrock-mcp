@@ -189,7 +189,13 @@ fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bo
     let made = j.request(hub, if whole { "submit" } else { "create" }, about, if whole { pages[0].clone() } else { "" })
     if !made.success {
         // A submission without an answer may have started work.
-        if whole && made.message.starts_with(JOB_ERROR) { let _ = j.request(hub, "cancel", "", "") }
+        if whole && made.message.starts_with(JOB_ERROR) {
+            let _ = j.request(hub, "cancel", "", "")
+            return made
+        }
+        // Without a job no command runs. A full scheduler has room again later.
+        if made.outcome == "" { made.outcome = "not_started" }
+        if made.retryable is .None { made.retryable = .Some(made.message.contains("JOB_CAPACITY")) }
         return made
     }
     let result = try { j.finish(hub, commands, if whole { [] } else { pages }, made)? } catch {

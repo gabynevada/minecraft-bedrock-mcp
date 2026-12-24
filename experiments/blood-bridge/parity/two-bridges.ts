@@ -570,60 +570,6 @@ export function hideReceipts(ts: JsonObject, blood: JsonObject): JsonObject[] {
   ];
 }
 
-/** What a comparison knows about one call. */
-interface Compared {
-  envelope?: JsonObject;
-  tasks: JsonObject[];
-}
-const stepsOf = ({ envelope }: Compared): JsonObject[] => {
-  const { results } = (envelope?.["data"] ?? {}) as { results?: Json };
-  return Array.isArray(results) ? (results as JsonObject[]) : [];
-};
-/** Whether the last step of a sequence is a spawn whose result became a cancellation. */
-const endsHidden = (ts: Compared): boolean => {
-  const last = stepsOf(ts).at(-1);
-  return (
-    last?.["tool"] === "entities" && last["message"] === "Sequence cancelled"
-  );
-};
-
-/** An accepted difference that the calls of several scripts can show. */
-export const hiddenOutcome = {
-  reason:
-    "A TypeScript bug: when the connection is lost during a free spawn, TypeScript throws away what it knows and reports an exception without an outcome, or a cancelled step. Blood reports the outcome, as both do for `batch`.",
-  applies: (ts: Compared): boolean =>
-    ts.envelope?.["message"] ===
-      "Tool execution exception: World connection changed" || endsHidden(ts),
-  settle: (ts: Compared, blood: Compared): void => {
-    let told = blood.envelope!;
-    if (endsHidden(ts)) {
-      const [theirs, ours] = [stepsOf(ts), stepsOf(blood)];
-      told = ours.at(-1)!;
-      assert.equal(ours.length, theirs.length);
-      assert.deepEqual(ours.slice(0, -1), theirs.slice(0, -1));
-      assert.equal(
-        (blood.envelope!["data"] as JsonObject)["cancelled"],
-        true,
-        "Blood did not notice the lost connection"
-      );
-      assert.match(told["outcome"] as string, /^(?:unknown|not_started)$/);
-    } else {
-      assert.deepEqual(ts.envelope, {
-        success: false,
-        message: "Tool execution exception: World connection changed",
-        code: "TOOL_EXCEPTION",
-        retryable: false,
-      });
-      // Only without a request about its job is it certain that nothing was summoned.
-      const asked = blood.tasks.some((task) => task["type"] === "jobOp");
-      assert.equal(told["outcome"], asked ? "unknown" : "not_started");
-    }
-    assert.equal(told["success"], false);
-    assert.equal(told["retryable"], false);
-    ts.envelope = structuredClone(blood.envelope!);
-  },
-};
-
 /** A small seeded generator (mulberry32), so that a seed always gives the same calls. */
 export function random(seed: number): () => number {
   return () => {

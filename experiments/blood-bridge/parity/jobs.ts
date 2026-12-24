@@ -19,7 +19,6 @@ import type { JobOperation } from "../../../src/jobs/protocol.js";
 import { option } from "./harness.js";
 import {
   GENERATION,
-  hiddenOutcome,
   hideReceipts,
   random,
   readRetained,
@@ -170,7 +169,6 @@ const KNOWN: Record<
       ts.envelope = structuredClone(blood.envelope!);
     },
   },
-  hiddenOutcome: { ...hiddenOutcome, parts: ["lost", "random"] },
   randomScatter: {
     reason:
       "A scatter without a seed is random on both bridges. Each must keep its points within the radius and load the box around them.",

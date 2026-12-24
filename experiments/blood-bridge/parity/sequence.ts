@@ -18,7 +18,6 @@ import { resolve } from "node:path";
 import type { Task } from "../../../src/transport/pack-bridge.js";
 import { decodePng, option } from "./harness.js";
 import {
-  hiddenOutcome,
   hideReceipts,
   random,
   readRetained,
@@ -97,7 +96,6 @@ const KNOWN: Record<
       );
     },
   },
-  hiddenOutcome: { ...hiddenOutcome, parts: ["random"] },
   noPortInMessage: {
     reason:
       "Blood's tools do not know the pack port, so a command without a pack says 'this bridge' instead.",
