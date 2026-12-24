@@ -348,3 +348,23 @@ test("a connection lost during a batch does not hide that its effect is unknown"
     data: { job_id: "job", chunkLoaded: true },
   });
 });
+
+test("a connection lost before the first command means that nothing started", async () => {
+  const connection = new AbortController();
+  const tool = new BatchTool();
+  let batches = 0;
+  tool.setWorld({
+    connectionSignal: connection.signal,
+    runCommand: async () => {
+      connection.abort(new Error("World connection changed"));
+      return { statusCode: 0, statusMessage: "" };
+    },
+  } as unknown as World);
+  tool.setBatchExecutor(async () => {
+    batches++;
+    return { success: true };
+  });
+  const result = await tool.execute({ commands: ["setblock 1 2 3 stone"] });
+  expect(result).toMatchObject({ success: false, outcome: "not_started" });
+  expect(batches).toBe(0);
+});
