@@ -148,6 +148,7 @@ fn uri_parts(uri: str, start: str, count: u64) -> Option<Vec<str>> {
 fn ask_blocks(hub: Shared<Mutex<State>>, uri: str, fields: str) -> str needs { std.sys.Clock } fails { ResourceFailed } {
     let got = ask(hub, "", "\"type\":\"blockQueryOp\",$fields") catch { Outcome { message, .. } => fail ResourceFailed { why: message } }
     if got.failed { fail ResourceFailed { why: got.message.clone() } }
+    if member(std.json.Cursor.new(got.raw), "data") is .None { fail ResourceFailed { why: "The pack returned no block data" } }
     resource_json(uri, "application/json", got.data)
 }
 

@@ -266,6 +266,17 @@ fn show_ground(label: SnapshotLabel, g: Ground, found: Survey, scene: Scene, sho
     Outcome { success: true, message, data, images: encoded(images) }
 }
 
+fn Bounds.check_size(b: Bounds) fails { Halted } {
+    if b.cells() > MAX_VOLUME_CELLS { fail Halted { why: "Volume bounds exceed $MAX_VOLUME_CELLS cells." } }
+}
+
+/// Checked before a volume is read, because its snapshot can push out an older one.
+fn ScanRender.check_cut(r: ScanRender, b: Bounds) fails { Halted } {
+    if r.cut_y is .Some(cut) {
+        if cut < b.min.y || cut > b.max.y { fail Halted { why: "cut_y must be within the observed volume." } }
+    }
+}
+
 fn show_blocks(label: SnapshotLabel, move seen: Observation, scene: Scene, shown: ScanRender, warnings: Vec<str>) -> Outcome
     needs { std.tasks.Tasks } fails { Halted }
 {
@@ -278,9 +289,7 @@ fn show_blocks(label: SnapshotLabel, move seen: Observation, scene: Scene, shown
     if warnings.len() > 0 { message.push("\nWarnings: ${std.text.join(warnings, " ")}") }
     message.push(scene.text())
     let data = "{\"action\":\"inspect\",${label.fields(e)},\"nonAir\":$blocks,\"materials\":$listed,\"warnings\":${warnings_json(warnings)},\"entities\":${scene.json()}}"
-    if shown.cut_y is .Some(cut) {
-        if cut < b.min.y || cut > b.max.y { fail Halted { why: "cut_y must be within the observed volume." } }
-    }
+    shown.check_cut(b)?
     let format = shown.format ?? .Image
     if format != .Image {
         let height = if shown.cut_y is .Some(cut) { cut - b.min.y + 1 } else { b.size().y }
@@ -402,6 +411,8 @@ fn ScanView.show(move v: ScanView, label: SnapshotLabel, shown: ScanRender, warn
 fn ScanCall.inspect(c: ScanCall, hub: Shared<Mutex<State>>, b: Bounds, shown: ScanRender, warnings: Vec<str>) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { Halted }
 {
+    b.check_size()?
+    shown.check_cut(b)?
     let seen = observe(hub, b)?
     let (label, view) = c.keep(hub, Seen.Blocks(move seen), b, .None)?
     let out = view.show(label, shown, warnings)?
@@ -460,7 +471,7 @@ fn ScanCall.look_back(c: ScanCall, hub: Shared<Mutex<State>>, snapshot: str, can
 }
 
 fn ScanCall.validate(c: ScanCall, hub: Shared<Mutex<State>>, a: SiteAsk) -> Outcome needs { std.sys.Clock } fails { Halted } {
-    if a.bounds.cells() > MAX_VOLUME_CELLS { fail Halted { why: "Volume bounds exceed $MAX_VOLUME_CELLS cells." } }
+    a.bounds.check_size()?
     let box = a.read_box()?
     let seen = observe(hub, box)?
     c.stay(hub)?

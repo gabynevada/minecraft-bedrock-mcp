@@ -212,7 +212,7 @@ fn Observation.capture(o: Observation) -> str { "{\"startedAt\":${o.started_ms},
 
 /// Reads a volume for a tool. Every problem is worded as in TypeScript.
 fn observe(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { Halted } {
-    if bounds.cells() > MAX_VOLUME_CELLS { fail Halted { why: "Volume bounds exceed $MAX_VOLUME_CELLS cells." } }
+    bounds.check_size()?
     read_volume(hub, bounds) catch { NotConnected {} | WorldChanged {} => fail Halted { why: WORLD_CHANGED } }
 }
 

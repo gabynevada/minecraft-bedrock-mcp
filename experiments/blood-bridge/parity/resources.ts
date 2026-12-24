@@ -38,11 +38,6 @@ const KNOWN = {
     reason:
       "TypeScript says that it reports changes of its lists, on a stream that a client may open. The lists never change on either bridge, and Blood offers no such stream.",
   },
-  noData: {
-    part: "addresses",
-    reason:
-      "When the pack's answer about a block has no data, TypeScript sends a resource with neither text nor blob, which MCP does not allow. Blood sends the text null.",
-  },
   paramWording: {
     part: "addresses",
     reason:
@@ -1007,13 +1002,8 @@ async function addresses(pair: Pair, seed: number): Promise<void> {
     "minecraft://",
   ].filter((uri) => uri.trim()))
     await compareUri(uri);
-  {
-    const uri = "minecraft://blocks/empty";
-    const [a, b] = await both(pair, (side) => part(side, uri));
-    assert.deepEqual(a, { uri, mimeType: "application/json" });
-    same("a block without data", { ...a, text: "null" }, b);
-    seen.add("noData");
-  }
+  // The pack's answer about this block holds no data.
+  await compareUri("minecraft://blocks/empty");
   // Mostly right ones with something odd in them.
   const PIECES = [
     "minecraft",
