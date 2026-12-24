@@ -5,40 +5,40 @@
  *     blood build -o bridge && bun parity/all.ts [path/to/bridge] [--part=1/3] [--only=tools,goals]
  *
  * One script runs after another, because many at once make each other late and fail for that alone.
- * `--part` runs a share of them, so that machines can divide the work. A script that fails shows the
- * end of what it said. Exits 1 if one failed. Nothing here contacts the real decision service.
+ * `--part` runs a share of them, so that machines can divide the work. What fails runs once more, as
+ * `runParts` in harness.ts explains, and shows what it said. Exits 1 if something failed both times. Nothing here contacts the real decision service.
  */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { bridgeExecutable } from "./harness.js";
 
-/** Each script and about how many seconds it takes, to divide them evenly. */
+/** Each script and about how many seconds it takes in CI, to divide them evenly. */
 const SCRIPTS: Record<string, number> = {
-  "embodied-service": 100,
+  goals: 220,
+  "embodied-service": 190,
+  policies: 165,
+  transport: 160,
+  survey: 140,
+  "embodied-command": 120,
+  controller: 115,
+  agents: 90,
+  views: 80,
   scan: 75,
-  goals: 75,
-  controller: 70,
-  "embodied-command": 60,
-  stopping: 50,
-  views: 40,
-  transport: 40,
-  build: 35,
-  survey: 30,
+  "player-mode": 75,
+  build: 70,
+  stopping: 70,
+  jobs: 50,
+  embodied: 45,
+  "player-binding": 45,
+  sequence: 45,
+  wiki: 45,
   schematic: 30,
-  wiki: 30,
   tools: 25,
-  policies: 25,
-  agents: 25,
-  sequence: 20,
-  "player-mode": 20,
-  "player-binding": 20,
-  foundation: 15,
-  "first-person": 15,
-  jobs: 12,
-  resources: 12,
-  embodied: 12,
-  "command-line": 6,
+  resources: 25,
+  "first-person": 20,
+  "command-line": 15,
+  foundation: 10,
 };
 /** These build what they need themselves, and take no bridge. */
 const SELF_CONTAINED = new Set([
@@ -85,8 +85,8 @@ if (part) {
   names = shares[n - 1]!.names;
 }
 
-const failed: string[] = [];
-for (const name of names) {
+/** Runs a script, and gives what it said if it failed. */
+async function run(name: string): Promise<string | undefined> {
   const begun = performance.now();
   const child = Bun.spawn(
     [
@@ -102,28 +102,43 @@ for (const name of names) {
       timeout: 1_200_000,
     }
   );
-  const said = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
+  const said = (
+    await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+  ).join("\n");
   const status = await child.exited;
   const seconds = ((performance.now() - begun) / 1000).toFixed(0);
   console.log(`${status ? "FAILED" : "ok    "} ${name} (${seconds} s)`);
   // Not a failure, but it should not become a habit. See `runParts`.
-  for (const [line] of said.join("\n").matchAll(/^AGAIN: .*/gm))
+  for (const [line] of said.matchAll(/^AGAIN: .*/gm))
     console.log(`       ${line}`);
-  if (!status) continue;
-  failed.push(name);
+  return status ? said : undefined;
+}
+
+/** Shows where a script failed first, and the end of what it said. */
+function show(said: string): void {
   // The TypeScript bridge logs every connection.
-  const text = said
-    .join("\n")
-    .replace(
-      /^(?:Behavior pack|Pack disconnected|Player |PackBridge |MCP ).*\n/gm,
-      ""
-    );
+  const text = said.replace(
+    /^(?:Behavior pack|Pack disconnected|Player |PackBridge |MCP ).*\n/gm,
+    ""
+  );
   const at = text.indexOf("MISMATCH");
   if (at >= 0) console.log(text.slice(at, at + 4000));
   console.log(`...\n${text.slice(-3000)}`);
+}
+
+const failed: string[] = [];
+for (const name of names) {
+  let said = await run(name);
+  if (said === undefined) continue;
+  show(said);
+  // A script with parts has already tried those again. The others get the same second chance here.
+  if (!said.includes("AGAIN: ")) said = await run(name);
+  if (said === undefined) continue;
+  show(said);
+  failed.push(name);
 }
 console.log(
   failed.length

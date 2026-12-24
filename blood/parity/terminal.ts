@@ -10,7 +10,8 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { type Side, UUID } from "./agent-bridges.js";
 import type { FakeJev, Heard } from "./jev-service.js";
 import { servers } from "./ports.js";
@@ -177,8 +178,8 @@ export async function runTerminal(o: Options): Promise<Ended> {
         PATH: process.env["PATH"]!,
         HOME: process.env["HOME"]!,
         TYPESAFE_API_KEY: KEY,
-        // On Linux, Bun keeps a cache of compiled files in the home directory.
-        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+        // On Linux, Bun would keep its cache of compiled files in the home directory, which is compared.
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(tmpdir(), "blood-parity-cache"),
         PARITY_JEV_URL: `http://127.0.0.1:${o.jev.port}/v1/systemone`,
         ...Object.fromEntries(
           Object.entries(o.env).map(([key, value]) => [

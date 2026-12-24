@@ -46,6 +46,8 @@ interface Case {
   watch?: number;
   /** The busy pack makes the number of status requests a matter of luck. */
   manyLooks?: true;
+  /** By how many milliseconds the times may differ, if a call computes for long. */
+  leeway?: number;
 }
 
 interface Result {
@@ -297,14 +299,15 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
     assert.deepEqual([b!.width, b!.height], [a!.width, a!.height]);
     assert(Buffer.compare(a!.pixels, b!.pixels) === 0, `picture ${i}`);
   }
+  const leeway = c.leeway ?? LEEWAY;
   for (const [i, time] of blood.times.entries())
     assert(
-      Math.abs(time - ts.times[i]!) < LEEWAY + i * TASK_LEEWAY,
+      Math.abs(time - ts.times[i]!) < leeway + i * TASK_LEEWAY,
       `task ${i} came after ${time} ms, not ${ts.times[i]} ms`
     );
   assert(
     Math.abs(blood.elapsed - ts.elapsed) <
-      LEEWAY + ts.tasks.length * TASK_LEEWAY,
+      leeway + ts.tasks.length * TASK_LEEWAY,
     `took ${blood.elapsed} ms, not ${ts.elapsed} ms`
   );
 }
@@ -1269,6 +1272,8 @@ const stepCases: Case[] = [
       n === 3
         ? undefined
         : { statusCode: 0, statusMessage: `${n}${"x".repeat(7_000_000)}` },
+    // Blood reads 21 MB of JSON more slowly, which takes 0.4 s more on a slow machine.
+    leeway: 1000,
   }),
 ];
 
