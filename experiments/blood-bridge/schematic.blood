@@ -1,0 +1,673 @@
+/// The `schematic` tool: reads, plans, places and restores whole structures. Ported from
+/// `src/tools/core/schematic.ts`.
+///
+/// A structure is a list of boxes or runs of blocks. It becomes groups of fills, one for each block
+/// with its states, that go out as in `build.blood`.
+namespace bridge
+
+/// The most blocks that one fill may have.
+const FILL_CELLS: u64 = 32_768
+/// The most boxes that are compared with each other to see whether all stand alone.
+const MAX_LOOSE_BOXES: u64 = 256
+const MAX_TURNED_GROUPS: u64 = 256
+/// With more than one run for this many cells, laying out every cell is faster.
+const CELLS_PER_RUN: u64 = 8
+/// The same limit in TypeScript, where it also decides which problem is found first.
+const TS_CELLS_PER_RUN: u64 = 4
+/// Coordinates up to here stay exact in every sum that TypeScript makes with them.
+const TAME: i64 = 4_503_599_627_370_496
+const MAX_CONFLICTS: u64 = 64
+const DEFAULT_TTL: i64 = 300
+const UNSAFE_TURN: str = "Transformed coordinates exceed safe integer bounds"
+
+// ── Planning ───────────────────────────────────────────────────────────────
+
+/// All fills of one block with its states.
+struct Group { block: str, states: Fields, bricks: Vec<geometry.Brick> = [] }
+
+struct Groups {
+    list: Vec<Group> = []
+    places: Map<str, u64>
+}
+
+fn Groups.new() -> Groups { Groups { places: Map.new<str, u64>() } }
+
+/// The group of a block, which is new if there was none. States count the same in any order.
+fn Groups.find(mut g: Groups, block: str, states: Fields) -> u64 {
+    let key = if states.names.len() == 0 { block.clone() } else { "$block${states.sorted().json()}" }
+    if g.places.lookup(key) is .Some(i) { return i }
+    let next = g.list.len()
+    g.places.insert(move key, next)
+    g.list.push(Group { block: block.clone(), states: states.clone() })
+    next
+}
+
+/// The box around every fill.
+fn Groups.bounds(g: Groups) -> geometry.Brick {
+    let low = g.list[0].bricks[0].from
+    let high = g.list[0].bricks[0].to
+    for group in g.list {
+        for b in group.bricks {
+            low.x = std.num.min(low.x, b.from.x)
+            low.y = std.num.min(low.y, b.from.y)
+            low.z = std.num.min(low.z, b.from.z)
+            high.x = std.num.max(high.x, b.to.x)
+            high.y = std.num.max(high.y, b.to.y)
+            high.z = std.num.max(high.z, b.to.z)
+        }
+    }
+    geometry.Brick { from: low, to: high }
+}
+
+/// Whether no boxes overlap, and none of the same block touch, so that each stays as it is.
+fn stand_alone(regions: Vec<Region>) -> bool {
+    if regions.len() > MAX_LOOSE_BOXES { return false }
+    for i in 0..regions.len() {
+        for j in 0..i {
+            let gap: i64 = if regions[i].block == regions[j].block { 1 } else { 0 }
+            if regions[i].brick.near(regions[j].brick, gap) { return false }
+        }
+    }
+    true
+}
+
+/// A structure as fills.
+struct Layout {
+    groups: Vec<Group>
+    /// How many blocks the caller described, counting overlaps again.
+    expanded: u64
+    bounds: geometry.Brick
+}
+
+/// Whether a palette entry leaves its cells as they are.
+fn Structure.skips(s: Structure, id: str) -> bool {
+    id == "" || id == "skip" || (!s.places_air && (id == "air" || render.is_air(id)))
+}
+
+/// Groups the regions. Returns whether they had to be merged.
+fn Structure.group_regions(s: Structure, mut groups: Groups) -> bool {
+    if stand_alone(s.regions) {
+        for r in s.regions {
+            let i = groups.find(r.block, r.states)
+            groups.list[i].bricks.push(r.brick)
+        }
+        return false
+    }
+    let kinds = Groups.new()
+    let pieces = s.regions.map({ r => geometry.Piece { kind: kinds.find(r.block, r.states).to_u32(), brick: r.brick } })
+    for share in geometry.resolve(pieces) {
+        let r = s.regions[share.lead]
+        let i = groups.find(r.block, r.states)
+        groups.list[i].bricks = share.bricks.clone()
+    }
+    true
+}
+
+/// Finds the group of each palette entry that is used, counted from 1. The others have 0.
+fn Structure.group_palette(s: Structure, mut groups: Groups) -> Vec<u32> {
+    let slots: Vec<u32> = Vec.filled(s.palette.len(), 0u32)
+    let seen: Vec<bool> = Vec.filled(s.palette.len(), false)
+    for run in s.runs {
+        let i = run.slot.to_u64()
+        if seen[i] { continue }
+        seen[i] = true
+        if s.skips(s.palette[i]) { continue }
+        let block = with_namespace(s.palette[i])
+        let states = if s.palette_states.len() > 0 { s.palette_states[i].clone() } else { Fields {} }
+        slots[i] = groups.find(block, states).to_u32() + 1
+    }
+    slots
+}
+
+/// Merges the fills of every group, none of which overlap.
+fn merge_groups(mut groups: Vec<Group>) {
+    let pieces: Vec<geometry.Piece> = []
+    for i in 0..groups.len() {
+        for brick in groups[i].bricks { pieces.push(geometry.Piece { kind: i.to_u32(), brick }) }
+    }
+    let shares = geometry.resolve(pieces)
+    for share in move shares {
+        let kind = share.kind.to_u64()
+        groups[kind].bricks = share.bricks.clone()
+    }
+}
+
+/// Completes and turns the states of every group, and turns its fills around `source`. Groups whose
+/// states become the same are joined. Returns the new place of each group.
+fn turn_groups(mut groups: Groups, turn: geometry.Quarter, source: geometry.Brick, usual: Map<str, Fields>) -> Vec<u32> fails { Halted } {
+    let out = Groups.new()
+    let places: Vec<u32> = []
+    for group in groups.list {
+        let base = usual.get_view(group.block) ?? fail Halted { why: "Runtime defaults unavailable for ${group.block}" }
+        let states = merge_states(group.block, base, group.states)?
+        if turn.changes() { states = turn_states(turn, group.block, states)? }
+        let i = out.find(group.block, states)
+        places.push(i.to_u32())
+        for b in group.bricks {
+            let from = turn.spot(b.from, source) ?? fail Halted { why: UNSAFE_TURN }
+            let to = turn.spot(b.to, source) ?? fail Halted { why: UNSAFE_TURN }
+            out.list[i].bricks.push(geometry.Brick.between(from, to))
+        }
+    }
+    groups = move out
+    places
+}
+
+/// Works out every fill. `tracked` completes the states, so that they can be compared later.
+fn Structure.lay_out(s: Structure, hub: Shared<Mutex<State>>, w: Work, tracked: bool) -> Layout
+    needs { std.sys.Clock } fails { Halted, Outcome }
+{
+    let groups = Groups.new()
+    let by_runs = s.runs.len() > 0
+    let cells = (s.size.x * s.size.y * s.size.z).to_u64()
+    let tame = s.origin.x.abs() < TAME && s.origin.z.abs() < TAME
+    let ts_dense = s.runs.len() > 1 && s.runs.len() * TS_CELLS_PER_RUN > cells
+    let dense = by_runs && (ts_dense || (tame && s.runs.len() * CELLS_PER_RUN > cells))
+    let expanded = cells
+    let merged = false
+    let slots: Vec<u32> = []
+    if by_runs {
+        slots = s.group_palette(mut groups)
+        if !dense {
+            let at: u64 = 0
+            for run in s.runs {
+                let end = at + run.count.to_u64()
+                let slot = slots[run.slot.to_u64()].to_u64()
+                if slot > 0 { geometry.run_bricks(mut groups.list[slot - 1].bricks, at, end, s.size, s.origin) }
+                at = end
+            }
+        }
+    } else {
+        expanded = s.regions.fold(0u64, { sum, r => sum + r.brick.cells() })
+        merged = s.group_regions(mut groups)
+    }
+    if groups.list.len() == 0 { fail failed("Schematic produced no blocks to place.") }
+
+    if s.turn.changes() || tracked {
+        if groups.list.len() > MAX_TURNED_GROUPS {
+            fail failed("Transformed/checkpointed placements support at most 256 block permutations")
+        }
+        let o = s.origin
+        let source = if by_runs {
+            geometry.Brick { from: o, to: geometry.Spot { x: o.x + s.size.x - 1, y: o.y + s.size.y - 1, z: o.z + s.size.z - 1 } }
+        } else { groups.bounds() }
+        let usual = look_up_defaults(w, hub, groups.list.map({ g => g.block.clone() }))?
+        let places = turn_groups(mut groups, s.turn, source, usual)?
+        for slot in mut slots { if slot > 0 { slot = places[slot.to_u64() - 1] + 1 } }
+    } else if !by_runs && merged {
+        // Already in order.
+        return Layout { bounds: groups.bounds(), groups: move groups.list, expanded }
+    }
+
+    if dense {
+        let grid = geometry.Grid.of_runs(s.runs, s.size, slots, s.turn)
+        let o = s.origin
+        let _ = grid.sweep(cells, { slot, b =>
+            groups.list[slot.to_u64() - 1].bricks.push(geometry.Brick {
+                from: geometry.Spot { x: o.x + b.from.x, y: o.y + b.from.y, z: o.z + b.from.z }
+                to: geometry.Spot { x: o.x + b.to.x, y: o.y + b.to.y, z: o.z + b.to.z }
+            })
+        })
+        let high = groups.bounds().to
+        if high.x > SAFE_INT || high.z > SAFE_INT { fail Halted { why: UNSAFE_TURN } }
+    } else if by_runs || merged {
+        merge_groups(mut groups.list)
+    } else {
+        for g in mut groups.list { g.bricks.sort_by({ a, b => geometry.compare_starts(a, b) }) }
+    }
+    Layout { bounds: groups.bounds(), groups: move groups.list, expanded }
+}
+
+/// The fills of one group in numbers.
+@derive(Copy) struct Totals { blocks: u64, fills: u64 }
+
+/// Splits what is too large for one fill, and counts the fills of each group.
+fn Layout.count_fills(l: Layout) -> Vec<Totals> {
+    let parts: Vec<geometry.Brick> = []
+    l.groups.map({ g =>
+        let sum = Totals { blocks: 0, fills: 0 }
+        for b in g.bricks {
+            let blocks = b.cells()
+            sum.blocks += blocks
+            if blocks <= FILL_CELLS {
+                sum.fills += 1
+                continue
+            }
+            parts.clear()
+            b.split(FILL_CELLS, mut parts)
+            sum.fills += parts.len()
+        }
+        sum
+    })
+}
+
+/// The same, and lists every fill in order, with the group it belongs to.
+fn Layout.fills(l: Layout, mut fills: Vec<geometry.Brick>, mut picks: Vec<u32>) -> Vec<Totals> {
+    let out: Vec<Totals> = []
+    for i in 0..l.groups.len() {
+        let before = fills.len()
+        let blocks: u64 = 0
+        for b in l.groups[i].bricks {
+            blocks += b.cells()
+            b.split(FILL_CELLS, mut fills)
+        }
+        for _ in before..fills.len() { picks.push(i.to_u32()) }
+        out.push(Totals { blocks, fills: fills.len() - before })
+    }
+    out
+}
+
+/// When a block goes in: air first, then whatever may hold up others, then lower halves and feet,
+/// then upper halves and heads.
+fn Group.phase(g: Group) -> u64 {
+    if render.is_air(g.block) { return 0 }
+    let second = g.states.raw("upper_block_bit") ?? g.states.raw("head_piece_bit") ?? return 1
+    if is_truthy(second) { 3 } else { 2 }
+}
+
+/// Puts the fills in the order in which blocks can stand: by phase, then from the bottom up.
+fn Layout.order_fills(l: Layout, mut fills: Vec<geometry.Brick>, mut picks: Vec<u32>, places_air: bool) {
+    let phases = l.groups.map({ g => g.phase() })
+    if !places_air && phases.all({ p => p <= 1 }) { return }
+    let layers = (MAX_Y - MIN_Y + 1).to_u64()
+    let starts: Vec<u64> = Vec.filled(layers * 4 + 1, 0u64)
+    let keys: Vec<u64> = Vec.with_capacity<u64>(fills.len())
+    for i in 0..fills.len() {
+        let key = phases[picks[i].to_u64()] * layers + (fills[i].from.y - MIN_Y).to_u64()
+        keys.push(key)
+        starts[key + 1] += 1
+    }
+    for k in 1..starts.len() { starts[k] += starts[k - 1] }
+    let old_fills = fills.clone()
+    let old_picks = picks.clone()
+    for i in 0..keys.len() {
+        let at = starts[keys[i]]
+        starts[keys[i]] += 1
+        fills[at] = old_fills[i]
+        picks[at] = old_picks[i]
+    }
+}
+
+fn bounds_json(b: geometry.Brick) -> str {
+    "{\"minX\":${b.from.x},\"minY\":${b.from.y},\"minZ\":${b.from.z},\"maxX\":${b.to.x},\"maxY\":${b.to.y},\"maxZ\":${b.to.z}}"
+}
+
+// ── Plans ──────────────────────────────────────────────────────────────────
+
+/// How wide and deep the picture of a plan may be.
+const PREVIEW: i64 = 32
+const SYMBOLS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+const PREVIEW_NOTE: str = "Highest planned cell per column; +x right, +z down. Dot means no planned cell, ? means omitted legend entry. This is the planned structure, not a world read."
+
+/// The structure from above, one letter for each block.
+fn Layout.preview(l: Layout) -> str {
+    let low = l.bounds.from
+    let wide = l.bounds.to.x - low.x + 1
+    let deep = l.bounds.to.z - low.z + 1
+    let width = std.num.min(PREVIEW, wide)
+    let depth = std.num.min(PREVIEW, deep)
+    let heights: Vec<i64> = Vec.filled((width * depth).to_u64(), MIN_Y - 1)
+    let empty: u8 = '.'
+    let marks: Vec<u8> = Vec.filled((width * depth).to_u64(), empty)
+    let legend: str = ""
+    for i in 0..l.groups.len() {
+        let g = l.groups[i]
+        let symbol: u8 = if i < SYMBOLS.len() { SYMBOLS.byte(i) } else { '?' }
+        if i < SYMBOLS.len() {
+            if i > 0 { legend.push(",") }
+            legend.push("{\"symbol\":\"${SYMBOLS[i..i + 1]}\",\"block\":${quoted(g.block)},\"states\":${g.states.json()}}")
+        }
+        for b in g.bricks {
+            for x in b.from.x - low.x..std.num.min(b.to.x - low.x + 1, width) {
+                for z in b.from.z - low.z..std.num.min(b.to.z - low.z + 1, depth) {
+                    let at = (z * width + x).to_u64()
+                    if heights[at] >= b.to.y { continue }
+                    heights[at] = b.to.y
+                    marks[at] = symbol
+                }
+            }
+        }
+    }
+    let rows: str = ""
+    for z in 0..depth.to_u64() {
+        let from = z * width.to_u64()
+        if z > 0 { rows.push(",") }
+        rows.push(quoted(std.text.from_utf8_lossy(marks.view_of()[from..from + width.to_u64()])))
+    }
+    let truncated = width < wide || depth < deep || l.groups.len() > SYMBOLS.len()
+    "{\"view\":\"top\",\"origin\":{\"x\":${low.x},\"y\":${low.y},\"z\":${low.z}},\"rows\":[$rows],\"legend\":[$legend],\"truncated\":$truncated,\"note\":${quoted(PREVIEW_NOTE)}}"
+}
+
+fn Layout.plan_outcome(l: Layout, s: Structure, totals: Vec<Totals>) -> Outcome {
+    let blocks = totals.fold(0u64, { sum, t => sum + t.blocks })
+    let fills = totals.fold(0u64, { sum, t => sum + t.fills })
+    let listed: str = ""
+    for i in 0..totals.len() {
+        let g = l.groups[i]
+        if i > 0 { listed.push(",") }
+        listed.push("{\"block\":${quoted(g.block)},\"states\":${g.states.json()},\"requested\":${totals[i].blocks},\"fillOps\":${totals[i].fills}}")
+    }
+    let overlap = if s.runs.len() > 0 { 0 } else { l.expanded - blocks }
+    let turn = if s.turn_json.len() > 0 { ",\"transform\":${s.turn_json}" } else { "" }
+    Outcome {
+        success: true
+        message: "Placement plan only; no blocks written or reserved"
+        data: "{\"action\":\"plan\",\"bounds\":${bounds_json(l.bounds)},\"expandedCells\":${l.expanded},\"overlapCells\":$overlap,\"uniqueCells\":$blocks,\"fillOps\":$fills,\"perBlock\":[$listed],\"preview\":${l.preview()}$turn,\"worldValidated\":false,\"atomic\":false}"
+    }
+}
+
+// ── Placing ────────────────────────────────────────────────────────────────
+
+/// A failure before anything was written.
+fn not_started(message: str, data: str) -> Outcome {
+    Outcome { success: false, message: message.clone(), data: data.clone(), code: "TOOL_ERROR", outcome: "not_started", retryable: .Some(false) }
+}
+
+/// Reports what became of every fill.
+fn Layout.placed_outcome(l: Layout, a: Attempt, totals: Vec<Totals>, fills: Vec<geometry.Brick>, picks: Vec<u32>) -> Outcome {
+    let requested = totals.fold(0u64, { sum, t => sum + t.blocks })
+    let placed = js_number(a.placed)
+    let missing = js_number(std.f64.max(0.0, requested.to_f64() - a.placed))
+    let listed: str = ""
+    for i in 0..totals.len() {
+        let g = l.groups[i]
+        let count = if i < a.by_material.len() { a.by_material[i] } else { 0.0 }
+        if i > 0 { listed.push(",") }
+        listed.push("{\"block\":${quoted(g.block)},\"states\":${g.states.json()},\"requested\":${totals[i].blocks},\"placed\":${js_number(count)},\"fillOps\":${totals[i].fills}}")
+    }
+    let failures = a.refusals.map({ r =>
+        let at = fills[r.index].from
+        "{\"block\":${quoted(l.groups[picks[r.index].to_u64()].block)},\"at\":\"${at.x},${at.y},${at.z}\",\"error\":${r.error}}"
+    })
+    if a.lost { failures.push("{\"block\":\"\",\"at\":\"\",\"error\":${quoted(WORLD_CHANGED)}}") }
+    let kinds = totals.len()
+    let message: str = "Schematic placed $placed/$requested blocks across $kinds block type(s) in ${fills.len()} fill ops."
+    if failures.len() > 0 {
+        message.push(" ${failures.len()} fill op(s) failed.")
+    } else if missing != "0" {
+        message.push(" $missing fewer than requested (pre-existing matching blocks or build-height limits).")
+    }
+    if a.unsure { message.push(" A write batch was not acknowledged; additional blocks may have been placed.") }
+    let unsure = if a.unsure { ",\"placementUncertain\":true" } else { "" }
+    let success = failures.len() == 0
+    Outcome {
+        success
+        message
+        data: "{\"blockTypes\":$kinds,\"requestedTotal\":$requested,\"placedTotal\":$placed,\"missing\":$missing,\"fillOps\":${fills.len()},\"bounds\":${bounds_json(l.bounds)},\"perBlock\":[$listed],\"failures\":[${std.text.join(failures, ",")}]$unsure}"
+        code: if success { "" } else if a.lost && !a.unsure { "CANCELLED" } else { "TOOL_ERROR" }
+        outcome: if a.unsure { "unknown" } else if a.lost { "cancelled" } else { "" }
+        retryable: if a.unsure || a.lost { .Some(false) } else { .None }
+    }
+}
+
+/// Adds members to the data of a result.
+fn Outcome.add(mut o: Outcome, more: str) { o.data = "${o.data[..o.data.len() - 1]},$more}" }
+
+/// What a volume should look like once the fills are in it.
+fn with_fills(before: render.Volume, l: Layout, fills: Vec<geometry.Brick>, picks: Vec<u32>) -> render.Volume {
+    let out = before.clone()
+    let first = out.palette.len()
+    for g in l.groups { out.palette.push(render.BlockKind { id: g.block.clone(), states: g.states.sorted().json() }) }
+    for i in 0..fills.len() {
+        let b = fills[i]
+        let slot = (first + picks[i].to_u64() + 1).to_u16()
+        for y in b.from.y..=b.to.y {
+            for z in b.from.z..=b.to.z {
+                let at = out.slot(b.from.x - out.origin.x, y - out.origin.y, z - out.origin.z)
+                for k in at..at + (b.to.x - b.from.x + 1).to_u64() { out.indices[k] = slot }
+            }
+        }
+    }
+    out
+}
+
+/// Plans or places a structure. With a checkpoint it stays inside its region, and afterwards the
+/// region is read again to see that all went in.
+fn Structure.run(s: Structure, hub: Shared<Mutex<State>>, epoch: u64, mut kept: Option<Checkpoint>) -> Outcome
+    needs { std.sys.Clock } fails { Halted, Outcome }
+{
+    let features = Shared.with_mutex(hub, { h => h.features })
+    let w = Work { hub_epoch: epoch, features, fills: [], materials: [], tolerant: true }
+    let l = s.lay_out(hub, w, kept.is_some())?
+    if kept is .Some(c) {
+        let b = l.bounds
+        let limit = c.bounds
+        if b.from.x < limit.min.x || b.to.x > limit.max.x || b.from.y < limit.min.y || b.to.y > limit.max.y
+            || b.from.z < limit.min.z || b.to.z > limit.max.z
+        {
+            return not_started("Placement must fit entirely inside its checkpoint bounds", "")
+        }
+        if c.uncertain {
+            return not_started("Checkpoint baseline is uncertain; restore with explicit overwrite or create a new checkpoint", "")
+        }
+    }
+    if s.plan { return l.plan_outcome(s, l.count_fills()) }
+    let fills: Vec<geometry.Brick> = []
+    let picks: Vec<u32> = []
+    let totals = l.fills(mut fills, mut picks)
+    l.order_fills(mut fills, mut picks, s.places_air)
+    if w.world_changed(hub) { return not_started("World changed before placement", "") }
+    w.fills = fills.map({ b => b.cuboid() })
+    w.picks = picks.clone()
+    w.materials = l.groups.map({ g => Material.of(g.block, g.states.json()) })
+    if kept is .Some(c) { kept = .Some(Checkpoint { uncertain: true, ..c.clone() }) }
+    let requested = totals.fold(0u64, { sum, t => sum + t.blocks })
+    let a = w.write(hub, requested.to_f64()) catch { Stopped { why, .. } => fail Halted { why } }
+    let result = l.placed_outcome(a, totals, fills, picks)
+    let .Some(c) = kept else { return result }
+    if !result.success { return result }
+
+    let wanted = with_fills(c.wanted(), l, fills, picks)
+    let seen = observe(hub, c.bounds)?
+    let wrong = volume_differences(seen.volume, wanted).len()
+    if wrong > 0 || seen.observed < seen.volume.indices.len() || w.world_changed(hub) {
+        result.success = false
+        result.code = "TOOL_ERROR"
+        result.outcome = "partial"
+        result.retryable = .Some(false)
+        result.message = "Placement ran but checkpoint verification did not match intended permutations; safe restore baseline remains uncertain"
+        result.add("\"checkpoint_id\":\"${c.id}\",\"verificationMismatches\":$wrong,\"coverage\":${seen.coverage()}")
+        return result
+    }
+    result.add("\"checkpoint_id\":\"${c.id}\",\"checkpointVerified\":true,\"atomic\":false")
+    kept = .Some(Checkpoint { expected: .Some(seen.volume.clone()), uncertain: false, ..c.clone() })
+    result
+}
+
+// ── Checkpoints ────────────────────────────────────────────────────────────
+
+fn make_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, bounds: Bounds, seconds: i64) -> Outcome needs { std.sys.Clock } fails { Halted } {
+    let seen = observe(hub, bounds)?
+    let cells = seen.volume.indices.len()
+    if seen.observed < cells {
+        return Outcome {
+            success: false, message: "Checkpoint requires complete block coverage", data: "{\"coverage\":${seen.coverage()}}", code: "TOOL_ERROR"
+        }
+    }
+    let id = uuid_from(fresh_bytes(hub))
+    let now_ms = wall_ms()
+    let expires_ms = now_ms + seconds * 1000
+    let c = Checkpoint { id: id.clone(), expires_ms, bounds, original: seen.volume.clone() }
+    Shared.with_mutex(hub, { mut h =>
+        if h.epoch != epoch { fail Halted { why: "World changed during checkpoint capture" } }
+        h.keep_checkpoint(c.clone(), now_ms)?
+    })
+    Outcome {
+        success: true
+        message: "Block-permutation checkpoint captured; inventories, entities and NBT are excluded"
+        data: "{\"checkpoint_id\":\"$id\",\"expires_at\":$expires_ms,\"bounds\":${bounds.json()},\"cells\":$cells,\"capture\":${seen.capture()},\"tracked_baseline\":\"captured\",\"atomic\":false}"
+    }
+}
+
+/// The chosen cells of a volume as a structure to place.
+fn structure_of(v: render.Volume) -> Structure {
+    let e = Export.of(v, [])
+    let palette: Vec<str> = [""]
+    let states: Vec<Fields> = [Fields {}]
+    for k in e.kinds {
+        palette.push(v.palette[k].id.clone())
+        let found = Fields {}
+        found.merge(v.palette[k].states) ?? ()
+        states.push(move found)
+    }
+    Structure {
+        places_air: true
+        origin: geometry.Spot { x: v.origin.x, y: v.origin.y, z: v.origin.z }
+        runs: e.runs.clone()
+        palette: move palette
+        palette_states: move states
+        size: geometry.Spot { x: v.size.x, y: v.size.y, z: v.size.z }
+    }
+}
+
+/// Puts a region back as it was. Without `overwrite`, any change since the last verified placement
+/// stops it.
+fn restore_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, mut c: Checkpoint, overwrite: bool) -> Outcome
+    needs { std.sys.Clock } fails { Halted, Outcome }
+{
+    if c.uncertain && !overwrite { return not_started("Checkpoint baseline is uncertain; explicit overwrite is required", "") }
+    let current = observe(hub, c.bounds)?
+    if current.observed < current.volume.indices.len() {
+        return not_started("Restore requires complete current block coverage", "{\"coverage\":${current.coverage()}}")
+    }
+    let conflicts = volume_differences(current.volume, c.wanted())
+    let count = conflicts.len()
+    if count > 0 && !overwrite {
+        let size = c.original.size
+        let shown = [
+            "{\"x\":${c.bounds.min.x + i.to_i64() % size.x},\"y\":${c.bounds.min.y + i.to_i64() / (size.x * size.z)},\"z\":${c.bounds.min.z + i.to_i64() / size.x % size.z}}"
+            for i in conflicts.slice(0, std.num.min(count, MAX_CONFLICTS))
+        ]
+        return not_started(
+            "Restore aborted: $count cells changed since the tracked baseline",
+            "{\"checkpoint_id\":\"${c.id}\",\"conflictCount\":$count,\"conflicts\":[${std.text.join(shown, ",")}],\"atomic\":false}",
+        )
+    }
+    let policy = if overwrite { "overwrite" } else { "abort" }
+    let about = "\"checkpoint_id\":\"${c.id}\",\"conflict_policy\":\"$policy\",\"conflictCount\":$count"
+    let changes = if c.expected is .None { move conflicts } else { volume_differences(current.volume, c.original) }
+    if changes.len() == 0 {
+        c.expected = .None
+        c.uncertain = false
+        return Outcome {
+            success: true
+            message: "Checkpoint already matches the world."
+            data: "{$about,\"verified\":true,\"atomic\":false,\"blockTypes\":0,\"requestedTotal\":0,\"placedTotal\":0,\"missing\":0,\"fillOps\":0,\"bounds\":null,\"perBlock\":[],\"failures\":[]}"
+        }
+    }
+    let selected = select_restored(c.original, current.volume, changes)
+    c.uncertain = true
+    let nothing: Option<Checkpoint> = .None
+    let result = structure_of(selected).run(hub, epoch, mut nothing)?
+    if result.success {
+        let restored = observe(hub, c.bounds)?
+        let same = restored.observed == restored.volume.indices.len() && volume_differences(restored.volume, c.original).len() == 0
+        if !same || Shared.with_mutex(hub, { h => h.epoch != epoch }) {
+            result.success = false
+            result.code = "TOOL_ERROR"
+            result.outcome = "partial"
+            result.retryable = .Some(false)
+            result.message = "Restore ran but readback differs from captured block permutations; checkpoint remains uncertain"
+            return result
+        }
+        c.expected = .None
+        c.uncertain = false
+    }
+    result.add("$about,\"verified\":${!c.uncertain},\"atomic\":false")
+    result
+}
+
+/// The result of a call that failed. After a write that nobody checked, its effect is unknown.
+fn halted(why: str, uncertain: bool) -> Outcome {
+    let out = not_started("Schematic failed: $why", "")
+    if uncertain { out.outcome = "unknown" }
+    out
+}
+
+/// Runs `restore`, or a placement that follows a checkpoint.
+fn with_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, id: str, s: Option<Structure>, overwrite: bool) -> Outcome
+    needs { std.sys.Clock }
+{
+    let now_ms = wall_ms()
+    let taken = try { Shared.with_mutex(hub, { mut h => h.borrow_checkpoint(id, now_ms)? }) } catch {
+        Halted { why } => return halted(why, false),
+    }
+    let c = taken ?? return not_started("Checkpoint is in use", "")
+    let result = try {
+        match s {
+            .Some(structure) => {
+                let kept: Option<Checkpoint> = .Some(c.clone())
+                let done = try { Result<Outcome, str>.Ok(structure.run(hub, epoch, mut kept)?) } catch {
+                    Halted { why } => .Err(why.clone()),
+                    early => .Ok(early),
+                }
+                c = kept ?? c
+                match done {
+                    .Ok(outcome) => outcome.clone(),
+                    .Err(why) => halted(why, c.uncertain),
+                }
+            },
+            .None => restore_checkpoint(hub, epoch, mut c, overwrite)?,
+        }
+    } catch {
+        Halted { why } => halted(why, c.uncertain),
+        early => early,
+    }
+    Shared.with_mutex(hub, { mut h => h.return_checkpoint(c.clone()) })
+    result
+}
+
+// ── The tool ───────────────────────────────────────────────────────────────
+
+const SCHEMATIC_ACTIONS: [str; 6] = ["capture", "place", "plan", "checkpoint", "restore", "discard_checkpoint"]
+
+fn schematic(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    let action = args.word("action", SCHEMATIC_ACTIONS)? ?? "place"
+    match action {
+        "capture" => {
+            let order = ReadOrder.read(args, "action")?
+            need_world(hub, .None)?
+            order.run(hub, "Captured", "\"action\":\"capture\"", "Capture failed: ")
+        },
+        "checkpoint" => {
+            args.only(["action", "bounds", "ttl_seconds"])?
+            let bounds = read_bounds(args)?
+            let seconds = args.whole("ttl_seconds", 30, 900)? ?? DEFAULT_TTL
+            need_world(hub, .None)?
+            let epoch = Shared.with_mutex(hub, { h => h.epoch })
+            make_checkpoint(hub, epoch, bounds, seconds) catch { Halted { why } => halted(why, false) }
+        },
+        "restore" => {
+            args.only(["action", "checkpoint_id", "conflict_policy"])?
+            let id = need(read_checkpoint_id(args)?, "checkpoint_id")?
+            let policy = need(args.word("conflict_policy", ["abort", "overwrite"])?, "conflict_policy")?
+            need_world(hub, .None)?
+            let epoch = Shared.with_mutex(hub, { h => h.epoch })
+            with_checkpoint(hub, epoch, id, .None, policy == "overwrite")
+        },
+        "discard_checkpoint" => {
+            args.only(["action", "checkpoint_id"])?
+            let id = need(read_checkpoint_id(args)?, "checkpoint_id")?
+            need_world(hub, .None)?
+            let now_ms = wall_ms()
+            try { Shared.with_mutex(hub, { mut h => h.discard_checkpoint(id, now_ms)? }) } catch {
+                Halted { why } => return halted(why, false),
+            }
+            Outcome { success: true, message: "Checkpoint discarded" }
+        },
+        _ => {
+            let s = Structure.read(args)?
+            need_world(hub, .None)?
+            let epoch = Shared.with_mutex(hub, { h => h.epoch })
+            if s.checkpoint != "" {
+                let id = s.checkpoint.clone()
+                return with_checkpoint(hub, epoch, id, .Some(move s), false)
+            }
+            let nothing: Option<Checkpoint> = .None
+            s.run(hub, epoch, mut nothing) catch {
+                Halted { why } => halted(why, false),
+                early => early,
+            }
+        },
+    }
+}

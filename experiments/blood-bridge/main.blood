@@ -9,6 +9,8 @@ const PACK_THREADS: u64 = 4
 const MCP_WORKERS: u64 = 32
 /// How many more may queue before new ones get `503`.
 const MCP_QUEUE: u64 = 256
+/// The largest MCP request, as in the TypeScript bridge. It holds a structure of some 600,000 runs.
+const MCP_BODY_LIMIT: u64 = 4_194_304
 const TICK_MS: u64 = 200
 /// How long a shutdown waits for the pack to remove ticking areas.
 const LEFTOVERS_NS: u64 = 2_000_000_000
@@ -86,7 +88,7 @@ fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: mcp_port })?
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: mcp_port, config: http.Config { max_body: MCP_BODY_LIMIT } })?
     defer handle.release()
     let stop: Atomic<bool> = Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp)")

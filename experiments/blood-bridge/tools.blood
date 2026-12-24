@@ -1,8 +1,8 @@
 /// Tool dispatch, the helpers every tool family shares, and the two smallest tools.
 namespace bridge
 
-const BLOCK_QUERY_DESCRIPTION: str = "Read exact block types and permutation states. Ops: get(one block at x,y,z), get_many(1–512 locations [{x,y,z}], ordered, no chunk loading), find(search from→to, volume ≤4096, for blockType)."
-const BLOCK_QUERY_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"op":{"type":"string","const":"get_many"},"locations":{"minItems":1,"maxItems":512,"type":"array","items":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false}}},"required":["op","locations"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"get"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["op","x","y","z"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"find"},"from":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false},"to":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false},"blockType":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"}},"required":["op","from","to","blockType"],"additionalProperties":false}]}"#
+const BLOCK_QUERY_DESCRIPTION: str = "Read exact block types and permutation states. Ops: get(one block at x,y,z), get_many(1–512 locations [{x,y,z}], ordered, no chunk loading), find(search from→to, volume ≤4096, for blockType), read(exact inclusive bounds {min,max}, volume ≤32768; returns state-preserving grouped cells and RLE under data.result). read automatically retries unknown cells with temporary chunk loading; unknown stays skip, known air is explicit. Optional palette filters read output. Use format:rle to omit advisory cells and regions. For spatial summaries and building-site checks use scan."
+const BLOCK_QUERY_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"op":{"type":"string","const":"get_many"},"locations":{"minItems":1,"maxItems":512,"type":"array","items":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false}}},"required":["op","locations"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"read"},"format":{"type":"string","enum":["full","rle"]},"bounds":{"type":"object","properties":{"min":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false},"max":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false}},"required":["min","max"],"additionalProperties":false},"palette":{"maxItems":24,"type":"array","items":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"}}},"required":["op","bounds"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"get"},"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["op","x","y","z"],"additionalProperties":false},{"type":"object","properties":{"op":{"type":"string","const":"find"},"from":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false},"to":{"type":"object","properties":{"x":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"required":["x","y","z"],"additionalProperties":false},"blockType":{"type":"string","pattern":"^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$"}},"required":["op","from","to","blockType"],"additionalProperties":false}]}"#
 
 const MAX_LOCATIONS: u64 = 512
 const MAX_FIND_VOLUME: f64 = 4096.0
@@ -232,9 +232,10 @@ const QUERY_ERROR: str = "Block query error: "
 fn block_query(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
-    match need(args.word("op", ["get", "get_many", "find"])?, "op")? {
+    match need(args.word("op", ["get", "get_many", "find", "read"])?, "op")? {
         "get" => get_block(hub, args)?,
         "get_many" => get_blocks(hub, args)?,
+        "read" => read_blocks(hub, args)?,
         _ => find_blocks(hub, args)?,
     }
 }
@@ -384,7 +385,8 @@ fn read_states(raw: str, at: str) -> Fields fails { BadArgs } {
         let c = std.json.Cursor.new(value)
         let clean = try {
             match c.kind()? {
-                .Str | .Bool => value.clone(),
+                .Str => plain_json_text(value),
+                .Bool => value.clone(),
                 .Number => js_number(c.as_f64()?),
                 _ => fail BadArgs { why: "$at.$name: Invalid input: expected string, number or boolean" },
             }
@@ -444,6 +446,7 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
             "player" => player(hub, given)?,
             "persistent_data" => persistent_data(hub, given)?,
             "build_shape" => build_shape(hub, given)?,
+            "schematic" => schematic(hub, given)?,
             _ => return .None,
         }
     } catch {

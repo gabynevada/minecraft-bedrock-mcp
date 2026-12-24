@@ -237,7 +237,7 @@ fn read_kind(entry: std.json.DocNode, bare_air: bool) -> Option<render.BlockKind
     if given is .None && bare_air && render.is_air(id) { return .Some(render.BlockKind { id: move id }) }
     let states = given?
     if !states.is_object() { return .None }
-    let parts: Vec<str> = []
+    let found = Fields {}
     let top_half = false
     let fields = states.fields()
     while fields.next(states) is .Some(f) {
@@ -250,10 +250,9 @@ fn read_kind(entry: std.json.DocNode, bare_air: bool) -> Option<render.BlockKind
         top_half = top_half
             || (f.key_eq("minecraft:vertical_half") && value.as_str() == .Some("top"))
             || (f.key_eq("top_slot_bit") && value.as_bool() == .Some(true))
-        parts.push("${std.json.encode(f.key_str())}:${std.text.from_utf8_lossy(value.raw_bytes())}")
+        found.set(f.key_str(), plain_json_text(std.text.from_utf8_lossy(value.raw_bytes())))
     }
-    parts.sort()
-    .Some(render.BlockKind { id: move id, top_half, states: "{${std.text.join(parts, ",")}}" })
+    .Some(render.BlockKind { id: move id, top_half, states: found.sorted().json() })
 }
 
 fn int_field(n: std.json.DocNode, key: str) -> Option<i64> { n.get(key)?.as_i64() }

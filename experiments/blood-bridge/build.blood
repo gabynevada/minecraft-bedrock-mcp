@@ -1,5 +1,5 @@
 /// The `build_shape` tool: `src/tools/advanced/building/` and the files in `src/utils/integration/`
-/// that place its blocks.
+/// that place its blocks. `schematic` writes through them too.
 ///
 /// A shape becomes a list of fills. If they fit one task and the pack can check that the area is
 /// loaded, that task is all. Otherwise the area is kept loaded by a temporary ticking area while the
@@ -11,9 +11,9 @@ namespace bridge
 /// The most fills in one task, and the most when all of them are small.
 const WRITE_BATCH: u64 = 64
 const SMALL_WRITE_BATCH: u64 = 256
-/// The most blocks in a small fill, and the longest block name in a small task.
+/// The most blocks in a small fill, and the longest block name or states in a small task.
 const SMALL_WRITE_CELLS: f64 = 16.0
-const SMALL_WRITE_NAME: u64 = 512
+const SMALL_WRITE_TEXT: u64 = 512
 /// The most blocks in one task, unless a single fill is larger.
 const WRITE_BATCH_CELLS: f64 = 32_768.0
 /// A task of small fills takes half of what one poll hands out.
@@ -47,25 +47,57 @@ struct Receipt {
     success: Option<bool>
     /// NaN when it is not a number.
     placed: Option<f64>
-    error: str = "Block placement failed"
+    /// JSON text.
+    error: str = "\"Block placement failed\""
 }
 
-/// Everything needed to place a shape.
+/// Why the pack refused a fill.
+fn Receipt.why(r: Receipt) -> str { std.json.Cursor.new(r.error).as_str() catch { std.json.Bad { .. } => r.error.clone() } }
+
+/// A block with its states, ready for a task.
+struct Material {
+    /// The name as JSON text.
+    id: str
+    /// JSON text, empty when there are none to send.
+    states: str = ""
+    /// So long that only the usual number of fills may share a task.
+    long: bool = false
+}
+
+fn Material.of(block: str, states: str) -> Material {
+    Material {
+        id: std.json.encode(block), states: states.clone()
+        long: utf16_len(block) > SMALL_WRITE_TEXT || utf16_len(states) > SMALL_WRITE_TEXT
+    }
+}
+
+/// Everything needed to write some fills.
 struct Work {
     hub_epoch: u64
     features: Features
     fills: Vec<geometry.Cuboid>
-    block: str
-    /// `block` as JSON text.
-    block_json: str
+    materials: Vec<Material>
+    /// Which material each fill has. Empty when all have the first.
+    picks: Vec<u32> = []
+    /// Goes on after a fill that the pack refuses, and never tries again. Otherwise the first refusal
+    /// ends the try, and an incomplete result leads to another.
+    tolerant: bool = false
 }
+
+fn Work.pick(w: Work, i: u64) -> u64 { if w.picks.len() == 0 { 0 } else { w.picks[i].to_u64() } }
 
 /// Sends a task and waits for its reply. Like [[ask]], but for a build, which must not go on in
 /// another world.
 fn Work.ask(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> Answer needs { std.sys.Clock } fails { Unconfirmed } {
+    let id = w.start(hub, fields, cost)?
+    w.finish(hub, id)?
+}
+
+/// Sends a task, whose reply must be collected with [[Work.finish]].
+fn Work.start(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> str needs { std.sys.Clock } fails { Unconfirmed } {
     if fields.len() + TASK_ID_BYTES > MAX_TASK_BYTES { fail Unconfirmed { why: "TASK_BYTES_LIMIT" } }
     let now = std.sys.Clock.now()
-    let id = try {
+    try {
         Shared.with_mutex(hub, { mut h =>
             h.expire(now)
             if h.connected && h.epoch != w.hub_epoch { fail Unconfirmed { why: WORLD_CHANGED } }
@@ -76,6 +108,9 @@ fn Work.ask(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> Answe
         Busy {} => fail Unconfirmed { why: "BRIDGE_BACKPRESSURE" },
         Unconfirmed { why } => fail Unconfirmed { why },
     }
+}
+
+fn Work.finish(w: Work, hub: Shared<Mutex<State>>, id: str) -> Answer needs { std.sys.Clock } fails { Unconfirmed } {
     let raw = wait_task(hub, id) catch {
         NoAnswer {} => {
             let gone = w.world_changed(hub)
@@ -116,11 +151,10 @@ fn Work.batch_end(w: Work, start: u64) -> u64 {
     let end = start
     let cells = 0.0
     let limit = if w.features.small_batches && w.fills.len() - start > WRITE_BATCH { SMALL_WRITE_BATCH } else { WRITE_BATCH }
-    let long_name = utf16_len(w.block) > SMALL_WRITE_NAME
     while end < w.fills.len() && end - start < limit {
         let more = w.fills[end].volume()
         if end > start && cells + more > WRITE_BATCH_CELLS { break }
-        if limit > WRITE_BATCH && (more > SMALL_WRITE_CELLS || long_name) {
+        if limit > WRITE_BATCH && (more > SMALL_WRITE_CELLS || w.materials[w.pick(end)].long) {
             limit = WRITE_BATCH
             if end - start >= limit { break }
         }
@@ -156,7 +190,6 @@ fn read_receipts(data: std.json.DocNode) -> Option<Vec<Receipt>> {
         if item.get("error") is .Some(why) {
             match why.kind() {
                 .Null => {},
-                .Str => receipt.error = why.as_str() ?? "",
                 _ => receipt.error = std.text.from_utf8_lossy(why.raw_bytes()),
             }
         }
@@ -173,11 +206,14 @@ fn Work.send_together(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, 
     let task: str = "\"type\":\"blockWriteBatchOp\",\"operations\":["
     for i in start..end {
         if i > start { task.push(",") }
-        task.push("{\"from\":${corner_json(w.fills[i].from)},\"to\":${corner_json(w.fills[i].to)},\"blockId\":${w.block_json}}")
+        let m = w.materials[w.pick(i)]
+        task.push("{\"from\":${corner_json(w.fills[i].from)},\"to\":${corner_json(w.fills[i].to)},\"blockId\":${m.id}")
+        if m.states.len() > 0 { task.push(",\"states\":${m.states}") }
+        task.push("}")
     }
     task.push("]")
     if small { task.push(",\"smallWrites\":true") }
-    task.push(",\"stopOnError\":true")
+    task.push(",\"stopOnError\":${!w.tolerant}")
     if guarded { task.push(",\"requireLoaded\":true") }
     let got = w.ask(hub, task, if small { SMALL_WRITE_COST } else { 1 })?
     if got.failed { fail Unconfirmed { why: got.message.clone() } }
@@ -217,17 +253,20 @@ fn Work.send_singly(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, mu
     for i in start..end {
         let fill = w.fills[i]
         let single = fill.from == fill.to
-        let place = if single {
-            "\"op\":\"set\",\"blockId\":${w.block_json},\"location\":${corner_json(fill.from)}"
+        let m = w.materials[w.pick(i)]
+        let place: str = if single {
+            "\"op\":\"set\",\"blockId\":${m.id},\"location\":${corner_json(fill.from)}"
         } else {
-            "\"op\":\"fill\",\"blockId\":${w.block_json},\"from\":${corner_json(fill.from)},\"to\":${corner_json(fill.to)}"
+            "\"op\":\"fill\",\"blockId\":${m.id},\"from\":${corner_json(fill.from)},\"to\":${corner_json(fill.to)}"
         }
+        if m.states.len() > 0 { place.push(",\"blockStates\":${m.states}") }
         let got = w.ask(hub, "\"type\":\"blockWriteOp\",$place", 1)?
         // The pack calls it a failure when every block was already there.
         let nothing_new = says_nothing_filled(got.message)
         if got.failed && !nothing_new {
-            receipts.push(Receipt { success: .Some(false), placed: .None, error: got.message.clone() })
-            return
+            receipts.push(Receipt { success: .Some(false), placed: .None, error: std.json.encode(got.message) })
+            if !w.tolerant { return }
+            continue
         }
         let placed: Option<f64> = if nothing_new { .Some(0.0) } else if single { .Some(1.0) } else { .None }
         if !nothing_new && member(std.json.Cursor.new(got.data), "placed") is .Some(n) { placed = .Some(n.as_f64() ?? std.f64.NAN) }
@@ -236,6 +275,12 @@ fn Work.send_singly(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, mu
 }
 
 // ── Writing ────────────────────────────────────────────────────────────────
+
+/// The most refused fills that a result lists.
+const MAX_REFUSALS: u64 = 50
+
+/// A fill that a tolerant write could not place, and why, as JSON text.
+struct Refusal { index: u64, error: str }
 
 /// How far one try to write every fill got.
 struct Attempt {
@@ -251,17 +296,27 @@ struct Attempt {
     done: u64 = 0
     /// Whether some counts are only what was asked for.
     estimated: bool = false
+    /// Only for a tolerant write: the blocks placed of each material, the fills that failed, and
+    /// whether the world went away before the end.
+    by_material: Vec<f64> = []
+    refusals: Vec<Refusal> = []
+    lost: bool = false
 }
 
-fn Attempt.take(mut a: Attempt, r: Receipt, index: u64, fill: geometry.Cuboid) {
+/// Counts what the pack says about fill `index`.
+fn Work.count(w: Work, mut a: Attempt, r: Receipt, index: u64) {
     if r.success != .Some(true) {
-        a.failed_at = .Some(index)
-        a.why = r.error.clone()
-        return
-    }
-    if r.placed is .Some(n) { a.placed += n } else {
-        a.placed += fill.volume()
-        a.estimated = true
+        if !w.tolerant {
+            a.failed_at = .Some(index)
+            a.why = r.why()
+            return
+        }
+        if a.refusals.len() < MAX_REFUSALS { a.refusals.push(Refusal { index, error: r.error.clone() }) }
+    } else {
+        let placed = r.placed ?? w.fills[index].volume()
+        if r.placed is .None { a.estimated = true }
+        a.placed += placed
+        if w.tolerant { a.by_material[w.pick(index)] += placed }
     }
     a.done += 1
 }
@@ -280,7 +335,7 @@ fn Work.check_receipts(w: Work, receipts: Vec<Receipt>, start: u64, end: u64) fa
         }
         if r.success is .None || !valid { fail Stopped { why: "Invalid block write receipt", unsure: true } }
     }
-    let failure = receipts.find_index({ r => r.success == .Some(false) })
+    let failure = if w.tolerant { Option<u64>.None } else { receipts.find_index({ r => r.success == .Some(false) }) }
     let complete = if failure is .Some(i) { i + 1 == receipts.len() } else { receipts.len() == count }
     if receipts.len() == 0 || receipts.len() > count || !complete {
         fail Stopped {
@@ -307,7 +362,7 @@ fn Work.write_batches(w: Work, hub: Shared<Mutex<State>>, guarded: bool, mut a: 
         } catch {
             NotLoaded {} => fail NotLoaded {},
             Unconfirmed { why } => {
-                for i in 0..receipts.len() { a.take(receipts[i], start + i, w.fills[start + i]) }
+                for i in 0..receipts.len() { w.count(mut a, receipts[i], start + i) }
                 fail Stopped {
                     why: "Block write batch was not acknowledged; additional blocks may have been placed. $why"
                     unsure: true
@@ -315,7 +370,7 @@ fn Work.write_batches(w: Work, hub: Shared<Mutex<State>>, guarded: bool, mut a: 
             },
         }
         w.check_receipts(receipts, start, end)?
-        for i in 0..receipts.len() { a.take(receipts[i], start + i, w.fills[start + i]) }
+        for i in 0..receipts.len() { w.count(mut a, receipts[i], start + i) }
         if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
         if a.failed_at is .Some(_) { return }
         start = end
@@ -325,10 +380,14 @@ fn Work.write_batches(w: Work, hub: Shared<Mutex<State>>, guarded: bool, mut a: 
 /// Tries once to write every fill, and stops at the first that fails.
 fn Work.write_all(w: Work, hub: Shared<Mutex<State>>, guarded: bool) -> Attempt needs { std.sys.Clock } {
     let a = Attempt {}
+    if w.tolerant { a.by_material = Vec.filled(w.materials.len(), 0.0) }
     try { w.write_batches(hub, guarded, mut a)? } catch {
         NotLoaded {} => a.not_loaded = true,
         // Losing the world after the last receipt takes nothing back.
-        Stopped { why, unsure } => if a.done < w.fills.len() {
+        Stopped { why, unsure } => if w.tolerant {
+            if unsure { a.refusals.push(Refusal { index: a.done, error: std.json.encode(why) }) } else { a.lost = a.done < w.fills.len() }
+            a.unsure = unsure
+        } else if a.done < w.fills.len() {
             a.failed_at = .Some(a.done)
             a.why = why.clone()
             a.unsure = unsure
@@ -368,7 +427,11 @@ fn Work.settle_area(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid) n
 
 /// The result of a try after which the world went away. That must not hide what was placed, or that
 /// blocks may have been.
-fn Attempt.cut_short(mut a: Attempt, area: geometry.Cuboid, wanted: f64) fails { Stopped } {
+fn Work.cut_short(w: Work, mut a: Attempt, area: geometry.Cuboid, wanted: f64) fails { Stopped } {
+    if w.tolerant {
+        a.lost = true
+        return
+    }
     if a.unsure { return }
     if a.placed == 0.0 { fail Stopped { why: WORLD_CHANGED, unsure: false } }
     if a.failed_at is .None && a.placed < wanted {
@@ -389,10 +452,10 @@ fn Work.write_held(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid, wa
         if wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(wait_ms)) }
         if !w.world_changed(hub) { last = w.write_all(hub, false) }
         if w.world_changed(hub) {
-            last.cut_short(area, wanted)?
+            w.cut_short(mut last, area, wanted)?
             break
         }
-        if last.is_final(wanted) { break }
+        if w.tolerant || last.is_final(wanted) { break }
     }
     last
 }
@@ -414,7 +477,7 @@ fn Work.write_loaded(w: Work, hub: Shared<Mutex<State>>, wanted: f64) -> Attempt
     if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(name) }) }
     let result = try {
         let a = if added == .Some(true) { w.write_held(hub, area, wanted)? } else { w.write_all(hub, false) }
-        if w.world_changed(hub) { a.cut_short(area, wanted)? }
+        if w.world_changed(hub) { w.cut_short(mut a, area, wanted)? }
         Result<Attempt, Stopped>.Ok(a)
     } catch { why => .Err(why) }
     // An unanswered add may still have worked, and removing a missing area does no harm.
@@ -518,7 +581,7 @@ fn build_plan(hub: Shared<Mutex<State>>, move plan: geometry.Plan, block: str, t
     needs { std.sys.Clock }
 {
     let (epoch, features) = Shared.with_mutex(hub, { h => (h.epoch, h.features) })
-    let w = Work { hub_epoch: epoch, features, fills: plan.fills.clone(), block: block.clone(), block_json: std.json.encode(block) }
+    let w = Work { hub_epoch: epoch, features, fills: plan.fills.clone(), materials: [Material.of(block, "")] }
     let a = w.write(hub, plan.blocks) catch { Stopped { why, .. } => return refused("Building error: $why") }
     try {
         if a.failed_at is .Some(at) { stopped_outcome(plan, a, at, about)? } else { placed_outcome(plan, a, block, turned, about)? }
