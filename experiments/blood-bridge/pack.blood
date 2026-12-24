@@ -148,7 +148,9 @@ fn apply_event(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
 /// On revision 2, metrics carry the full player list, which repairs any missed event.
 fn apply_metrics(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
     let metrics = std.json.Cursor.new(body)
-    s.pace.observe(read_ticks(metrics), now)
+    let ticks = read_ticks(metrics)?
+    s.pace.observe(ticks, now)
+    s.meter.observe(ticks, metrics)
     if s.generation is .None { return }
     if member(metrics, "players") is .Some(list) { s.see_players(read_players(list)?, roster_of(metrics)) }
 }
@@ -318,9 +320,9 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
             }
             reply_json(200, move done)
         },
-        4 => Shared.with_mutex(hub, { s =>
+        4 => Shared.with_mutex(hub, { mut s =>
             let world: str = std.json.encode(s.world)
-            reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()},\"pendingBytes\":${s.waiting_bytes()}}")
+            reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()},\"pendingBytes\":${s.waiting_bytes()},\"performance\":${s.performance_json(now)}}")
         }),
         5 => {
             // A world that already has a successor must not disconnect it.
@@ -340,7 +342,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
                     }
                 })
             } catch {
-                std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid event\"}"),
+                std.json.Bad { .. } => return reply_json(400, if route == 7 { "{\"error\":\"invalid metrics\"}" } else { "{\"error\":\"invalid event\"}" }),
             }
             reply_json(200, "{\"ok\":true}")
         },

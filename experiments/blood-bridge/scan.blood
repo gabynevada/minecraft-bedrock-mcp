@@ -270,6 +270,13 @@ fn Bounds.check_size(b: Bounds) fails { Halted } {
     if b.cells() > MAX_VOLUME_CELLS { fail Halted { why: "Volume bounds exceed $MAX_VOLUME_CELLS cells." } }
 }
 
+fn is_tilted(v: render.ViewName) -> bool {
+    match v {
+        .Iso | .IsoSe | .IsoSw | .IsoNe | .IsoNw => true,
+        _ => false,
+    }
+}
+
 /// Checked before a volume is read, because its snapshot can push out an older one.
 fn ScanRender.check_cut(r: ScanRender, b: Bounds) fails { Halted } {
     if r.cut_y is .Some(cut) {
@@ -277,8 +284,8 @@ fn ScanRender.check_cut(r: ScanRender, b: Bounds) fails { Halted } {
     }
 }
 
-fn show_blocks(label: SnapshotLabel, move seen: Observation, scene: Scene, shown: ScanRender, warnings: Vec<str>) -> Outcome
-    needs { std.tasks.Tasks } fails { Halted }
+fn show_blocks(hub: Shared<Mutex<State>>, label: SnapshotLabel, move seen: Observation, scene: Scene, shown: ScanRender, warnings: Vec<str>) -> Outcome
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Halted }
 {
     let e = seen.evidence()
     let b = seen.bounds
@@ -301,6 +308,10 @@ fn show_blocks(label: SnapshotLabel, move seen: Observation, scene: Scene, shown
     }
     let views = chosen_views(shown.views, .Iso)
     message.push("\n${captions(views, .Voxel, shown.cut_y is .Some(_))}")
+    let tilted = views.filter({ v => is_tilted(v) }).len()
+    // The snapshot fixes everything else about the picture.
+    let turn = if b.cells() * tilted >= LARGE_DRAWING { enter_drawing(hub, "${label.id} ${shown.cut_y ?? -1000} $views")? } else { 0 }
+    defer if turn > 0 { leave_drawing(hub, turn) }
     let input = render.VoxelViewInput { volume: move seen.volume, views, cut_y: shown.cut_y, entities: scene.models() }
     let images = if input.views.len() > 1 { render.render_voxel_views_parallel(input) } else { render.render_voxel_views(input) }
     Outcome { success: true, message, data, images: encoded(images) }
@@ -397,14 +408,14 @@ fn ScanCall.survey(c: ScanCall, hub: Shared<Mutex<State>>, a: SurveyAsk) -> Outc
     let survey = survey_ground(ground.surface, area, wish)
     let box = ground.entity_box()
     let (label, view) = c.keep(hub, Seen.Terrain { ground, survey }, box, player)?
-    view.show(label, a.render, [])?
+    view.show(hub, label, a.render, [])?
 }
 
-fn ScanView.show(move v: ScanView, label: SnapshotLabel, shown: ScanRender, warnings: Vec<str>) -> Outcome needs { std.tasks.Tasks } fails { Halted } {
+fn ScanView.show(move v: ScanView, hub: Shared<Mutex<State>>, label: SnapshotLabel, shown: ScanRender, warnings: Vec<str>) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Halted } {
     let ScanView { seen, scene } = move v
     match move seen {
         .Terrain { ground, survey } => show_ground(label, ground, survey, scene, shown),
-        .Blocks(o) => show_blocks(label, move o, scene, shown, warnings)?,
+        .Blocks(o) => show_blocks(hub, label, move o, scene, shown, warnings)?,
     }
 }
 
@@ -415,7 +426,7 @@ fn ScanCall.inspect(c: ScanCall, hub: Shared<Mutex<State>>, b: Bounds, shown: Sc
     shown.check_cut(b)?
     let seen = observe(hub, b)?
     let (label, view) = c.keep(hub, Seen.Blocks(move seen), b, .None)?
-    let out = view.show(label, shown, warnings)?
+    let out = view.show(hub, label, shown, warnings)?
     c.stay(hub)?
     out
 }
@@ -463,9 +474,9 @@ fn ScanCall.look_back(c: ScanCall, hub: Shared<Mutex<State>>, snapshot: str, can
             fail Halted { why: "Surface snapshots support terrain images/text only. Pass candidate_id or explicit volume bounds for plans/cutaways." }
         }
         if shown.views.any({ v => !is_among(TERRAIN_VIEWS, v) }) { fail Halted { why: "Surface snapshots support only top and iso views." } }
-        return view.show(label, shown, [])?
+        return view.show(hub, label, shown, [])?
     }
-    let out = view.show(label, shown, [])?
+    let out = view.show(hub, label, shown, [])?
     c.stay(hub)?
     out
 }

@@ -30,6 +30,7 @@ import {
 } from "./two-bridges.js";
 
 const PARTS = [
+  "status",
   "requests",
   "streams",
   "hangups",
@@ -50,7 +51,7 @@ const KNOWN: Record<string, { part: Part; reason: string }> = {
   emptyType: {
     part: "requests",
     reason:
-      "A reply without a body, to a message that wants no answer, names a media type on Blood. Its HTTP library always writes one.",
+      "A reply without a body, to a message that wants no answer, names a media type on Blood. Its HTTP library always writes one into a plain reply, and closes the connection after a streamed one.",
   },
 };
 const seen = new Set<string>();
@@ -2089,6 +2090,234 @@ async function roleStreams(pair: Pair): Promise<void> {
   same("streams of every role", a, b);
 }
 
+// ── What the status page tells ─────────────────────────────────────────────
+
+/** The bytes of the task that greets a pack. */
+const GREETING = 125;
+
+/** The numbers of a sample, once they are plausible. How long things took differs. */
+function samples(what: string, given: Json): Json {
+  const { count, mean, max, p50, p95, p99, recentSamples } =
+    given as unknown as Record<string, number>;
+  assert(
+    p50! <= p95! && p95! <= p99! && p99! <= max! && mean! <= max! + 1e-9,
+    `${what}: ${JSON.stringify(given)}`
+  );
+  assert(mean! >= 0 && max! < 60_000, `${what}: ${JSON.stringify(given)}`);
+  return [count!, recentSamples!];
+}
+
+/** What `/api/status` says about work so far, with samples as their numbers. */
+async function performanceOf(side: Side): Promise<JsonObject> {
+  const status = (await statusOf(side)) as unknown as JsonObject;
+  const plain = structuredClone(status["performance"]) as JsonObject;
+  const tasks = plain["tasks"] as Record<string, JsonObject>;
+  // The TypeScript bridge has greeted the pack of its test harness, too.
+  const greetings = side.name === "TypeScript" ? 1 : 0;
+  const { cmd } = tasks;
+  if (cmd) {
+    for (const name of ["completed", "workUnits"])
+      cmd[name] = (cmd[name] as number) - greetings;
+    cmd["inputBytes"] = (cmd["inputBytes"] as number) - greetings * GREETING;
+    for (const name of ["queueMs", "roundTripMs"]) {
+      const of = cmd[name] as Record<string, number>;
+      of["count"]! -= greetings;
+      of["recentSamples"]! -= greetings;
+    }
+  }
+  for (const [kind, stats] of Object.entries(tasks)) {
+    const [queue, trip] = ["queueMs", "roundTripMs"].map(
+      (name) => (stats[name] as Record<string, number>)["max"]!
+    );
+    assert(queue! <= trip!, `${kind} waited longer than it took`);
+    for (const name of ["queueMs", "roundTripMs", "executionMs"])
+      stats[name] = samples(`${side.name} ${kind} ${name}`, stats[name]!);
+  }
+  for (const pool of Object.values(
+    plain["readAdmission"] as Record<string, JsonObject>
+  ))
+    pool["waitMs"] = samples(`${side.name} pool`, pool["waitMs"]!);
+  return plain;
+}
+
+/**
+ * The members in order, too. The bytes of tasks may differ by a few: ticking areas have other names, and
+ * some numbers other texts of the same value.
+ */
+const sameWork = async (pair: Pair, what: string): Promise<void> => {
+  const [a, b] = await both(pair, performanceOf);
+  const kinds = [a, b].map((of) => of["tasks"] as Record<string, JsonObject>);
+  for (const [kind, stats] of Object.entries(kinds[0]!)) {
+    const [mine, other] = [stats, kinds[1]![kind] ?? {}].map(
+      (of) => of["inputBytes"] as number
+    ) as [number, number];
+    checks++;
+    if (Math.abs(mine - other) > 2 + mine * 0.05) {
+      failures++;
+      console.log(`MISMATCH ${what}: ${kind} has ${other} bytes, not ${mine}`);
+    }
+    for (const of of kinds) if (of[kind]) of[kind]["inputBytes"] = 0;
+  }
+  same(`${what}: counters`, JSON.stringify(a), JSON.stringify(b));
+};
+
+async function statusPage(pair: Pair): Promise<void> {
+  await sameWork(pair, "a new bridge");
+  const report = async (body: JsonObject) =>
+    both(pair, async (side) => {
+      const pack = side.pack as unknown as { token: string };
+      const response = await fetch(`${side.packUrl}/api/metrics`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${pack.token}`,
+        },
+        body: JSON.stringify({ generation: side.pack.generation, ...body }),
+      });
+      return { status: response.status, body: (await response.json()) as Json };
+    });
+  const ticks = (n: number, ms: number) =>
+    Array.from({ length: n }, (_, i) => ms + (i % 7) / 4);
+  const work = {
+    activeJobs: 1,
+    bufferedOperations: 2,
+    bufferedBytes: 300,
+    yields: 4,
+  };
+  const reports: JsonObject[] = [
+    { tickIntervalsMs: ticks(3, 50) },
+    { tickIntervalsMs: ticks(120, 50), work },
+    { tickIntervalsMs: ticks(99, 80), work: { ...work, yields: 9 } },
+    {
+      tickIntervalsMs: ticks(100, 80),
+      work: { ...work, compactedReceipts: 5 },
+    },
+    {
+      tickIntervalsMs: ticks(256, 74),
+      work: { ...work, expiredReceipts: 0.5 },
+    },
+    { tickIntervalsMs: ticks(256, 76), work: { ...work, activeJobs: -1 } },
+    { tickIntervalsMs: ticks(256, 76), work: { activeJobs: 1 } },
+    { tickIntervalsMs: ticks(200, 50), work: { ...work, more: 1 } },
+    { tickIntervalsMs: [] },
+    { tickIntervalsMs: ticks(257, 50) },
+    { tickIntervalsMs: [50, -1] },
+    { tickIntervalsMs: [50, "a"] },
+    { tickIntervalsMs: [50, null] },
+    { tickIntervalsMs: 5 },
+    {},
+  ];
+  for (const [i, body] of reports.entries()) {
+    same(`report ${i}`, ...(await report(body)));
+    await sameWork(pair, `report ${i}`);
+  }
+  // Every kind of task, one call after the other.
+  for (const [name, c] of Object.entries(CALLS)) {
+    const [a, b] = await both(pair, (side) => callTool(side, c));
+    same(`${name} for the counters`, a, b);
+    await both(pair, idle);
+    await sameWork(pair, name);
+  }
+  // A camera that a call moved is given back by a timer of the bridge.
+  await Bun.sleep(1500);
+  await both(pair, idle);
+  await sameWork(pair, "after a while");
+  // Room in use, and tasks that wait, while the pack does nothing.
+  const open = await both(pair, async (side) => {
+    await side.pack.rest();
+    const client = new AbortController();
+    const calls = [inspect(24), inspect(8), at(1), say("x")].map((c) =>
+      callTool(side, c, client.signal).catch(() => "gone")
+    );
+    await new Hand(side).still();
+    return { client, calls };
+  });
+  await sameWork(pair, "while the pack rests");
+  await both(pair, async (side) => {
+    const { client, calls } = open[side === pair.ts ? 0 : 1];
+    client.abort();
+    await Promise.all(calls);
+    await Bun.sleep(150);
+  });
+  await sameWork(pair, "after the clients hung up");
+  await both(pair, async (side) => {
+    side.pack.wake();
+    await side.pack.settle();
+  });
+  // The pack goes away with tasks in its hands.
+  const [a, b] = await both(pair, async (side) => {
+    side.pack.world.begin(() => ({ drop: true }));
+    const result = await callTool(side, inspect(24));
+    side.pack.world.begin(undefined);
+    await side.pack.settle();
+    return result;
+  });
+  same("a lost scan", a, b);
+  await sameWork(pair, "after a lost connection");
+}
+
+// ── Large pictures ─────────────────────────────────────────────────────────
+
+/** Two large pictures are drawn at once, eight wait, and further ones are refused. */
+async function pictures(pair: Pair): Promise<void> {
+  const views = ["iso_se", "iso_sw", "iso_ne", "iso_nw"];
+  const found = await both(pair, async (side) => {
+    // So many different blocks that a picture takes a while.
+    const kinds = ["stone", "dirt", "oak_log", "glass", "sand", "oak_stairs"];
+    for (let i = 0; i < 32 ** 3; i++)
+      if ((i * 7) % 5)
+        side.pack.world.setBlockDirect(
+          i % 32,
+          (i >> 5) % 32,
+          i >> 10,
+          `minecraft:${kinds[(i * 13) % 6]!}`
+        );
+    const ask = async (args: JsonObject) =>
+      (await callTool(side, { tool: "scan", args })) as JsonObject;
+    // With the real name of the snapshot, which other calls of this script replace.
+    const seen = await post2(side, inspect(32), "default");
+    const snapshot_id = /snapshot_id\\?":\\?"([^"\\]+)/.exec(
+      JSON.stringify(seen.body)
+    )![1]!;
+    const draw = async (cuts: number[], size = views) => {
+      const said = await Promise.all(
+        cuts.map((cut_y) =>
+          ask({
+            action: "inspect",
+            snapshot_id,
+            render: { format: "image", views: size, cut_y },
+          })
+        )
+      );
+      return said.map((r) =>
+        r["success"] === false ? (r["message"] as string) : "drawn"
+      );
+    };
+    const all = await draw(Array.from({ length: 16 }, (_, i) => 16 + i));
+    return {
+      // Which calls come first is luck.
+      many: all.sort((x, y) => (x < y ? -1 : 1)),
+      ten: await draw(Array.from({ length: 10 }, (_, i) => 16 + i)),
+      // Calls for one picture share its turn.
+      equal: await draw(Array(16).fill(20) as number[]),
+      flat: await draw(
+        Array.from({ length: 16 }, (_, i) => 16 + i),
+        ["top"]
+      ),
+    };
+  });
+  const [ts] = found;
+  assert.equal(
+    ts.many.filter((t) => t === "drawn").length,
+    10,
+    String(ts.many)
+  );
+  assert(
+    ts.many.at(-1) === "drawn" || ts.many[0]!.includes("Render queue full")
+  );
+  same("large pictures", ...found);
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────
 
 type Work = {
@@ -2098,6 +2327,7 @@ type Work = {
   ends?: true;
 };
 const WORK: Record<Part, Work[]> = {
+  status: [{ run: statusPage }, { run: pictures }],
   requests: [{ run: requests }, { run: access, env: ACCESS }],
   streams: [{ run: streams, ends: true }],
   hangups: [

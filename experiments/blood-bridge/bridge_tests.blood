@@ -186,9 +186,9 @@ test "revision 2 needs matching limits, and old player lists are ignored" {
     s.register(read_registration(hello)?, 0, std.time.Timestamp { ns: 0 })
     apply_event(mut s, r#"{"type":"playerJoin","playerName":"Ada","rosterRevision":5}"#, 0)?
     apply_event(mut s, r#"{"type":"playerLeave","playerName":"Ada","rosterRevision":5}"#, 0)?
-    apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#, 0)?
+    apply_metrics(mut s, r#"{"tickIntervalsMs":[],"players":[],"rosterRevision":4}"#, 0)?
     assert s.players.len() == 1
-    apply_metrics(mut s, r#"{"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#, 0)?
+    apply_metrics(mut s, r#"{"tickIntervalsMs":[],"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#, 0)?
     assert s.players == [Player { name: "Bo", id: "7", is_valid: false, is_loaded: false }]
     assert !s.knows(.None) && s.knows(.Some("secret")) && !s.knows(.Some("other"))
 }
