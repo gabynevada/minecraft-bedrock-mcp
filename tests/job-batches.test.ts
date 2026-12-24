@@ -229,3 +229,31 @@ test("atomic submission validates before admission and binds duplicate delivery 
   f.engine.tick();
   expect(f.ran).toEqual(["once"]);
 });
+
+test("a full scheduler refuses a batch before anything runs, and says so", async () => {
+  for (const legacy of [false, true]) {
+    const f = fixture(false, legacy);
+    for (let i = 0; i < 8; i++)
+      expect(
+        f.engine.handle({
+          type: "jobOp",
+          id: "req",
+          scope: "admin:other",
+          input: {
+            action: "create",
+            kind: "commands",
+            generation: "world",
+            job_id: `1800000000000_abcdef12345${i}`,
+          },
+        }).success
+      ).toBe(true);
+    const response = await f.run(["a"]);
+    expect(response).toMatchObject({
+      success: false,
+      outcome: "not_started",
+      retryable: true,
+    });
+    expect(response.message).toContain("JOB_CAPACITY");
+    expect(f.ran).toEqual([]);
+  }
+});

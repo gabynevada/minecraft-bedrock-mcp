@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { BaseTool, type SequenceStep } from "../base/tool.js";
 import type { ToolCallResult, InputSchema } from "../../types.js";
-import { withLoadedRegion } from "../../utils/integration/ensure-loaded.js";
+import { withLoadedWrite } from "../../utils/integration/ensure-loaded.js";
 
 const coordinate = z.number().int();
 const blockY = coordinate.min(-64).max(319);
@@ -158,7 +158,7 @@ export class BlocksTool extends BaseTool {
       };
       if (args.action === "set_block") {
         const location = { x: args.x, y: args.y, z: args.z };
-        await withLoadedRegion(
+        await withLoadedWrite(
           this.world,
           {
             minX: args.x,
@@ -186,7 +186,7 @@ export class BlocksTool extends BaseTool {
         y: Math.max(args.y, args.y2),
         z: Math.max(args.z, args.z2),
       };
-      const placed = await withLoadedRegion(
+      const placed = await withLoadedWrite(
         this.world,
         {
           minX: from.x,
