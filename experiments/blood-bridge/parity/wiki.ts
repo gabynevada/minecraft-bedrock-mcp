@@ -1648,7 +1648,7 @@ async function hangups(pair: Pair): Promise<void> {
 }
 
 /** A bridge that is told to stop does not wait for the wiki. */
-async function stopWhileAsking(pair: Pair): Promise<void> {
+async function stopWhileAsking(pair: Pair, wait: number): Promise<void> {
   const mark = `~${++marks}~`;
   answers.set(String(marks), [() => {}]);
   const client = new AbortController();
@@ -1657,7 +1657,7 @@ async function stopWhileAsking(pair: Pair): Promise<void> {
       leave(side, get("get_page")(mark), client.signal).catch(() => "ended")
     )
   );
-  await Bun.sleep(300);
+  await Bun.sleep(wait);
   const started = Date.now();
   const { server } = pair;
   const ended = server.exited.then(() => Date.now() - started);
@@ -1695,12 +1695,24 @@ if (chosen && dir) {
   assert(name, `no part ${chosen}`);
   const { error } = console;
   console.error = () => {}; // The TypeScript bridge logs every connection.
-  process.env["HTTPS_PROXY"] = await startWiki("Blood", dir);
+  const proxies = {
+    TypeScript: await startWiki("TypeScript", dir),
+    Blood: await startWiki("Blood", dir),
+  };
+  process.env["HTTPS_PROXY"] = proxies.Blood;
   const pair = await startPair(executable, {});
-  process.env["HTTPS_PROXY"] = await startWiki("TypeScript", dir);
+  process.env["HTTPS_PROXY"] = proxies.TypeScript;
   await WORK[name](pair);
-  if (name === "hangups") await stopWhileAsking(pair);
-  else await pair.stop();
+  if (name === "hangups") {
+    await stopWhileAsking(pair, 300);
+    // A bridge may be told to stop before it has the certificates for its first question.
+    for (const wait of [0, 5, 15, 40, 100, 250]) {
+      process.env["HTTPS_PROXY"] = proxies.Blood;
+      const next = await startPair(executable, {});
+      process.env["HTTPS_PROXY"] = proxies.TypeScript;
+      await stopWhileAsking(next, wait);
+    }
+  } else await pair.stop();
   console.error = error;
   for (const [key, { parts, reason }] of Object.entries(KNOWN)) {
     if (!parts.includes(name)) continue;

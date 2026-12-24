@@ -113,7 +113,7 @@ fn read_pages(hub: Shared<Mutex<State>>, route: WikiRoute, jobs: std.sync.Channe
 {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let reply = follow_page(hub, route, job)
+        let reply = if Shared.with_mutex(hub, { s => s.stopping }) { WikiReply.Broken(WIKI_CLOSED) } else { follow_page(hub, route, job) }
         Shared.with_mutex(hub, { mut s => s.file_page(job.id, move reply) })
     }
 }
@@ -124,6 +124,8 @@ struct RootShelf {
     /// Certificates to trust besides those of the system, as PEM.
     more: str
     wanted: bool = false
+    /// Set when the bridge shuts down, and nobody reads them any more.
+    closed: bool = false
     roots: Option<std.sys.RootSource> = .None
 }
 
@@ -143,11 +145,12 @@ layer NativeRoots: SystemRoots needs { std.sys.TlsRoots } {
 layer WikiRoots(shelf: Shared<Mutex<RootShelf>>): std.sys.TlsRoots needs { std.sys.Clock } {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
         loop {
-            let found = Shared.with_mutex(shelf, { mut s =>
+            let (found, closed) = Shared.with_mutex(shelf, { mut s =>
                 s.wanted = true
-                s.roots.clone()
+                (s.roots.clone(), s.closed)
             })
             if found is .Some(roots) { return roots.clone() }
+            if closed { return .Pem { bytes: std.bytes.Bytes.new() } }
             std.sys.Clock.sleep(std.time.millis(5))
         }
     }
