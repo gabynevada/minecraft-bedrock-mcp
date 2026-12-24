@@ -175,7 +175,7 @@ copies can use up the outgoing ports of a Mac. Calls then fail with `EADDRNOTAVA
 that hang up at every task of a call, turns between controllers, limits, and calls whose world changes.
 It also checks for every role how many controllers there may be, when they go, and that nobody can read
 what others leave behind. That is about 1,700 checks in 40 seconds. `bun parity/wiki.ts` compares `minecraft_wiki` against a
-wiki on this machine, with 1,480 checks in half a minute: odd, broken, slow, large and redirected
+wiki on this machine, with 1,490 checks in half a minute: odd, broken, slow, large and redirected
 answers, bad certificates, and clients that hang up. It needs `openssl` 3.4. Both scripts take
 `--part=NAME` and `--seed=N`.
 
@@ -234,9 +234,9 @@ comparison of the languages.
 
 |                                   | Blood  | TypeScript |
 | --------------------------------- | ------ | ---------- |
-| Executable                        | SIZE   | 75 MB      |
+| Executable                        | 4.8 MB | 75 MB      |
 | Startup                           | 3 ms   | 30 ms      |
-| Memory after the run below        | 35 MB  | 59 MB      |
+| Memory after the run below        | 9 MB   | 58 MB      |
 | One block read, Bedrock 1.26.71.1 | 101 ms | 101 ms     |
 | Eight block reads at once         | 101 ms | 101 ms     |
 | One command                       | 199 ms | 202 ms     |
