@@ -35,6 +35,8 @@ fn read_commands(args: Fields) -> Vec<str> fails { BadArgs } {
     if out.len() > MAX_COMMANDS { fail BadArgs { why: "commands: Too big: expected array to have <=$MAX_COMMANDS items" } }
     for i in 0..out.len() {
         if is_longer(out[i], MAX_COMMAND_CHARS) { fail BadArgs { why: "commands.$i: Too big: expected string to have <=$MAX_COMMAND_CHARS characters" } }
+        // The schema counts characters, but the job counts as JavaScript does.
+        if utf16_len(out[i]) > MAX_COMMAND_CHARS { fail BadArgs { why: "commands.$i: Command exceeds $MAX_COMMAND_CHARS characters" } }
     }
     out
 }
@@ -211,10 +213,6 @@ fn PackJob.interrupted(j: PackJob, why: Outcome) -> Outcome {
 
 /// Runs the commands in order as one job and waits for its end.
 fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bool) -> Outcome needs { std.sys.Clock } {
-    // The schema counts characters, but the job counts as JavaScript does.
-    for command in commands {
-        if utf16_len(command) > MAX_COMMAND_CHARS { return refused("Command exceeds $MAX_COMMAND_CHARS characters") }
-    }
     let able = JobRequest { action: "capabilities" }.send(hub, link)
     if !able.success { return able }
     let generation = std.json.Cursor.new(able.detail("generation")).as_str() catch { std.json.Bad { .. } => return failed("$BAD_RESULT") }

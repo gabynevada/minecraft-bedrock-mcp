@@ -157,6 +157,35 @@ fn ask_scores(hub: Shared<Mutex<State>>, fields: str, name: str) -> str needs { 
     std.text.from_utf8_lossy(value.raw() catch { std.json.Bad { .. } => fail failed("$SYSTEM_ERROR$BAD_RESULT") })
 }
 
+/// A name as one word of a command, in quotes if it needs them.
+fn command_word(name: str) -> str {
+    let plain = name.len() > 0 && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let fits = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !fits { plain = false }
+    }
+    if plain { name.clone() } else { quoted(name) }
+}
+
+/// What a result shows when there is no score to report: nothing.
+const NO_SCORE: str = ""
+
+/// The score that a change led to, or [[NO_SCORE]]. The change stands even if reading it fails, and `*` or a
+/// selector has no single score.
+fn score_after(hub: Shared<Mutex<State>>, who: str, id: str) -> str needs { std.sys.Clock } {
+    if stands_for_several(who) { return NO_SCORE }
+    try {
+        let found = ask_scores(hub, "\"op\":\"getScore\",\"objectiveId\":${quoted(id)},\"player\":${quoted(who)}", "score")?
+        js_number(std.json.Cursor.new(found).as_f64()?)
+    } catch {
+        std.json.Bad { .. } => NO_SCORE,
+        Outcome { .. } => NO_SCORE,
+    }
+}
+
+fn stands_for_several(who: str) -> bool { who == "*" || who.starts_with("@") }
+
 fn run_scoreboard(hub: Shared<Mutex<State>>, args: Fields, action: str, wanted: str) -> SystemResult
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
@@ -170,21 +199,21 @@ fn run_scoreboard(hub: Shared<Mutex<State>>, args: Fields, action: str, wanted: 
         },
         "create_objective" => {
             let shown = args.text("display_name")?
-            let title: str = if shown is .Some(name) { " \"$name\"" } else { "" }
-            system_command(hub, "scoreboard objectives add $id dummy$title")?
+            let title: str = if shown is .Some(name) { " ${quoted(name)}" } else { "" }
+            system_command(hub, "scoreboard objectives add ${command_word(id)} dummy$title")?
             let created = Fields {}
             created.set_str("id", id)
             created.set_str("displayName", shown ?? id)
             return SystemResult { message: "Objective $id created", result: created.json() }
         },
         "remove_objective" => {
-            system_command(hub, "scoreboard objectives remove $id")?
+            system_command(hub, "scoreboard objectives remove ${command_word(id)}")?
             return SystemResult { message: "Objective $id removed", result: "true" }
         },
         "set_display" => {
             let slot = args.text("display_slot")? ?? ""
             let command: str = "scoreboard objectives setdisplay $slot"
-            if objective is .Some(name) { command.push(" $name") }
+            if objective is .Some(name) { command.push(" ${command_word(name)}") }
             if args.text("sort_order")? is .Some(order) { command.push(" $order") }
             system_command(hub, command)?
             return SystemResult { message: "Display set for $slot" }
@@ -195,6 +224,7 @@ fn run_scoreboard(hub: Shared<Mutex<State>>, args: Fields, action: str, wanted: 
     let who = if wanted.len() > 0 { wanted.clone() } else { Shared.with_mutex(hub, { s => s.local_name() }) }
     if who.len() == 0 { fail refused("No player available") }
     let quoted_name: str = std.json.encode(who)
+    let holder = if stands_for_several(who) { who.clone() } else { command_word(who) }
     match action {
         "get_score" => {
             let objective_name: str = std.json.encode(id)
@@ -203,19 +233,19 @@ fn run_scoreboard(hub: Shared<Mutex<State>>, args: Fields, action: str, wanted: 
             SystemResult { message: "Score retrieved for $who in $id: $value", result: value }
         },
         "set_score" => {
-            system_command(hub, "scoreboard players set $who $id $score")?
+            system_command(hub, "scoreboard players set $holder ${command_word(id)} $score")?
             SystemResult { message: "Score set to $score for $who in $id", result: score }
         },
         "add_score" => {
-            system_command(hub, "scoreboard players add $who $id $score")?
-            SystemResult { message: "Added $score to $who in $id", result: score }
+            system_command(hub, "scoreboard players add $holder ${command_word(id)} $score")?
+            SystemResult { message: "Added $score to $who in $id", result: score_after(hub, who, id) }
         },
         "remove_score" => {
-            system_command(hub, "scoreboard players remove $who $id $score")?
-            SystemResult { message: "Removed $score from $who in $id", result: "0" }
+            system_command(hub, "scoreboard players remove $holder ${command_word(id)} $score")?
+            SystemResult { message: "Removed $score from $who in $id", result: score_after(hub, who, id) }
         },
         "reset_score" => {
-            system_command(hub, "scoreboard players reset $who${if objective is .Some(name) { " $name" } else { "" }}")?
+            system_command(hub, "scoreboard players reset $holder${if objective is .Some(name) { " ${command_word(name)}" } else { "" }}")?
             SystemResult { message: "Score reset for $who" }
         },
         _ => SystemResult {
@@ -231,12 +261,10 @@ fn run_screen(hub: Shared<Mutex<State>>, args: Fields, action: str, who: Player)
     let name = who.name.clone()
     let target = "@a[name=${quoted(name)}]"
     let subtitle = args.text("subtitle")?
-    // As in TypeScript, `show_title` takes the default for a duration of zero.
     let ticks: Vec<f64> = []
     let usual_ticks: [(str, f64); 3] = [("fade_in", 10.0), ("stay", 70.0), ("fade_out", 20.0)]
     for (member_name, usual) in usual_ticks {
-        let given = system_number(args, member_name)? ?? 0.0
-        ticks.push(if given == 0.0 && action == "show_title" { usual } else { given })
+        ticks.push(system_number(args, member_name)? ?? usual)
     }
     let whole = ticks.map({ n => js_number(bridge.render.js_round(n)) })
     let times = "titleraw $target times ${std.text.join(whole, " ")}"

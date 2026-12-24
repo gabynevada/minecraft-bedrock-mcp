@@ -145,7 +145,7 @@ const KNOWN: Record<
   stepWording: {
     reason:
       "TypeScript shows zod's list of problems with a step, Blood one sentence. Both must name the same tool, and nothing may have run.",
-    parts: ["steps", "random"],
+    parts: ["steps", "tools", "random"],
     applies: (ts) =>
       /^Invalid \S+ step: \[/.test(
         (ts.envelope?.["message"] as string | undefined) ?? ""
@@ -210,76 +210,6 @@ const KNOWN: Record<
       assert.match(messageOf(ts), /\ud83d$/);
       assert.equal(messageOf(ts).slice(0, -1), messageOf(blood));
       ts.envelope!["message"] = messageOf(blood);
-    },
-  },
-  lostBatch: {
-    reason:
-      "When the connection ends during a batch with a loading area, TypeScript drops what it knows: the call reports an exception and a step reports that it was cancelled, although commands may have run. Blood reports an unknown outcome, or that nothing started.",
-    parts: ["lost"],
-    settle: (ts, blood) => {
-      const inner = (r: Result) =>
-        ((r.envelope!["data"] as JsonObject | undefined)?.["results"] as
-          | JsonObject[]
-          | undefined) ?? [];
-      const [a, b] = [inner(ts), inner(blood)];
-      if (a.length) {
-        const last = a.at(-1)!;
-        assert.equal(last["message"], "Sequence cancelled");
-        assert.equal(b.at(-1)!["outcome"], "unknown");
-        assert.equal(blood.envelope!["outcome"], "unknown");
-      } else {
-        assert.equal(ts.envelope!["code"], "TOOL_EXCEPTION");
-        assert.equal(
-          messageOf(ts),
-          "Tool execution exception: World connection changed"
-        );
-        assert.match(
-          blood.envelope!["outcome"] as string,
-          /^(?:unknown|not_started)$/
-        );
-      }
-      assert.equal(blood.envelope!["success"], false);
-      assert.equal(blood.envelope!["retryable"], false);
-      ts.envelope = structuredClone(blood.envelope!);
-    },
-  },
-  clearedAtOnce: {
-    reason:
-      "TypeScript ties the timer that ends an animation to the request, and the end of the request cancels it. So it clears the camera as soon as the call returns. Blood clears it half a second after the animation, as both descriptions say.",
-    parts: ["tools", "lost"],
-    settle: (ts, blood) => {
-      // A connection that ends meanwhile takes Blood's timer with it.
-      if (blood.tasks.length < ts.tasks.length) {
-        const { cmd } = ts.tasks.pop()!;
-        assert.match(cmd as string, / clear$/);
-        ts.times.pop();
-      }
-      for (const [i, time] of ts.times.entries()) {
-        const { cmd } = ts.tasks[i]!;
-        if (typeof cmd !== "string" || !cmd.endsWith(" clear")) continue;
-        assert(time - ts.elapsed < LEEWAY, "TypeScript no longer hurries");
-        assert(blood.times[i] !== undefined, `Blood did not send ${cmd}`);
-        const seconds = Number(
-          / ease ([\d.]+)/.exec(JSON.stringify(ts.tasks))![1]
-        );
-        const due = blood.elapsed + (seconds + 0.5) * 1000;
-        assert(
-          Math.abs(blood.times[i] - due) < LEEWAY,
-          `cleared after ${blood.times[i]} ms, not ${due} ms`
-        );
-        ts.times[i] = blood.times[i];
-      }
-    },
-  },
-  namedLikeAnObjectMember: {
-    reason:
-      "TypeScript looks the first word of a command up in a plain object, so a batch with the command `constructor` ends in a JavaScript error. Blood runs it.",
-    parts: ["tools"],
-    settle: (ts, blood) => {
-      assert.equal(ts.envelope!["code"], "TOOL_EXCEPTION");
-      assert.deepEqual(ts.tasks, []);
-      assert.equal(blood.envelope!["success"], true);
-      Object.assign(ts, structuredClone(blood));
     },
   },
   malformedReply: {
@@ -447,8 +377,6 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
     assert.deepEqual([b!.width, b!.height], [a!.width, a!.height]);
     assert(Buffer.compare(a!.pixels, b!.pixels) === 0, `picture ${i}`);
   }
-  // An exception ends the call of TypeScript early, but not the job.
-  if (c.known?.includes("lostBatch")) return;
   for (const [i, time] of blood.times.entries())
     assert(
       Math.abs(time - ts.times[i]!) < LEEWAY + i * TASK_LEEWAY,
@@ -613,10 +541,11 @@ const batchCases: Case[] = [
     { commands: ["fill 1 2 3 ~ ~ ~ stone", "fill ~ ~ ~ 7 8 9 air"] },
     { expect: "same" }
   ),
-  fails(
+  // Members of every JavaScript object.
+  ok(
     "batch",
-    { commands: ["constructor"] },
-    { known: ["namedLikeAnObjectMember"] }
+    { commands: ["constructor", "__proto__ 1 2 3"] },
+    { expect: "same" }
   ),
   fails(
     "batch",
@@ -692,11 +621,16 @@ const batchCases: Case[] = [
     { commands: ["a"], stop_on_error: "true" },
     { commands: many(1001) },
     { commands: ["x".repeat(8193)] },
-    { commands: ["😀".repeat(8193)] }
+    { commands: ["😀".repeat(8193)] },
+    // The advertised schema counts these as 4,097 characters, a job as twice as many.
+    { commands: ["😀".repeat(4097)] },
+    { commands: ["setblock 1 2 3 a", "😀".repeat(8192)] }
   ),
-  // The schema counts these as 4,097 characters, but a job as twice as many.
-  fails("batch", { commands: ["😀".repeat(4097)] }),
-  fails("batch", { commands: ["setblock 1 2 3 a", "😀".repeat(8192)] }),
+  fails(
+    "sequence",
+    seq(run("a"), step("batch", { commands: ["😀".repeat(4097)] })),
+    { known: ["stepWording"] }
+  ),
   ok("batch", { commands: ["😀".repeat(4096)] }),
 ];
 
@@ -800,6 +734,54 @@ const systemCases: Case[] = [
   ),
   ok("system", score("set_score", { ...kills, score: 1 })),
   ok("system", score("get_all_scores")),
+  // Names that a command needs in quotes, and selectors, which it needs without.
+  ...[
+    "Ann Lee",
+    'Q"uo\\te',
+    "123",
+    "a1",
+    "_",
+    "Zoë",
+    "é😀",
+    "*",
+    "@a",
+    '@a[name="Ann Lee"]',
+  ].flatMap((player_name) =>
+    ["set_score", "add_score", "remove_score", "reset_score"].map((action) =>
+      ok(
+        "system",
+        score(action, {
+          objective_id: action === "add_score" ? "two words" : "kills",
+          player_name,
+          ...(action === "reset_score" ? {} : { score: 3 }),
+        }),
+        { expect: "same" }
+      )
+    )
+  ),
+  // The change stands when the new score cannot be read.
+  ok(
+    "system",
+    score("add_score", {
+      objective_id: "kills",
+      player_name: "Gaby",
+      score: 3,
+    }),
+    {
+      script: nthTask(1, refuse("no such score")),
+    }
+  ),
+  ok(
+    "system",
+    score("create_objective", {
+      objective_id: "two words",
+      display_name: 'a "b" \\ c',
+    }),
+    { expect: "same" }
+  ),
+  ok("system", score("remove_objective", { objective_id: "two words" }), {
+    expect: "same",
+  }),
   ok("system", score("get_all_scores", { player_name: "Nobody 😀" })),
   ok("system", score("reset_score")),
   ok("system", score("reset_score", { ...kills, player_name: "Ann Lee" })),
@@ -1137,7 +1119,7 @@ const animate = (
   ok(
     "camera",
     { action: "smooth_move", ...point, ...targets, duration: seconds },
-    { watch: 1300, known: ["clearedAtOnce"], ...more }
+    { watch: 1300, ...more }
   );
 const smooth = (seconds: number, targets: JsonObject): JsonObject =>
   step("camera", {
@@ -1178,7 +1160,6 @@ const timedCameraCases: Case[] = [
   fails("sequence", seq(smooth(0.2, gaby), run("a"), wait(1.2)), {
     script: nthTask(1, refuse("no")),
     watch: 1300,
-    known: ["clearedAtOnce"],
   }),
 ];
 
@@ -1807,14 +1788,13 @@ const droppedCases: Case[] = [
       { commands: ["setblock 1 2 3 stone"] },
       {
         script: nthTask(n, { drop: true }),
-        known: ["lostBatch"],
       }
     )
   ),
-  fails(
-    "sequence",
-    seq(step("batch", { commands: ["setblock 1 2 3 stone"] }), run("b")),
-    { script: nthTask(3, { drop: true }), known: ["lostBatch"] }
+  ...[0, 1, 3].map((n) =>
+    fails("sequence", seq(step("batch", { commands: ["setblock 1 2 3 stone"] }), run("b")), {
+      script: nthTask(n, { drop: true }),
+    })
   ),
   fails("sequence", seq(step("batch", { commands: ["say a"] }), run("b")), {
     script: nthTask(1, { drop: true }),
@@ -1848,7 +1828,6 @@ const droppedCases: Case[] = [
     {
       script: nthTask(0, { dropAfter: 200 }),
       watch: 1500,
-      known: ["clearedAtOnce"],
     }
   ),
   ok("sequence", seq(run("still works"))),
@@ -2065,8 +2044,6 @@ function randomSequences(count: number, seed: number, drops = false): Case[] {
     );
     if (!isQuick(args)) continue;
     if (drops) {
-      // `lostBatch` covers the batches with a loading area.
-      if (/"commands":\["setblock/.test(JSON.stringify(args))) continue;
       const when = Math.floor(next() * 8);
       const script = nthTask(when, { drop: true });
       out.push({ tool: "sequence", args, expect: "same", script });
