@@ -207,14 +207,6 @@ takes a bridge that `bun parity/goals-real.ts build PATH` made.
 `parity/goals-real.ts` runs 12 goals on a real server: follow, farm and retreat, and protect and hunt
 against the fake service. Its first lines show the settings that it needs.
 
-A goal needs a thread of its own. What a request's thread sends counts as part of that request: it stops
-when the client hangs up, and its receipts belong to the caller. On other threads, only the `Caller` and
-its `Link` decide, as described above: `State.open_ticket` makes the ticket for the link, and
-`State.close_ticket` ends it. A shutdown sets `State.stopping` and ends every wait.
-
-`KnownRoots` reads the certificates of the system once, for the first connection of any TLS client inside
-`run`. The decision client gets them from there, too.
-
 ## The wiki
 
 `minecraft_wiki` asks `https://minecraft.wiki` with Blood's own TLS library. It checks the chain up to
@@ -240,7 +232,7 @@ comparison of the languages.
 
 |                                   | Blood  | TypeScript |
 | --------------------------------- | ------ | ---------- |
-| Executable                        | 4.8 MB | 75 MB      |
+| Executable                        | 5.8 MB | 75 MB      |
 | Startup                           | 3 ms   | 30 ms      |
 | Memory after the run below        | 9 MB   | 58 MB      |
 | One block read, Bedrock 1.26.71.1 | 101 ms | 101 ms     |
@@ -250,7 +242,7 @@ comparison of the languages.
 | Scan of 32x32x32, the most        | 2.2 s  | 2.3 s      |
 | Scan of 32x32x32 blocks of air    | 300 ms | 301 ms     |
 
-The bridge starts with 11 threads and 5 MB. Each call that finds all threads busy starts another, which
+The bridge starts with 12 threads and 6 MB. Each call that finds all threads busy starts another, which
 holds some 200 KB and stays: after 120 calls at once it has 33 MB. The first question for the
 wiki adds some 15 MB and takes a quarter of a second longer, because it reads the certificates of macOS.
 Later ones take 5.6 ms on this machine, against 2.8 ms for TypeScript,
@@ -373,9 +365,18 @@ have 4 MiB on both bridges, so a structure without repetition ends at about 650,
 Each goal that runs has a thread, and owns its player through a controller of the bridge, as in
 `agents.blood`. The thread shows how it stands before every wait: for the pack, for the service or for
 time. None of these waits holds a lock, so a goal that is stuck holds up nobody. All goals share the four
-turns of one decision scheduler. A thread beside them starts goals and halts those whose time is over.
+turns of one decision scheduler, which `run` in `main.blood` makes for whoever asks the service. A thread beside them starts goals and halts those whose time is over.
 `embodied_agent` can work the same way: `run_goals` shows how to own threads, `GoalRun` how to look, act and
 ask, and `State.open_timed_ticket` how to end a wait.
+
+What the thread of a request sends counts as part of that request: it stops when the client hangs up. So
+nothing that outlives its request may run there. On other threads, only the `Caller` and its `Link` decide:
+`State.open_ticket` makes the ticket for the link, and `State.close_ticket` ends it. A shutdown sets
+`State.stopping` and ends every wait. `KnownRoots` reads the certificates of the system once, for every
+client that uses TLS.
+
+A call that starts or resumes a goal goes on when its client hangs up: `detached` in `goals.blood` puts
+it under a shield. A client that only waits for a goal ends nothing but its own wait.
 
 Goals survive the client that started them, and lost connections as far as their kind allows. After the
 world starts again, a persistent `protect` goal brings its player back and goes on. When the bridge itself
