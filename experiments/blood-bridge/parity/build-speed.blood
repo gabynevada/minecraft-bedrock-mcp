@@ -12,10 +12,6 @@ fn sample(mut out: std.bytes.Bytes, warmup: u64, rounds: u64, work: () -> u64) {
     }
 }
 
-fn points_of(o: bridge.parity.build.Order) -> Vec<bridge.geometry.Point> {
-    o.points() catch { bridge.geometry.Endless {} => [] }
-}
-
 fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let data = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut data)? > 0 {}
@@ -25,12 +21,12 @@ fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
         let warmup = i.word()
         let rounds = i.word()
         let order = bridge.parity.build.Order.read(mut i)
-        let points = points_of(order)
+        let points = order.points()
         out.push_u64_le(points.len())
         bridge.parity.build.put_plan(mut out, bridge.geometry.optimize(points))
-        sample(mut out, warmup, rounds) { points_of(order).len() }
+        sample(mut out, warmup, rounds) { order.points().len() }
         sample(mut out, warmup, rounds) { bridge.geometry.optimize(points).fills.len() }
-        sample(mut out, warmup, rounds) { bridge.geometry.optimize(points_of(order)).fills.len() }
+        sample(mut out, warmup, rounds) { bridge.geometry.optimize(order.points()).fills.len() }
     }
     std.sys.Stdio.write_out(out)?
 }

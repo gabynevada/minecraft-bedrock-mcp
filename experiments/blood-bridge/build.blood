@@ -1,5 +1,5 @@
 /// The `build_shape` tool: `src/tools/advanced/building/` and the files in `src/utils/integration/`
-/// that place its blocks. It differs from TypeScript only where that would never return.
+/// that place its blocks.
 ///
 /// A shape becomes a list of fills. If they fit one task and the pack can check that the area is
 /// loaded, that task is all. Otherwise the area is kept loaded by a temporary ticking area while the
@@ -194,6 +194,22 @@ fn Work.send_together(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, 
     fail Unconfirmed { why: "Invalid block write batch response" }
 }
 
+/// Whether a message has `0 blocks filled` or `0 block filled` in it, and not `10 blocks filled`.
+fn says_nothing_filled(message: str) -> bool {
+    let said = std.text.ascii_lower_str(message)
+    for words in ["0 blocks filled", "0 block filled"] {
+        let from: u64 = 0
+        loop {
+            let at = said.find_from(words, from) catch { NotFound => break }
+            let before = if at > 0 { said.byte(at - 1) } else { ' ' }
+            let in_word = (before >= '0' && before <= '9') || (before >= 'a' && before <= 'z') || before == '_'
+            if !in_word { return true }
+            from = at + 1
+        }
+    }
+    false
+}
+
 /// Writes one batch with a task for each fill, for a pack from before batches. The receipts of the
 /// fills before one that got no answer still count.
 fn Work.send_singly(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, mut receipts: Vec<Receipt>)
@@ -208,9 +224,8 @@ fn Work.send_singly(w: Work, hub: Shared<Mutex<State>>, start: u64, end: u64, mu
             "\"op\":\"fill\",\"blockId\":${w.block_json},\"from\":${corner_json(fill.from)},\"to\":${corner_json(fill.to)}"
         }
         let got = w.ask(hub, "\"type\":\"blockWriteOp\",$place", 1)?
-        let said = std.text.ascii_lower_str(got.message)
         // The pack calls it a failure when every block was already there.
-        let nothing_new = said.contains("0 blocks filled") || said.contains("0 block filled")
+        let nothing_new = says_nothing_filled(got.message)
         if got.failed && !nothing_new {
             receipts.push(Receipt { success: .Some(false), placed: .None, error: got.message.clone() })
             return
@@ -360,7 +375,8 @@ fn Work.write_held(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid, wa
         if wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(wait_ms)) }
         if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
         last = w.write_all(hub, false)
-        if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+        // A lost connection must not hide that blocks may have been placed.
+        if !last.unsure && w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
         if last.is_final(wanted) { break }
     }
     last
@@ -383,7 +399,7 @@ fn Work.write_loaded(w: Work, hub: Shared<Mutex<State>>, wanted: f64) -> Attempt
     if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(name) }) }
     let result = try {
         let a = if added == .Some(true) { w.write_held(hub, area, wanted)? } else { w.write_all(hub, false) }
-        if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
+        if !a.unsure && w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
         Result<Attempt, Stopped>.Ok(a)
     } catch { why => .Err(why) }
     // An unanswered add may still have worked, and removing a missing area does no harm.
@@ -561,7 +577,7 @@ fn about_build(kind: str, members: [(str, str)]) -> Fields {
 
 fn quoted(text: str) -> str { std.json.encode(text) }
 
-/// Whether the box from `low` to `high` lies in the world.
+/// Whether two opposite corners of a box, in any order, lie in the world.
 fn in_world(low: geometry.Point, high: geometry.Point) -> bool {
     for p in [low, high] {
         if p.x.abs() > SHAPE_EDGE || p.z.abs() > SHAPE_EDGE || p.y < SHAPE_LOW || p.y > SHAPE_HIGH { return false }
@@ -569,21 +585,19 @@ fn in_world(low: geometry.Point, high: geometry.Point) -> bool {
     true
 }
 
-/// The box of a shape that reaches `reach` to each side of `axis` and `height` blocks along it.
-fn check_column(center: geometry.Point, axis: str, reach: f64, height: f64, name: str) fails { Outcome } {
-    let c = center
+/// Checks the box of a shape whose layers go from `from` to `to` along `axis`, and reach `reach` to
+/// each side of it.
+fn check_column(c: geometry.Point, axis: str, from: f64, to: f64, reach: f64, name: str) fails { Outcome } {
     let r = reach
-    let up = height - 1.0
     let (low, high) = match axis {
-        "x" => (geometry.Point { x: c.x, y: c.y - r, z: c.z - r }, geometry.Point { x: c.x + up, y: c.y + r, z: c.z + r }),
-        "z" => (geometry.Point { x: c.x - r, y: c.y - r, z: c.z }, geometry.Point { x: c.x + r, y: c.y + r, z: c.z + up }),
-        _ => (geometry.Point { x: c.x - r, y: c.y, z: c.z - r }, geometry.Point { x: c.x + r, y: c.y + up, z: c.z + r }),
+        "x" => (geometry.Point { x: c.x + from, y: c.y - r, z: c.z - r }, geometry.Point { x: c.x + to, y: c.y + r, z: c.z + r }),
+        "z" => (geometry.Point { x: c.x - r, y: c.y - r, z: c.z + from }, geometry.Point { x: c.x + r, y: c.y + r, z: c.z + to }),
+        _ => (geometry.Point { x: c.x - r, y: c.y + from, z: c.z - r }, geometry.Point { x: c.x + r, y: c.y + to, z: c.z + r }),
     }
     if !in_world(low, high) { fail failed("$name extends beyond valid coordinates") }
 }
 
-/// The TypeScript bridge never returns when adding one to a coordinate does not change it.
-fn endless(name: str) -> Outcome { failed("Error building $name: the coordinates are too large") }
+fn side_of(direction: str) -> geometry.Side { if direction == "negative" { .Negative } else { .Positive } }
 
 // ── Shapes ─────────────────────────────────────────────────────────────────
 
@@ -625,16 +639,15 @@ fn build_line(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sy
     for y in [from.y, to.y] {
         if y < SHAPE_LOW || y > SHAPE_HIGH { fail refused("Y coordinates must be between -64 and 320") }
     }
+    if !in_world(from, to) { fail failed("Line extends beyond valid coordinates") }
     let dx = to.x - from.x
     let dy = to.y - from.y
     let dz = to.z - from.z
     if (dx * dx + dy * dy + dz * dz).sqrt() > 100.0 { fail refused("Line too long (maximum 100 blocks)") }
-    let points = geometry.line(from, to) catch { geometry.Endless {} => fail endless("line") }
+    let points = geometry.line(from, to)
     need_world(hub, .None)?
     let about = about_build("line", [("from", corner_json(from)), ("to", corner_json(to)), ("material", quoted(block))])
-    let result = Built { points, block, thousands: 10, about }.place(hub)
-    // TypeScript passes on only the message of a failure, even when the effect is unknown.
-    if result.success { result } else { refused(result.message) }
+    Built { points, block, thousands: 10, about }.place(hub)
 }
 
 fn build_sphere(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
@@ -648,7 +661,11 @@ fn build_sphere(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.
     if center.y - radius < SHAPE_LOW || center.y + radius > SHAPE_HIGH {
         fail refused("Sphere extends beyond valid Y coordinates (-64 to 320)")
     }
-    let points = geometry.sphere(center, radius, hollow) catch { geometry.Endless {} => fail endless("sphere") }
+    let c = center
+    if !in_world(geometry.Point { x: c.x - radius, y: c.y, z: c.z - radius }, geometry.Point { x: c.x + radius, y: c.y, z: c.z + radius }) {
+        fail failed("Sphere extends beyond valid coordinates")
+    }
+    let points = geometry.sphere(center, radius, hollow)
     let about = about_build("sphere", [
         ("center", corner_json(center)), ("radius", js_number(radius)), ("material", quoted(block)), ("hollow", "$hollow"),
         ("direction", quoted(direction)),
@@ -665,7 +682,7 @@ fn build_cylinder(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { st
     let hollow = args.flag("hollow")? ?? false
     let axis = read_axis(args)?
     need_world(hub, .None)?
-    check_column(center, axis, radius, height, "Cylinder")?
+    check_column(center, axis, 0.0, height - 1.0, radius, "Cylinder")?
     let about = about_build("cylinder", [
         ("center", corner_json(center)), ("radius", js_number(radius)), ("height", js_number(height)), ("axis", quoted(axis)),
         ("hollow", "$hollow"), ("material", quoted(block)),
@@ -688,7 +705,7 @@ fn build_ellipsoid(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { s
     if !in_world(low, geometry.Point { x: c.x + r.x, y: c.y + r.y, z: c.z + r.z }) {
         fail failed("Ellipsoid extends beyond valid coordinates")
     }
-    let points = geometry.ellipsoid(c, r, hollow) catch { geometry.Endless {} => fail endless("ellipsoid") }
+    let points = geometry.ellipsoid(c, r, hollow)
     let about = about_build("ellipsoid", [
         ("center", corner_json(c)), ("radiusX", js_number(r.x)), ("radiusY", js_number(r.y)), ("radiusZ", js_number(r.z)),
         ("material", quoted(block)), ("hollow", "$hollow"),
@@ -696,7 +713,6 @@ fn build_ellipsoid(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { s
     Built { points, block, thousands: 60, about }.place(hub)
 }
 
-/// The TypeScript bridge accepts an axis but always builds the ring flat.
 fn build_torus(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["centerX", "centerY", "centerZ", "majorRadius", "minorRadius", "material", "hollow", "axis"])?
     let c = read_center(args)?
@@ -707,19 +723,15 @@ fn build_torus(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.s
     let axis = read_axis(args)?
     need_world(hub, .None)?
     if minor >= major { fail failed("Minor radius must be smaller than major radius") }
-    let reach = major + minor
-    let low = geometry.Point { x: c.x - reach, y: c.y - minor, z: c.z - reach }
-    if !in_world(low, geometry.Point { x: c.x + reach, y: c.y + minor, z: c.z + reach }) {
-        fail failed("Torus extends beyond valid coordinates")
-    }
+    check_column(c, axis, -minor, minor, major + minor, "Torus")?
     let about = about_build("torus", [
         ("center", corner_json(c)), ("majorRadius", js_number(major)), ("minorRadius", js_number(minor)),
         ("material", quoted(block)), ("hollow", "$hollow"), ("axis", quoted(axis)),
     ])
-    Built { points: geometry.torus(c, major, minor, hollow), block, thousands: 40, about }.place(hub)
+    Built { points: geometry.torus(c, major, minor, axis_of(axis), hollow), block, thousands: 40, about }.place(hub)
 }
 
-/// The TypeScript bridge accepts `clockwise`, `direction` and `chirality` but does not use them.
+/// `clockwise` and `chirality` both name the handedness, and `chirality` wins.
 fn build_helix(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only([
         "centerX", "centerY", "centerZ", "radius", "height", "turns", "material", "clockwise", "axis", "direction", "chirality",
@@ -730,18 +742,22 @@ fn build_helix(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.s
     let turns = size_param(args, "turns", 0.5, 20.0)?
     let block = read_material_lower(args)?
     let clockwise = args.flag("clockwise")? ?? true
+    let usual = if clockwise { "right" } else { "left" }
     let axis = read_axis(args)?
     let direction = args.word("direction", ["positive", "negative"])? ?? "positive"
-    let chirality = args.word("chirality", ["right", "left"])? ?? "right"
+    let chirality = args.word("chirality", ["right", "left"])? ?? usual
     need_world(hub, .None)?
-    check_column(center, axis, radius, height, "Helix")?
+    check_column(center, axis, 0.0, if direction == "negative" { -height } else { height }, radius, "Helix")?
     let about = about_build("helix", [
         ("center", corner_json(center)), ("radius", js_number(radius)), ("height", js_number(height)), ("turns", js_number(turns)),
-        ("material", quoted(block)), ("clockwise", "$clockwise"), ("axis", quoted(axis)), ("direction", quoted(direction)),
+        ("material", quoted(block)), ("clockwise", "${chirality == "right"}"), ("axis", quoted(axis)), ("direction", quoted(direction)),
         ("chirality", quoted(chirality)),
     ])
-    Built { points: geometry.helix(center, height, radius, turns, axis_of(axis)), block, thousands: 20, about }.place(hub)
+    let growth = geometry.Growth { axis: axis_of(axis), side: side_of(direction), left: chirality == "left" }
+    Built { points: geometry.helix(center, height, radius, turns, growth), block, thousands: 20, about }.place(hub)
 }
+
+fn is_near(p: geometry.Point) -> bool { p.x.abs() <= SHAPE_EDGE && p.y.abs() <= SHAPE_EDGE && p.z.abs() <= SHAPE_EDGE }
 
 /// The points that a curve is drawn towards. They may have members besides x, y and z.
 fn read_controls(raw: str) -> Vec<geometry.Point> fails { BadArgs } {
@@ -772,6 +788,9 @@ fn build_bezier(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.
     if !is_online(hub) { fail refused("World not available. Ensure the behavior pack is polling the bridge") }
     if controls.len() == 0 { fail failed("Invalid control points: must provide at least 2 points for Bezier curve") }
     if controls.len() > 10 { fail failed("Too many control points (maximum: 10)") }
+    // The curve stays among its points. Those may lie above or below the world.
+    let within = is_near(start) && is_near(end) && controls.all({ p => is_near(p) })
+    if !within { fail failed("Bezier curve extends beyond valid coordinates") }
     let segments = given ?? if adaptive { geometry.bezier_segments(start, end, controls) } else { 50.0 }
     let listed = std.text.join(controls.map({ p => corner_json(p) }), ",")
     let about = about_build("bezier", [
@@ -781,30 +800,25 @@ fn build_bezier(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.
     Built { points: geometry.bezier(start, end, controls, segments), block, thousands: 10, about }.place(hub)
 }
 
-/// The TypeScript bridge accepts an axis and a direction, but the bowl always opens downwards.
 fn build_paraboloid(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["centerX", "centerY", "centerZ", "radius", "height", "material", "hollow", "axis", "direction"])?
     let center = read_center(args)?
     let radius = render.js_round(size_param(args, "radius", 2.0, 50.0)?)
-    let exact_height = size_param(args, "height", 1.0, 50.0)?
-    let height = render.js_round(exact_height)
+    let height = render.js_round(size_param(args, "height", 1.0, 50.0)?)
     let block = read_material(args)?
     let hollow = args.flag("hollow")? ?? false
     let axis = read_axis(args)?
     let direction = args.word("direction", ["positive", "negative"])? ?? "positive"
     need_world(hub, .None)?
-    if center.y < SHAPE_LOW || center.y + exact_height > SHAPE_HIGH {
-        fail refused("Paraboloid extends beyond valid Y coordinates (-64 to 320)")
-    }
+    check_column(center, axis, 0.0, height - 1.0, radius, "Paraboloid")?
     let about = about_build("paraboloid", [
         ("center", corner_json(center)), ("radius", js_number(radius)), ("height", js_number(height)), ("material", quoted(block)),
         ("hollow", "$hollow"), ("axis", quoted(axis)), ("direction", quoted(direction)),
     ])
-    Built { points: geometry.paraboloid(center, radius, height, .Down, hollow), block, thousands: 30, about }.place(hub)
+    let points = geometry.paraboloid(center, radius, height, side_of(direction), axis_of(axis), hollow)
+    Built { points, block, thousands: 30, about }.place(hub)
 }
 
-/// The TypeScript bridge accepts an axis but always builds the tower upright, with `center` in its
-/// middle although the schema calls it the base.
 fn build_hyperboloid(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["centerX", "centerY", "centerZ", "baseRadius", "waistRadius", "height", "material", "hollow", "axis"])?
     let center = read_center(args)?
@@ -815,18 +829,18 @@ fn build_hyperboloid(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs {
     let hollow = args.flag("hollow")? ?? false
     let axis = read_axis(args)?
     need_world(hub, .None)?
-    if center.y < SHAPE_LOW || center.y + exact_height > SHAPE_HIGH {
-        fail refused("Hyperboloid extends beyond valid Y coordinates (-64 to 320)")
-    }
     if exact_waist >= exact_base { fail refused("Waist radius must be smaller than base radius") }
     let base = render.js_round(exact_base)
     let waist = render.js_round(exact_waist)
     let height = render.js_round(exact_height)
+    // The ends are wider than the base radius.
+    check_column(center, axis, 0.0, height - 1.0, render.distance(base, waist).floor(), "Hyperboloid")?
     let about = about_build("hyperboloid", [
         ("center", corner_json(center)), ("baseRadius", js_number(base)), ("waistRadius", js_number(waist)),
         ("height", js_number(height)), ("material", quoted(block)), ("hollow", "$hollow"), ("axis", quoted(axis)),
     ])
-    Built { points: geometry.hyperboloid(center, base, height, waist / base, hollow), block, thousands: 30, about }.place(hub)
+    let points = geometry.hyperboloid(center, base, height, waist / base, axis_of(axis), hollow)
+    Built { points, block, thousands: 30, about }.place(hub)
 }
 
 fn build_shape(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {

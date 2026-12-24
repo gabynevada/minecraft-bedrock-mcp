@@ -46,7 +46,10 @@ export interface Shape {
   controls?: Position[];
   axis?: Axis;
   hollow?: boolean;
-  up?: boolean;
+  /** Grows or opens to the negative side of its axis. */
+  negative?: boolean;
+  /** Turns the other way. */
+  left?: boolean;
 }
 
 const CODES: Record<string, string> = {
@@ -66,6 +69,7 @@ export const SHAPES = Object.keys(CODES);
 export function positionsOf(s: Shape): Position[] {
   const { a, b = a, controls = [], axis = "y", hollow = false } = s;
   const [n = 0, m = 0, k = 0] = s.sizes ?? [];
+  const side = s.negative ? "negative" : "positive";
   switch (s.name) {
     case "cube":
       return calculateCubePositions(a, b, hollow);
@@ -78,21 +82,15 @@ export function positionsOf(s: Shape): Position[] {
     case "cylinder":
       return calculateCylinderPositions(a, n, m, axis, hollow);
     case "torus":
-      return calculateTorusPositions(a, n, m, hollow);
+      return calculateTorusPositions(a, n, m, hollow, axis);
     case "helix":
-      return calculateHelixPositions(a, n, m, k, axis);
+      return calculateHelixPositions(a, n, m, k, axis, side, s.left);
     case "bezier":
       return calculateBezierPositions(a, b, controls, n);
     case "paraboloid":
-      return calculateParaboloidPositions(
-        a,
-        n,
-        m,
-        s.up ? "up" : "down",
-        hollow
-      );
+      return calculateParaboloidPositions(a, n, m, side, hollow, axis);
     default:
-      return calculateHyperboloidPositions(a, n, m, k, hollow);
+      return calculateHyperboloidPositions(a, n, m, k, hollow, axis);
   }
 }
 
@@ -107,7 +105,8 @@ export function sendShape(script: Script, s: Shape): void {
   script
     .op(s.axis ?? "y")
     .flag(s.hollow ?? false)
-    .flag(s.up ?? false);
+    .flag(s.negative ?? false)
+    .flag(s.left ?? false);
 }
 
 /** Position lists as the raw numbers that travel. */
@@ -280,7 +279,9 @@ function writtenShapes(name: string): Shape[] {
           [15.5, 4.5],
           [50, 1],
           [30, 20],
-        ].map((sizes) => ({ name, a, sizes, hollow }))
+        ].flatMap((sizes) =>
+          AXES.map((axis) => ({ name, a, sizes, axis, hollow }))
+        )
       ).concat([
         { name, a: origin, sizes: [50, 16], hollow: false },
         { name, a: origin, sizes: [50, 20], hollow: false },
@@ -296,7 +297,11 @@ function writtenShapes(name: string): Shape[] {
             [25, 8, 1.5],
             [33, 7, 3.3],
             [100, 50, 20],
-          ].map((sizes) => ({ name, a, sizes, axis }))
+          ].flatMap((sizes) =>
+            BOTH.flatMap((negative) =>
+              BOTH.map((left) => ({ name, a, sizes, axis, negative, left }))
+            )
+          )
         )
       );
     case "bezier":
@@ -325,14 +330,16 @@ function writtenShapes(name: string): Shape[] {
       });
     case "paraboloid":
       return at((a, hollow) =>
-        BOTH.flatMap((up) =>
+        BOTH.flatMap((negative) =>
           [
             [2, 1],
             [2, 2],
             [3, 4],
             [9, 12],
             [50, 7],
-          ].map((sizes) => ({ name, a, sizes, hollow, up }))
+          ].flatMap((sizes) =>
+            AXES.map((axis) => ({ name, a, sizes, axis, hollow, negative }))
+          )
         )
       ).concat([{ name, a: origin, sizes: [50, 50], hollow: true }]);
     default:
@@ -343,7 +350,9 @@ function writtenShapes(name: string): Shape[] {
           [10, 20, 0.5],
           [10, 21, 0.1],
           [50, 6, 0.6],
-        ].map((sizes) => ({ name, a, sizes, hollow }))
+        ].flatMap((sizes) =>
+          AXES.map((axis) => ({ name, a, sizes, axis, hollow }))
+        )
       ).concat([{ name, a: origin, sizes: [50, 100, 0.6], hollow: true }]);
   }
 }
@@ -400,6 +409,7 @@ function randomShape(name: string, random: () => number): Shape {
         sizes: [major, between(1, Math.min(20, major - 1))].map((n, i) =>
           i && chance(0.8) ? Math.round(n) : n
         ),
+        axis,
         hollow,
       };
     }
@@ -409,6 +419,8 @@ function randomShape(name: string, random: () => number): Shape {
         a,
         sizes: [size(2, 30, 100), size(1, 10, 50), between(0.5, 20)],
         axis,
+        negative: chance(0.5),
+        left: chance(0.5),
       };
     case "bezier":
       return {
@@ -423,8 +435,9 @@ function randomShape(name: string, random: () => number): Shape {
         name,
         a,
         sizes: [size(2, 12, 50), whole(1, chance(0.1) ? 50 : 15)],
+        axis,
         hollow,
-        up: chance(0.5),
+        negative: chance(0.5),
       };
     default: {
       const base = whole(3, chance(0.06) ? 50 : 12);
@@ -432,6 +445,7 @@ function randomShape(name: string, random: () => number): Shape {
         name,
         a,
         sizes: [base, whole(4, 25), whole(1, base - 1) / base],
+        axis,
         hollow,
       };
     }

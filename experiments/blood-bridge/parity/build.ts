@@ -69,6 +69,16 @@ const KNOWN = {
       blood.envelope!["message"] = b!.replace(right!, "NO ANSWER");
     },
   },
+  largeResultInline: {
+    reason:
+      "Blood has no MCP resources, so it sends results over 32 KB inline. The retained TypeScript result must hold the same data.",
+    settle: async (ts: Result, _blood: Result, side: Side) => {
+      const delivery = ts.envelope!["delivery"] as JsonObject;
+      assert.equal(delivery["data"], "resource");
+      assert.equal(ts.envelope!["data"], undefined);
+      ts.envelope = await readRetained(side, delivery["uri"] as string);
+    },
+  },
   lastSigma: {
     reason:
       "JavaScript writes a capital sigma at the end of a word as ς in lower case, Blood as σ. No block has such a name.",
@@ -97,7 +107,10 @@ const KNOWN = {
   },
 } satisfies Record<
   string,
-  { reason: string; settle: (ts: Result, blood: Result) => void }
+  {
+    reason: string;
+    settle: (ts: Result, blood: Result, side: Side) => Promise<void> | void;
+  }
 >;
 
 // ── Bridges and worlds ─────────────────────────────────────────────────────
@@ -257,6 +270,7 @@ type Pair = Awaited<ReturnType<typeof startPair>>;
 // ── Calls ──────────────────────────────────────────────────────────────────
 
 async function rpc(side: Side, method: string, params: string): Promise<Json> {
+  const name = /^"(?:name|uri)":"([^"]*)",/.exec(params)?.[1];
   const response = await fetch(side.url, {
     method: "POST",
     headers: {
@@ -265,7 +279,7 @@ async function rpc(side: Side, method: string, params: string): Promise<Json> {
       Authorization: `Bearer ${side.token}`,
       "MCP-Protocol-Version": "2026-07-28",
       "Mcp-Method": method,
-      ...(params ? { "Mcp-Name": "build_shape" } : {}),
+      ...(name ? { "Mcp-Name": name } : {}),
     },
     body: `{"jsonrpc":"2.0","id":1,"method":"${method}","params":{${params}"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"parity","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}`,
   });
@@ -280,6 +294,24 @@ async function rpc(side: Side, method: string, params: string): Promise<Json> {
   const reply = JSON.parse(line) as { result?: Json };
   assert(reply.result, `${side.name}: ${line}`);
   return reply.result;
+}
+
+/** Joins the pages of a result that the TypeScript bridge kept as a resource. */
+async function readRetained(side: Side, index: string): Promise<JsonObject> {
+  const read = async (uri: string) => {
+    const result = (await rpc(side, "resources/read", `"uri":"${uri}",`)) as {
+      contents: Array<{ text: string }>;
+    };
+    return JSON.parse(result.contents[0]!.text) as JsonObject;
+  };
+  let text = "";
+  let next: Json = (await read(index))["first"]!;
+  while (typeof next === "string") {
+    const page = await read(next);
+    text += page["chunk"] as string;
+    next = page["next"]!;
+  }
+  return JSON.parse(text) as JsonObject;
 }
 
 async function call(side: Side, c: Case): Promise<Result> {
@@ -444,15 +476,22 @@ const validCases: Case[] = [
   ...["cylinder", "ellipsoid", "torus", "paraboloid", "hyperboloid"].map(
     (shape) => ok(make(shape, { hollow: true }))
   ),
-  ok(
-    make("helix", {
-      clockwise: false,
-      direction: "negative",
-      chirality: "left",
-    })
+  ...["x", "y", "z"].flatMap((axis) =>
+    ["positive", "negative"].flatMap((direction) => [
+      ok(make("paraboloid", { axis, direction })),
+      ok(make("paraboloid", { axis, direction, hollow: true, height: 1 })),
+      ok(make("helix", { axis, direction })),
+      ok(make("helix", { axis, direction, clockwise: false })),
+      ok(make("helix", { axis, direction, chirality: "left" })),
+    ])
   ),
-  ok(make("paraboloid", { direction: "negative" })),
-  // Fractions end up in the coordinates, the sizes or the result.
+  // Where the two disagree, chirality wins.
+  ...[true, false].flatMap((clockwise) =>
+    ["left", "right"].map((chirality) =>
+      ok(make("helix", { clockwise, chirality }))
+    )
+  ),
+  // Fractions of a block, which only sizes may keep.
   ok(make("sphere", { radius: 2.5 })),
   ok(make("sphere", { radius: 1.1, direction: "+x" })),
   ok(make("sphere", { centerX: 0.9, centerY: 70.999, centerZ: -0.1 })),
@@ -481,6 +520,9 @@ const validCases: Case[] = [
   ok(make("paraboloid", { radius: 2.5, height: 3.5 })),
   ok(make("hyperboloid", { baseRadius: 3.4, waistRadius: 3.3, height: 4 })),
   ok(make("hyperboloid", { height: 5 })),
+  ok(make("hyperboloid", { height: 5.4, axis: "x", hollow: true })),
+  ok(make("paraboloid", { height: 1 })),
+  ok(make("paraboloid", { height: 1.4 })),
   ok(
     '{"shape":"sphere","params":{"centerX":-0,"centerY":70.0,"centerZ":1e2,"radius":2,"radius":1}}'
   ),
@@ -501,17 +543,49 @@ const validCases: Case[] = [
   ok(make("sphere", { centerY: 317, radius: 3 })),
   ok(make("cylinder", { centerY: -64 })),
   ok(make("helix", { centerX: 29_999_996, centerZ: -29_999_996 })),
-  ok(make("sphere", { centerX: 123_456_789_012 })),
+  ok(make("helix", { centerY: -55, direction: "negative" })),
+  ok(make("helix", { axis: "x", centerX: 29_999_991 })),
+  ok(make("line", { x1: 30_000_000, x2: 29_999_990 })),
+  ok(make("sphere", { centerX: -29_999_997 })),
+  ok(make("sphere", { centerZ: 29_999_997.5, radius: 2.9 })),
+  ok(make("torus", { axis: "x", centerX: -29_999_998 })),
+  ok(make("torus", { axis: "z", centerY: -56 })),
+  ok(make("paraboloid", { centerY: -64 })),
+  ok(make("paraboloid", { centerY: 315 })),
+  ok(make("paraboloid", { axis: "z", centerZ: 29_999_995 })),
+  ok(make("hyperboloid", { centerY: -64 })),
+  ok(make("hyperboloid", { centerY: 312 })),
+  // The ends reach five blocks from the axis, the same as the diagonal of 3 and 4.
+  ok(
+    make("hyperboloid", {
+      baseRadius: 4,
+      waistRadius: 3,
+      centerX: 29_999_995,
+    })
+  ),
+  // A curve may pass outside the world.
+  ok(make("bezier", { controlPoints: [{ x: 10, y: 30_000_000, z: 5 }] })),
+  ok(make("bezier", { startX: 30_000_000, endX: -30_000_000 })),
 ];
 
 const refusedCases: Case[] = [
   fails(make("line", { x2: 101, y2: 64, z2: 0 })),
   fails(make("line", { x2: 1e300 })),
   fails(make("line", { x1: -1.7e308, x2: 1.7e308 })),
+  fails(make("line", { x1: 2 ** 53, x2: 2 ** 53 + 2 })),
+  fails(make("line", { x1: 30_000_001, x2: 29_999_999 })),
+  fails(make("line", { z1: -29_999_999, z2: -30_000_001 })),
+  fails(make("line", { x1: 30_000_001, x2: 30_000_200 })),
+  fails(make("line", { x1: 30_000_001, y2: 321 })),
   fails(make("line", { y2: 321 })),
   fails(make("line", { y1: -64.1, y2: -60 })),
   fails(make("sphere", { centerY: 318, radius: 3 })),
   fails(make("sphere", { centerY: -61.5, radius: 3 })),
+  fails(make("sphere", { centerX: 1e17 })),
+  fails(make("sphere", { centerX: 123_456_789_012 })),
+  fails(make("sphere", { centerX: 29_999_998 })),
+  fails(make("sphere", { centerZ: -29_999_998, radius: 2.1 })),
+  fails(make("sphere", { centerX: 1e17, centerY: 400 })),
   fails(make("cylinder", { centerY: 317 })),
   fails(make("cylinder", { axis: "x", centerY: -62 })),
   fails(make("cylinder", { axis: "z", centerZ: 29_999_997 })),
@@ -521,23 +595,48 @@ const refusedCases: Case[] = [
   fails(make("ellipsoid", { radiusX: 50, radiusY: 50, radiusZ: 50 })),
   fails(make("ellipsoid", { centerX: 1e300 })),
   fails(make("torus", { centerY: -63 })),
+  fails(make("torus", { axis: "x", centerY: -57 })),
+  fails(make("torus", { axis: "z", centerZ: 29_999_999 })),
+  fails(make("torus", { centerX: 1e300 })),
   fails(make("torus", { majorRadius: 4, minorRadius: 4 })),
   fails(make("torus", { majorRadius: 4.4, minorRadius: 4 })),
   fails(make("torus", { majorRadius: 50, minorRadius: 20 })),
-  fails(make("helix", { centerY: 313 })),
-  fails(make("helix", { axis: "x", centerX: 29_999_993 })),
+  fails(make("helix", { centerY: 312 })),
+  fails(make("helix", { centerY: -56, direction: "negative" })),
+  fails(make("helix", { axis: "x", centerX: 29_999_992 })),
+  fails(
+    make("helix", { axis: "z", centerZ: -29_999_992, direction: "negative" })
+  ),
+  fails(make("bezier", { startX: 30_000_001 })),
+  fails(make("bezier", { endZ: -30_000_001 })),
+  fails(make("bezier", { startY: 1e300 })),
+  fails(make("bezier", { controlPoints: [{ x: 1e17, y: 70, z: 0 }] })),
+  fails(make("bezier", { controlPoints: [{ x: 0, y: -30_000_001, z: 0 }] })),
   fails(make("bezier", { controlPoints: [] })),
   fails(
     make("bezier", {
       controlPoints: Array.from({ length: 11 }, () => ({ x: 1, y: 2, z: 3 })),
     })
   ),
-  fails(make("paraboloid", { height: 1 })),
-  fails(make("paraboloid", { height: 1.4 })),
-  fails(make("paraboloid", { centerY: 315 })),
+  fails(make("paraboloid", { centerY: 316 })),
+  fails(make("paraboloid", { axis: "x", centerY: -60 })),
+  fails(make("paraboloid", { axis: "z", centerZ: 29_999_996 })),
+  fails(make("paraboloid", { centerX: 1e300 })),
   fails(make("paraboloid", { centerY: -65 })),
   fails(make("paraboloid", { radius: 50, height: 50 })),
-  fails(make("hyperboloid", { centerY: 312 })),
+  fails(make("hyperboloid", { centerY: 313 })),
+  fails(make("hyperboloid", { centerY: -65 })),
+  fails(make("hyperboloid", { axis: "x", centerY: -60 })),
+  fails(make("hyperboloid", { centerZ: 1e300 })),
+  fails(
+    make("hyperboloid", {
+      baseRadius: 4,
+      waistRadius: 3,
+      centerX: 29_999_996,
+    })
+  ),
+  // Which complaint comes first.
+  fails(make("hyperboloid", { waistRadius: 5, centerY: 400 })),
   fails(make("hyperboloid", { waistRadius: 5 })),
   fails(make("hyperboloid", { baseRadius: 50, waistRadius: 30, height: 100 })),
 ];
@@ -811,6 +910,7 @@ const batchCases: Case[] = [
       make("line", { x2: 57, y2: 121, z2: 57, material: longName(length) }),
       {
         script: batch(receipts([{ success: false, error: "No such block" }])),
+        known: "largeResultInline",
       }
     )
   ),
@@ -863,8 +963,17 @@ const slowCases: Case[] = [
   }),
   // The connection is lost, in one task and in several.
   fails(box, { script: batch("restart"), known: "noReceipt" }),
-  fails(big, { script: batch("restart") }),
-  fails(big, { script: batch("restart", 1) }),
+  fails(big, { script: batch("restart"), known: "noReceipt" }),
+  fails(big, { script: batch("restart", 1), known: "noReceipt" }),
+  fails(make("line", { x2: 20, y2: 84, z2: 9 }), {
+    script: batch("restart"),
+    known: "noReceipt",
+  }),
+  // The same with nothing but receipts before it, so no block is in doubt.
+  fails(box, {
+    script: (task, n) =>
+      task.type === "blockQueryOp" ? "restart" : batch(notLoaded)(task, n),
+  }),
 ];
 
 /** Changes the first task of some tries of `big`, which takes TASKS_IN_BIG when
@@ -906,6 +1015,9 @@ const singleCases: Case[] = [
   ...NAMES.map((shape) => ok(make(shape))),
   ok(big),
   ok(make("sphere", { radius: 2.5 })),
+  ok(box, {
+    script: write({ statusMessage: "20 blocks filled", data: { placed: 20 } }),
+  }),
   fails(box, { script: write({ data: { placed: "2" } }) }),
   fails(box, { script: write({ data: { placed: null } }) }),
   fails(box, { script: write({ data: { placed: 25 } }, 0) }),
@@ -913,7 +1025,7 @@ const singleCases: Case[] = [
 ];
 /** Tried again and again until the count is right. */
 const singleSlowCases: Case[] = [
-  // "0 blocks filled" is no failure, and "10 blocks filled" reads the same.
+  // "0 blocks filled" is no failure, but "10 blocks filled" is.
   ok(box, {
     script: write({ statusCode: -1, statusMessage: "0 blocks filled" }),
   }),
@@ -940,7 +1052,7 @@ const singleSlowCases: Case[] = [
   ok(box, {
     script: (task) => (task.type === "blockWriteOp" ? {} : undefined),
   }),
-  fails(box, { script: write("restart", 2) }),
+  fails(box, { script: write("restart", 2), known: "noReceipt" }),
 ];
 
 const offlineCases: Case[] = [
@@ -1002,14 +1114,12 @@ function randomCases(count: number, seed: number): Case[] {
   const number = (lo: number, hi: number) =>
     chance(0.25) ? Number(between(lo, hi).toFixed(whole(1, 6))) : whole(lo, hi);
   const height = () => number(chance(0.1) ? -70 : 0, chance(0.1) ? 325 : 250);
-  const spot = (names: string[], reach = 300) =>
+  // Now and then next to the edge of the world.
+  const flat = () =>
+    chance(0.03) ? pick([-3e7, 3e7]) + whole(-12, 12) : number(-300, 300);
+  const spot = (names: string[]) =>
     Object.fromEntries(
-      names.map((name) => [
-        name,
-        /y/i.test(name) && !/^start$/.test(name)
-          ? height()
-          : number(-reach, reach),
-      ])
+      names.map((name) => [name, /y/i.test(name) ? height() : flat()])
     );
   return Array.from({ length: count }, (_, i): Case => {
     const shape = NAMES[i % NAMES.length]!;
@@ -1041,6 +1151,12 @@ function randomCases(count: number, seed: number): Case[] {
       !["cube", "line", "sphere", "ellipsoid", "bezier"].includes(shape)
     )
       params["axis"] = pick(["x", "y", "z"]);
+    if (chance(0.5) && ["helix", "paraboloid"].includes(shape))
+      params["direction"] = pick(["positive", "negative"]);
+    if (shape === "helix") {
+      if (chance(0.4)) params["clockwise"] = chance(0.5);
+      if (chance(0.4)) params["chirality"] = pick(["left", "right"]);
+    }
     if (chance(0.5)) params["material"] = pick(["glass", "a:B", "minecraft:x"]);
     // Now and then a member goes missing, changes or is added.
     if (chance(0.2)) {
@@ -1085,7 +1201,7 @@ async function compare(
         );
       kinds[kind]++;
       if (c.known) {
-        KNOWN[c.known].settle(a, b);
+        await KNOWN[c.known].settle(a, b, ts);
         seenKnown.set(c.known, (seenKnown.get(c.known) ?? 0) + 1);
       }
       if (a.invalid) assert.deepEqual(a.tasks, [], "a task was sent");
@@ -1113,8 +1229,7 @@ interface Lane {
   offline?: boolean;
 }
 
-async function runLane(executable: string, lane: Lane): Promise<void> {
-  const pair = await startPair(executable, lane.pack ?? {});
+async function runLane(pair: Pair, lane: Lane): Promise<void> {
   try {
     if (lane.offline) {
       await compareListing(pair);
@@ -1175,7 +1290,12 @@ async function compareTool(executable: string): Promise<boolean> {
     ...alone("tried again", slowCases),
     ...alone("no bulk writes, tried again", singleSlowCases, older),
   ];
-  await Promise.all(lanes.map((lane) => runLane(executable, lane)));
+  // One at a time and before any call, because a free port that a bridge is about
+  // to use could go to another bridge or to a call.
+  const pairs: Pair[] = [];
+  for (const lane of lanes)
+    pairs.push(await startPair(executable, lane.pack ?? {}));
+  await Promise.all(lanes.map((lane, i) => runLane(pairs[i]!, lane)));
   console.error = error;
   console.log("\nKnown differences:");
   for (const [name, { reason }] of Object.entries(KNOWN)) {

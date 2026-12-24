@@ -122,25 +122,23 @@ and is no faster than zlib.
 
 ## Shapes
 
-`build_shape` sends the same fills in the same order as the TypeScript bridge, mistakes
-included: a fractional sphere radius or an odd hyperboloid height gives coordinates that the
-pack refuses, and `axis` or `direction` is ignored where TypeScript ignores it.
+`build_shape` sends the same fills in the same order as the TypeScript bridge.
 
-`bun parity/build.ts` compares every position and fill of 4,698 shapes, 1,298 rotations and 608
-point sets, then 1,489 calls on fake worlds, in under a minute. The only positions that differ
+`bun parity/build.ts` compares every position and fill of 5,286 shapes, 1,298 rotations and 608
+point sets, then 1,567 calls on fake worlds, in about a minute. The only positions that differ
 are on a few rings, where JavaScript's sine is one bit off. The script proves that for each.
-`parity/build-real.ts` builds 19 shapes on a real server and compares results and blocks.
+`parity/build-real.ts` builds 25 shapes on a real server and compares results and blocks.
 
 Medians in milliseconds from `parity/build-speed.ts`, one thread, on a busy M1 Max:
 
 | Shape                      | Blocks | List, TS → Blood | List and merge, TS → Blood |
 | -------------------------- | ------ | ---------------- | -------------------------- |
-| Sphere, radius 20          | 33,401 | 0.24 → 0.05      | 14.5 → 0.27                |
-| Ellipsoid, radii 24        | 57,777 | 0.46 → 0.07      | 31 → 0.43                  |
-| Cylinder 30x28             | 78,988 | 0.97 → 0.11      | 37 → 0.44                  |
-| Ring, radii 50 and 16      | 38,400 | 0.65 → 0.21      | 24 → 1.4                   |
-| Helix 50x100, 20 turns     | 6,093  | 0.78 → 0.25      | 4.2 → 0.47                 |
-| Bezier curve, 1,000 pieces | 865    | 0.31 → 0.05      | 0.77 → 0.12                |
+| Sphere, radius 20          | 33,401 | 0.20 → 0.05      | 15 → 0.27                  |
+| Ellipsoid, radii 24        | 57,777 | 0.49 → 0.07      | 28 → 0.41                  |
+| Cylinder 30x28             | 78,988 | 0.89 → 0.11      | 40 → 0.42                  |
+| Ring, radii 50 and 16      | 38,400 | 0.87 → 0.22      | 22 → 1.3                   |
+| Helix 50x100, 20 turns     | 6,093  | 0.83 → 0.25      | 4.5 → 0.46                 |
+| Bezier curve, 1,000 pieces | 865    | 0.31 → 0.05      | 0.75 → 0.12                |
 
 In the game both bridges take equally long, 0.2 s for a small shape, because the game's ticks
 set the pace.

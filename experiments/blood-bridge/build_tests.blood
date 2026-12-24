@@ -28,7 +28,7 @@ priv fn receipt_problem(list: str) -> str {
 }
 
 test "a cube without its inside becomes six fills" {
-    let points = geometry.cube(spot(0.0, 0.0, 0.0), spot(3.0, 4.0, 5.0), true)?
+    let points = geometry.cube(spot(0.0, 0.0, 0.0), spot(3.0, 4.0, 5.0), true)
     let plan = geometry.optimize(points)
     let direct = geometry.plan_cube(spot(3.0, 0.0, 5.0), spot(0.0, 4.0, 0.0), true)
     assert plan.fills == direct.fills && plan.fills.len() == 6
@@ -49,10 +49,48 @@ test "one fill covers a row longer than a word" {
     assert plan.fills.len() == 2 && plan.fills[0].to.z == 129.0 && plan.fills[1].from.z == 131.0 && plan.fills[1].to.z == 199.0
 }
 
-test "coordinates that cannot grow are refused" {
-    let huge = spot(9007199254740992.0, 0.0, 0.0)
-    assert try { let _ = geometry.sphere(huge, 1.0, false)?; false } catch { geometry.Endless {} => true }
-    assert try { let _ = geometry.line(huge, spot(9007199254740994.0, 0.0, 0.0))?; false } catch { geometry.Endless {} => true }
+test "a sphere between two sizes still has whole blocks" {
+    let points = geometry.sphere(spot(0.0, 64.0, -3.0), 2.5, true)
+    assert points.len() > 0 && points.all({ p => p.x.floor() == p.x && p.y.floor() == p.y && p.z.floor() == p.z })
+}
+
+test "a bowl has its tip, and opens to the side it is told" {
+    let up = geometry.paraboloid(spot(0.0, 0.0, 0.0), 3.0, 4.0, .Positive, .Y, false)
+    assert up[0] == spot(0.0, 0.0, 0.0) && up[1].y == 1.0
+    let west = geometry.paraboloid(spot(0.0, 0.0, 0.0), 3.0, 4.0, .Negative, .X, false)
+    assert west[0] == spot(3.0, 0.0, 0.0) && west.len() == up.len()
+    // A single layer is the wide end.
+    assert geometry.paraboloid(spot(0.0, 0.0, 0.0), 2.0, 1.0, .Positive, .Y, false).len() == 13
+}
+
+test "a tower stands on its center, whatever its height" {
+    let points = geometry.hyperboloid(spot(0.0, 64.0, 0.0), 5.0, 9.0, 0.4, .Y, false)
+    assert points[0].y == 64.0 && points[points.len() - 1].y == 72.0
+}
+
+test "a spiral grows and turns as it is told" {
+    let start = spot(0.0, 0.0, 0.0)
+    let right = geometry.helix(start, 8.0, 3.0, 2.0, geometry.Growth { axis: .Y, side: .Positive, left: false })
+    let left = geometry.helix(start, 8.0, 3.0, 2.0, geometry.Growth { axis: .Y, side: .Positive, left: true })
+    let down = geometry.helix(start, 8.0, 3.0, 2.0, geometry.Growth { axis: .Y, side: .Negative, left: true })
+    assert right.len() == left.len() && right.len() == down.len()
+    for i in 0..right.len() {
+        assert left[i].z == -right[i].z && left[i].y == right[i].y
+        // Two mirrors undo each other.
+        assert down[i].z == right[i].z && down[i].y == -right[i].y
+    }
+}
+
+test "a flat curve stays in its plane" {
+    let points = geometry.bezier(spot(2.0, 0.0, 24.0), spot(108.0, 0.0, 24.0), [spot(30.0, 40.0, 24.0), spot(80.0, 40.0, 24.0)], 150.0)
+    assert points.len() > 100 && points.all({ p => p.z == 24.0 })
+}
+
+test "only a count of nothing means that nothing was left to fill" {
+    for said in ["0 blocks filled", "Error: 0 Block Filled", "10 blocks filled, 0 blocks filled", "é0 blocks filled"] {
+        assert says_nothing_filled(said)
+    }
+    for said in ["", "10 blocks filled", "x0 block filled", "0  blocks filled", "_0 blocks filled"] { assert !says_nothing_filled(said) }
 }
 
 test "a quarter turn moves a tower onto its side" {

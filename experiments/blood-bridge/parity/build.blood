@@ -31,8 +31,9 @@ pub struct Order {
     sizes: Vec<f64>
     controls: Vec<bridge.geometry.Point>
     axis: bridge.geometry.Axis
-    flag: bool
-    up: bool
+    hollow: bool
+    side: bridge.geometry.Side
+    left: bool
 }
 
 pub fn Order.read(mut i: bridge.parity.Input) -> Order {
@@ -42,22 +43,22 @@ pub fn Order.read(mut i: bridge.parity.Input) -> Order {
     let sizes: Vec<f64> = []
     for _ in 0..i.word() { sizes.push(i.num()) }
     let controls = read_points(mut i)
-    Order { kind, a, b, sizes, controls, axis: read_axis(mut i), flag: read_flag(mut i), up: read_flag(mut i) }
+    Order { kind, a, b, sizes, controls, axis: read_axis(mut i), hollow: read_flag(mut i), side: if read_flag(mut i) { .Negative } else { .Positive }, left: read_flag(mut i) }
 }
 
-pub fn Order.points(o: Order) -> Vec<bridge.geometry.Point> fails { bridge.geometry.Endless } {
+pub fn Order.points(o: Order) -> Vec<bridge.geometry.Point> {
     let n = o.sizes
     match o.kind {
-        'c' => bridge.geometry.cube(o.a, o.b, o.flag)?,
-        'l' => bridge.geometry.line(o.a, o.b)?,
-        's' => bridge.geometry.sphere(o.a, n[0], o.flag)?,
-        'e' => bridge.geometry.ellipsoid(o.a, bridge.geometry.Point { x: n[0], y: n[1], z: n[2] }, o.flag)?,
-        'y' => bridge.geometry.cylinder(o.a, n[0], n[1], o.axis, o.flag),
-        't' => bridge.geometry.torus(o.a, n[0], n[1], o.flag),
-        'h' => bridge.geometry.helix(o.a, n[0], n[1], n[2], o.axis),
+        'c' => bridge.geometry.cube(o.a, o.b, o.hollow),
+        'l' => bridge.geometry.line(o.a, o.b),
+        's' => bridge.geometry.sphere(o.a, n[0], o.hollow),
+        'e' => bridge.geometry.ellipsoid(o.a, bridge.geometry.Point { x: n[0], y: n[1], z: n[2] }, o.hollow),
+        'y' => bridge.geometry.cylinder(o.a, n[0], n[1], o.axis, o.hollow),
+        't' => bridge.geometry.torus(o.a, n[0], n[1], o.axis, o.hollow),
+        'h' => bridge.geometry.helix(o.a, n[0], n[1], n[2], bridge.geometry.Growth { axis: o.axis, side: o.side, left: o.left }),
         'b' => bridge.geometry.bezier(o.a, o.b, o.controls, n[0]),
-        'p' => bridge.geometry.paraboloid(o.a, n[0], n[1], if o.up { .Up } else { .Down }, o.flag),
-        _ => bridge.geometry.hyperboloid(o.a, n[0], n[1], n[2], o.flag),
+        'p' => bridge.geometry.paraboloid(o.a, n[0], n[1], o.side, o.axis, o.hollow),
+        _ => bridge.geometry.hyperboloid(o.a, n[0], n[1], n[2], o.axis, o.hollow),
     }
 }
 
@@ -82,12 +83,12 @@ pub fn put_plan(mut out: std.bytes.Bytes, plan: bridge.geometry.Plan) {
     out.push_u64_le(plan.ratio().to_bits())
 }
 
-fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) fails { bridge.geometry.Endless } {
+fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) {
     while i.at < i.data.len() {
         match i.byte() {
             // A shape, then its fills.
             'S' => {
-                let points = Order.read(mut i).points()?
+                let points = Order.read(mut i).points()
                 put_points(mut out, points)
                 put_plan(mut out, bridge.geometry.optimize(points))
             },
@@ -120,12 +121,12 @@ fn replay(mut i: bridge.parity.Input, mut out: std.bytes.Bytes) fails { bridge.g
     }
 }
 
-fn run() needs { std.sys.Stdio } fails { std.sys.IoError, bridge.geometry.Endless } {
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let data = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut data)? > 0 {}
     let i = bridge.parity.Input { data }
     let out = std.bytes.Bytes.new()
-    replay(mut i, mut out)?
+    replay(mut i, mut out)
     std.sys.Stdio.write_out(out)?
 }
 
@@ -133,10 +134,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
     try { run()? } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("parity: $kind $path")
-            return 1
-        },
-        bridge.geometry.Endless {} => {
-            std.sys.Stdio.eprintln("parity: a shape never ends")
             return 1
         },
     }

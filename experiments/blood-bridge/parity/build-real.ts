@@ -44,6 +44,8 @@ interface Site {
   high: Point;
   /** What to expect, when it is not a complete build. */
   fails?: boolean;
+  /** Set when a failed build leaves blocks behind. */
+  partly?: boolean;
 }
 
 const FLOOR = -60;
@@ -115,7 +117,7 @@ const row: Site[] = [
     height: 8,
     material: "purple_wool",
   }),
-  around("hyperboloid", [105, FLOOR + 7, 10], 9, {
+  around("hyperboloid", [105, FLOOR, 10], [6, 14, 6], {
     baseRadius: 5,
     waistRadius: 2,
     height: 14,
@@ -137,8 +139,7 @@ const row: Site[] = [
       ],
       material: "gold_block",
     },
-    // Rounding puts some blocks of a flat curve one block beside it.
-    low: [1, FLOOR, 23],
+    low: [1, FLOOR, 24],
     high: [109, FLOOR + 32, 24],
   },
   {
@@ -174,26 +175,78 @@ const others: Site[] = [
     { radius: 5, direction: "+x", material: "stone" },
     "sphere, turned"
   ),
-  // The pack refuses fractional coordinates, which both bridges send for these.
+  around(
+    "sphere",
+    [66, FLOOR + 5, 52],
+    5,
+    { radius: 2.5, material: "stone" },
+    "sphere between two sizes"
+  ),
+  around(
+    "hyperboloid",
+    [80, FLOOR, 52],
+    [6, 10, 6],
+    { baseRadius: 5, waistRadius: 2, height: 9 },
+    "hyperboloid of odd height"
+  ),
+  around(
+    "torus",
+    [5, FLOOR + 8, 70],
+    [3, 9, 9],
+    { majorRadius: 6, minorRadius: 2, axis: "x" },
+    "torus, upright"
+  ),
+  around(
+    "helix",
+    [30, FLOOR + 12, 72],
+    [5, 13, 5],
+    {
+      radius: 4,
+      height: 12,
+      turns: 2,
+      direction: "negative",
+      clockwise: false,
+    },
+    "helix, down and to the left"
+  ),
+  around(
+    "paraboloid",
+    [44, FLOOR + 6, 72],
+    [7, 6, 6],
+    { radius: 5, height: 6, axis: "x", direction: "negative" },
+    "paraboloid on its side"
+  ),
+  around(
+    "hyperboloid",
+    [80, FLOOR + 6, 70],
+    [11, 7, 7],
+    { baseRadius: 5, waistRadius: 2, height: 10, axis: "x" },
+    "hyperboloid on its side"
+  ),
+  around(
+    "paraboloid",
+    [106, FLOOR, 70],
+    6,
+    { radius: 4, height: 1 },
+    "paraboloid of one layer"
+  ),
+  // Both bridges accept a height of 320, one more than the highest block. The
+  // pack refuses that layer, after the lower ones were placed.
   {
-    ...around(
-      "sphere",
-      [66, FLOOR + 5, 52],
-      5,
-      { radius: 2.5, material: "stone" },
-      "sphere between two blocks"
-    ),
+    what: "paraboloid through the top of the world",
+    shape: "paraboloid",
+    params: {
+      centerX: 66,
+      centerY: 317,
+      centerZ: 20,
+      radius: 3,
+      height: 4,
+      direction: "negative",
+    },
+    low: [62, 316, 16],
+    high: [70, 319, 24],
     fails: true,
-  },
-  {
-    ...around(
-      "hyperboloid",
-      [80, FLOOR + 7, 52],
-      8,
-      { baseRadius: 5, waistRadius: 2, height: 9 },
-      "hyperboloid of odd height"
-    ),
-    fails: true,
+    partly: true,
   },
   around(
     "cylinder",
@@ -335,14 +388,10 @@ for (const site of [...row, ...others]) {
   assert(scanned.success, `${site.what}: ${scanned.message.slice(0, 300)}`);
   const { content: _images, ...scan } = scanned;
   built[site.what] = { result, blocks, scan: comparableScan(scan) };
-  if (site.fails) assert.equal(blocks.length, 0, site.what);
+  if (site.fails) assert.equal(blocks.length > 0, !!site.partly, site.what);
   else {
     const whole = result.data!["requestedBlocks"] as number;
-    assert(blocks.length > 0 && blocks.length <= whole, site.what);
-    if (blocks.length !== whole)
-      console.log(
-        `${site.what}: ${blocks.length} blocks stand, ${whole} asked`
-      );
+    assert.equal(blocks.length, whole, `${site.what}: not every block stands`);
   }
   placed += blocks.length;
   if (far) {
