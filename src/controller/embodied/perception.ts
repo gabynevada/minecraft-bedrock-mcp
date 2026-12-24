@@ -34,9 +34,16 @@ export async function decideWhileWatching<T extends object>(
   let settled = false;
   let delay = initialDelayMs;
   try {
-    const decision = choose(request.signal).finally(() => {
-      settled = true;
-    });
+    // A provider that gives up at the deadline during a poll reports only that
+    // it was cancelled. Say why it was, so that a slow answer counts as stale.
+    const decision = choose(request.signal)
+      .catch((error: unknown) => {
+        if (!request.signal.aborted) throw error;
+        throw new Error(signal.aborted ? "CANCELLED" : "JEV_STALE");
+      })
+      .finally(() => {
+        settled = true;
+      });
     for (;;) {
       const waits: Promise<T | undefined>[] = [decision, cancelled];
       if (poll)
