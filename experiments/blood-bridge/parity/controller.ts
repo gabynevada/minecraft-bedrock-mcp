@@ -14,12 +14,6 @@
  * Every accepted difference is in KNOWN with its reason. The script fails when one no longer occurs.
  */
 import assert from "node:assert/strict";
-import {
-  createServer,
-  type IncomingMessage,
-  type ServerResponse,
-} from "node:http";
-import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -30,19 +24,24 @@ import {
   type Side,
   startPair,
   TEAM,
-  UUID,
 } from "./agent-bridges.js";
 import { difference } from "./delivery.js";
 import { choose, type Scene, type Service, simple } from "./goal-scenes.js";
 import { GoalWorld, item, type Play, point, seen } from "./goal-world.js";
 import { withExecutable } from "./harness.js";
-import { FakeJev, type Heard, type Question, reply } from "./jev-service.js";
-import { servers } from "./ports.js";
+import { FakeJev, type Question, reply } from "./jev-service.js";
+import {
+  assertDiscreet,
+  type Ended,
+  type Program,
+  programs,
+  runTerminal,
+  steady,
+  tasksOf,
+  type Trouble,
+} from "./terminal.js";
 import type { JsonObject } from "./two-bridges.js";
 
-const CLI = resolve(import.meta.dir, "../../../src/controller/cli.ts");
-const GUARD = resolve(import.meta.dir, "controller-fetch.ts");
-const KEY = "parity-key";
 const only = process.argv.find((a) => a.startsWith("--only="))?.slice(7);
 
 const KNOWN: Record<string, string> = {
@@ -65,21 +64,6 @@ function fail(text: string): void {
 
 // ── Cases ──────────────────────────────────────────────────────────────────
 
-/** What the proxy does with a message, before or instead of asking the bridge. */
-interface Trouble {
-  /** Signals for the program, one after the other, before anything else. */
-  signals?: NodeJS.Signals[];
-  /** Asks the bridge only after so many milliseconds. */
-  wait?: number;
-  /** Never answers, but lets the bridge work. */
-  silent?: true;
-  /** Closes the connection instead of answering. */
-  drop?: true;
-  /** Answers this instead: a status, a type and a text. */
-  reply?: [number, string, string];
-  /** Changes the text of the answer. */
-  edit?: (text: string) => string;
-}
 interface Case {
   name: string;
   goal?: JsonObject | string;
@@ -658,49 +642,13 @@ signals.push({
 
 // ── Running ────────────────────────────────────────────────────────────────
 
-interface Sent {
-  path: string;
-  headers: Record<string, string>;
-  body: JsonObject;
-  /** Whether the program hung up before the answer. */
-  left?: true;
-}
-interface Done {
-  status: number;
-  out: string;
-  err: string;
-  sent: Sent[];
+interface Done extends Ended {
   tasks: JsonObject[];
-  questions: Array<{ headers: string[]; body: JsonObject }>;
   owner: string;
-  took: number;
-}
-
-const OWN_HEADERS = [
-  "user-agent",
-  "accept-encoding",
-  "connection",
-  "host",
-  "content-length",
-];
-
-/** Random IDs by their first appearance, and times as such. */
-function steady<T>(value: T): T {
-  const ids = new Map<string, string>();
-  const text = JSON.stringify(value)
-    .replace(UUID, (id) => {
-      if (!ids.has(id)) ids.set(id, `ID${ids.size}`);
-      return ids.get(id)!;
-    })
-    .replace(
-      /(\\*"(?:expires|captured_at|server_time|elapsedMs|expiresAt)\\*":)\d+/g,
-      "$10"
-    );
-  return JSON.parse(text) as T;
 }
 
 async function run(
-  program: "TypeScript" | "Blood",
+  program: Program,
   driver: string,
   side: Side,
   jev: FakeJev,
@@ -714,150 +662,39 @@ async function run(
   await c.before?.(side);
   await side.pack.settle();
   side.pack.seen.length = 0;
-  jev.heard.length = 0;
   const service = (c.service ?? (() => choose()))();
-  let asked = 0;
-  let kill: ((signal: NodeJS.Signals) => void) | undefined;
-  const signal = async (list: NodeJS.Signals[]) => {
-    for (const one of list) {
-      kill!(one);
-      // Two signals at once would be one.
-      await Bun.sleep(150);
-    }
-  };
-  jev.answer = async ({ body }: Heard) => {
-    const { state, questions } = JSON.parse(body) as {
-      state: JsonObject;
-      questions: Record<string, Question>;
-    };
-    const n = ++asked;
-    if (c.askSignals?.[0] === n) await signal(c.askSignals[1]);
-    const answer = service({ n, state, questions });
-    if ("late" in answer && answer.late) await Bun.sleep(answer.late);
-    return reply(answer, questions) ?? undefined;
-  };
-  const sent: Sent[] = [];
-  const release = new AbortController();
-  const proxy = createServer((request, response) => {
-    void serve(request, response);
-  });
-  const serve = async (request: IncomingMessage, response: ServerResponse) => {
-    let text = "";
-    for await (const part of request.setEncoding("utf8"))
-      text += part as string;
-    const headers = { ...request.headers } as Record<string, string>;
-    const forward = new Headers(headers);
-    for (const name of OWN_HEADERS) delete headers[name];
-    const body = JSON.parse(text) as JsonObject;
-    const message: Sent = { path: request.url!, headers, body };
-    const n = sent.push(message) - 1;
-    const left = new AbortController();
-    response.on("close", () => {
-      if (response.writableEnded || request.socket.errored) return;
-      message.left = true;
-      left.abort();
-    });
-    const t = c.trouble?.(n, body);
-    if (t?.signals) await signal(t.signals);
-    if (t?.wait) await Bun.sleep(t.wait);
-    const finish = (status: number, type: string, said: string) =>
-      response.writeHead(status, { "Content-Type": type }).end(said);
-    if (t?.drop) {
-      response.removeAllListeners("close");
-      return void request.socket.destroy();
-    }
-    if (t?.reply) return finish(...t.reply);
-    forward.set("host", `127.0.0.1:${side.port}`);
-    forward.delete("accept-encoding");
-    const answer = await fetch(`http://127.0.0.1:${side.port}${request.url!}`, {
-      method: "POST",
-      headers: forward,
-      body: text,
-      signal: AbortSignal.any([left.signal, release.signal]),
-    }).then(
-      async (a) => ({ a, said: await a.text() }),
-      () => undefined
-    );
-    // The program is gone, or it stays without an answer.
-    if (!answer || t?.silent) return;
-    const { a, said } = answer;
-    return finish(
-      a.status,
-      a.headers.get("content-type") ?? "",
-      t?.edit ? t.edit(said) : said
-    );
-  };
-  await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
-  const { port } = proxy.address() as AddressInfo;
   const args = c.args ?? [
     "Ann",
     typeof c.goal === "string" ? c.goal : JSON.stringify(c.goal),
   ];
-  const started = Date.now();
-  try {
-    const child = Bun.spawn(
-      [
-        ...(program === "TypeScript"
-          ? [process.execPath, "--preload", GUARD, CLI]
-          : [driver]),
-        ...args,
-      ],
-      {
-        env: {
-          PATH: process.env["PATH"]!,
-          HOME: process.env["HOME"]!,
-          MCP_CONTROLLER_URL: `http://127.0.0.1:${port}${c.path ?? "/mcp/agent"}`,
-          MCP_AGENT_TOKEN: TEAM.token,
-          TYPESAFE_API_KEY: KEY,
-          PARITY_JEV_URL: `http://127.0.0.1:${jev.port}/v1/systemone`,
-          ...Object.fromEntries(
-            Object.entries(c.env ?? {}).map(([key, value]) => [
-              key,
-              value.replace("PORT", String(port)),
-            ])
-          ),
-        },
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: 90_000,
-      }
-    );
-    servers.add(child);
-    kill = (one) => child.kill(one);
-    const [out, err] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    const code = await child.exited;
-    servers.delete(child);
-    const took = Date.now() - started;
-    release.abort();
-    await Bun.sleep(30);
-    await side.pack.settle();
-    const secret = [KEY, TEAM.token, "SECRET-IN-BODY"].find(
-      (s) => out.includes(s) || (program === "Blood" && err.includes(s))
-    );
-    assert(!secret, `${secret} got out: ${out}${err}`);
-    const questions = jev.heard.map(({ headers, body }) => ({
-      headers: [headers["authorization"]!, headers["content-type"]!],
-      body: JSON.parse(body) as JsonObject,
-    }));
-    const tasks = side.pack.seen
-      .filter(({ task }) => task.type === "agentOp" && task.op !== "lease")
-      .map(({ task }) => {
-        const { id: _id, ...plain } = task as unknown as JsonObject;
-        return { ...plain, text: JSON.stringify(plain["input"]) };
-      });
-    const status = child.signalCode
-      ? 128 + (child.signalCode === "SIGINT" ? 2 : 15)
-      : code;
-    const { owner } = world.agents.get("agent_fake1_a")!;
-    return { status, out, err, sent, tasks, questions, owner, took };
-  } finally {
-    proxy.closeAllConnections();
-    proxy.close();
-  }
+  const ended = await runTerminal({
+    command: [...programs(driver, "controller")[program], ...args],
+    port: side.port,
+    jev,
+    trouble: c.trouble,
+    env: {
+      MCP_CONTROLLER_URL: `http://127.0.0.1:PORT${c.path ?? "/mcp/agent"}`,
+      MCP_AGENT_TOKEN: TEAM.token,
+      ...c.env,
+    },
+    answer: async (n, { body }, signal) => {
+      const { state, questions } = JSON.parse(body) as {
+        state: JsonObject;
+        questions: Record<string, Question>;
+      };
+      if (c.askSignals?.[0] === n) await signal(c.askSignals[1]);
+      const answer = service({ n, state, questions });
+      if ("late" in answer && answer.late) await Bun.sleep(answer.late);
+      return reply(answer, questions);
+    },
+  });
+  await side.pack.settle();
+  assertDiscreet(
+    [ended.out, program === "Blood" ? ended.err : ""],
+    [TEAM.token]
+  );
+  const { owner } = world.agents.get("agent_fake1_a")!;
+  return { ...ended, tasks: tasksOf(side), owner };
 }
 
 /**
@@ -900,7 +737,7 @@ async function compare(
       "tasks",
       "owner",
     ] as const) {
-      const [a, b] = [ts, blood].map((done) => steady({ v: done[part] }).v);
+      const [a, b] = [ts, blood].map((done) => steady(done[part]));
       assert(isDeepStrictEqual(a, b), `${part}${difference(a, b)}`);
     }
     const spans = [ts, blood].map(({ out }) =>

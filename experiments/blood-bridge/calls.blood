@@ -110,6 +110,14 @@ fn State.is_abandoned(s: State) -> bool {
     c.shields == 0 && if c.reading > 0 { s.is_read_abandoned(c.reading) } else { c.gone }
 }
 
+/// Takes the tasks of clients that have hung up out of the queue. The thread of such a call does so too,
+/// but the pack may ask before that wakes up.
+fn State.drop_unwanted(mut s: State) {
+    let gone: Vec<u64> = []
+    for c in s.calls { if c.gone && (c.reading == 0 || s.is_read_abandoned(c.reading)) { gone.push(c.request) } }
+    if gone.len() > 0 { s.queue.retain({ t => t.request == 0 || !gone.contains(t.request) }) }
+}
+
 /// Whether the connection is another one than the call of this thread began with.
 fn State.is_elsewhere(s: State) -> bool {
     let link = s.calls[s.this_call() ?? return false].link()

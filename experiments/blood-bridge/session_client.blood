@@ -11,11 +11,11 @@ namespace bridge
 const CALL_CHECK_NS: u64 = 2_000_000
 const MAX_KEPT_RESULT: f64 = 33_554_432.0
 
-/// An open session. Only one thread may use it.
+/// An open session. Several threads may call at once.
 struct Session {
     remote: Remote
     /// The ID of the next message.
-    next: u64 = 0
+    ids: Atomic<u64>
 }
 
 /// What a tool said. `data` is JSON text, or empty when there is none.
@@ -32,17 +32,16 @@ struct Told {
 /// Opens a session with a bridge that speaks this version of MCP and takes the token.
 fn Session.open(remote: Remote) -> Session needs { http.Client } fails { CallFailed } {
     remote.greet()?
-    Session { remote: remote.clone() }
+    Session { remote: remote.clone(), ids: Atomic.new<u64>(0) }
 }
 
 /// Sends one message, and gives up after `ms` or as soon as `stopped` says so. The bridge then sees
 /// that the client is gone.
-fn Session.ask(mut s: Session, method: str, name: str, params: str, ms: u64, stopped: () -> bool) -> str
+fn Session.ask(s: Session, method: str, name: str, params: str, ms: u64, stopped: () -> bool) -> str
     needs { http.Client, std.tasks.Tasks } fails { CallFailed }
 {
     if stopped() { fail CallFailed { why: "the call was stopped" } }
-    let q = Question { id: "${s.next}", method: method.clone(), tool: name.clone(), params: params.clone() }
-    s.next += 1
+    let q = Question { id: "${s.ids.fetch_add(1, .AcqRel)}", method: method.clone(), tool: name.clone(), params: params.clone() }
     let remote = s.remote.clone()
     let ended = std.sync.WaitFlag.new()
     let answer = scope {
@@ -63,7 +62,7 @@ fn Session.ask(mut s: Session, method: str, name: str, params: str, ms: u64, sto
 }
 
 /// Calls a tool. `args` is JSON text. Fails when no proper result came.
-fn Session.call(mut s: Session, tool: str, args: str, ms: u64, stopped: () -> bool) -> Told
+fn Session.call(s: Session, tool: str, args: str, ms: u64, stopped: () -> bool) -> Told
     needs { http.Client, std.tasks.Tasks } fails { CallFailed }
 {
     let result = s.ask("tools/call", tool, "\"name\":${quoted(tool)},\"arguments\":$args,", ms, stopped)?
@@ -103,7 +102,7 @@ fn read_envelope(text: str) -> Fields fails { std.json.Bad } {
 }
 
 /// Reads a result that the bridge kept, page by page, and checks that nothing is missing.
-fn Session.read_kept(mut s: Session, tool: str, index: str, ms: u64, stopped: () -> bool) -> str
+fn Session.read_kept(s: Session, tool: str, index: str, ms: u64, stopped: () -> bool) -> str
     needs { http.Client, std.tasks.Tasks } fails { CallFailed, std.json.Bad }
 {
     let start = "minecraft://results/"
@@ -132,7 +131,7 @@ fn Session.read_kept(mut s: Session, tool: str, index: str, ms: u64, stopped: ()
 }
 
 /// The text of one resource.
-fn Session.read_page(mut s: Session, uri: str, ms: u64, stopped: () -> bool) -> str
+fn Session.read_page(s: Session, uri: str, ms: u64, stopped: () -> bool) -> str
     needs { http.Client, std.tasks.Tasks } fails { CallFailed, std.json.Bad }
 {
     let answer = s.ask("resources/read", uri, "\"uri\":${quoted(uri)},", ms, stopped) catch { CallFailed { .. } => fail CallFailed { why: "Cannot retrieve $uri. Do not replay the operation." } }

@@ -867,40 +867,71 @@ interface Trace {
 }
 
 /**
- * Calls a tool and hangs up: when the task `stage` arrives, or `later` milliseconds after its
- * answer. Stage -1 means before the pack asks for anything.
+ * Hangs up, and waits until the bridge must know. It takes requests on the same port in the order in
+ * which they come, so it has seen the end of a connection before it answers what is sent afterwards.
+ */
+async function leave(side: Side, client: AbortController): Promise<void> {
+  client.abort();
+  await Bun.sleep(5);
+  for (let i = 0; i < 3; i++)
+    await post(
+      side,
+      JSON.stringify(message("tools/list", {})),
+      headersOf(side, "tools/list")
+    );
+}
+
+/**
+ * Waits until a call has queued its next task or is over. One that thinks or waits by itself does
+ * neither, and is left alone after a while.
+ */
+async function hasGoneOn(
+  side: Side,
+  isOver: () => boolean,
+  most: number
+): Promise<void> {
+  const until = Date.now() + most;
+  while (!isOver() && Date.now() < until) {
+    const { pendingCount, queueDepth } = await statusOf(side);
+    if (pendingCount || queueDepth) return;
+    await Bun.sleep(2);
+  }
+}
+
+/**
+ * Calls a tool and hangs up: when the task `stage` arrives, or with `later` once the pack has answered
+ * it and the call has gone on. The pack rests meanwhile, so what the call queues next stays there.
+ * Stage -1 means before the pack asks for anything.
  */
 async function hangUp(
   side: Side,
   c: Call,
   stage: number,
-  later?: number
+  later = false
 ): Promise<Trace> {
   const { pack } = side;
   const client = new AbortController();
+  let isOver = false;
   pack.seen.length = 0;
   pack.world.commandLog.length = 0;
   // Cameras are cleared by hand, so that the time of day does not matter.
   pack.world.begin((_task, nth): Reply | undefined => {
     if (nth !== stage) return undefined;
-    if (later !== undefined) {
-      // The pack rests meanwhile, so that what the call queues next stays there.
-      setTimeout(() => client.abort(), later);
-      return { pause: later + 40 };
-    }
+    if (!later) return { before: () => leave(side, client) };
     return {
-      before: async () => {
-        client.abort();
-        await Bun.sleep(40);
+      after: async () => {
+        await hasGoneOn(side, () => isOver, 60);
+        await leave(side, client);
       },
     };
   });
   if (stage < 0) await pack.rest();
-  const pending = callTool(side, c, client.signal);
+  const pending = callTool(side, c, client.signal).finally(
+    () => (isOver = true)
+  );
   if (stage < 0) {
-    await Bun.sleep(later ?? 25);
-    client.abort();
-    await Bun.sleep(40);
+    await hasGoneOn(side, () => isOver, 1000);
+    await leave(side, client);
     pack.wake();
   }
   const result = await pending;
@@ -934,7 +965,7 @@ async function hangups(pair: Pair, half: number): Promise<void> {
       if (stage >= 0 && a.result !== "hung up") break;
       // After the answer, in the time in which most calls think or wait.
       if (stage >= 0 && stage < 6) {
-        const [d, e] = await both(pair, (side) => hangUp(side, c, stage, 20));
+        const [d, e] = await both(pair, (side) => hangUp(side, c, stage, true));
         // Whether the reply was out before that is a matter of speed.
         d.result = e.result = null;
         same(`${name}, hang-up after answer ${stage}`, d, e);
@@ -1082,30 +1113,43 @@ class Hand {
   }
 
   async poll(): Promise<number> {
+    const from = performance.now();
     const response = await fetch(`${this.side.packUrl}/api/poll`, {
       headers: { "X-MCP-Poll": this.token, "X-MCP-Dispatch": this.accepted },
     });
     const before = this.held.length;
     this.take((await response.json()) as { tasks: Task[] }, "poll");
+    this.note(from);
     return this.held.length - before;
   }
 
-  /** Answers the oldest batch, and may ask for more with it. */
-  async answer(more: boolean): Promise<boolean> {
+  /** Answers the oldest batch, and may ask for more with it. With `fails`, its first task has failed. */
+  async answer(more: boolean, fails = false): Promise<boolean> {
     const tasks = this.held.shift();
     if (!tasks) return false;
     // One at a time: when several calls can go on at once, the order of their next tasks is open.
-    for (const task of tasks.slice(0, -1)) {
-      await this.send([task], false);
-      await this.still();
+    for (const [i, task] of tasks.slice(0, -1).entries()) {
+      const from = performance.now();
+      await this.send([task], false, fails && i === 0);
+      await this.still(from);
     }
-    await this.send(tasks.slice(-1), more);
+    const from = performance.now();
+    await this.send(tasks.slice(-1), more, fails && tasks.length === 1);
+    if (more) this.note(from);
     return true;
   }
 
-  private async send(tasks: Task[], more: boolean): Promise<void> {
+  private async send(
+    tasks: Task[],
+    more: boolean,
+    fails: boolean
+  ): Promise<void> {
     const { world } = this.side.pack;
-    const results = tasks.map((task) => world.executeTask(task));
+    const results = tasks.map((task) =>
+      fails
+        ? { id: task.id, statusCode: 1, statusMessage: "Out of order" }
+        : world.executeTask(task)
+    );
     const response = await fetch(`${this.side.packUrl}/api/results`, {
       method: "POST",
       headers: {
@@ -1134,8 +1178,25 @@ class Hand {
     });
   }
 
-  /** Waits until the calls have queued what they can. */
-  async still(): Promise<void> {
+  /** When tasks that still wait were queued: from when at the earliest, and until when. */
+  private waiting: Array<[number, number]> = [];
+  /** For each request for tasks, which of those had waited long, if that is certain. */
+  readonly aged: string[] = [];
+
+  /** Notes whether the waiting tasks were old when the pack asked. */
+  private note(from: number): void {
+    const to = performance.now();
+    this.aged.push(
+      this.waiting
+        .map(([began, stood]) =>
+          from - stood >= AGED_MS ? "1" : to - began < AGED_MS ? "0" : "?"
+        )
+        .join("")
+    );
+  }
+
+  /** Waits until the calls have queued what they can, if something let them go on at `began`. */
+  async still(began?: number): Promise<void> {
     let last = "";
     for (let quiet = 0; quiet < 3;) {
       const s = await statusOf(this.side);
@@ -1144,11 +1205,16 @@ class Hand {
       last = now;
       await Bun.sleep(3);
     }
+    if (began !== undefined) this.waiting.push([began, performance.now()]);
+    if (last.startsWith("0 ")) this.waiting = [];
   }
 
   async drain(): Promise<void> {
     for (let empty = 0; empty < 2;) {
-      while (await this.answer(false)) await this.still();
+      for (let from = performance.now(); await this.answer(false);) {
+        await this.still(from);
+        from = performance.now();
+      }
       empty = (await this.poll()) ? 0 : empty + 1;
       await this.still();
     }
@@ -1158,60 +1224,88 @@ class Hand {
 type Act =
   | { do: "call"; call: Call; controller: string }
   | { do: "poll" }
-  | { do: "answer"; more: boolean }
+  | { do: "answer"; more: boolean; fails?: boolean }
   | { do: "hang up"; index: number }
   | { do: "ticks"; ms: number }
   | { do: "sleep"; ms: number };
 
-/** Plays the same acts on both sides, each only when the one before has settled. */
-async function play(pair: Pair, what: string, acts: Act[]): Promise<void> {
-  const found = await both(pair, async (side) => {
-    side.pack.world.begin(undefined);
-    await side.pack.rest();
-    const hand = new Hand(side);
-    const calls: Array<{ client: AbortController; result: Promise<Json> }> = [];
-    for (const act of acts) {
-      switch (act.do) {
-        case "call": {
-          const client = new AbortController();
-          calls.push({
-            client,
-            result: callTool(side, act.call, client.signal, act.controller),
-          });
-          break;
-        }
-        case "poll":
-          await hand.poll();
-          break;
-        case "answer":
-          await hand.answer(act.more);
-          break;
-        case "hang up":
-          calls[act.index % Math.max(1, calls.length)]?.client.abort();
-          await Bun.sleep(25);
-          break;
-        case "ticks":
-          await hand.report(
-            Array.from({ length: 100 }, (_, i) => (i % 4 ? 50 : act.ms))
-          );
-          break;
-        case "sleep":
-          await Bun.sleep(act.ms);
-          break;
+/** After this time a waiting read goes before all others: `agePriorityMs`. */
+const AGED_MS = 1000;
+interface Played {
+  batches: Json[];
+  results: Json[];
+  /** See {@link Hand.aged}. */
+  aged: string[];
+}
+
+/** Does all acts on one side, each only when the one before has settled. */
+async function act(side: Side, acts: Act[]): Promise<Played> {
+  side.pack.world.begin(undefined);
+  await side.pack.rest();
+  const hand = new Hand(side);
+  const calls: Array<{ client: AbortController; result: Promise<Json> }> = [];
+  for (const act of acts) {
+    const began = performance.now();
+    switch (act.do) {
+      case "call": {
+        const client = new AbortController();
+        const result = callTool(side, act.call, client.signal, act.controller);
+        calls.push({ client, result });
+        break;
       }
-      await hand.still();
+      case "poll":
+        await hand.poll();
+        break;
+      case "answer":
+        await hand.answer(act.more, act.fails);
+        break;
+      case "hang up": {
+        const { client } = calls[act.index % Math.max(1, calls.length)] ?? {};
+        if (client) await leave(side, client);
+        break;
+      }
+      case "ticks":
+        await hand.report(
+          Array.from({ length: 100 }, (_, i) => (i % 4 ? 50 : act.ms))
+        );
+        break;
+      case "sleep":
+        await Bun.sleep(act.ms);
+        break;
     }
-    await hand.drain();
-    const results = await Promise.all(calls.map(({ result }) => result));
-    side.pack.wake();
-    await idle(side);
-    return { batches: hand.batches, results };
-  });
+    const goesOn = act.do === "call" || act.do === "answer";
+    await hand.still(goesOn ? began : undefined);
+  }
+  await hand.drain();
+  const results = await Promise.all(calls.map(({ result }) => result));
+  side.pack.wake();
+  await idle(side);
+  // Whose turn is next depends on who was served last.
+  await callTool(side, at(0), undefined, "last");
+  await idle(side);
+  return { batches: hand.batches, results, aged: hand.aged };
+}
+
+/**
+ * Plays the same acts on both sides. Which read is old enough to go first is part of what is compared.
+ * On a slow machine a read can be so on one side only, or nobody can tell. Then all of it is played
+ * again.
+ */
+async function play(pair: Pair, what: string, acts: Act[]): Promise<void> {
+  let found = await both(pair, (side) => act(side, acts));
+  for (let tries = 1; tries < 8; tries++) {
+    const [a, b] = found;
+    if (isDeepStrictEqual(a.aged, b.aged) && !a.aged.join("").includes("?"))
+      break;
+    replays++;
+    found = await both(pair, (side) => act(side, acts));
+  }
   const [a, b] = found;
   if (same(`${what}: batches`, a.batches, b.batches))
     same(`${what}: results`, a.results, b.results);
   else {
     console.log(`  acts: ${acts.map(shortAct).join("; ")}`);
+    console.log(`  aged: ${a.aged.join()} and ${b.aged.join()}`);
     const first = a.batches.findIndex(
       (batch, i) => !isDeepStrictEqual(batch, b.batches[i])
     );
@@ -1222,6 +1316,7 @@ async function play(pair: Pair, what: string, acts: Act[]): Promise<void> {
         );
   }
 }
+let replays = 0;
 
 function shortAct(act: Act): string {
   if (act.do !== "call") return JSON.stringify(act).replace(/[{}"]|do:/g, "");
@@ -1264,6 +1359,7 @@ const by = (controller: string, ...calls: Call[]): Act[] =>
 const poll: Act = { do: "poll" };
 const answer: Act = { do: "answer", more: false };
 const answerMore: Act = { do: "answer", more: true };
+const fail: Act = { do: "answer", more: false, fails: true };
 
 const FIND: Call = {
   tool: "block_query",
@@ -1346,6 +1442,27 @@ const WRITTEN: Record<string, Act[]> = {
     answer,
     poll,
   ],
+  "a call leaves the line for reads": [
+    ...by("a", structure(20)),
+    ...by("b", inspect(24)),
+    ...by("a", structure(16, 40)),
+    { do: "hang up", index: 0 },
+    poll,
+    answer,
+    poll,
+  ],
+  "a read fails while others of its call wait": [
+    ...by("a", structure(20)),
+    ...by("b", structure(20, 40)),
+    ...by("a", structure(16, 80)),
+    ...by("c", inspect(24)),
+    poll,
+    fail,
+    poll,
+    answer,
+    poll,
+    fail,
+  ],
   "equal structures are read once": [
     ...by("a", structure(20), structure(20)),
     ...by("b", structure(20)),
@@ -1423,7 +1540,8 @@ function randomActs(next: () => number): Act[] {
         controller: pick(["a", "b", "c"]),
       };
     if (dice < 0.72) return poll;
-    if (dice < 0.9) return { do: "answer", more: next() < 0.5 };
+    if (dice < 0.9)
+      return { do: "answer", more: next() < 0.5, fails: next() < 0.2 };
     if (dice < 0.97) return { do: "hang up", index: Math.floor(next() * 12) };
     return { do: "ticks", ms: pick([50, 90]) };
   });
@@ -1432,6 +1550,7 @@ function randomActs(next: () => number): Act[] {
 async function turns(pair: Pair): Promise<void> {
   for (const [what, acts] of Object.entries(WRITTEN))
     await play(pair, what, acts);
+  if (replays) console.log(`played again: ${replays}`);
 }
 
 async function randomTurns(pair: Pair, lane: number): Promise<void> {
@@ -1816,67 +1935,118 @@ async function askAs(
 const evenOut = ({ blood }: Pair) =>
   askAs(blood, "admin", "harness", message("tools/list"));
 
-/** Controllers of several roles come, stay busy, hang up and send nonsense. None grows idle. */
+/**
+ * Controllers of several roles come, stay busy, hang up and send nonsense. None grows idle. The pack
+ * answers a call that keeps a controller busy only when the moves say so, and not by the clock.
+ */
 async function controllers(pair: Pair, lane: number): Promise<void> {
   await evenOut(pair);
+  // One more on each side sends the messages of `settle`.
+  await both(pair, (side) =>
+    askAs(side, "admin", "settler", message("tools/list"))
+  );
   const next = random(seed * 31_337 + lane);
   const pick = <T>(list: readonly T[]): T =>
     list[Math.floor(next() * list.length)]!;
   type Move =
     | { do: "ask" | "nonsense" | "unknown"; who: string; name: string }
-    | { do: "hold"; who: string; name: string; ms: number; leave: boolean }
-    | { do: "sleep"; ms: number };
-  const moves = Array.from({ length: 45 }, (): Move => {
+    | { do: "hold"; name: string }
+    | { do: "end" | "leave"; index: number }
+    | { do: "end all" };
+  const moves = Array.from({ length: 60 }, (): Move => {
     const who = pick(["admin", "team", "other", "player"]);
     const name = pick(["a", "b", "default"]);
+    const index = Math.floor(next() * 12);
     const dice = next();
-    if (dice < 0.4) return { do: "ask", who, name };
-    if (dice < 0.5) return { do: "nonsense", who, name };
-    if (dice < 0.58) return { do: "unknown", who, name };
-    if (dice < 0.85)
-      return {
-        do: "hold",
-        who: "admin",
-        name,
-        ms: pick([150, 450]),
-        leave: next() < 0.5,
-      };
-    return { do: "sleep", ms: 100 };
+    if (dice < 0.36) return { do: "ask", who, name };
+    if (dice < 0.44) return { do: "nonsense", who, name };
+    if (dice < 0.5) return { do: "unknown", who, name };
+    if (dice < 0.74) return { do: "hold", name };
+    if (dice < 0.84) return { do: "end", index };
+    if (dice < 0.94) return { do: "leave", index };
+    return { do: "end all" };
   });
   const run = async (side: Side) => {
+    const { pack } = side;
     const seen: Json[] = [];
-    const held: Array<Promise<Json>> = [];
+    // Calls whose tasks the pack has and does not answer yet.
+    const open: Array<{
+      client: AbortController;
+      status: Promise<Json>;
+      finish: () => void;
+    }> = [];
+    // The bridge has noticed the end of a call before it answers these.
+    const settle = async () => {
+      for (let i = 0; i < 3; i++)
+        await askAs(side, "admin", "settler", message("tools/list"));
+    };
+    const end = async (one: (typeof open)[number] | undefined) => {
+      if (!one) return;
+      open.splice(open.indexOf(one), 1);
+      one.finish();
+      seen.push(await one.status);
+      await settle();
+    };
+    let held = 0;
+    pack.world.begin(undefined);
     for (const move of moves) {
-      if (move.do === "sleep") {
-        await Promise.all(held);
-        await Bun.sleep(move.ms);
-        continue;
-      }
-      if (move.do === "hold") {
-        const signal = move.leave
-          ? AbortSignal.timeout(move.ms / 3)
-          : undefined;
-        const args = { steps: [{ type: "wait", wait_time: move.ms / 1000 }] };
-        held.push(
-          askAs(
-            side,
-            move.who,
-            move.name,
-            message("tools/call", { name: "sequence", arguments: args }),
-            signal
-          ).then(({ status }) => status)
+      if (move.do === "end all") {
+        while (open.length) await end(open[0]);
+      } else if (move.do === "end") {
+        await end(open[move.index % Math.max(1, open.length)]);
+      } else if (move.do === "leave") {
+        const [one] = open.splice(move.index % Math.max(1, open.length), 1);
+        if (!one) continue;
+        one.client.abort();
+        seen.push(await one.status);
+        await Bun.sleep(5);
+        await settle();
+        one.finish();
+      } else if (move.do === "hold") {
+        const command = `say hold ${held++}`;
+        const client = new AbortController();
+        const had = pack.seen.length;
+        let isOver = false;
+        let finish = () => {};
+        const finished = new Promise<void>((resolve) => (finish = resolve));
+        pack.world.begin((task) =>
+          task.type === "cmd" && task.cmd === command
+            ? { silent: true }
+            : undefined
         );
-        await Bun.sleep(25);
-        continue;
+        const status = askAs(
+          side,
+          "admin",
+          move.name,
+          message("tools/call", {
+            name: "execute_command",
+            arguments: { command },
+          }),
+          client.signal
+        )
+          .then(({ status }) => status)
+          .finally(() => (isOver = true));
+        while (!isOver && pack.seen.length === had) await Bun.sleep(1);
+        if (isOver) {
+          seen.push(await status);
+          continue;
+        }
+        const { id } = pack.seen.at(-1)!.task;
+        void finished.then(() =>
+          pack.report({ id, statusCode: 0, statusMessage: "" })
+        );
+        open.push({ client, status, finish });
+      } else {
+        const body =
+          move.do === "nonsense"
+            ? { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }
+            : message(move.do === "ask" ? "tools/list" : "nope");
+        const { status, error } = await askAs(side, move.who, move.name, body);
+        seen.push([status, error ?? null]);
       }
-      const body =
-        move.do === "nonsense"
-          ? { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }
-          : message(move.do === "ask" ? "tools/list" : "nope");
-      const { status, error } = await askAs(side, move.who, move.name, body);
-      seen.push([status, error ?? null]);
     }
-    seen.push(await Promise.all(held));
+    while (open.length) await end(open[0]);
+    pack.world.begin(undefined);
     return seen;
   };
   const [a, b] = await both(pair, run);
@@ -2363,7 +2533,7 @@ const WORK: Record<Part, Work[]> = {
   roles: [
     // Room for all requests, so that the moment at which one ends decides nothing.
     ...[0, 1, 2, 3].map((lane): Work => ({
-      env: { ...ROLES, MCP_MAX_IN_FLIGHT: "64" },
+      env: { ...ROLES, MCP_MAX_IN_FLIGHT: "64", MCP_MAX_CONTROLLERS: "6" },
       run: (pair) => controllers(pair, lane),
     })),
     { env: { ...ROLES, MCP_CONTROLLER_IDLE_MS: "700" }, run: expiry },

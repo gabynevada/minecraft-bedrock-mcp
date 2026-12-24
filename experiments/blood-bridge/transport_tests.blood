@@ -34,6 +34,19 @@ test "a call whose client hung up queues nothing more, except under a shield" {
     assert refusal_of(s, before) == "" && refusal_of(s, after) == CALLER_GONE && refusal_of(s, shielded) == ""
 }
 
+test "what waits in the queue leaves with its client, except under a shield" {
+    let s = connected()
+    let _ = s.start(1, "a", "", 0)
+    let plain = s.enqueue(CHAT, 0)?
+    s.calls[0].shields = 1
+    let shielded = s.enqueue(CHAT, 0)?
+    s.drop_unwanted()
+    assert s.queue.map({ t => t.id.clone() }) == [plain, shielded.clone()]
+    s.close_request(1, false, 0)
+    s.drop_unwanted()
+    assert s.queue.map({ t => t.id.clone() }) == [shielded]
+}
+
 test "a client can hang up before a worker takes its request" {
     let s = connected()
     s.close_request(7, false, 0)
@@ -167,6 +180,34 @@ test "room for reads goes round between controllers" {
     p.leave(2)
     p.leave(4)
     assert p.free == 4 && p.waiting.len() == 0 && p.turns.len() == 0
+}
+
+test "a call that ends leaves the line before it gives its permits back" {
+    let s = connected()
+    let read = Request { task: BLOCK_READ, permits: PERMITS }
+    let _ = s.start(1, "a", "", 0)
+    let own = s.this_controller()
+    let tickets: Vec<u64> = [s.request_read(read, 0), s.request_read(read, 0)]
+    s.permits.enter(98, "b", PERMITS)
+    s.permits.enter(99, own, PERMITS)
+    // The turn of "a" is not used up by its own read that nobody wants.
+    s.release_permits(tickets, 0)
+    assert s.permits.has(99) && !s.permits.has(98)
+}
+
+test "a read that is not sent after a failure takes its turn all the same" {
+    let s = connected()
+    let read = Request { task: BLOCK_READ, permits: PERMITS }
+    let _ = s.start(1, "a", "", 0)
+    let own = s.this_controller()
+    let first = s.request_read(read, 0)
+    let second = s.request_read(read, 0)
+    s.permits.enter(98, "b", PERMITS)
+    s.permits.enter(99, own, PERMITS)
+    s.give_up_waiting([Flight { slot: 0, read: 0, ticket: first }, Flight { slot: 1, read: 1, ticket: second }])
+    let queued = s.queue.len()
+    s.release_permits([first], 0)
+    assert s.queue.len() == queued && s.permits.has(98) && !s.permits.has(99) && s.permit_reads.len() == 0
 }
 
 test "parameters are checked by name and type" {

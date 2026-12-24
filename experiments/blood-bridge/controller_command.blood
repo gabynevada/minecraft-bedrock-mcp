@@ -143,8 +143,10 @@ fn ControlRun.finish(mut run: ControlRun, halted: Atomic<bool>, service: bridge.
 
 /// Sets `halted` when a signal comes, until `done`. A second signal of the same kind ends the program at
 /// once, as it does without a watch.
-fn watch_signals(halted: Atomic<bool>, done: Atomic<bool>) needs { std.sys.Signals, std.sys.Process } {
+fn watch_signals(halted: Atomic<bool>, ready: Atomic<bool>, done: Atomic<bool>) needs { std.sys.Signals, std.sys.Process } {
+    defer ready.store(true, .Release)
     let watcher = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return }
+    ready.store(true, .Release)
     let seen: Vec<i32> = []
     while !done.load(.Acquire) {
         let sig = (std.sys.Signals.wait(watcher, .Some(WATCH_NS)) ?? .None) ?? continue
@@ -157,6 +159,21 @@ fn watch_signals(halted: Atomic<bool>, done: Atomic<bool>) needs { std.sys.Signa
         seen.push(sig.number())
     }
     watcher.close() ?? ()
+}
+
+/// Does some work that a signal halts. It begins once signals are heard: one that came while the watch
+/// is set up could be lost.
+fn with_signals(work: (Atomic<bool>) -> Result<u8, CallFailed>) -> u8 needs { std.sys.Clock, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { CallFailed } {
+    let halted: Atomic<bool> = Atomic.new<bool>(false)
+    let ready: Atomic<bool> = Atomic.new<bool>(false)
+    let done: Atomic<bool> = Atomic.new<bool>(false)
+    scope {
+        let watch = fork { watch_signals(halted, ready, done) }
+        defer watch.join_ok()
+        defer done.store(true, .Release)
+        while !ready.load(.Acquire) { std.sys.Clock.sleep(std.time.nanos(100_000)) }
+        work(halted)?
+    }
 }
 
 /// Takes the character, pursues the goal, prints the result and gives the character back. Returns the
@@ -192,20 +209,14 @@ fn run_controller(args: [str], service: Option<bridge.goal.Jev>) -> u8 needs { h
         let goal = bridge.goal.read_goal(args[1]) catch { BadArgs { why } => fail CallFailed { why } }
         let .Simple(simple) = goal else { fail CallFailed { why: "type: Invalid input: expected follow, farm or retreat" } }
         let url = std.sys.Env.var("MCP_CONTROLLER_URL") ?? USUAL_AGENT_URL
-        let to = http.parse_url(url) catch { http.BadUrl { .. } => fail CallFailed { why: "MCP_CONTROLLER_URL is not a valid address" } }
-        if to.target.split("?")[0] != AGENT_PATH { fail CallFailed { why: "RESTRICTED_ENDPOINT_REQUIRED" } }
-        let jev = service ?? fail CallFailed { why: "TYPESAFE_API_KEY_REQUIRED" }
-        let remote = Remote { url, token: std.sys.Env.var("MCP_AGENT_TOKEN") ?? "", controller: new_id()?, is_player: false }
-        let halted: Atomic<bool> = Atomic.new<bool>(false)
-        let done: Atomic<bool> = Atomic.new<bool>(false)
-        let ended: Result<u8, CallFailed> = scope {
-            let watch = fork { watch_signals(halted, done) }
-            let status: Result<u8, CallFailed> = try { control_character(remote, args[0], simple, jev, halted)? }
-            done.store(true, .Release)
-            watch.join_ok()
-            status
+        let to = WebAddress.read(url) catch {
+            BadAddress.Invalid => fail CallFailed { why: "MCP_CONTROLLER_URL is not a valid address" },
+            BadAddress.Other => fail CallFailed { why: "MCP_CONTROLLER_URL is no address of the web" },
         }
-        ended?
+        if to.path != AGENT_PATH { fail CallFailed { why: "RESTRICTED_ENDPOINT_REQUIRED" } }
+        let jev = service ?? fail CallFailed { why: "TYPESAFE_API_KEY_REQUIRED" }
+        let remote = Remote { url: to.target(), token: std.sys.Env.var("MCP_AGENT_TOKEN") ?? "", controller: new_id()?, is_player: false }
+        with_signals({ halted => try { control_character(remote, args[0], simple, jev, halted)? } })?
     } catch {
         CallFailed { why } => {
             std.sys.Stdio.eprintln("bridge controller: $why")

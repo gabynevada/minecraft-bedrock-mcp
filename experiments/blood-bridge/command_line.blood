@@ -26,15 +26,17 @@ struct Remote { url: str, token: str, controller: str, is_player: bool }
 /// Reads the settings of the client.
 fn Remote.from_env() -> Remote needs { std.sys.Env, std.sys.Random } fails { CallFailed } {
     let url = std.sys.Env.var("MCP_URL") ?? USUAL_URL
-    let to = http.parse_url(url) catch { http.BadUrl { .. } => fail CallFailed { why: "MCP_URL is not a valid address" } }
-    let path: str = to.target.split("?")[0].clone()
-    let is_player = path == PLAYER_PATH
+    let to = WebAddress.read(url) catch {
+        BadAddress.Invalid => fail CallFailed { why: "MCP_URL is not a valid address" },
+        BadAddress.Other => fail CallFailed { why: "MCP_URL is no address of the web" },
+    }
+    let is_player = to.path == PLAYER_PATH
     let name = if is_player { "MCP_PLAYER_TOKEN" } else { "MCP_BRIDGE_TOKEN" }
     let token = std.sys.Env.var(name) ?? ""
     if token.len() == 0 { fail CallFailed { why: "Set $name in the client environment" } }
     let controller = std.sys.Env.var("MCP_CONTROLLER_ID") ?? ""
     if controller.len() == 0 { controller = (std.Uuid.v4() catch { std.os.Errno { .. } => fail CallFailed { why: "the system gave no random bytes" } }).text() }
-    Remote { url, token, controller, is_player }
+    Remote { url: to.target(), token, controller, is_player }
 }
 
 /// One message to a bridge.

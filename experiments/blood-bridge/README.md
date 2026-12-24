@@ -102,6 +102,21 @@ character, prints its result and gives the character back. A second one ends the
 reads `MCP_CONTROLLER_URL`, which must end in `/mcp/agent`, `MCP_AGENT_TOKEN`, `TYPESAFE_API_KEY` and
 `TYPESAFE_MODEL`.
 
+`bridge embodied PLAN` plays a character with that player's own token, as `embodied_agent` does inside the
+bridge. PLAN is the plan of that tool:
+
+```sh
+MCP_PLAYER_TOKEN=... TYPESAFE_API_KEY=... ./bridge embodied '{"intent":"Explore the area and look for oak."}'
+```
+
+It prints its report as one line of JSON. The status is 0 if the plan was completed, or if the time of a
+`survive`, `explore` or `intent` plan was over, and 1 otherwise. SIGINT and SIGTERM end the run. An action
+that is under way is finished first and noted in the memory file. The same signal again ends the program at
+once. On stderr there is only the usage, a code such as `TYPESAFE_API_KEY_REQUIRED`, or a general hint,
+because anything else could show a secret. It reads `MCP_PLAYER_URL`, which must end in `/mcp/player`,
+`MCP_PLAYER_TOKEN`, `JEV_MEMORY_DIR`, `TYPESAFE_API_KEY` and `TYPESAFE_MODEL`. The name of the memory file
+follows from the address and the token, and is the one that `src/controller/embodied/cli.ts` uses.
+
 ## Resources
 
 These resources match the TypeScript bridge:
@@ -138,6 +153,8 @@ A sequence checks every step before it runs the first.
 - `command_line.blood`: `bridge call`.
 - `session_client.blood`: a client that keeps one controller open over many calls and can end a call early.
 - `controller_command.blood`: `bridge controller`.
+- `embodied_command.blood`: `bridge embodied`.
+- `web_address.blood`: addresses as `new URL` reads and writes them.
 - `performance.blood`: the counters of `/api/status`.
 - `drawing.blood`: whose turn it is to draw a large picture.
 - `wiki.blood`: the `minecraft_wiki` tool.
@@ -183,7 +200,8 @@ A sequence checks every step before it runs the first.
   its size limits, and whose turn it is.
 - `embodied_service.blood`: the `embodied_agent` tool: which players the bridge plays, and calls that
   start, pause, stop and remove them.
-- `embodied_play.blood`: the threads that play, and what they do with the orders of a run.
+- `embodied_play.blood`: the threads that play, and what they do with the orders of a run. They reach the
+  player through a `Seat`, which is either in the bridge or in `bridge embodied`.
 - `embodied_run.blood`: one run of an embodied agent, step by step. The `embodied_*` files decide, and
   nothing but `embodied_memory.blood` touches the system.
 - `embodied_skills.blood`, `embodied_moves.blood`, `embodied_social.blood`: what the player may choose
@@ -270,6 +288,13 @@ drops connections and breaks answers at every message. It compares the messages,
 questions, stdout and the exit status. `--only=TEXT` runs the cases with that name. It needs `blood` in
 the `PATH`. `parity/controller-real.ts` runs nine goals with both programs on a real server. Its first
 lines show how.
+
+`bun parity/embodied-command.ts` does the same for `bridge embodied` and `src/controller/embodied/cli.ts`:
+346 runs of both, also with memories from earlier runs, broken memory files, wrong settings and signals
+during a look, a question or an action. It compares the pictures, stderr and the memory files with their
+names and rights too. It also runs `parity/addresses.ts`, which compares how both read 20,000 oddly spelled
+addresses. `parity/embodied-command-real.ts` plays seven plans with both programs on a real server.
+`parity/terminal.ts` is the proxy that these scripts share.
 
 `bun parity/goals.ts` runs the same goals on both bridges, some 300 in a minute, and compares every task,
 every question to the decision service, every result and the last state, in order and character by
@@ -516,8 +541,8 @@ service.
 
 - `bridge call` does not follow redirects, because they could take the token elsewhere.
 - Half of a surrogate pair in an intent, a name or a chat message becomes U+FFFD. JavaScript keeps it.
-- `MemoryFile.owned`, for a client with a player's token, wants the address as `new URL(address).href` has
-  it.
+- `bridge controller` and `bridge embodied` do not take a host in another script than ASCII, because
+  that would need the tables of Unicode. Write it as `xn--…`. They do not check whether such a name is valid.
 - Every call has a thread. On a small machine that allows fewer than `MCP_MAX_IN_FLIGHT`, further calls
   wait for one.
 - When one answer lets several calls go on, the order of their next tasks is open. JavaScript runs them
@@ -530,7 +555,5 @@ service.
   streamed reply has none, but the library then closes the connection, which costs more.
 - The decision service must speak TLS 1.3 and answer with at most 8 MiB. A name lookup cannot be
   interrupted, and neither can the reading of the certificates in the first second.
-- `src/controller/embodied/cli.ts`, a client that pursues a plan from a terminal, has no counterpart. Its
-  calls can go through `session_client.blood`, and its signals through `watch_signals`.
 - When the bridge stops, actions of goals end at once. The TypeScript bridge lets them finish first.
 - State names that are not ASCII may come in another order. Minecraft has none.

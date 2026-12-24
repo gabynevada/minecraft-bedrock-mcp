@@ -40,6 +40,8 @@ export type Reply = Partial<TaskResult> & {
   pause?: number;
   /** Runs before the answers of the poll go out. */
   before?: () => Promise<unknown>;
+  /** Runs once they are out, before the pack asks for more. */
+  after?: () => Promise<unknown>;
 };
 /**
  * `nth` counts the tasks of a call from 0, and `same` those of the same type. The commands inside a
@@ -338,6 +340,7 @@ export class Pack {
     let pause = 0;
     let dropAfter: number | undefined;
     const before: Array<() => Promise<unknown>> = [];
+    const after: Array<() => Promise<unknown>> = [];
     for (const task of tasks) {
       // A bridge greets the world when a pack connects, and players who join.
       if (task.type === "cmd" && task.cmd.startsWith("say §")) {
@@ -352,9 +355,11 @@ export class Pack {
         dropAfter: later,
         pause: rest,
         before: first,
+        after: last,
         ...result
       } = this.world.perform(task);
       if (first) before.push(first);
+      if (last) after.push(last);
       if (drop) return this.drop();
       if (!silent) results.push(result);
       pause = Math.max(pause, rest ?? 0);
@@ -369,6 +374,7 @@ export class Pack {
           ? (results as unknown as Json[])
           : { results: results as unknown as Json[] }
       );
+    for (const wait of after) await wait();
     if (pause) await Bun.sleep(pause);
   }
 
