@@ -43,7 +43,7 @@ test "a lost connection fails its tasks, and the same world later removes its ti
     s.register(world_named(.Some("g")), 0, std.time.Timestamp { ns: 0 })
     let task = s.enqueue("\"type\":\"cmd\"", 0)?
     let area = s.claim_area(5)
-    s.disconnect()
+    s.disconnect("test")
     assert s.check(task) is .Lost(_) && s.epoch == 1 && s.queued() == 0
     s.register(world_named(.Some("g")), 1, std.time.Timestamp { ns: 0 })
     let sent = s.take_tasks()
@@ -100,15 +100,16 @@ test "wrong arguments are named, or refused as a whole when a type is wrong" {
     let bounds = r#""bounds":{"min":{"x":0,"y":0,"z":0},"max":{"x":1,"y":400,"z":1}}"#
     assert scan_why("{\"action\":\"inspect\",$bounds,\"b\":1}") == "bounds.max.y: Too big: expected number to be <=319, Unrecognized key: \"b\""
     assert scan_why("{\"action\":\"inspect\",$bounds,\"dimension\":5}") == "Invalid input"
-    assert scan_why("{\"action\":\"survey\"}").starts_with("action: ")
-    assert scan_why("{\"action\":\"inspect\",\"snapshot_id\":\"x\"}").starts_with("snapshot_id: ")
+    assert scan_why("{\"action\":\"survey\"}") == "Invalid input"
+    assert scan_why("{\"action\":\"inspect\",\"snapshot_id\":\"\"}") == "snapshot_id: Too small: expected string to have >=1 characters"
+    assert scan_why("{\"action\":\"survey\",\"target\":{\"x\":1,\"z\":2,\"y\":3},\"radius\":99}") == "target: Unrecognized key: \"y\", radius: Too big: expected number to be <=31"
 }
 
 test "a cross-section takes the plane that shows most, from the top down" {
     let palette: Vec<render.BlockKind> = [render.BlockKind { id: "minecraft:air" }, render.BlockKind { id: "minecraft:glass" }]
     let v = render.Volume { origin: cell(5, 9, 7), size: cell(2, 2, 2), indices: [1, 1, 2, 1, 1, 1, 0, 1], palette: move palette }
-    assert cross_section(v, 2) == "CROSS-SECTION at z=8  (Y↑, +X→E)\ny   10 ! \ny    9 G "
-    assert cross_section(v, 1) == "CROSS-SECTION at z=8  (Y↑, +X→E)\ny    9 G "
+    assert VolumeText.of(v, 2).cross_section() == "CROSS-SECTION at z=8  (Y↑, +X→E)\ny   10 ! \ny    9 G "
+    assert VolumeText.of(v, 1).cross_section() == "CROSS-SECTION at z=8  (Y↑, +X→E)\ny    9 G "
     assert iso_time(1_798_064_673_005) == "2026-12-23T22:24:33.005Z"
     assert iso_time(1_798_064_673_390) == "2026-12-23T22:24:33.390Z"
     assert iso_time(1_798_064_673_000) == "2026-12-23T22:24:33.000Z"

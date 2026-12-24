@@ -307,7 +307,7 @@ fn State.clear_due_cameras(mut s: State, now: u64) {
         if s.cameras[i].clearing is .Some(sent) && now < sent.1 + TASK_TIMEOUT_NS { continue }
         let name = s.cameras[i].targets[0].clone()
         s.cameras[i].targets.drop_front(1)
-        let id = s.push_task(command_task(clear_command(name)), 1)
+        let id = s.push_task(command_task(clear_command(name)), 1, now)
         s.cameras[i].clearing = .Some((id, now))
     }
     s.cameras.retain({ c => c.clear_at is .None || c.targets.len() > 0 })

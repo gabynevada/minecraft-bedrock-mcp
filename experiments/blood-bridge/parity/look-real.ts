@@ -28,6 +28,8 @@ if (first) {
   writeFileSync(join(dir, "owner.txt"), name);
   for (const step of [
     "gamerule domobspawning false",
+    // Grass under a block would turn to dirt between two runs.
+    "gamerule randomtickspeed 0",
     "tickingarea add -64 -64 -64 80 -20 80 look true",
   ])
     await command(step);
@@ -130,7 +132,7 @@ function pixels(png: Buffer): Buffer {
   return out;
 }
 
-/** What must be the same: everything but times, and the snapshot that only TypeScript keeps. */
+/** What must be the same: everything but times and snapshots. */
 function settle(message: string, data: Record<string, unknown>): string {
   const {
     capture: _capture,

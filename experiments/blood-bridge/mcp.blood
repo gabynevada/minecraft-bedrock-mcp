@@ -3,7 +3,7 @@ namespace bridge
 
 const PROTOCOL: str = "2026-07-28"
 const SERVER_INFO: str = r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"minecraft-bedrock-blood","version":"0.1.0"}}"#
-const OUTPUT_SCHEMA: str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"success":{"type":"boolean"},"message":{"type":"string"},"data":{},"code":{"type":"string"},"outcome":{"type":"string","enum":["completed","not_started","partial","unknown","cancelled"]},"retryable":{"type":"boolean"}},"required":["success"],"additionalProperties":false}"#
+const OUTPUT_SCHEMA: str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"success":{"type":"boolean"},"message":{"type":"string"},"data":{},"error":{"type":"string"},"code":{"type":"string"},"outcome":{"type":"string","enum":["completed","not_started","partial","unknown","cancelled"]},"retryable":{"type":"boolean"},"delivery":{"type":"object","properties":{"data":{"type":"string","enum":["inline","resource","unavailable"]},"imagesReturned":{"type":"integer","minimum":0,"maximum":9007199254740991},"imagesTotal":{"type":"integer","minimum":0,"maximum":9007199254740991},"uri":{"type":"string"},"expiresAt":{"type":"number"},"reason":{"type":"string"}},"required":["data","imagesReturned","imagesTotal"],"additionalProperties":false}},"required":["success"],"additionalProperties":false}"#
 const COMMAND_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"command":{"type":"string","description":"Minecraft command to execute"}},"required":["command"]}"#
 
 /// An HTTP status with a JSON body.
@@ -41,9 +41,13 @@ fn tool_list() -> str {
     "[${std.text.join(tools, ",")}]"
 }
 
-fn rpc_error(status: u16, id: str, code: i64, message: str) -> Reply {
+fn rpc_error(status: u16, id: str, code: i64, message: str) -> Reply { rpc_refusal(status, id, code, message, "") }
+
+/// [[rpc_error]] with details: an object as JSON text, or empty.
+fn rpc_refusal(status: u16, id: str, code: i64, message: str, details: str) -> Reply {
     let text: str = std.json.encode(message)
-    Reply { status, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$text}}" }
+    let more = if details.len() > 0 { ",\"data\":$details" } else { "" }
+    Reply { status, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$text$more}}" }
 }
 
 /// Wraps the inside of a result object, `"tools":[..]` for example.
@@ -51,33 +55,56 @@ fn rpc_result(id: str, fields: str) -> Reply {
     Reply { status: 200, body: "{\"result\":{$fields,\"resultType\":\"complete\",$SERVER_INFO},\"jsonrpc\":\"2.0\",\"id\":$id}" }
 }
 
-fn tool_reply(id: str, done: Outcome) -> Reply {
-    let envelope = done.envelope()
-    let text: str = std.json.encode(envelope)
-    let images: str = ""
-    for data in done.images { images.push(",{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"}") }
-    rpc_result(id, "\"content\":[{\"type\":\"text\",\"text\":$text}$images],\"structuredContent\":$envelope,\"isError\":${!done.success}")
+/// The result of a tool call as the members of a result object.
+fn tool_reply(d: Delivery, failing: bool) -> str {
+    let text: str = std.json.encode(d.envelope)
+    let more: str = ""
+    for data in d.images { more.push(",{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"}") }
+    if d.uri.len() > 0 { more.push(",{\"uri\":\"${d.uri}\",$RESULT_LINK}") }
+    "\"content\":[{\"type\":\"text\",\"text\":$text}$more],\"structuredContent\":${d.envelope},\"isError\":$failing"
 }
 
-fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor) -> Reply
+fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: str) -> Reply
     needs { std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad }
 {
+    let started = std.sys.Clock.now()
     let name = params.field("name")?.as_str()?
     let args = member(params, "arguments") ?? std.json.Cursor.new("{}")
-    let done = try { call_tool(hub, name, args)? } catch {
+    let done = try { call_tool(hub, name, args, caller)? } catch {
         BadArgs { why } => {
             let text: str = std.json.encode("Input validation error: Invalid arguments for tool $name: $why")
             return rpc_result(id, "\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":true")
         },
     }
-    match done {
-        .Some(outcome) => tool_reply(id, outcome),
-        .None => rpc_error(200, id, -32602, "Tool $name not found"),
+    let outcome = done ?? return rpc_error(200, id, -32602, "Tool $name not found")
+    let failing = !outcome.success
+    let held = outcome.held
+    let fields = tool_reply(deliver(hub, move outcome), failing)
+    let label = action_label(args)
+    let ms = (std.sys.Clock.now() - started).to_f64() / 1.0e6
+    Shared.with_mutex(hub, { mut s =>
+        s.sequence_bytes -= held
+        // With the braces around them.
+        s.time_tool("$name.$label", ms, fields.len() + 2, failing)
+    })
+    rpc_result(id, fields)
+}
+
+/// Answers `resources/read`.
+fn read_answer_for(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor) -> Reply needs { std.sys.Clock } {
+    let uri = text_member(params, "uri") ?? return rpc_error(200, id, -32602, "Invalid params for resources/read: uri: Invalid input: expected string")
+    let quoted: str = std.json.encode(uri)
+    try {
+        rpc_result(id, "\"contents\":[${read_resource(hub, uri)?}],\"ttlMs\":0,\"cacheScope\":\"private\"")
+    } catch {
+        BadUri {} => rpc_refusal(200, id, -32602, "Resource URI $uri is invalid", "{\"uri\":$quoted,\"reason\":\"invalid_uri\"}"),
+        NoResource { what } => rpc_refusal(200, id, -32602, "Resource not found: $what", "{\"uri\":${std.json.encode(what)}}"),
+        ResourceFailed { why } => rpc_error(200, id, -32603, why),
     }
 }
 
-/// Answers one JSON-RPC request body.
-pub fn answer(hub: Shared<Mutex<State>>, body: [u8]) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
+/// Answers one JSON-RPC request body. `caller` names the controller that sent it.
+pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: str) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
     let id: str = "null"
     try {
         let root = std.json.Cursor.new(body)
@@ -91,9 +118,12 @@ pub fn answer(hub: Shared<Mutex<State>>, body: [u8]) -> Reply needs { std.sys.Cl
             return rpc_error(400, id, -32022, "Unsupported protocol version")
         }
         match method {
-            "server/discover" => rpc_result(id, "\"supportedVersions\":[\"$PROTOCOL\"],\"capabilities\":{\"tools\":{}},\"ttlMs\":0,\"cacheScope\":\"private\""),
+            "server/discover" => rpc_result(id, "\"supportedVersions\":[\"$PROTOCOL\"],\"capabilities\":{\"tools\":{},\"resources\":{}},\"ttlMs\":0,\"cacheScope\":\"private\""),
             "tools/list" => rpc_result(id, "\"tools\":${tool_list()},\"ttlMs\":0,\"cacheScope\":\"private\""),
-            "tools/call" => call(hub, id, params)?,
+            "tools/call" => call(hub, id, params, caller)?,
+            "resources/list" => rpc_result(id, "\"resources\":$RESOURCE_LIST,\"ttlMs\":0,\"cacheScope\":\"private\""),
+            "resources/templates/list" => rpc_result(id, "\"resourceTemplates\":$RESOURCE_TEMPLATES,\"ttlMs\":0,\"cacheScope\":\"private\""),
+            "resources/read" => read_answer_for(hub, id, params),
             _ => rpc_error(404, id, -32601, "Method not found"),
         }
     } catch {
@@ -130,6 +160,15 @@ fn Access.refusal(a: Access, req: http.Request) -> Option<http.Response> {
         .with_header("WWW-Authenticate", "Bearer realm=\"minecraft-bedrock-mcp\", error=\"$why\""))
 }
 
+/// Whether a client may call itself that.
+fn is_controller(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false }
+    }
+    name.len() > 0 && name.len() <= 64
+}
+
 /// Sends every MCP request to a worker, because a tool call waits for the game.
 layer McpRoutes: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -148,7 +187,9 @@ layer McpRoutes: http.Exchange {
 layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock, std.tasks.Tasks } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if access.refusal(req) is .Some(refused) { return http.Outcome.Reply(refused.clone()) }
-        let done = answer(hub, req.body_bytes())
+        let caller = req.header("x-mcp-controller-id") ?? "default"
+        if !is_controller(caller) { return http.Outcome.Reply(reply_json(400, "{\"error\":\"Invalid controller or profile identity\"}")) }
+        let done = answer(hub, req.body_bytes(), caller)
         http.Outcome.Reply(reply_json(done.status, done.body.clone()))
     }
 }

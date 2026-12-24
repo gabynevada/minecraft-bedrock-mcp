@@ -40,8 +40,8 @@ test "a spawn without a group tells what its batch did" {
     assert !some.success && some.outcome == "partial" && some.message.ends_with(" 1 failed (likely unloaded chunk or invalid entity).")
     let none = s.batch_outcome(failed("JOB_CAPACITY"))?
     assert none.message.starts_with("Spawned 0/4 pig") && none.outcome == "partial" && none.retryable == .Some(false)
-    let lost = s.batch_outcome(unanswered("Oh: ", NoAnswer { sent: true, lost: true }))?
-    assert lost.message.starts_with("Oh: The pack disconnected.") && lost.outcome == "unknown" && lost.detail("spawned") == "0"
+    let lost = s.batch_outcome(unanswered("Oh: ", NoAnswer { sent: true, lost: true, why: "Gone." }))?
+    assert lost.message == "Oh: Gone." && lost.outcome == "unknown" && lost.detail("spawned") == "0"
     assert s.batch_outcome(not_started("no", "A", true))?.retryable == .Some(true)
 }
 

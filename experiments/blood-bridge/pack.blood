@@ -45,6 +45,7 @@ fn read_features(hello: std.json.Cursor) -> Features {
         ranges: regions && flag(c, "regionRanges")
         sparse: uniform && flag(c, "sparseRegions")
         readiness: flag(c, "regionReadiness")
+        compact: flag(c, "compactReads")
         entity_groups: flag(c, "ownedEntityGroups")
         biomes: flag(c, "biomes")
         material_defaults: flag(c, "materialDefaults")
@@ -293,7 +294,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
             }
             let f = r.features
             let extra: str = if r.generation is .Some(_) {
-                ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true,\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"agentEvents\":${f.job_events},\"jobEvents\":${f.job_events}}"
+                ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true,\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"compactReads\":${f.compact},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"agentEvents\":${f.job_events},\"jobEvents\":${f.job_events}}"
             } else { "" }
             let wall = std.sys.Clock.wall()
             let token = Shared.with_mutex(hub, { mut s =>
@@ -319,7 +320,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
         5 => {
             // A world that already has a successor must not disconnect it.
             if !from_pack(hub, req) { return stale_reply() }
-            Shared.with_mutex(hub, { mut s => s.disconnect() })
+            Shared.with_mutex(hub, { mut s => s.disconnect("pack signalled disconnect") })
             reply_json(200, "{\"ok\":true}")
         },
         6 | 7 | 8 => {

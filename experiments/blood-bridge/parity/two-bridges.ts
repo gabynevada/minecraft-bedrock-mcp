@@ -340,6 +340,11 @@ export class Pack {
     if (pause) await Bun.sleep(pause);
   }
 
+  /** Sends an answer that nobody waits for any more. */
+  async report(result: TaskResult): Promise<void> {
+    await this.post("/api/results", { results: [result as never] });
+  }
+
   /** Ends the connection. The pack comes back on its own. */
   async drop(): Promise<void> {
     this.registered = false;
@@ -522,52 +527,6 @@ export async function rpc(
   const reply = JSON.parse(line) as { result?: Json };
   assert(reply.result, `${side.name}: ${line.slice(0, 300)}`);
   return reply.result;
-}
-
-/**
- * Blood keeps no operation receipts and cannot name one, so it words a missing answer differently.
- * Makes both wordings the same, except for the outcome and for how the answer was lost.
- */
-export function hideReceipts(ts: JsonObject, blood: JsonObject): JsonObject[] {
-  const receipt = String.raw`\. Reconcile receipt: minecraft://operations/[\w-]+`;
-  const change = (value: JsonObject, rules: Array<[RegExp, string]>) => {
-    let text = JSON.stringify(value);
-    for (const [from, to] of rules) text = text.replace(from, to);
-    return JSON.parse(text) as JsonObject;
-  };
-  const time = "The pack did not answer in time";
-  return [
-    change(ts, [
-      [/PackTaskError: /g, ""],
-      [
-        new RegExp(
-          String.raw`Task timed out \(10000ms\); outcome (\w+): \w+${receipt}`,
-          "g"
-        ),
-        "<timeout $1>",
-      ],
-      [
-        new RegExp(String.raw`Pack disconnected: [\w ]+${receipt}`, "g"),
-        "<disconnected>",
-      ],
-      [new RegExp(receipt, "g"), ""],
-    ]),
-    change(blood, [
-      [/PackTaskError: /g, ""],
-      [
-        new RegExp(`${time}\\. The effect is unknown\\.`, "g"),
-        "<timeout unknown>",
-      ],
-      [
-        new RegExp(`${time}\\. It had not started the task\\.`, "g"),
-        "<timeout not_started>",
-      ],
-      [
-        /The pack disconnected\. (?:The effect is unknown|It had not started the task)\./g,
-        "<disconnected>",
-      ],
-    ]),
-  ];
 }
 
 /** A small seeded generator (mulberry32), so that a seed always gives the same calls. */

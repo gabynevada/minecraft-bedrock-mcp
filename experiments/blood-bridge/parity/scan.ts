@@ -1,5 +1,6 @@
 /**
- * Compares `scan` with `action: "inspect"` in the Blood and TypeScript bridges.
+ * Compares `scan` with `action: "inspect"` and bounds in the Blood and TypeScript bridges.
+ * `survey.ts` compares the other actions and snapshots.
  *
  *     blood build -o /tmp/blood-bridge
  *     bun experiments/blood-bridge/parity/scan.ts /tmp/blood-bridge [--seed=1] [--random=300]
@@ -7,537 +8,44 @@
  * `--parts=4 --part=0` runs a quarter of the cases, so that four copies can run at once.
  *
  * Each bridge has its own fake pack in front of an identical fake world. Every
- * case sends both the same arguments and compares `success`, `message` and
- * `data`, and what the two packs were asked to do. Exits 1 on any mismatch.
+ * case sends both the same arguments and compares the exact text of the results, the
+ * pictures, and what the two packs were asked to do. There is no accepted difference apart from
+ * random handles and times, which the script checks. Exits 1 on any mismatch.
  */
-import { decodePng } from "./harness.js";
-import assert from "node:assert/strict";
-import { createServer } from "node:net";
-import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import assert from "node:assert/strict";
+import type { Task } from "../../../src/transport/pack-bridge.js";
+import { option } from "./harness.js";
 import {
-  regionLocation,
-  RegionPalette,
-  regionScanLayout,
-  regionSelection,
-} from "../../../behavior-pack/src/region-scan.js";
-import { MinecraftPackMCPServer } from "../../../src/server-pack.js";
-import type { Task, TaskResult } from "../../../src/transport/pack-bridge.js";
-import {
-  canProbeUniform,
-  SCAN_LIMITS,
-} from "../../../src/utils/constants/scan-limits.js";
-import { FakePack } from "../../../tests/helpers/fake-pack.js";
-import {
-  FakeWorld,
-  type FakeEntityState,
-} from "../../../tests/helpers/fake-world.js";
-import {
-  McpTestClient,
-  type ToolCallOutcome,
-} from "../../../tests/helpers/mcp-client.js";
+  air,
+  block,
+  type Block,
+  type Bounds,
+  breakOn,
+  type Case,
+  compareAll,
+  compared,
+  entity,
+  ok,
+  p,
+  random,
+  refused,
+  requests,
+  type Scene,
+  setPack,
+  startBridges,
+  withoutHandles,
+} from "./scan-bridges.js";
 
-const TOKEN = "scan-parity-token";
-
-// --- Known differences -------------------------------------------------------
-
-/** Every way in which the bridges are meant to differ. Each one is checked:
- * when a difference is no longer there, the comparison fails. */
-const DIFFERENCES = {
-  snapshot:
-    "Blood keeps no snapshots, so it names no snapshot_id or expires_at that a caller could try to use.",
-  early:
-    "Blood checks cut_y before it reads, not after, so a bad cut costs no reads.",
-  delivery:
-    "The TypeScript bridge moves a result over 32 KB to an MCP resource. Blood has no resources and returns it in full.",
-  unsupported:
-    "Blood refuses survey, validate_site, snapshot_id and plans, and says so. Its schema does not offer them.",
-} as const;
-type Difference = keyof typeof DIFFERENCES;
-
-// --- Worlds ------------------------------------------------------------------
-
-type States = Record<string, string | number | boolean>;
-interface Block {
-  block: string;
-  states: States;
-}
-interface Point {
-  x: number;
-  y: number;
-  z: number;
-}
-interface Bounds {
-  min: Point;
-  max: Point;
-}
-type BlockQuery = Extract<Task, { type: "blockQueryOp" }>;
-
-/** What both worlds hold during one case. */
-interface Scene {
-  block?: (x: number, y: number, z: number) => Block;
-  /** Cells that need a ticking area before they can be read. */
-  unloaded?: (x: number, y: number, z: number) => boolean;
-  /** `loaded` probes that still say no after the area was added. */
-  slowness?: number;
-  /** Cells that stay unreadable whatever happens. */
-  unreadable?: (x: number, y: number, z: number) => boolean;
-  refuseAreas?: boolean;
-  entities?: FakeEntityState[];
-  /** Replaces the answer to the nth task (from 1) of its kind and offset. */
-  tamper?: (
-    task: BlockQuery,
-    nth: number,
-    answer: TaskResult
-  ) => TaskResult | undefined;
-  /** Runs before a task of any type. */
-  before?: (task: Task, world: ScanWorld) => void;
-}
-
-const air: Block = { block: "minecraft:air", states: {} };
-const block = (id: string, states: States = {}): Block => ({
-  block: `minecraft:${id}`,
-  states,
-});
-const inside = (b: Bounds, x: number, y: number, z: number) =>
-  x >= b.min.x &&
-  x <= b.max.x &&
-  y >= b.min.y &&
-  y <= b.max.y &&
-  z >= b.min.z &&
-  z <= b.max.z;
-const ok = (id: string, data: unknown): TaskResult => ({
-  id,
-  statusCode: 0,
-  statusMessage: "",
-  data,
-});
-const refused = (id: string): TaskResult => ({
-  id,
-  statusCode: -1,
-  statusMessage: "refused by the test",
-});
-
-class ScanWorld extends FakeWorld {
-  scene: Scene = {};
-  /** Ticking areas that are there now, and every name that ever was. */
-  readonly areas = new Map<string, Bounds>();
-  added = 0;
-  private probes = 0;
-  private readonly seen = new Map<string, number>();
-  stop: (() => void) | undefined;
-
-  enter(scene: Scene): void {
-    this.scene = scene;
-    this.entities = structuredClone(scene.entities ?? []);
-    this.areas.clear();
-    this.seen.clear();
-    this.added = 0;
-    this.probes = 0;
-    this.stop = undefined;
-  }
-
-  override getBlockDirect(x: number, y: number, z: number): Block {
-    return this.scene.block?.(x, y, z) ?? air;
-  }
-
-  private read(p: Point): Block | null {
-    if (this.scene.unreadable?.(p.x, p.y, p.z)) return null;
-    if (this.scene.unloaded?.(p.x, p.y, p.z)) {
-      const held =
-        this.probes > (this.scene.slowness ?? 0) &&
-        [...this.areas.values()].some((b) => inside(b, p.x, p.y, p.z));
-      if (!held) return null;
-    }
-    return this.getBlockDirect(p.x, p.y, p.z);
-  }
-
-  override executeTask(task: Task): TaskResult {
-    this.scene.before?.(task, this);
-    if (task.type === "cmd") {
-      const [name, verb, ...rest] = task.cmd.split(" ");
-      if (name !== "tickingarea") return super.executeTask(task);
-      if (verb === "remove")
-        return this.areas.delete(rest[0]!)
-          ? ok(task.id, { successCount: 1 })
-          : refused(task.id);
-      if (this.scene.refuseAreas) return refused(task.id);
-      const n = rest.slice(0, 6).map(Number);
-      assert(n.length === 6 && n.every(Number.isSafeInteger), task.cmd);
-      this.areas.set(rest[6]!, {
-        min: { x: n[0]!, y: n[1]!, z: n[2]! },
-        max: { x: n[3]!, y: n[4]!, z: n[5]! },
-      });
-      this.added++;
-      return ok(task.id, { successCount: 1 });
-    }
-    if (task.type !== "blockQueryOp") return super.executeTask(task);
-    const key = `${task.op}:${task.offset ?? ""}`;
-    const nth = (this.seen.get(key) ?? 0) + 1;
-    this.seen.set(key, nth);
-    const answer = this.query(task);
-    return this.scene.tamper?.(task, nth, answer) ?? answer;
-  }
-
-  private query(task: BlockQuery): TaskResult {
-    if (task.op === "loaded") {
-      this.probes++;
-      const b = { min: task.from!, max: task.to! };
-      return ok(task.id, {
-        loaded:
-          this.probes > (this.scene.slowness ?? 0) &&
-          [b.min, b.max].every((p) => this.read(p) !== null),
-      });
-    }
-    if (task.op === "scan")
-      return ok(task.id, {
-        blocks: task.locations!.map((p) => {
-          const found = this.read(p);
-          return {
-            ...p,
-            block: found?.block ?? null,
-            states: found?.states ?? {},
-            loaded: found !== null,
-          };
-        }),
-      });
-    if (task.op !== "scan_region") return super.executeTask(task);
-    const layout = regionScanLayout(
-      task.from,
-      task.to,
-      task.offset,
-      task.count
-    );
-    const wanted = regionSelection(layout.count, task.ranges);
-    if (task.probeUniform) {
-      const whole = this.whole(task);
-      if (whole) return ok(task.id, whole);
-    }
-    const result = new RegionPalette();
-    for (let i = 0; i < (wanted?.length ?? layout.count); i++)
-      result.add(this.read(regionLocation(layout, wanted?.[i] ?? i)));
-    return ok(task.id, {
-      offset: layout.offset,
-      count: layout.count,
-      ...(task.ranges ? { ranges: task.ranges } : {}),
-      palette: result.palette,
-      indices: result.indices,
-    });
-  }
-
-  /** The pack's answer for a whole box, as in `compactRegion` of the pack. */
-  private whole(task: BlockQuery): unknown {
-    const { from, to } = task as { from: Point; to: Point };
-    const count =
-      (to.x - from.x + 1) * (to.y - from.y + 1) * (to.z - from.z + 1);
-    if (!canProbeUniform(from, to, count)) return;
-    const layout = regionScanLayout(from, to, 0, 1);
-    const cells = Array.from({ length: count }, (_, i) =>
-      this.read(regionLocation(layout, i))
-    );
-    if (cells.includes(null)) return;
-    const same = (a: Block, b: Block) =>
-      a.block === b.block && isDeepStrictEqual(a.states, b.states);
-    const at = (p: Point) =>
-      cells[
-        p.x -
-          from.x +
-          (to.x - from.x + 1) *
-            (p.z - from.z + (to.z - from.z + 1) * (p.y - from.y))
-      ]!;
-    let base = cells[0]!;
-    if (task.probeSparse) {
-      base = at({
-        x: Math.floor((from.x + to.x) / 2),
-        y: Math.floor((from.y + to.y) / 2),
-        z: Math.floor((from.z + to.z) / 2),
-      });
-      if (!same(base, cells[0]!)) base = cells[count - 1]!;
-    }
-    const exceptions = cells.flatMap((c, i) =>
-      same(c!, base) ? [] : [[i, c!] as [number, Block]]
-    );
-    if (!exceptions.length) return { offset: 0, count, uniform: base };
-    if (
-      task.probeSparse &&
-      exceptions.length <= SCAN_LIMITS.MAX_REGION_EXCEPTIONS
-    )
-      return { offset: 0, count, base, exceptions };
-    return;
-  }
-}
-
-// --- Bridges -----------------------------------------------------------------
-
-/** The capabilities that each fake pack registers with, on top of its own. */
-const capabilities = new Map<string, Record<string, boolean>>();
-const realFetch = globalThis.fetch;
-globalThis.fetch = Object.assign(
-  (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : String(input);
-    const extra = capabilities.get(url.replace(/\/api\/hello$/, ""));
-    if (!extra || typeof init?.body !== "string") return realFetch(input, init);
-    const hello = JSON.parse(init.body) as {
-      capabilities: Record<string, boolean>;
-    };
-    Object.assign(hello.capabilities, extra);
-    return realFetch(input, { ...init, body: JSON.stringify(hello) });
-  },
-  realFetch
-);
-
-async function freePorts(count: number): Promise<number[]> {
-  // Hold every probe open together so the ports differ.
-  const probes = Array.from({ length: count }, () => createServer());
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, fail) => {
-          probe.once("error", fail);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(
-    probes.map((probe) => new Promise((done) => probe.close(done)))
-  );
-  return ports;
-}
-
-interface Side {
-  world: ScanWorld;
-  pack: FakePack;
-  client: McpTestClient;
-  packUrl: string;
-}
-
-async function connect(packPort: number, mcpPort: number): Promise<Side> {
-  const packUrl = `http://127.0.0.1:${packPort}`;
-  for (let i = 0; ; i++) {
-    const up = await realFetch(`${packUrl}/api/status`).then(
-      (r) => r.ok,
-      () => false
-    );
-    if (up) break;
-    assert(i < 200, `No bridge at ${packUrl}`);
-    await Bun.sleep(25);
-  }
-  const world = new ScanWorld();
-  capabilities.set(packUrl, { sparseRegions: true });
-  const pack = new FakePack({ baseUrl: packUrl, world, pollIntervalMs: 2 });
-  await pack.start();
-  const client = new McpTestClient(`http://127.0.0.1:${mcpPort}`, TOKEN);
-  await client.connect();
-  return { world, pack, client, packUrl };
-}
-
-// --- Comparison --------------------------------------------------------------
-
-interface Case {
-  name: string;
-  args: unknown;
-  scene?: Scene;
-  /** Changes to the pack's capabilities for this case. */
-  pack?: Record<string, boolean>;
-  /** Blood's own answer, where the TypeScript bridge does more. */
-  only?: { difference: Difference; blood: string };
-  /** The bridge must fail with this message, so that the case tests what it says. */
-  fails?: string;
-  /** Blood asks the pack for nothing, because it sees the mistake first. */
-  early?: true;
-  /** The TypeScript bridge moves this result out of its answer. */
-  oversized?: true;
-}
-
-interface Result {
-  success: boolean | undefined;
-  message: string;
-  data: unknown;
-  /** The size and a hash of the pixels of each picture. */
-  images: string[];
-}
-
-let compared = 0;
-const used = new Map<Difference, number>();
-const note = (d: Difference) => used.set(d, (used.get(d) ?? 0) + 1);
-const TIME = /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g;
-
-function fingerprint(image: { data: string; mimeType: string }): string {
-  assert.equal(image.mimeType, "image/png");
-  const { width, height, pixels } = decodePng(
-    Buffer.from(image.data, "base64")
-  );
-  return `${width}x${height} ${Bun.hash(pixels)}`;
-}
-
-function read(call: ToolCallOutcome): Result {
-  const structured = call.raw.result?.["structuredContent"] as
-    | { success: boolean; message?: string; data?: unknown }
-    | undefined;
-  if (!structured)
-    return {
-      success: undefined,
-      message: call.text,
-      data: undefined,
-      images: call.images.map(fingerprint),
-    };
-  // The text must repeat the structured result.
-  assert.deepEqual(JSON.parse(call.text), structured);
-  assert.equal(call.isError, !structured.success);
-  return {
-    success: structured.success,
-    message: structured.message ?? "",
-    data: structured.data,
-    images: call.images.map(fingerprint),
-  };
-}
-
-/** Checks the times of a result against each other and takes them out. */
-function withoutTimes(result: Result): Result {
-  const data = result.data as
-    | { capture: { startedAt: number; completedAt: number } }
-    | undefined;
-  if (!data) return result;
-  const { startedAt, completedAt } = data.capture;
-  assert(Math.abs(Date.now() - completedAt) < 60_000 && startedAt > 0);
-  assert(startedAt <= completedAt, "capture runs backwards");
-  assert.deepEqual(result.message.match(TIME), [
-    new Date(startedAt).toISOString(),
-    new Date(completedAt).toISOString(),
-  ]);
-  return {
-    ...result,
-    message: result.message.replaceAll(TIME, "TIME"),
-    data: { ...data, capture: "TIME" },
-  };
-}
-
-/** Takes the snapshot out of a TypeScript result. It must have been there. */
-function withoutSnapshot(result: Result): Result {
-  if (!result.data) return result;
-  const { snapshot_id, expires_at, ...data } = result.data as {
-    snapshot_id: string;
-    expires_at: number;
-  };
-  assert(typeof expires_at === "number");
-  const sentence = `Snapshot: ${snapshot_id}. `;
-  assert(result.message.includes(sentence), "no snapshot in the message");
-  note("snapshot");
-  return { ...result, data, message: result.message.replace(sentence, "") };
-}
-
-/** What the pack was asked, without IDs and in a fixed order: the order of
- * reads in flight together is not part of the contract. */
-function requests(side: Side): string[] {
-  return (
-    side.pack.tasksSeen
-      // The TypeScript bridge greets a pack that reconnects.
-      .filter((task) => task.type !== "cmd" || !task.cmd.startsWith("say "))
-      .map((task) => {
-        const { id: _, ...rest } = task;
-        if (rest.type === "cmd")
-          rest.cmd = rest.cmd.replace(/mcprd_\w+/, "AREA");
-        return JSON.stringify(
-          Object.fromEntries(
-            Object.entries(rest).sort(([a], [b]) => a.localeCompare(b))
-          )
-        );
-      })
-      .sort()
-  );
-}
-
-async function run(side: Side, test: Case): Promise<Result> {
-  await side.pack.drain();
-  side.world.enter(test.scene ?? {});
-  side.pack.clearLog();
-  side.world.stop = () => void side.pack.stop();
-  const result = read(
-    await side.client.callTool("scan", test.args as Record<string, unknown>)
-  );
-  return result;
-}
-
-let currentPack = "";
-async function setPack(sides: Side[], change: Record<string, boolean> = {}) {
-  const wanted = { sparseRegions: true, ...change };
-  const key = JSON.stringify(wanted);
-  if (key === currentPack) return;
-  for (const side of sides) {
-    await side.pack.stop();
-    capabilities.set(side.packUrl, wanted);
-    side.world.enter({});
-    await side.pack.start();
-  }
-  currentPack = key;
-}
-
-async function compare(ts: Side, blood: Side, test: Case): Promise<string[]> {
-  await setPack([ts, blood], test.pack);
-  const problems: string[] = [];
-  const check = (what: string, got: unknown, want: unknown) => {
-    if (!isDeepStrictEqual(got, want))
-      problems.push(
-        `${what}\n    TypeScript ${JSON.stringify(want)}\n    Blood      ${JSON.stringify(got)}`
-      );
-  };
-  let [want, got] = await Promise.all([run(ts, test), run(blood, test)]);
-  if (test.only) {
-    note(test.only.difference);
-    check("message", got.message, test.only.blood);
-    if (want.message === got.message) problems.push("no difference is left");
-    return problems;
-  }
-  if (test.oversized) {
-    note("delivery");
-    check("moved data", want.data, undefined);
-    // It keeps the start of the message, up to 2048 characters.
-    const start = (m: string) =>
-      m.replace(/Snapshot: [\w-]+\. /, "").replaceAll(TIME, "TIME");
-    const kept = start(want.message).slice(0, 1900);
-    check("message", start(got.message).slice(0, 1900), kept);
-    assert(kept.length === 1900 && got.data !== undefined);
-    return problems;
-  }
-  if (test.fails !== undefined)
-    check("expected failure", want.message, test.fails);
-  want = withoutSnapshot(withoutTimes(want));
-  got = withoutTimes(got);
-  check("images", got.images, want.images);
-  compared += want.images.length;
-  check("success", got.success, want.success);
-  check("message", got.message, want.message);
-  check("data", got.data, want.data);
-  if (test.early) {
-    note("early");
-    check("pack requests", requests(blood), []);
-    assert(requests(ts).length > 0, "no difference is left");
-  } else check("pack requests", requests(blood), requests(ts));
-  for (const [name, side] of [
-    ["TypeScript", ts],
-    ["Blood", blood],
-  ] as const) {
-    const { world, pack } = side;
-    if (test.scene?.before === undefined && world.areas.size)
-      problems.push(`${name} left ${world.areas.size} ticking areas`);
-    // A case that stopped its pack needs it again.
-    await pack.stop();
-    world.enter({});
-    if (test.scene?.before) currentPack = "";
-    else await pack.start();
-  }
-  check("ticking areas", blood.world.added, ts.world.added);
-  return problems;
-}
+/** A case of one call. */
+type Call = Omit<Case, "steps"> & { args: unknown; fails?: string };
 
 // --- Cases -------------------------------------------------------------------
 
-const p = (x: number, y: number, z: number): Point => ({ x, y, z });
-const box = (a: Point, b: Point): Bounds => ({ min: a, max: b });
+const box = (a: Bounds["min"], b: Bounds["max"]): Bounds => ({
+  min: a,
+  max: b,
+});
 const text = (bounds: unknown, render: Record<string, unknown> = {}) => ({
   action: "inspect",
   bounds,
@@ -575,21 +83,6 @@ const many = (x: number, y: number, z: number): Block => {
   return i < names.length ? block(names[i]!, { age: (x + z) % 3 }) : air;
 };
 
-let entityId = 0;
-function entity(
-  typeId: string,
-  location: Point,
-  extra: Partial<FakeEntityState> = {}
-): FakeEntityState {
-  return {
-    id: `e${++entityId}`,
-    typeId,
-    location,
-    nameTag: "",
-    tags: [],
-    ...extra,
-  };
-}
 const crowd = (count: number, kinds: number) =>
   Array.from({ length: count }, (_, i) =>
     entity(`minecraft:kind_${i % kinds}`, p((i % 8) + 0.5, 61, (i >> 3) % 8))
@@ -597,25 +90,6 @@ const crowd = (count: number, kinds: number) =>
 
 const farAway = box(p(5000, 60, 5000), p(5015, 75, 5015));
 const isFar = (x: number) => x >= 4000;
-const unsupported = (blood: string): Case["only"] => ({
-  difference: "unsupported",
-  blood: `Input validation error: Invalid arguments for tool scan: ${blood}`,
-});
-const inspects = "action: this experiment supports inspect";
-
-/** Breaks the connection the first time that `when` holds. */
-const breakOn = (
-  how: "stop" | "crash",
-  when: (task: Task) => boolean
-): Scene["before"] => {
-  const done = new Set<ScanWorld>();
-  return (task, world) => {
-    if (done.has(world) || !when(task)) return;
-    done.add(world);
-    if (how === "stop") world.stop?.();
-    else throw new Error("The test broke this pack");
-  };
-};
 const isSlice = (offset: number) => (task: Task) =>
   task.type === "blockQueryOp" &&
   task.op === "scan_region" &&
@@ -639,7 +113,7 @@ const spoil =
     return { ...answer, data: change(data) ?? data };
   };
 
-const worlds: Case[] = [
+const worlds: Call[] = [
   { name: "house", args: text(small), scene: { block: house } },
   {
     name: "house, cut",
@@ -765,7 +239,7 @@ const worlds: Case[] = [
   },
 ];
 
-const loading: Case[] = [
+const loading: Call[] = [
   {
     name: "unloaded",
     args: text(farAway),
@@ -833,7 +307,7 @@ const loading: Case[] = [
   },
 ];
 
-const answers: Case[] = [
+const answers: Call[] = [
   {
     name: "a slice refused once",
     args: text(cube24),
@@ -1008,7 +482,7 @@ const answers: Case[] = [
   },
 ];
 
-const packs: Case[] = (
+const packs: Call[] = (
   [
     ["no sparse answers", { sparseRegions: false }],
     ["no uniform answers", { uniformRegions: false }],
@@ -1016,7 +490,7 @@ const packs: Case[] = (
     ["no region reads", { regionReads: false }],
     ["no readiness probe", { regionReadiness: false }],
   ] as const
-).flatMap(([name, pack]): Case[] => [
+).flatMap(([name, pack]): Call[] => [
   {
     name: `${name}: sparse world`,
     pack,
@@ -1045,7 +519,7 @@ const packs: Case[] = (
   },
 ]);
 
-const entities: Case[] = [
+const entities: Call[] = [
   {
     name: "entities in, around and outside the box",
     args: text(small),
@@ -1077,7 +551,6 @@ const entities: Case[] = [
         location: { ...e.location, z: 0 },
       })),
     },
-    oversized: true,
   },
   {
     name: "too many entities of many kinds",
@@ -1086,7 +559,7 @@ const entities: Case[] = [
   },
 ];
 
-const pictures: Case[] = [
+const pictures: Call[] = [
   {
     name: "image by default",
     args: { action: "inspect", bounds: small },
@@ -1129,7 +602,7 @@ const pictures: Case[] = [
 
 const withPoint = (change: Record<string, unknown>) =>
   text({ min: { ...p(0, 60, 0), ...change }, max: p(3, 63, 3) });
-const invalid: Case[] = [
+const invalid: Call[] = [
   {
     name: "too large by one layer",
     args: text(box(p(0, 0, 0), p(31, 32, 31))),
@@ -1149,13 +622,11 @@ const invalid: Case[] = [
     name: "cut above",
     args: text(small, { cut_y: 67 }),
     fails: "cut_y must be within the observed volume.",
-    early: true,
   },
   {
     name: "cut below, image",
     args: { action: "inspect", bounds: small, render: { cut_y: 59 } },
     fails: "cut_y must be within the observed volume.",
-    early: true,
   },
   ...Object.entries({
     "x fraction": withPoint({ x: 0.5 }),
@@ -1225,39 +696,11 @@ const invalid: Case[] = [
     },
     "bounds and a numeric snapshot": { ...text(small), snapshot_id: 5 },
     "bounds and a candidate": { ...text(small), candidate_id: "candidate-1" },
-  }).map(([name, args]): Case => ({ name, args })),
-];
-
-const unsupportedCases: Case[] = [
-  {
-    name: "survey",
-    args: {
-      action: "survey",
-      bounds: { min: { x: 0, z: 0 }, max: { x: 3, z: 3 } },
-    },
-    only: unsupported(inspects),
-  },
-  {
-    name: "validate_site",
-    args: { action: "validate_site", bounds: small },
-    only: unsupported(inspects),
-  },
-  {
-    name: "snapshot",
-    args: { action: "inspect", snapshot_id: "x" },
-    only: unsupported(
-      "snapshot_id: this experiment keeps no snapshots; pass bounds"
-    ),
-  },
-  {
-    name: "plans",
-    args: text(small, { format: "plans" }),
-    only: unsupported("render.format: this experiment supports image and text"),
-  },
+  }).map(([name, args]): Call => ({ name, args })),
 ];
 
 const changed = "World connection changed";
-const lost: Case[] = [
+const lost: Call[] = [
   {
     name: "pack stops during the first slice",
     args: text(cube32),
@@ -1310,23 +753,12 @@ const lost: Case[] = [
 
 // --- Random cases ------------------------------------------------------------
 
-function random(seed: number) {
-  let s = seed >>> 0;
-  return (n: number) => {
-    // mulberry32
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return Math.floor((((t ^ (t >>> 14)) >>> 0) / 2 ** 32) * n);
-  };
-}
-
 const NAMES =
   "stone dirt grass_block water sand oak_planks stone_bricks glass white_stained_glass oak_door iron_trapdoor stone_slab oak_stairs torch sea_lantern chest cobblestone_wall oak_leaves cave_air bedrock copper_block".split(
     " "
   );
 
-function randomCase(seed: number): Case {
+function randomCase(seed: number): Call {
   const pick = random(seed);
   const chance = (percent: number) => pick(100) < percent;
   const origin = p(
@@ -1378,10 +810,6 @@ function randomCase(seed: number): Case {
   const cut = chance(25)
     ? Math.min(319, origin.y + pick(max.y - origin.y + 2))
     : undefined;
-  const cells =
-    (max.x - origin.x + 1) * (max.y - origin.y + 1) * (max.z - origin.z + 1);
-  const early =
-    cut !== undefined && cut > max.y && cells <= SCAN_LIMITS.MAX_VOLUME_CELLS;
   const views = ["top", "iso", "iso_nw", "north", "west"].filter(() =>
     chance(40)
   );
@@ -1429,39 +857,14 @@ function randomCase(seed: number): Case {
       ),
     },
     ...(pack ? { pack } : {}),
-    ...(early ? { early } : {}),
   };
 }
 
 // --- Main --------------------------------------------------------------------
 
-function option(name: string, fallback: number): number {
-  const found = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return found ? Number(found.slice(name.length + 3)) : fallback;
-}
-
 const executable = process.argv[2];
 assert(executable, "Usage: bun parity/scan.ts BLOOD_BRIDGE");
 const only = process.argv.find((a) => a.startsWith("--only="))?.slice(7);
-const [tsPack, tsMcp, bloodPack, bloodMcp] = await freePorts(4);
-process.env["MCP_BRIDGE_TOKEN"] = TOKEN;
-const log = console.error;
-console.error = () => {}; // The bridge reports every reconnect.
-const server = new MinecraftPackMCPServer();
-await server.start(tsPack!, tsMcp!, TOKEN);
-const native = Bun.spawn(
-  [resolve(executable), `--port=${bloodPack}`, `--mcp-port=${bloodMcp}`],
-  { env: { MCP_BRIDGE_TOKEN: TOKEN }, stdout: "ignore", stderr: "pipe" }
-);
-const said = new Response(native.stderr).text();
-let finished = false;
-void native.exited.then(async (status) => {
-  if (finished) return;
-  // Without this, every later case would wait for a bridge that is gone.
-  log(`The Blood bridge exited with ${status}: ${await said}`);
-  process.exit(1);
-});
-
 const seed = option("seed", 1);
 const parts = option("parts", 1);
 const part = option("part", 0);
@@ -1473,93 +876,72 @@ const cases = [
   ...entities,
   ...pictures,
   ...invalid,
-  ...unsupportedCases,
   ...lost,
   ...Array.from({ length: option("random", 300) }, (_, i) =>
     randomCase(seed * 1_000_000 + i)
   ),
 ]
   .filter((c) => !only || c.name.includes(only))
-  .filter((_, i) => i % parts === part);
+  .filter((_, i) => i % parts === part)
+  .map(({ args, fails, ...rest }): Case => ({
+    ...rest,
+    steps: [{ args, ...(fails === undefined ? {} : { fails }) }],
+  }));
 
-let failed = 0;
-try {
-  const ts = await connect(tsPack!, tsMcp!);
-  const blood = await connect(bloodPack!, bloodMcp!);
-  currentPack = JSON.stringify({ sparseRegions: true });
-  for (const test of cases) {
-    const problems = await compare(ts, blood, test).catch((error: unknown) => [
-      error instanceof Error ? (error.stack ?? error.message) : String(error),
-    ]);
-    if (problems.length === 0) continue;
-    failed++;
-    console.log(`MISMATCH ${test.name}: ${JSON.stringify(test.args)}`);
-    for (const problem of problems) console.log(`  ${problem.slice(0, 1500)}`);
-  }
+const bridges = await startBridges(executable);
+const { ts, blood } = bridges;
+let failed = await compareAll(bridges, cases);
 
-  // The same box again: a mixed box is then read without asking about the whole.
-  if (!only) {
-    await setPack([ts, blood]);
-    for (const side of [ts, blood]) side.world.enter({ block: checker });
-    for (let i = 0; i < 12; i++) {
-      const counts = [];
-      for (const side of [ts, blood]) {
-        side.pack.clearLog();
-        const { data } = read(await side.client.callTool("scan", text(cube24)));
-        const asked = requests(side).filter((r) => r.includes("probeUniform"));
-        counts.push([(data as { readCalls: number }).readCalls, asked.length]);
-      }
-      if (isDeepStrictEqual(counts[0], counts[1])) continue;
-      failed++;
-      console.log(`MISMATCH repeat ${i}: ${JSON.stringify(counts)}`);
+// The same box again: a mixed box is then read without asking about the whole.
+if (!only) {
+  await setPack(bridges);
+  for (const side of [ts, blood]) side.world.enter({ block: checker });
+  for (let i = 0; i < 12; i++) {
+    const counts = [];
+    for (const side of [ts, blood]) {
+      side.pack.clearLog();
+      const { text: said } = await side.client.callTool("scan", text(cube24));
+      const { data } = JSON.parse(said) as { data: { readCalls: number } };
+      const asked = requests(side).filter((r) => r.includes("probeUniform"));
+      counts.push([data.readCalls, asked.length]);
     }
-  }
-
-  // Many scans at once, each of its own box, so that slices of all of them are mixed.
-  if (!only) {
-    await setPack([ts, blood]);
-    const boxes = Array.from({ length: 24 }, (_, i) =>
-      box(p(i * 40, 60, 0), p(i * 40 + 6 + i, 60 + (i % 7) * 4, 25))
-    );
-    const all = await Promise.all(
-      [ts, blood].map((side) => {
-        side.world.enter({
-          block: many,
-          unloaded: (x) => x % 40 === 3 && x > 600,
-        });
-        return Promise.all(
-          boxes.map(async (b) =>
-            withoutTimes(read(await side.client.callTool("scan", text(b))))
-          )
-        );
-      })
-    );
-    boxes.forEach((b, i) => {
-      if (isDeepStrictEqual(withoutSnapshot(all[0]![i]!), all[1]![i])) return;
-      failed++;
-      console.log(`MISMATCH at once: ${JSON.stringify(b)}`);
-    });
-    for (const side of [ts, blood])
-      if (side.world.areas.size) {
-        failed++;
-        console.log(`MISMATCH at once: ${side.world.areas.size} areas left`);
-      }
-  }
-  await blood.pack.stop();
-} finally {
-  finished = true;
-  native.kill("SIGTERM");
-  const status = await native.exited;
-  if (status !== 0) {
+    if (isDeepStrictEqual(counts[0], counts[1])) continue;
     failed++;
-    log(`The Blood bridge exited with ${status}: ${await said}`);
+    console.log(`MISMATCH repeat ${i}: ${JSON.stringify(counts)}`);
   }
 }
-for (const [name, reason] of Object.entries(DIFFERENCES))
-  console.log(
-    `intended difference, ${used.get(name as Difference) ?? 0} cases: ${name}: ${reason}`
+
+// Many scans at once, each of its own box, so that slices of all of them are mixed.
+if (!only) {
+  const boxes = Array.from({ length: 24 }, (_, i) =>
+    box(p(i * 40, 60, 0), p(i * 40 + 6 + i, 60 + (i % 7) * 4, 25))
   );
+  const all = await Promise.all(
+    [ts, blood].map((side) => {
+      side.world.enter({
+        block: many,
+        unloaded: (x) => x % 40 === 3 && x > 600,
+      });
+      return Promise.all(
+        boxes.map(async (b) =>
+          withoutHandles((await side.client.callTool("scan", text(b))).text)
+        )
+      );
+    })
+  );
+  boxes.forEach((b, i) => {
+    if (all[0]![i] === all[1]![i]) return;
+    failed++;
+    console.log(`MISMATCH at once: ${JSON.stringify(b)}`);
+  });
+  for (const side of [ts, blood])
+    if (side.world.areas.size) {
+      failed++;
+      console.log(`MISMATCH at once: ${side.world.areas.size} areas left`);
+    }
+}
+if (!(await bridges.stop())) failed++;
 console.log(
-  `${cases.length} cases, ${compared} pictures, ${failed} mismatches`
+  `${cases.length} cases, ${compared.pictures} pictures, ${compared.kept} kept results, ${failed} mismatches`
 );
 process.exit(failed ? 1 : 0);

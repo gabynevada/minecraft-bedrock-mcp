@@ -1,0 +1,229 @@
+/// Results that are too large for one reply. They are kept for a while and read in pages, as
+/// `minecraft://results/ID/PART`. Ported from `src/resources/tool-results.ts`.
+namespace bridge
+
+/// The most JSON text and pictures that a reply holds.
+const INLINE_JSON_BYTES: u64 = 32_768
+const INLINE_IMAGES: u64 = 4
+const INLINE_IMAGE_BYTES: u64 = 2_097_152
+/// What the note on delayed pictures may add to that.
+const DELIVERY_ROOM: u64 = 1024
+const PAGE_CHARACTERS: u64 = 16_384
+const PAGE_BYTES: u64 = 32_768
+const KEPT_BYTES: u64 = 33_554_432
+const KEPT_RESULTS: u64 = 16
+const RESULT_TTL_MS: i64 = 300_000
+
+const NOT_KEPT: str = "Result exceeds retention capacity; request smaller bounds or fewer steps. Do not replay mutations to retrieve details."
+const RESULT_LINK: str = "\"name\":\"Exact tool result\",\"description\":\"Read this index for paginated exact JSON and image resources. Retention is bounded; fetch promptly.\",\"mimeType\":\"application/json\",\"type\":\"resource_link\""
+
+/// A text whose places are counted as in JavaScript, where characters beyond U+FFFF count double.
+struct UnitText {
+    text: str
+    units: u64
+    /// For each full page of units, the byte where the character at its start begins and that
+    /// character's own unit. Empty for ASCII, where both are the same.
+    marks: Vec<(u64, u64)>
+}
+
+fn UnitText.of(move text: str) -> UnitText {
+    let units: u64 = 0
+    let plain = true
+    let bytes: [u8] = text
+    for b in bytes {
+        // Every byte that starts a character counts, and one that starts a long character twice.
+        if b >= 0x80 { plain = false }
+        units += (if (b & 0xc0) != 0x80 { 1u64 } else { 0u64 }) + (if b >= 0xf0 { 1u64 } else { 0u64 })
+    }
+    if plain { return UnitText { text, units, marks: [] } }
+    let marks: Vec<(u64, u64)> = []
+    let unit: u64 = 0
+    let next: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b & 0xc0) == 0x80 { continue }
+        let width: u64 = if b >= 0xf0 { 2 } else { 1 }
+        if unit + width > next {
+            marks.push((i, unit))
+            next += PAGE_CHARACTERS
+        }
+        unit += width
+    }
+    UnitText { text, units, marks }
+}
+
+/// The byte where the character that holds `unit` begins, and whether `unit` is its second half.
+fn UnitText.locate(t: UnitText, unit: u64) -> (u64, bool) {
+    if t.marks.len() == 0 { return (unit, false) }
+    if unit >= t.units { return (t.text.len(), false) }
+    let (at, seen) = t.marks[unit / PAGE_CHARACTERS]
+    let bytes: [u8] = t.text
+    loop {
+        let b = bytes[at]
+        let width: u64 = if b >= 0xf0 { 2 } else { 1 }
+        if seen + width > unit { return (at, unit > seen) }
+        seen += width
+        at += if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+    }
+}
+
+/// The JSON text of the units from `from` up to `to`, which must not split a character. A `from` in
+/// the middle of one gives its second half alone, as in JavaScript.
+fn UnitText.json(t: UnitText, from: u64, to: u64) -> str {
+    let (start, split) = t.locate(from)
+    let (end, _) = t.locate(to)
+    if !split { return std.json.encode(t.text[start..end]) }
+    let code = std.text.decode_char(t.text, start).c
+    let rest: str = std.json.encode(t.text[start + 4..end])
+    "\"\\u${unit_hex(0xdc00 + (code - 0x10000) % 0x400)}${rest[1..]}"
+}
+
+/// Four hexadecimal digits.
+fn unit_hex(unit: u32) -> str { "${hex_byte((unit >> 8).to_u8())}${hex_byte((unit & 0xff).to_u8())}" }
+
+/// The JSON text of the first `most` units of a text. Like JavaScript, it can cut a character in half.
+fn json_start(text: str, most: u64) -> str {
+    let whole = utf16_start(text, most)
+    let out: str = std.json.encode(whole)
+    if whole.len() == text.len() || utf16_len(whole) == most { return out }
+    let code = std.text.decode_char(text, whole.len()).c
+    "${out[..out.len() - 1]}\\u${unit_hex(0xd800 + (code - 0x10000) / 0x400)}\""
+}
+
+struct KeptResult {
+    id: str
+    text: UnitText
+    images: Vec<str>
+    bytes: u64
+    expires_ms: i64
+}
+
+fn result_uri(id: str, part: str) -> str { "minecraft://results/$id/$part" }
+
+fn State.prune_results(mut s: State, now_ms: i64) { s.results.retain({ r => r.expires_ms > now_ms }) }
+
+/// Keeps a result, and drops the oldest ones that leave no room for it.
+fn State.keep_result(mut s: State, move r: KeptResult, now_ms: i64) {
+    s.prune_results(now_ms)
+    let kept = s.results.fold(0u64, { sum, old => sum + old.bytes })
+    let drop: u64 = 0
+    while drop < s.results.len() && (s.results.len() - drop >= KEPT_RESULTS || kept + r.bytes > KEPT_BYTES) {
+        kept -= s.results[drop].bytes
+        drop += 1
+    }
+    s.results.drop_front(drop)
+    s.results.push(move r)
+}
+
+/// How a result reaches its caller.
+struct Delivery {
+    /// The result object of the reply.
+    envelope: str
+    images: Vec<str>
+    /// Where the rest is, or empty.
+    uri: str = ""
+}
+
+/// The members of a result in the order of the schema. `message` is JSON text.
+fn Outcome.ordered(o: Outcome, message: str, data: str, delivery: str) -> str {
+    let out: str = "{\"success\":${o.success},\"message\":$message"
+    if data.len() > 0 { out.push(",\"data\":$data") }
+    if o.code.len() > 0 { out.push(",\"code\":\"${o.code}\"") }
+    if o.outcome.len() > 0 { out.push(",\"outcome\":\"${o.outcome}\"") }
+    if o.retryable is .Some(again) { out.push(",\"retryable\":$again") }
+    if delivery.len() > 0 { out.push(",\"delivery\":$delivery") }
+    out.push("}")
+    out
+}
+
+/// How many pictures go into the reply itself.
+fn inline_images(images: Vec<str>) -> u64 {
+    let bytes: u64 = 0
+    for i in 0..images.len() {
+        bytes += images[i].len()
+        if i == INLINE_IMAGES || bytes > INLINE_IMAGE_BYTES { return i }
+    }
+    images.len()
+}
+
+/// Splits a result into what the reply holds and what is kept for later.
+fn deliver(hub: Shared<Mutex<State>>, move o: Outcome) -> Delivery needs { std.sys.Clock } {
+    let message: str = std.json.encode(o.message)
+    let envelope = o.ordered(message, o.data, "")
+    let total = o.images.len()
+    let shown = inline_images(o.images)
+    let oversized = envelope.len() > INLINE_JSON_BYTES - if shown < total { DELIVERY_ROOM } else { 0 }
+    if !oversized && shown == total { return Delivery { envelope: move envelope, images: move o.images } }
+    let exact = o.envelope()
+    let bytes = o.images.fold(exact.len(), { sum, image => sum + image.len() })
+    let place: str = ",\"reason\":\"$NOT_KEPT\""
+    let uri: str = ""
+    let images = o.images.slice(0, shown)
+    if bytes <= KEPT_BYTES {
+        let id = uuid_from(fresh_bytes(hub))
+        let now_ms = wall_ms()
+        let kept = KeptResult { id: id.clone(), text: UnitText.of(move exact), images: std.mem.replace(mut o.images, []), bytes, expires_ms: now_ms + RESULT_TTL_MS }
+        place = ",\"uri\":\"${result_uri(id, "index")}\",\"expiresAt\":${kept.expires_ms}"
+        uri = result_uri(id, "index")
+        file_result(hub, move kept, now_ms)
+    }
+    let where_data = if !oversized { "inline" } else if uri.len() > 0 { "resource" } else { "unavailable" }
+    let note = "{\"data\":\"$where_data\",\"imagesReturned\":$shown,\"imagesTotal\":$total$place}"
+    let short = if oversized { o.ordered(json_start(o.message, 2048), "", note) } else { o.ordered(message, o.data, note) }
+    Delivery { envelope: short, images, uri }
+}
+
+fn file_result(hub: Shared<Mutex<State>>, move kept: KeptResult, now_ms: i64) {
+    let slot: Option<KeptResult> = .Some(move kept)
+    Shared.with_mutex(hub, { mut s => if std.mem.take(mut slot) is .Some(r) { s.keep_result(r, now_ms) } })
+}
+
+/// The number after `name-` in the part of a kept result, if that is what the part is.
+fn part_number(part: str, name: str) -> Option<u64> {
+    if !part.starts_with("$name-") { return .None }
+    let digits: view str = part[name.len() + 1..]
+    if digits.len() == 0 || (digits.len() > 1 && digits.byte(0) == '0') { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    // Numbers that no result can reach all mean the same.
+    .Some(std.num.parse_u64(digits) ?? std.u64.MAX)
+}
+
+/// One page of the text, as large as fits, that starts at `offset`.
+fn KeptResult.page(r: KeptResult, uri: str, offset: u64) -> str {
+    let t = r.text
+    let end = std.num.min(t.units, offset + PAGE_CHARACTERS)
+    loop {
+        let (_, split) = t.locate(end)
+        if split { end -= 1 }
+        let next: str = if end < t.units { "\"${result_uri(r.id, "data-$end")}\"" } else { "null" }
+        let page = resource_json(uri, "application/json", "{\"offset\":$offset,\"chunk\":${t.json(offset, end)},\"next\":$next}")
+        // JSON within JSON can grow a lot, so a page that is too large is halved.
+        if page.len() <= PAGE_BYTES { return page }
+        end = offset + (end - offset) / 2
+    }
+}
+
+/// A text resource: one element of `contents`.
+fn resource_json(uri: str, mime: str, text: str) -> str {
+    let (place, body): (str, str) = (std.json.encode(uri), std.json.encode(text))
+    "{\"uri\":$place,\"mimeType\":\"$mime\",\"text\":$body}"
+}
+
+/// One part of a kept result, or why there is none.
+fn State.read_result(mut s: State, id: str, part: str, now_ms: i64) -> str fails { NoResource } {
+    s.prune_results(now_ms)
+    let i = s.results.find_index({ r => r.id == id }) ?? fail NoResource { what: "Result unavailable or expired" }
+    let r = s.results[i]
+    let uri = result_uri(id, part)
+    if part == "index" {
+        return resource_json(uri, "application/json", "{\"format\":\"json-text-pages\",\"characters\":${r.text.units},\"pageCharacters\":$PAGE_CHARACTERS,\"pageBytes\":$PAGE_BYTES,\"first\":\"${result_uri(id, "data-0")}\",\"imageCount\":${r.images.len()},\"imageTemplate\":\"${result_uri(id, "image-{index}")}\",\"expiresAt\":${r.expires_ms},\"instructions\":\"Concatenate chunk strings in next-link order, then JSON.parse for the exact original envelope. Images are separately addressable by zero-based index.\"}")
+    }
+    if part_number(part, "data") is .Some(offset) {
+        if offset >= r.text.units { fail NoResource { what: "Result page unavailable" } }
+        return r.page(uri, offset)
+    }
+    if part_number(part, "image") is .Some(n) && n < r.images.len() {
+        return "{\"uri\":\"$uri\",\"mimeType\":\"image/png\",\"blob\":\"${r.images[n]}\"}"
+    }
+    fail NoResource { what: "Result part unavailable" }
+}

@@ -29,7 +29,7 @@ interface Result {
 }
 type Corner = [x: number, y: number, z: number];
 
-/** The TypeScript bridge keeps large results as pages of a resource. */
+/** Both bridges keep large results as pages of a resource. */
 async function retained(index: string): Promise<Result> {
   const read = async (uri: string) => {
     const { contents } = await client.sdk.readResource({ uri });

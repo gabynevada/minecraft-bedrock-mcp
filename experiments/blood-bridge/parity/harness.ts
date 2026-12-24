@@ -269,13 +269,15 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
 
 /**
  * Builds a package from the renderer, the geometry and some files of `parity/` outside the
- * checkout, and gives its executable to `use`. `entry` is the function to run.
+ * checkout, and gives its executable to `use`. `entry` is the function to run. With `whole`, the
+ * package has the rest of the bridge too.
  * Blood 0.0.20 only builds the entry point that the manifest names.
  */
 export async function withDriver<T>(
   entry: string,
   drivers: string[],
-  use: (run: (input: Uint8Array) => Promise<Uint8Array>) => Promise<T>
+  use: (run: (input: Uint8Array) => Promise<Uint8Array>) => Promise<T>,
+  whole = false
 ): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "blood-parity-"));
   try {
@@ -284,7 +286,7 @@ export async function withDriver<T>(
     );
     for (const file of sources) {
       const text = await Bun.file(join(PROJECT, file)).text();
-      if (/^namespace bridge\.(?:render|geometry)$/m.test(text))
+      if (whole || /^namespace bridge\.(?:render|geometry)$/m.test(text))
         await copyFile(join(PROJECT, file), join(dir, file));
     }
     for (const file of drivers)
@@ -297,9 +299,14 @@ export async function withDriver<T>(
       join(dir, "root.blood"),
       `namespace bridge.root\n\npub fn main() -> u8 needs { std.sys.Host } {\n    provide { std.tasks.PoolTasks } { ${entry}() }\n}\n`
     );
+    const manifest = await Bun.file(join(PROJECT, "package.blood")).text();
+    if (whole)
+      await copyFile(join(PROJECT, "package.lock"), join(dir, "package.lock"));
     writeFileSync(
       join(dir, "package.blood"),
-      'Package {\n    name: "bridge"\n    entry: "bridge.root.main"\n    toolchain: "0.0.20"\n}\n'
+      whole
+        ? manifest.replace('"bridge.main"', '"bridge.root.main"')
+        : 'Package {\n    name: "bridge"\n    entry: "bridge.root.main"\n    toolchain: "0.0.20"\n}\n'
     );
     await run(["blood", "build", "-o", join(dir, "driver")], dir);
     return await use((input) => run([join(dir, "driver")], dir, input));

@@ -21,7 +21,6 @@ import {
   type JsonObject,
   type Pair,
   plainSchema,
-  readRetained,
   reconnected,
   type Result,
   rpc,
@@ -51,42 +50,9 @@ interface Case {
 }
 
 /** Changes both results until they should be equal. */
-type Settle = (ts: Result, blood: Result, side: Side) => Promise<void> | void;
+type Settle = (ts: Result, blood: Result) => void;
 
 const KNOWN = {
-  noReceipt: {
-    part: "slow",
-    reason:
-      "Blood keeps no operation receipts and cannot name one, so only the reason for a missing answer is worded differently.",
-    settle: (ts, blood) => {
-      const left =
-        /(?:Task timed out \(10000ms\); outcome unknown: \w+|Pack disconnected: [\w ]+)\. Reconcile receipt: minecraft:\/\/operations\/[\w-]+/g;
-      const right =
-        /(?:The pack did not answer in time|The pack disconnected)\. The effect is unknown\./g;
-      for (const [result, words] of [
-        [ts, left],
-        [blood, right],
-      ] as const) {
-        const text = JSON.stringify(result.envelope);
-        assert.match(text, words);
-        result.envelope = JSON.parse(
-          text.replaceAll(words, "NO ANSWER")
-        ) as JsonObject;
-      }
-    },
-  },
-  largeResultInline: {
-    part: "written",
-    reason:
-      "Blood has no MCP resources, so it sends results over 32 KB inline. The retained TypeScript result must hold the same data.",
-    settle: async (ts, blood, side) => {
-      const delivery = ts.envelope!["delivery"] as JsonObject;
-      assert.equal(delivery["data"], "resource");
-      assert.equal(ts.envelope!["data"], undefined);
-      assert(Buffer.byteLength(JSON.stringify(blood.envelope)) > 32_768);
-      ts.envelope = await readRetained(side, delivery["uri"] as string);
-    },
-  },
   halfCharacter: {
     part: "written",
     reason:
@@ -262,7 +228,7 @@ async function run(side: Side, c: Case): Promise<Result> {
     c.freshScript?.() ?? c.script,
     true
   );
-  if (!result.envelope?.["delivery"]) settleTimes(side, result, started);
+  settleTimes(side, result, started);
   return result;
 }
 
@@ -1551,7 +1517,7 @@ const fullStoreCases: Case[] = [
 
 // ── Lost answers and connections ───────────────────────────────────────────
 
-const lost = { known: "noReceipt" } as const;
+const lost = {} as const;
 const onAdd =
   (reply: ReturnType<Script>): Script =>
   (task, n) =>
@@ -1903,13 +1869,8 @@ const seenKnown = new Map<string, number>();
 let blocksCompared = 0;
 let tasksCompared = 0;
 
-async function settle(
-  name: keyof typeof KNOWN,
-  a: Result,
-  b: Result,
-  ts: Side
-): Promise<void> {
-  await (KNOWN[name].settle as Settle)(a, b, ts);
+function settle(name: keyof typeof KNOWN, a: Result, b: Result): void {
+  (KNOWN[name].settle as Settle)(a, b);
   seenKnown.set(name, (seenKnown.get(name) ?? 0) + 1);
 }
 
@@ -1922,12 +1883,7 @@ async function compare(
   for (const c of cases) {
     const args = typeof c.args === "string" ? c.args : JSON.stringify(c.args);
     try {
-      const started = Date.now();
       const [a, b] = await Promise.all([run(ts, c), run(blood, c)]);
-      if (a.envelope?.["delivery"]) {
-        await settle("largeResultInline", a, b, ts);
-        settleTimes(ts, a, started);
-      }
       const kind = a.invalid
         ? "invalid"
         : a.envelope!["success"] === true
@@ -1940,9 +1896,10 @@ async function compare(
           `TypeScript: ${JSON.stringify(a.envelope)}`
         );
       kinds[kind]++;
-      if (c.known) await settle(c.known, a, b, ts);
+      if (c.known) settle(c.known, a, b);
       if (a.invalid) assert.deepEqual(a.tasks, [], "a task was sent");
       assert.deepEqual(b.envelope, a.envelope);
+      assert.deepEqual(b.short, a.short);
       assert.equal(b.invalid, a.invalid);
       // Text compares fast and shows the order of members too.
       if (JSON.stringify(b.tasks) !== JSON.stringify(a.tasks))
@@ -2003,7 +1960,6 @@ async function compareBusy({ ts, blood }: Pair): Promise<void> {
       JSON.stringify(a.others).match(/Checkpoint is in use/g)?.length === 3
     );
     assert.deepEqual(b.others, a.others);
-    await settle("noReceipt", a.first, b.first, ts);
     assert.deepEqual(b.first, a.first);
     console.log("checkpoint in use: 4/4 match");
   } catch (error) {

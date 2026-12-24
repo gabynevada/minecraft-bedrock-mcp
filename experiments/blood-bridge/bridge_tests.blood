@@ -72,17 +72,17 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
-        let found = answer(hub, rpc("server/discover", ""))
+        let found = answer(hub, rpc("server/discover", ""), "")
         assert found.status == 200 && found.body.contains(r#""supportedVersions":["2026-07-28"]"#) && found.body.ends_with(r#""id":7}"#)
-        let listed = std.json.Cursor.new(answer(hub, rpc("tools/list", "")).body.clone())
+        let listed = std.json.Cursor.new(answer(hub, rpc("tools/list", ""), "").body.clone())
         let tools = listed.field("result")?.field("tools")?
         let names: Vec<str> = []
         while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
         assert names == ["execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "scan", "entities", "biome", "player", "persistent_data", "build_shape", "schematic", "system", "camera", "batch", "jobs", "sequence"]
-        assert answer(hub, rpc("nope", "")).status == 404
-        assert answer(hub, "{").status == 400
-        assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#).status == 400
-        assert answer(hub, rpc("tools/call", r#""name":"nope","#)).body.contains("Tool nope not found")
+        assert answer(hub, rpc("nope", ""), "").status == 404
+        assert answer(hub, "{", "").status == 400
+        assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#, "").status == 400
+        assert answer(hub, rpc("tools/call", r#""name":"nope","#), "").body.contains("Tool nope not found")
     }
 }
 
@@ -90,11 +90,11 @@ test "tools check their arguments and report a missing pack" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
-        let wrong = answer(hub, rpc("tools/call", r#""name":"execute_command","arguments":{"command":5},"#))
+        let wrong = answer(hub, rpc("tools/call", r#""name":"execute_command","arguments":{"command":5},"#), "")
         assert wrong.body.contains("command: Invalid input: expected string") && wrong.body.contains(r#""isError":true"#)
-        let high = answer(hub, rpc("tools/call", r#""name":"block_query","arguments":{"op":"get","x":0,"y":320,"z":0},"#))
+        let high = answer(hub, rpc("tools/call", r#""name":"block_query","arguments":{"op":"get","x":0,"y":320,"z":0},"#), "")
         assert high.body.contains("y: Too big: expected number to be <=319")
-        let absent = answer(hub, rpc("tools/call", r#""name":"world","arguments":{"action":"get_time"},"#))
+        let absent = answer(hub, rpc("tools/call", r#""name":"world","arguments":{"action":"get_time"},"#), "")
         assert absent.body.contains("World not available")
     }
 }
@@ -202,8 +202,8 @@ test "an old pack is refused before it gets a task that it does not know" {
 }
 
 test "images follow the text of a result" {
-    let done = Outcome { success: true, message: "ok", images: ["QUJD"] }
-    let content = std.json.Cursor.new(tool_reply("1", done).body.clone()).field("result")?.field("content")?
+    let fields = tool_reply(Delivery { envelope: r#"{"success":true}"#, images: ["QUJD"] }, false)
+    let content = std.json.Cursor.new("{$fields}").field("content")?
     assert (content.next_elem()? ?? std.json.Cursor.new("{}")).field("type")?.as_str()? == "text"
     let image = content.next_elem()? ?? std.json.Cursor.new("{}")
     assert image.field("type")?.as_str()? == "image" && image.field("data")?.as_str()? == "QUJD"

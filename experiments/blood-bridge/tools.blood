@@ -23,6 +23,8 @@ pub struct Outcome {
     /// `unknown` when the pack took the work but never confirmed it.
     pub outcome: str = ""
     pub retryable: Option<bool> = .None
+    /// Its share of [[State.sequence_bytes]], which whoever delivers the result gives back.
+    pub held: u64 = 0
 }
 
 /// A failure the caller must not blindly repeat.
@@ -71,6 +73,9 @@ fn Answer.read(raw: str) -> Answer fails { std.json.Bad } {
     }
 }
 
+/// The ID of the task that the reply is for.
+fn Answer.id(a: Answer) -> str { text_member(std.json.Cursor.new(a.raw), "id") ?? "" }
+
 /// The members of the reply's data, none when it is `null`.
 fn Answer.fields(a: Answer) -> Fields fails { std.json.Bad } {
     let found = Fields {}
@@ -98,7 +103,7 @@ fn ask(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std
     let raw = try { run_task(hub, fields)? } catch {
         NotConnected {} => fail not_connected(label),
         Busy {} => fail too_busy(label),
-        NoAnswer { sent, lost } => fail unanswered(label, NoAnswer { sent, lost }),
+        NoAnswer { sent, lost, why } => fail unanswered(label, NoAnswer { sent, lost, why }),
     }
     read_answer(label, raw)?
 }
@@ -109,7 +114,7 @@ fn ask_on(hub: Shared<Mutex<State>>, link: Link, label: str, fields: str) -> Ans
         NotConnected {} => fail not_connected(label),
         WorldChanged {} => fail not_started("$label$WORLD_CHANGED", "WORLD_CHANGED", false),
         Busy {} => fail too_busy(label),
-        NoAnswer { sent, lost } => fail unanswered(label, NoAnswer { sent, lost }),
+        NoAnswer { sent, lost, why } => fail unanswered(label, NoAnswer { sent, lost, why }),
     }
     read_answer(label, raw)?
 }
@@ -124,21 +129,20 @@ fn not_connected(label: str) -> Outcome { not_started("${label}Pack not connecte
 fn too_busy(label: str) -> Outcome { failed("${label}Too many tasks are waiting for the pack. Retry later.") }
 
 fn unanswered(label: str, how: NoAnswer) -> Outcome {
-    let why = if how.lost { "The pack disconnected." } else { "The pack did not answer in time." }
     let code = if how.lost { "PACK_DISCONNECTED" } else { "PACK_TASK_TIMEOUT" }
-    if !how.sent { return not_started("$label$why It had not started the task.", code, true) }
-    Outcome { success: false, message: "$label$why The effect is unknown.", code, outcome: "unknown", retryable: .Some(false) }
+    if !how.sent { return not_started("$label${how.why}", code, true) }
+    Outcome { success: false, message: "$label${how.why}", code, outcome: "unknown", retryable: .Some(false) }
 }
 
 /// Reads the pack's reply, unless it says that the task did not run or that its result is gone.
 fn read_answer(label: str, raw: str) -> Answer fails { Outcome } {
     let got = Answer.read(raw) catch { std.json.Bad { .. } => fail failed("$label$BAD_RESULT") }
     let reply = std.json.Cursor.new(raw)
-    if is_set(reply, "notStarted") { fail not_started("$label${got.message}", "PACK_BATCH_INTERRUPTED", false) }
+    if is_set(reply, "notStarted") { fail not_started("$label${with_receipt(got.message, got.id())}", "PACK_BATCH_INTERRUPTED", false) }
     if is_set(reply, "detailUnavailable") {
         fail Outcome {
             success: false
-            message: "$label$RESULT_GONE"
+            message: "$label${with_receipt(RESULT_GONE, got.id())}"
             code: "RESULT_DETAIL_UNAVAILABLE"
             outcome: "unknown"
             retryable: .Some(false)
@@ -480,12 +484,12 @@ fn find_outcome(got: Answer, kind: str, now: i64) -> Outcome fails { std.json.Ba
     Outcome { success: complete, message, data: data.json(), code: if complete { "" } else { "TOOL_ERROR" } }
 }
 
-/// Runs a tool, or answers `None` when no tool has that name.
-pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) -> Option<Outcome>
+/// Runs a tool for the controller `caller`, or answers `None` when no tool has that name.
+pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor, caller: str) -> Option<Outcome>
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     let raw = args.raw() catch { std.json.Bad { .. } => fail BadArgs { why: "arguments: Invalid JSON" } }
-    let .Some(result) = run_tool(hub, name, read_args(raw, "arguments")?)? else { return .None }
+    let .Some(result) = run_tool(hub, name, read_args(raw, "arguments")?, caller)? else { return .None }
     let told = result.clone()
     if !told.success { told.message = with_hint(told.message) }
     .Some(told)
@@ -493,7 +497,7 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor) ->
 
 /// [[call_tool]] without the advice on failures. A tool checks its arguments before it looks for a
 /// pack, so on a hub without one this only checks them. Sequences rely on that.
-fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields) -> Option<Outcome>
+fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: str) -> Option<Outcome>
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     let result = try {
@@ -507,7 +511,7 @@ fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields) -> Option<Outco
             "look" => look(hub, given)?,
             "scan" => {
                 let text = given.json()
-                scan(hub, std.json.Cursor.new(text))?
+                scan(hub, std.json.Cursor.new(text), caller)?
             },
             "entities" => entities(hub, given)?,
             "biome" => biome(hub, given)?,
@@ -519,7 +523,7 @@ fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields) -> Option<Outco
             "camera" => camera(hub, given)?,
             "batch" => batch(hub, given)?,
             "jobs" => jobs(hub, given)?,
-            "sequence" => sequence(hub, given)?,
+            "sequence" => sequence(hub, given, caller)?,
             _ => return .None,
         }
     } catch {

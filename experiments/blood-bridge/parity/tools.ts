@@ -18,6 +18,7 @@ import {
 import { FakePack } from "../../../tests/helpers/fake-pack.js";
 import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
 import { startHarness } from "../../../tests/helpers/harness.js";
+import { hideReceipts, keptResult } from "./delivery.js";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type JsonObject = { [key: string]: Json };
@@ -39,6 +40,8 @@ interface Outcome {
   /** Set when the arguments were refused. */
   invalid?: string;
   envelope?: JsonObject;
+  /** What the reply held of a result that was kept, without its address. */
+  short?: JsonObject;
   tasks: JsonObject[];
 }
 
@@ -52,7 +55,7 @@ interface Side {
 }
 
 /** Changes both outcomes so that the rest compares strictly, after checking the difference. */
-type Settle = (ts: Outcome, blood: Outcome, side: Side) => Promise<void> | void;
+type Settle = (ts: Outcome, blood: Outcome) => void;
 
 const INVALID_REPLY = "The pack returned an invalid result";
 
@@ -70,36 +73,6 @@ const KNOWN_DIFFERENCES = {
       assert(Math.abs(times[0]! - times[1]!) < 60_000);
       delete a!["connectedAt"];
       delete b!["connectedAt"];
-    },
-  },
-  largeResultInline: {
-    reason:
-      "Blood has no MCP resources, so it sends results over 32 KB inline. The retained TypeScript result must hold the same data.",
-    settle: async (ts, _blood, side) => {
-      const delivery = ts.envelope?.["delivery"] as JsonObject | undefined;
-      assert.equal(delivery?.["data"], "resource");
-      assert.equal(ts.envelope?.["data"], undefined);
-      ts.envelope = await readRetained(side, words(delivery["uri"]));
-      hideTimestamp(side, ts.envelope, Date.now() - 60_000);
-    },
-  },
-  noReceipt: {
-    reason:
-      "Blood keeps no operation receipts and cannot name one, so only the wording of a timeout differs.",
-    settle: (ts, blood) => {
-      const before = /^((?:\w+ )*error: )?/;
-      const [a, b] = [ts, blood].map((o) => words(o.envelope?.["message"]));
-      assert.match(
-        a!,
-        /Task timed out \(10000ms\); outcome unknown: \w+\. Reconcile receipt: minecraft:\/\/operations\//
-      );
-      assert.match(
-        b!,
-        /The pack did not answer in time\. The effect is unknown\.$/
-      );
-      assert.equal(before.exec(a!)![0], before.exec(b!)![0]);
-      delete ts.envelope!["message"];
-      delete blood.envelope!["message"];
     },
   },
   noPortInMessage: {
@@ -507,7 +480,7 @@ async function rpc(side: Side, method: string, params: string): Promise<Json> {
   return reply.result;
 }
 
-/** Joins the pages of a result that the TypeScript bridge kept as a resource. */
+/** Joins the pages of a result that a bridge kept as a resource. */
 async function readRetained(side: Side, index: string): Promise<JsonObject> {
   const read = async (uri: string) => {
     const result = (await rpc(
@@ -561,7 +534,7 @@ async function call(side: Side, c: Case): Promise<Outcome> {
 
   hideGroup(side, tasks, before);
 
-  const envelope = result.structuredContent;
+  let envelope = result.structuredContent;
   if (!envelope) {
     assert.equal(result.isError, true, `${side.name} gave no result object`);
     const text = result.content[0]!.text;
@@ -571,6 +544,9 @@ async function call(side: Side, c: Case): Promise<Outcome> {
   }
   assert.deepEqual(JSON.parse(result.content[0]!.text), envelope);
   assert.equal(result.isError, envelope["success"] !== true);
+  const kept = keptResult(envelope);
+  if (kept) envelope = await readRetained(side, kept.uri);
+  envelope = hideReceipts(envelope, ids as string[]);
   hideTimestamp(side, envelope, started);
   // A spawn that was refused before the pack heard of it names a group too.
   const named = (envelope["data"] as JsonObject | undefined)?.["group_id"];
@@ -596,7 +572,7 @@ async function call(side: Side, c: Case): Promise<Outcome> {
     );
     data["id"] = "TASK";
   }
-  return { envelope, tasks };
+  return { envelope, ...(kept ? { short: kept.short } : {}), tasks };
 }
 
 /** Checks that a result's timestamp, if it has one, is from this call. Then hides it. */
@@ -762,8 +738,7 @@ async function compareTools(ts: Side, blood: Side): Promise<number> {
     const [full, part] = [other, tool].map(
       (t) => (t["outputSchema"] as { properties: JsonObject }).properties
     );
-    const { error: _error, delivery: _delivery, ...rest } = full!;
-    assert.deepEqual(part, rest, `${name}: result schema`);
+    assert.deepEqual(part, full, `${name}: result schema`);
   }
   return ours.length;
 }
@@ -859,7 +834,7 @@ const worldCases: Case[] = [
   fails(
     "world",
     { action: "send_message", message: "hi" },
-    { script: only("cmd", "silence"), known: "noReceipt" }
+    { script: only("cmd", "silence") }
   ),
   ...invalid(
     "world",
@@ -946,7 +921,7 @@ const effectsCases: Case[] = [
   fails(
     "effects",
     { op: "clear", player: "Gaby" },
-    { script: only("effectOp", "silence"), known: "noReceipt" }
+    { script: only("effectOp", "silence") }
   ),
   ...invalid(
     "effects",
@@ -1234,11 +1209,7 @@ const queryCases: Case[] = [
     op: "get_many",
     locations: [{ x: -30000000, y: -64, z: 30000000 }],
   }),
-  ok(
-    "block_query",
-    { op: "get_many", locations: line(512) },
-    { known: "largeResultInline" }
-  ),
+  ok("block_query", { op: "get_many", locations: line(512) }, {}),
   manyWith([sample(p2), sample(p0), sample(p1)], "success"),
   manyWith([sample(p0)]),
   manyWith([]),
@@ -1303,7 +1274,7 @@ const queryCases: Case[] = [
       to: { x: 215, y: 15, z: 215 },
       blockType: "air",
     },
-    { known: "largeResultInline" }
+    {}
   ),
   fails(
     "block_query",
@@ -2299,9 +2270,7 @@ const persistentCases: Case[] = [
 
   // The limit counts bytes: of a string as it is, and of anything else as JSON.
   ok("persistent_data", store("set", { key: "big", value: "x".repeat(LIMIT) })),
-  ok("persistent_data", store("get", { key: "big" }), {
-    known: "largeResultInline",
-  }),
+  ok("persistent_data", store("get", { key: "big" }), {}),
   ok(
     "persistent_data",
     store("set", { key: "big", value: "é".repeat(LIMIT / 2) })
@@ -2458,19 +2427,17 @@ const slowCases: Case[] = [
   fails(
     "blocks",
     { action: "set_block", ...at, block_id: "stone" },
-    { script: only("blockWriteOp", "silence"), known: "noReceipt" }
+    { script: only("blockWriteOp", "silence") }
   ),
   ...[
     { action: "get_location" },
     { action: "teleport", x: 1, y: 2, z: 3 },
     { action: "send_message", message: "hi" },
-  ].map((args) =>
-    fails("player", args, { script: () => "silence", known: "noReceipt" })
-  ),
+  ].map((args) => fails("player", args, { script: () => "silence" })),
   fails(
     "persistent_data",
     { op: "set", scope: "world", key: "k", value: 1 },
-    { script: () => "silence", known: "noReceipt" }
+    { script: () => "silence" }
   ),
   ...[
     { statusCode: undefined as never, data: [] },
@@ -2494,16 +2461,16 @@ const playerCountCases = (found: boolean): Case[] =>
 
 /** Lost answers, which take the ten-second timeout. */
 const slowEntityCases: Case[] = [
-  fails("entities", spawn(), { ...entityReply("silence"), known: "noReceipt" }),
+  fails("entities", spawn(), { ...entityReply("silence") }),
   fails(
     "entities",
     { op: "remove", closest: 1 },
-    { ...entityReply("silence"), known: "noReceipt" }
+    { ...entityReply("silence") }
   ),
   fails(
     "entities",
     { op: "group_remove", group_id: uuid },
-    { ...entityReply("silence"), known: "noReceipt" }
+    { ...entityReply("silence") }
   ),
   // The area may exist although its answer got lost, so it is removed.
   ok("entities", spawn(), {
@@ -2512,14 +2479,9 @@ const slowEntityCases: Case[] = [
         ? "silence"
         : undefined,
   }),
-  fails(
-    "biome",
-    { op: "get", ...at },
-    { ...biomeReply("silence"), known: "noReceipt" }
-  ),
+  fails("biome", { op: "get", ...at }, { ...biomeReply("silence") }),
   fails("biome", locate("mesa"), {
     ...locateReply("silence"),
-    known: "noReceipt",
   }),
 ];
 /** A tile of the closer look gets no answer. The next locate must not wait for it. */
@@ -2529,7 +2491,6 @@ const lostTileCases: Case[] = [
       task.type === "biomeOp" && task.op === "locate" && task.location!.z !== 0
         ? "silence"
         : undefined,
-    known: "noReceipt",
   }),
   ok("biome", locate("mesa", { x: 300 })),
 ];
@@ -3133,7 +3094,7 @@ async function compare(
         assert.equal(kind, c.expect, `TypeScript: ${JSON.stringify(a)}`);
       kinds[kind]++;
       if (c.known) {
-        await KNOWN_DIFFERENCES[c.known].settle(a, b, ts);
+        KNOWN_DIFFERENCES[c.known].settle(a, b);
         seenDifferences.set(c.known, (seenDifferences.get(c.known) ?? 0) + 1);
       }
       if (a.invalid && b.invalid)

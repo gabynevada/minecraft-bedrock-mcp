@@ -1,0 +1,97 @@
+/// Times what `survey-speed.ts` sends: the analysis of a scan and its drawings. Not part of the
+/// bridge.
+namespace bridge.parity.survey_speed
+
+fn read_names(mut i: bridge.parity.Input) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..i.word() { out.push(i.text()) }
+    out
+}
+
+/// The ground and what to look for on it.
+struct Land { surface: bridge.Surface, area: bridge.Bounds, wish: bridge.SiteWish }
+
+fn Land.read(mut i: bridge.parity.Input) -> Land {
+    let (width, depth) = (i.int(), i.int())
+    let names = read_names(mut i)
+    let columns: Vec<bridge.Column> = []
+    for _ in 0..width * depth {
+        columns.push(bridge.Column { block: i.int().to_u16(), y: i.int().to_i16(), ground: i.int().to_u16(), ground_y: i.int().to_i16() })
+    }
+    let size = bridge.Footprint { width: i.int(), depth: i.int(), height: i.int() }
+    let area = bridge.Bounds { min: bridge.render.Cell { x: 0, y: 0, z: 0 }, max: bridge.render.Cell { x: width - 1, y: 0, z: depth - 1 } }
+    Land {
+        surface: bridge.Surface { x: 0, z: 0, width, depth, columns, names }
+        area
+        wish: bridge.SiteWish { size, reference: .None, side: "", setback: 0 }
+    }
+}
+
+fn Land.survey(l: Land) -> str {
+    let found = bridge.survey_ground(l.surface, l.area, .Some(bridge.SiteWish { size: l.wish.size, reference: .None, side: "", setback: 0 }))
+    "${found.candidates_json()}${found.sites_json()}"
+}
+
+fn Land.draw(l: Land, view: bridge.render.ViewName) -> u64 {
+    let b = bridge.render.TerrainBounds { x: 0, z: 0, x2: l.area.max.x, z2: l.area.max.z }
+    let input = bridge.render.TerrainViewInput { bounds: b, columns: l.surface.terrain_columns(), views: [view] }
+    bridge.render.to_base64(bridge.render.render_terrain_views(input)[0].png).len()
+}
+
+fn read_volume(mut i: bridge.parity.Input) -> bridge.render.Volume {
+    let size = bridge.render.Cell { x: i.int(), y: i.int(), z: i.int() }
+    let palette = read_names(mut i).map({ id => bridge.render.BlockKind { id: id.clone() } })
+    let indices: Vec<u16> = []
+    for _ in 0..size.x * size.y * size.z { indices.push(i.int().to_u16()) }
+    bridge.render.Volume { origin: bridge.render.Cell { x: 0, y: 0, z: 0 }, size, indices, palette }
+}
+
+fn check(v: bridge.render.Volume) -> str {
+    let top = bridge.render.Cell { x: v.size.x - 1, y: v.size.y - 1, z: v.size.z - 1 }
+    let box = bridge.Bounds { min: v.origin, max: top }
+    let ask = bridge.SiteAsk { bounds: bridge.Bounds { min: bridge.render.Cell { x: 0, y: 1, z: 0 }, max: top } }
+    "{${ask.check(v, box).fields(ask.bounds, box)}}"
+}
+
+fn plan(v: bridge.render.Volume) -> str {
+    let t = bridge.VolumeText.of(v, v.size.y)
+    "${t.cross_section()}\n${t.plans()}"
+}
+
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let i = bridge.parity.Input { data }
+    let out = std.bytes.Bytes.new()
+    while i.at < i.data.len() {
+        let kind = i.byte()
+        let warmup = i.word()
+        let rounds = i.word()
+        if kind == 'L' {
+            let land = Land.read(mut i)
+            bridge.parity.put_blob(mut out, land.survey())
+            bridge.parity.put_blob(mut out, bridge.surface_maps(land.surface, .None))
+            bridge.parity.build_speed.sample(mut out, warmup, rounds) { land.survey().len() }
+            bridge.parity.build_speed.sample(mut out, warmup, rounds) { bridge.surface_maps(land.surface, .None).len() }
+            bridge.parity.build_speed.sample(mut out, warmup, rounds) { land.draw(.Top) }
+            bridge.parity.build_speed.sample(mut out, warmup, rounds) { land.draw(.Iso) }
+        } else {
+            let v = read_volume(mut i)
+            bridge.parity.put_blob(mut out, check(v))
+            bridge.parity.put_blob(mut out, plan(v))
+            bridge.parity.build_speed.sample(mut out, warmup, rounds) { check(v).len() }
+            bridge.parity.build_speed.sample(mut out, warmup, rounds) { plan(v).len() }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("speed: $kind $path")
+            return 1
+        },
+    }
+    0
+}

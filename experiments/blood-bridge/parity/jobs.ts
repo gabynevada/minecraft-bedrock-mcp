@@ -19,7 +19,6 @@ import type { JobOperation } from "../../../src/jobs/protocol.js";
 import { option } from "./harness.js";
 import {
   GENERATION,
-  hideReceipts,
   random,
   readRetained,
   rpc,
@@ -32,6 +31,7 @@ import {
   type Setup,
   type Side,
 } from "./two-bridges.js";
+import { hideReceipts, keptResult } from "./delivery.js";
 
 const PARTS = ["requests", "streams", "spawns", "lost", "random"] as const;
 type Part = (typeof PARTS)[number];
@@ -59,6 +59,8 @@ interface Result {
   /** Set when the arguments were refused. */
   invalid?: string;
   envelope?: JsonObject;
+  /** What came at once when the whole result was kept as a resource. */
+  short?: JsonObject;
   tasks: JsonObject[];
   /** When each task arrived, in milliseconds after the call. */
   times: number[];
@@ -84,19 +86,6 @@ const KNOWN: Record<
     settle: (ts: Result, blood: Result) => void;
   }
 > = {
-  noReceipt: {
-    reason:
-      "Blood keeps no operation receipts and cannot name one, so a missing answer is worded differently. The outcome, the code and the kind of loss must match.",
-    parts: ["requests", "spawns", "lost", "random"],
-    applies: (ts) =>
-      JSON.stringify(ts.envelope ?? null).includes("minecraft://operations/"),
-    settle: (ts, blood) => {
-      [ts.envelope, blood.envelope] = hideReceipts(
-        ts.envelope!,
-        blood.envelope!
-      );
-    },
-  },
   needsPlayer: {
     reason:
       "Jobs of kind `agent`, blueprints, and the operations `agent` and `build` need managed players, which Blood does not have. It says so and sends nothing.",
@@ -124,16 +113,9 @@ const KNOWN: Record<
       const start = /^Invalid \S+ step: /.exec(messageOf(ts))![0];
       assert(messageOf(blood).startsWith(start), messageOf(blood));
       ts.envelope!["message"] = blood.envelope!["message"] = start;
+      // The list of problems can be so long that the result is kept.
+      delete ts.short;
       assert.deepEqual([ts.tasks, blood.tasks], [[], []]);
-    },
-  },
-  largeResultInline: {
-    reason:
-      "Blood has no MCP resources, so it sends results over 32 KB inline. The retained TypeScript result must hold the same.",
-    parts: ["requests", "random"],
-    applies: (ts) => ts.envelope?.["delivery"] !== undefined,
-    settle: () => {
-      throw new Error("call() has already fetched the retained result");
     },
   },
   halfCharacter: {
@@ -342,13 +324,15 @@ async function call(side: Side, c: Case, args: string, ids: JobIds) {
   }
   assert.deepEqual(JSON.parse(reply.content[0]!.text), envelope);
   assert.equal(reply.isError, envelope["success"] !== true);
-  const delivery = envelope["delivery"] as JsonObject | undefined;
-  if (delivery) {
-    assert.equal(side.name, "TypeScript");
-    ({ envelope } = await readRetained(side, delivery["uri"] as string));
-    note("largeResultInline");
-  }
-  result.envelope = settleValues(envelope, started, ids, made) as JsonObject;
+  const kept = keptResult(envelope);
+  if (kept) ({ envelope } = await readRetained(side, kept.uri));
+  const settled = (value: JsonObject) =>
+    hideReceipts(
+      settleValues(value, started, ids, made) as JsonObject,
+      seen.map(({ task }) => task.id)
+    );
+  result.envelope = settled(envelope);
+  if (kept) result.short = settled(kept.short);
   return result;
 }
 
@@ -367,7 +351,6 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
   for (const [name, { applies, settle }] of Object.entries(KNOWN)) {
     const wanted = c.known?.includes(name) ?? false;
     if (!wanted && !(ts.envelope && applies?.(ts, blood))) continue;
-    if (name === "largeResultInline") continue;
     settle(ts, blood);
     note(name);
   }
@@ -377,6 +360,7 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
     return assert.deepEqual([ts.tasks, blood.tasks], [[], []], "a task ran");
   assert.deepEqual(blood.tasks, ts.tasks, "tasks");
   assert.deepEqual(blood.envelope, ts.envelope, "result");
+  assert.deepEqual(blood.short, ts.short, "short result");
   for (const [i, time] of blood.times.entries())
     assert(
       Math.abs(time - ts.times[i]!) < LEEWAY + i * TASK_LEEWAY,

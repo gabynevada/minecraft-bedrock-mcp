@@ -21,7 +21,6 @@ import {
   type JsonObject,
   type Pair,
   plainSchema,
-  readRetained,
   type Result,
   rpc,
   type Script,
@@ -44,31 +43,6 @@ interface Case {
 }
 
 const KNOWN = {
-  noReceipt: {
-    reason:
-      "Blood keeps no operation receipts and cannot name one, so only the reason for a missing answer is worded differently.",
-    settle: (ts: Result, blood: Result) => {
-      const [a, b] = [ts, blood].map((o) => o.envelope!["message"] as string);
-      const [left, right] = [
-        /(?:Task timed out \(10000ms\); outcome unknown: \w+|Pack disconnected: [\w ]+)\. Reconcile receipt: minecraft:\/\/operations\/[\w-]+/,
-        /(?:The pack did not answer in time|The pack disconnected)\. The effect is unknown\./,
-      ];
-      assert.match(a!, left!);
-      assert.match(b!, right!);
-      ts.envelope!["message"] = a!.replace(left!, "NO ANSWER");
-      blood.envelope!["message"] = b!.replace(right!, "NO ANSWER");
-    },
-  },
-  largeResultInline: {
-    reason:
-      "Blood has no MCP resources, so it sends results over 32 KB inline. The retained TypeScript result must hold the same data.",
-    settle: async (ts: Result, _blood: Result, side: Side) => {
-      const delivery = ts.envelope!["delivery"] as JsonObject;
-      assert.equal(delivery["data"], "resource");
-      assert.equal(ts.envelope!["data"], undefined);
-      ts.envelope = await readRetained(side, delivery["uri"] as string);
-    },
-  },
   lastSigma: {
     reason:
       "JavaScript writes a capital sigma at the end of a word as ς in lower case, Blood as σ. No block has such a name.",
@@ -99,7 +73,7 @@ const KNOWN = {
   string,
   {
     reason: string;
-    settle: (ts: Result, blood: Result, side: Side) => Promise<void> | void;
+    settle: (ts: Result, blood: Result) => void;
   }
 >;
 
@@ -639,7 +613,6 @@ const batchCases: Case[] = [
       make("line", { x2: 57, y2: 121, z2: 57, material: longName(length) }),
       {
         script: batch(receipts([{ success: false, error: "No such block" }])),
-        known: "largeResultInline",
       }
     )
   ),
@@ -667,12 +640,11 @@ const slowCases: Case[] = [
   fails(big, { script: failing(Infinity) }),
   ok(big, { script: failing(1) }),
   // The first try gets no answer.
-  fails(box, { script: batch("silence"), known: "noReceipt" }),
-  fails(big, { script: batch("silence"), known: "noReceipt" }),
-  fails(big, { script: batch("silence", 1), known: "noReceipt" }),
+  fails(box, { script: batch("silence") }),
+  fails(big, { script: batch("silence") }),
+  fails(big, { script: batch("silence", 1) }),
   fails(make("line", { x2: 20, y2: 84, z2: 9 }), {
     script: batch("silence"),
-    known: "noReceipt",
   }),
   // The ticking area gets no answer, so it may exist and is removed.
   ok(big, {
@@ -691,12 +663,11 @@ const slowCases: Case[] = [
         : undefined,
   }),
   // The connection is lost, in one task and in several.
-  fails(box, { script: batch("restart"), known: "noReceipt" }),
-  fails(big, { script: batch("restart"), known: "noReceipt" }),
-  fails(big, { script: batch("restart", 1), known: "noReceipt" }),
+  fails(box, { script: batch("restart") }),
+  fails(big, { script: batch("restart") }),
+  fails(big, { script: batch("restart", 1) }),
   fails(make("line", { x2: 20, y2: 84, z2: 9 }), {
     script: batch("restart"),
-    known: "noReceipt",
   }),
   // The same with nothing but receipts before it, so no block is in doubt.
   fails(box, {
@@ -795,14 +766,14 @@ const singleSlowCases: Case[] = [
         : undefined,
   }),
   // A lost answer keeps the counts from before it.
-  fails(box, { script: write("silence"), known: "noReceipt" }),
-  fails(box, { script: write("silence", 3), known: "noReceipt" }),
-  fails(big, { script: write("silence", 70), known: "noReceipt" }),
+  fails(box, { script: write("silence") }),
+  fails(box, { script: write("silence", 3) }),
+  fails(big, { script: write("silence", 70) }),
   // No counts at all, which leaves an estimate.
   ok(box, {
     script: (task) => (task.type === "blockWriteOp" ? {} : undefined),
   }),
-  fails(box, { script: write("restart", 2), known: "noReceipt" }),
+  fails(box, { script: write("restart", 2) }),
 ];
 
 const offlineCases: Case[] = [
@@ -952,11 +923,12 @@ async function compare(
         );
       kinds[kind]++;
       if (c.known) {
-        await KNOWN[c.known].settle(a, b, ts);
+        KNOWN[c.known].settle(a, b);
         seenKnown.set(c.known, (seenKnown.get(c.known) ?? 0) + 1);
       }
       if (a.invalid) assert.deepEqual(a.tasks, [], "a task was sent");
       assert.deepEqual(b.envelope, a.envelope);
+      assert.deepEqual(b.short, a.short);
       assert.equal(b.invalid, a.invalid);
       // Text compares fast and shows the order of members too.
       if (JSON.stringify(b.tasks) !== JSON.stringify(a.tasks))

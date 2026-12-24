@@ -1,156 +1,21 @@
-/// The `scan` tool: `inspect` with explicit bounds. Ported from `src/tools/core/scan.ts` and
-/// `src/utils/render/volume-ascii.ts`. It keeps no snapshots, so its results name none.
+/// The `scan` tool: `survey`, `inspect` and `validate_site`. Ported from `src/tools/core/scan.ts`.
 namespace bridge
 
-const SCAN_ABOUT: str = "Inspect the blocks and entities in an explicit volume. Overworld only; inclusive integer bounds, at most 32768 cells. The result is an observation, not a building identity or a site clearance check."
-const SCAN_SCHEMA: str = r##"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"action":{"type":"string","const":"inspect"},"dimension":{"type":"string","const":"minecraft:overworld"},"render":{"type":"object","properties":{"views":{"minItems":1,"maxItems":4,"type":"array","items":{"type":"string","enum":["top","iso","iso_se","iso_sw","iso_ne","iso_nw","north","south","east","west"]}},"cut_y":{"type":"integer","minimum":-64,"maximum":319},"format":{"type":"string","enum":["image","text"]}},"additionalProperties":false},"bounds":{"type":"object","properties":{"min":{"$ref":"#/$defs/point"},"max":{"$ref":"#/$defs/point"}},"required":["min","max"],"additionalProperties":false}},"required":["action","bounds"],"additionalProperties":false,"$defs":{"point":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false}}}"##
-const MAX_XZ: i64 = 30_000_000
-const MAX_SAFE: f64 = 9007199254740991.0
-/// The most materials and kinds of entity that a result lists.
-const MAX_LISTED: u64 = 12
 const MAX_ENTITIES: u64 = 64
 
-fn entry_for_scan() -> str { tool_entry("scan", SCAN_ABOUT, SCAN_SCHEMA, true) }
-
-// Arguments
-
-struct ScanArgs {
-    bounds: Bounds
-    /// Distinct view names, in the order given.
-    views: Vec<str>
-    cut_y: Option<i64>
-    text: bool
-}
-
-/// What is wrong with the arguments. The TypeScript schema is a union, so it describes a mistake
-/// only when everything has the right type; for anything else it says "Invalid input".
-struct Problems { wrong_type: bool = false, details: Vec<str> = [] }
-
-fn Problems.note(mut p: Problems, path: str, message: str) {
-    p.details.push(if path.len() > 0 { "$path: $message" } else { message.clone() })
-}
-
-fn one_of(name: str, names: [str]) -> bool {
-    for n in names { if n == name { return true } }
-    false
-}
-
-/// Notes every member of `v` that is not in `known`.
-fn Problems.only(mut p: Problems, v: std.json.Value, known: [str], path: str) {
-    let extra: Vec<str> = []
-    if v is .Object { keys, .. } {
-        for i in 0..keys.len() {
-            let quoted = "\"${keys[i]}\""
-            if !one_of(keys[i], known) && !extra.contains(quoted) { extra.push(move quoted) }
-        }
-    }
-    if extra.len() == 0 { return }
-    p.note(path, "Unrecognized key${if extra.len() > 1 { "s" } else { "" }}: ${std.text.join(extra, ", ")}")
-}
-
-fn Problems.integer(mut p: Problems, given: Option<view std.json.Value>, path: str, low: i64, high: i64) -> i64 {
-    let n: f64 = if given is .Some(v) { v.as_f64() ?? std.f64.NAN } else { std.f64.NAN }
-    if !std.f64.is_finite(n) || std.f64.trunc(n) != n {
-        p.wrong_type = true
-        return 0
-    }
-    if n > MAX_SAFE { p.note(path, "Too big: expected int to be <=9007199254740991") }
-    if n < -MAX_SAFE { p.note(path, "Too small: expected int to be >=-9007199254740991") }
-    if n < low.to_f64() { p.note(path, "Too small: expected number to be >=$low") }
-    if n > high.to_f64() { p.note(path, "Too big: expected number to be <=$high") }
-    if n < low.to_f64() || n > high.to_f64() { 0 } else { n.to_i64() }
-}
-
-fn Problems.point(mut p: Problems, box: std.json.Value, corner: str) -> render.Cell {
-    let path = "bounds.$corner"
-    let .Some(v) = box.get_view(corner) else {
-        p.wrong_type = true
-        return render.Cell { x: 0, y: 0, z: 0 }
-    }
-    let x = p.integer(v.get_view("x"), "$path.x", -MAX_XZ, MAX_XZ)
-    let y = p.integer(v.get_view("y"), "$path.y", MIN_Y, MAX_Y)
-    let z = p.integer(v.get_view("z"), "$path.z", -MAX_XZ, MAX_XZ)
-    p.only(v, ["x", "y", "z"], path)
-    render.Cell { x, y, z }
-}
-
-const VIEWS: [str; 10] = ["top", "iso", "iso_se", "iso_sw", "iso_ne", "iso_nw", "north", "south", "east", "west"]
-
-fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
-
-fn is_text(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(found) { found.is_str() } else { false } }
-
-/// Reads the `render` object into `args`.
-fn Problems.render(mut p: Problems, v: std.json.Value, mut args: ScanArgs) {
-    if !v.is_object() {
-        p.wrong_type = true
-        return
-    }
-    if v.get_view("views") is .Some(list) {
-        if !list.is_array() { p.wrong_type = true }
-        args.views = []
-        for i in 0..list.len() {
-            let .Some(item) = list.at_view(i) else { break }
-            let name = item.as_str() ?? ""
-            if !one_of(name, VIEWS) { p.wrong_type = true }
-            if !args.views.contains(name) { args.views.push(move name) }
-        }
-        if list.is_array() && list.len() < 1 { p.note("render.views", "Too small: expected array to have >=1 items") }
-        if list.len() > 4 { p.wrong_type = true }
-    }
-    if v.get_view("cut_y") is .Some(cut) { args.cut_y = .Some(p.integer(.Some(cut), "render.cut_y", MIN_Y, MAX_Y)) }
-    if v.get_view("format") is .Some(_) {
-        match text_of(v, "format") {
-            "text" => args.text = true,
-            "image" | "plans" => {},
-            _ => p.wrong_type = true,
-        }
-    }
-    p.only(v, ["views", "cut_y", "format"], "render")
-}
-
-/// Says no to what only the TypeScript bridge supports.
-fn refuse_unsupported(v: std.json.Value) fails { BadArgs } {
-    match text_of(v, "action") {
-        "survey" | "validate_site" => fail BadArgs { why: "action: this experiment supports inspect" },
-        _ => {},
-    }
-    if v.get_view("snapshot_id") is .Some(_) && v.get_view("bounds") is .None {
-        fail BadArgs { why: "snapshot_id: this experiment keeps no snapshots; pass bounds" }
-    }
-    if v.get_view("render") is .Some(r) {
-        if text_of(r, "format") == "plans" { fail BadArgs { why: "render.format: this experiment supports image and text" } }
-    }
-}
-
-fn read_scan_args(given: std.json.Cursor) -> ScanArgs fails { BadArgs } {
-    let v = try { std.json.Value.parse_bytes(given.raw()?)? } catch { std.json.Bad { .. } => fail BadArgs { why: "Invalid input" } }
-    refuse_unsupported(v)?
-    let p = Problems {}
-    if text_of(v, "action") != "inspect" { p.wrong_type = true }
-    if v.get_view("dimension") is .Some(_) && text_of(v, "dimension") != "minecraft:overworld" { p.wrong_type = true }
-    let origin = render.Cell { x: 0, y: 0, z: 0 }
-    let args = ScanArgs { bounds: Bounds { min: origin, max: origin }, views: ["iso"], cut_y: .None, text: false }
-    if v.get_view("render") is .Some(r) { p.render(r, mut args) }
-    if v.get_view("bounds") is .Some(b) {
-        let min = p.point(b, "min")
-        let max = p.point(b, "max")
-        args.bounds = Bounds.of(min, max)
-        p.only(b, ["min", "max"], "bounds")
-    } else { p.wrong_type = true }
-    p.only(v, ["action", "dimension", "render", "bounds"], "")
-    // With a snapshot as well, the TypeScript schema cannot tell which source was meant.
-    if p.wrong_type || (is_text(v, "snapshot_id") && (v.get_view("candidate_id") is .None || is_text(v, "candidate_id"))) { fail BadArgs { why: "Invalid input" } }
-    if p.details.len() > 0 { fail BadArgs { why: std.text.join(p.details, ", ") } }
-    args
-}
-
-// Entities
+// ── Entities ───────────────────────────────────────────────────────────────
 
 /// An entity in the box, as the result shows it.
 struct Entity { kind: str, json: str, model: render.SceneEntity }
 
-struct Scene { entities: Vec<Entity> = [], truncated: bool = false }
+/// The entities in a box, and the player that the box was chosen for.
+struct Scene { entities: Vec<Entity> = [], truncated: bool = false, player: Option<render.ScenePlayer> = .None }
+
+/// Whether an entity is `player`, who has a marker already.
+fn Entity.is_marked(e: Entity, player: Option<render.ScenePlayer>) -> bool {
+    let .Some(p) = player else { return false }
+    e.kind == "minecraft:player" && (e.model.x - p.x).abs() < 0.5 && (e.model.y - p.y).abs() < 2.0 && (e.model.z - p.z).abs() < 0.5
+}
 
 fn read_entity(e: std.json.Cursor, b: Bounds) -> Option<Entity> fails { std.json.Bad } {
     let place = member(e, "location") ?? return .None
@@ -175,8 +40,8 @@ fn read_entity(e: std.json.Cursor, b: Bounds) -> Option<Entity> fails { std.json
 
 fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.raw()?) }
 
-/// Asks for the entities in and just around the box. A failure leaves the scene empty.
-fn read_scene(hub: Shared<Mutex<State>>, b: Bounds) -> Scene needs { std.sys.Clock } {
+/// Asks for the entities in and just around the box. After a failure there are none.
+fn read_scene(hub: Shared<Mutex<State>>, b: Bounds, player: Option<render.ScenePlayer>) -> Scene needs { std.sys.Clock } {
     let size = b.size()
     let (w, h, d) = (size.x.to_f64(), size.y.to_f64(), size.z.to_f64())
     let center = "{\"x\":${b.min.x.to_f64() + w / 2.0},\"y\":${b.min.y.to_f64() + h / 2.0},\"z\":${b.min.z.to_f64() + d / 2.0}}"
@@ -186,13 +51,13 @@ fn read_scene(hub: Shared<Mutex<State>>, b: Bounds) -> Scene needs { std.sys.Clo
     let task = "\"type\":\"entityOp\",\"op\":\"query\",\"sceneBounds\":{\"min\":{\"x\":${b.min.x},\"y\":${b.min.y - 2},\"z\":${b.min.z}},\"max\":{\"x\":${b.max.x + 1},\"y\":${b.max.y + 1},\"z\":${b.max.z + 1}}},\"location\":$center,\"maxDistance\":$reach"
     try {
         let answer = run_task(hub, task)?
-        if !succeeded(answer) { return Scene {} }
-        let scene = Scene {}
-        let data = member(std.json.Cursor.new(answer), "data") ?? return Scene {}
+        if !succeeded(answer) { return Scene { player } }
+        let scene = Scene { player }
+        let data = member(std.json.Cursor.new(answer), "data") ?? return scene
         if member(data, "truncated") is .Some(cut) { scene.truncated = cut.as_bool() ?? false }
         let list = member(data, "entities") ?? return scene
         while list.next_elem()? is .Some(e) {
-            if read_entity(e, b)? is .Some(found) { scene.entities.push(found.clone()) }
+            if read_entity(e, b)? is .Some(found) && !found.is_marked(player) { scene.entities.push(found.clone()) }
         }
         if scene.entities.len() > MAX_ENTITIES {
             scene.truncated = true
@@ -200,12 +65,12 @@ fn read_scene(hub: Shared<Mutex<State>>, b: Bounds) -> Scene needs { std.sys.Clo
         }
         scene
     } catch {
-        NotConnected {} | Busy {} | NoAnswer { .. } => Scene {},
-        std.json.Bad { .. } => Scene {},
+        NotConnected {} | Busy {} | NoAnswer { .. } => Scene { player },
+        std.json.Bad { .. } => Scene { player },
     }
 }
 
-// Text
+// ── Text ───────────────────────────────────────────────────────────────────
 
 struct Count { name: str, n: u64 }
 
@@ -213,6 +78,9 @@ struct Count { name: str, n: u64 }
 fn count_up(mut counts: Vec<Count>, name: str) {
     if counts.find_index({ c => c.name == name }) is .Some(i) { counts[i].n += 1 } else { counts.push(Count { name: name.clone(), n: 1 }) }
 }
+
+/// The most materials and kinds of entity that a result lists.
+const MAX_LISTED: u64 = 12
 
 fn sort_most_first(mut counts: Vec<Count>) { counts.sort_by({ a, b => b.n.cmp(a.n) }) }
 
@@ -263,185 +131,361 @@ fn iso_time(ms: i64) -> str {
     out
 }
 
-/// What a block means in a cross-section. Later cases win when one character covers several cells.
-@derive(Copy, std.Eq, std.Ord)
-enum Glyph { Open, Ground, Other, Light, Panel, Solid, Glass, Door, Unknown }
-
-fn Glyph.text(g: Glyph) -> str {
-    match g {
-        .Open => " ",
-        .Ground => ":",
-        .Other => "?",
-        .Light => "*",
-        .Panel => "=",
-        .Solid => "#",
-        .Glass => "G",
-        .Door => "D",
-        .Unknown => "!",
-    }
-}
-
-fn mentions(b: str, parts: [str]) -> bool {
-    for part in parts { if b.contains(part) { return true } }
-    false
-}
-
-/// The order matters: `trapdoor` is a door, and `stone_bricks` is built, not ground.
-fn classify(id: str) -> Glyph {
-    if render.is_air(id) { return .Open }
-    let b: view str = if id.starts_with("minecraft:") { id[10..] } else { id }
-    if b.contains("glass") { return .Glass }
-    if mentions(b, ["door", "fence_gate"]) { return .Door }
-    if mentions(b, ["slab", "stairs"]) { return .Panel }
-    if mentions(b, ["torch", "lantern", "glowstone", "lamp", "candle", "campfire", "shroomlight", "froglight"]) { return .Light }
-    let built = mentions(b, [
-        "plank", "log", "stripped", "stem", "brick", "concrete", "wool", "terracotta", "quartz", "copper", "iron_block",
-        "prismarine", "purpur", "polished", "chiseled", "cut_", "smooth_", "tile", "cobble", "nylium", "blackstone",
-        "deepslate_", "basalt", "sandstone", "fence", "pillar", "glazed",
-    ])
-    if built || b.ends_with("wall") { return .Solid }
-    match b {
-        "stone" | "grass_block" | "dirt" | "podzol" | "mycelium" | "moss_block" | "coarse_dirt" | "rooted_dirt" => .Ground,
-        "sand" | "red_sand" | "gravel" | "clay" | "water" | "flowing_water" | "lava" | "granite" | "diorite" => .Ground,
-        "andesite" | "tuff" | "calcite" | "bedrock" | "mud" | "deepslate" | "netherrack" | "end_stone" | "snow" => .Ground,
-        "snow_layer" | "ice" | "packed_ice" | "blue_ice" | "grass_path" | "dirt_path" => .Ground,
-        _ => .Other,
-    }
-}
-
-/// How much a cell tells about a building.
-fn Glyph.score(g: Glyph) -> i64 {
-    match g {
-        .Door => 6,
-        .Glass => 4,
-        .Solid | .Panel => 2,
-        _ => 0,
-    }
-}
-
-/// The z, from the origin, of the plane that shows the most. Planes near the middle win ties.
-fn best_plane(v: render.Volume, kinds: Vec<Glyph>, height: i64) -> i64 {
-    let mid = (v.size.z - 1).to_f64() / 2.0
-    let best = std.f64.NEG_INFINITY
-    let plane: i64 = 0
-    for z in 0..v.size.z {
-        let score: i64 = 0
-        for y in 0..height {
-            for x in 0..v.size.x { score += kinds[v.indices[v.slot(x, y, z)].to_u64()].score() }
-        }
-        let off = z.to_f64() - mid
-        let total = score.to_f64() - (if off < 0.0 { -off } else { off }) * 0.01
-        if total > best {
-            best = total
-            plane = z
+/// The surface blocks, most frequent first; ties keep the order of the columns.
+fn surface_counts(s: Surface) -> Vec<Count> {
+    let counts: Vec<Count> = []
+    let places: Vec<Option<u64>> = Vec.filled(s.names.len(), Option<u64>.None)
+    for c in s.columns {
+        if c.block == 0 { continue }
+        let k = c.block.to_u64() - 1
+        if places[k] is .Some(at) { counts[at].n += 1 } else {
+            places[k] = .Some(counts.len())
+            counts.push(Count { name: s.names[k].clone(), n: 1 })
         }
     }
-    plane
+    sort_most_first(mut counts)
+    counts
 }
 
-/// A vertical cut through the lowest `height` layers of `v`, seen from the south. Boxes wider than
-/// 64 cells show several cells as one character.
-fn cross_section(v: render.Volume, height: i64) -> str {
-    let kinds: Vec<Glyph> = [Glyph.Unknown]
-    for kind in v.palette { kinds.push(classify(kind.id)) }
-    let step = (std.num.max(v.size.x, v.size.z) + 63) / 64
-    let cut = best_plane(v, kinds, height)
-    let out: str = "CROSS-SECTION at z=${v.origin.z + cut}  (Y↑, +X→E)"
-    for down in 0..height {
-        let y = height - 1 - down
-        out.push("\ny")
-        std.text.push_pad_start(mut out, "${v.origin.y + y}", 5, std.text.Char(' '))
-        out.push(" ")
-        let from: i64 = 0
-        while from < v.size.x {
-            let best = Glyph.Open
-            for z in cut..std.num.min(cut + step, v.size.z) {
-                for x in from..std.num.min(from + step, v.size.x) {
-                    best = std.num.max(best, kinds[v.indices[v.slot(x, y, z)].to_u64()])
-                }
-            }
-            out.push(best.text())
-            from += step
-        }
+/// How deep the deepest water is, as far as the pack knows the ground below.
+fn water_depth(s: Surface) -> i64 {
+    let wet = s.names.map({ n => n.contains("water") })
+    let deepest: i64 = 0
+    for c in s.columns {
+        if c.block > 0 && c.ground > 0 && wet[c.block.to_u64() - 1] { deepest = std.num.max(deepest, (c.y - c.ground_y).to_i64()) }
+    }
+    deepest
+}
+
+/// How much was read, and when.
+struct Evidence { bounds: str, requested: u64, observed: u64, started_ms: i64, done_ms: i64, read_calls: u64 }
+
+fn Observation.evidence(o: Observation) -> Evidence {
+    Evidence {
+        bounds: o.bounds.json(), requested: o.volume.indices.len(), observed: o.observed
+        started_ms: o.started_ms, done_ms: o.done_ms, read_calls: o.read_calls
+    }
+}
+
+fn Ground.evidence(g: Ground) -> Evidence {
+    Evidence {
+        bounds: flat_json(g.bounds), requested: g.surface.columns.len(), observed: g.observed
+        started_ms: g.started_ms, done_ms: g.done_ms, read_calls: g.read_calls
+    }
+}
+
+fn Evidence.text(e: Evidence, historical: bool, label: str) -> str {
+    let age = if historical { "Historical snapshot (world may have changed)" } else { "Fresh observation" }
+    let unknown = e.requested - e.observed
+    let state = if unknown == 0 { "complete" } else { "incomplete" }
+    "$age. minecraft:overworld; inclusive bounds ${e.bounds}.\n$label: ${e.observed}/${e.requested} observed, $unknown unknown; $state; resolution 1. Captured ${iso_time(e.started_ms)} to ${iso_time(e.done_ms)}."
+}
+
+fn Evidence.coverage(e: Evidence) -> str {
+    let unknown = e.requested - e.observed
+    "{\"requested\":${e.requested},\"observed\":${e.observed},\"unknown\":$unknown,\"complete\":${unknown == 0}}"
+}
+
+fn Evidence.capture(e: Evidence) -> str { "{\"startedAt\":${e.started_ms},\"completedAt\":${e.done_ms}}" }
+
+/// The members that every result with a snapshot has.
+fn SnapshotLabel.fields(l: SnapshotLabel, e: Evidence) -> str {
+    let calls = if l.historical { 0 } else { e.read_calls }
+    "\"snapshot_id\":\"${l.id}\",\"expires_at\":${l.expires_ms},\"historical\":${l.historical},\"dimension\":\"minecraft:overworld\",\"bounds\":${e.bounds},\"resolution\":1,\"coverage\":${e.coverage()},\"capture\":${e.capture()},\"readCalls\":$calls"
+}
+
+fn Scene.text(s: Scene) -> str { "\nEntities captured after blocks: ${entity_summary(s.entities)}${if s.truncated { " (truncated)" } else { "" }}" }
+
+fn Scene.json(s: Scene) -> str { json_list(s.entities.map({ e => e.json.clone() })) }
+
+fn Scene.models(s: Scene) -> Vec<render.SceneEntity> { s.entities.map({ e => e.model.clone() }) }
+
+fn warnings_json(warnings: Vec<str>) -> str { json_list(warnings.map({ w => std.json.encode(w) })) }
+
+/// The views to draw, and a line on how to read each.
+fn chosen_views(names: Vec<str>, usual: render.ViewName) -> Vec<render.ViewName> {
+    if names.len() == 0 { [usual] } else { names.map({ name => render.ViewName.parse(name) ?? usual }) }
+}
+
+fn captions(views: Vec<render.ViewName>, source: render.ViewSource, cut: bool) -> str {
+    std.text.join(views.map({ v => render.view_caption(v, source, cut) }), "\n")
+}
+
+fn encoded(images: Vec<render.RenderedImage>) -> Vec<str> { images.map({ image => render.to_base64(image.png) }) }
+
+// ── Results ────────────────────────────────────────────────────────────────
+
+const CANDIDATE_COLOR: render.Rgb = render.Rgb { r: 230, g: 70, b: 190 }
+const SITE_COLOR: render.Rgb = render.Rgb { r: 255, g: 225, b: 40 }
+
+fn map_region(label: str, b: Bounds, color: render.Rgb) -> render.TerrainRegion {
+    render.TerrainRegion { label: label.clone(), x0: b.min.x, z0: b.min.z, x1: b.max.x, z1: b.max.z, color: .Some(color) }
+}
+
+fn Surface.terrain_columns(s: Surface) -> Vec<render.TerrainColumn> {
+    let out: Vec<render.TerrainColumn> = Vec.with_capacity(s.columns.len())
+    for i in 0..s.columns.len() {
+        let c = s.columns[i]
+        let (x, z) = (s.x + i.to_i64() % s.width, s.z + i.to_i64() / s.width)
+        out.push(render.TerrainColumn {
+            x, z
+            y: if c.block > 0 { .Some(c.y.to_i64()) } else { .None }
+            block: if c.block > 0 { .Some(s.name(c.block).to_owned()) } else { .None }
+            ground_y: if c.ground > 0 { .Some(c.ground_y.to_i64()) } else { .None }
+            ground_block: if c.ground > 0 { .Some(s.name(c.ground).to_owned()) } else { .None }
+        })
     }
     out
 }
 
-/// How to read one image.
-fn view_caption(name: str, cut: bool) -> str {
-    match name {
-        "top" => return if cut {
-            "floor plan: N up, +X right, +Z down; everything above the cut removed, lower surfaces darker"
-        } else { "roof view: N up, +X right, +Z down; lower surfaces darker" },
-        "north" | "south" | "east" | "west" => {
-            return "orthographic elevation; axis labels give world coords; darker = set further back; sky blue = open; glass tinted over what's behind it"
-        },
-        _ => {},
+fn show_ground(label: SnapshotLabel, g: Ground, found: Survey, scene: Scene, shown: ScanRender) -> Outcome needs { std.tasks.Tasks } {
+    let e = g.evidence()
+    let surface = materials_json(surface_counts(g.surface))
+    let deep = water_depth(g.surface)
+    let water = if deep > 0 { " (water up to $deep deep)" } else { "" }
+    let (candidates, sites) = (found.candidates_json(), found.sites_json())
+    let message = "${e.text(label.historical, "Coverage")}\nSnapshot: ${label.id}. Surface: $surface$water.\nCandidates (heuristic surface groups, not verified buildings): $candidates\nSites (unvalidated; call validate_site before building): $sites"
+    if found.warnings.len() > 0 { message.push("\nWarnings: ${std.text.join(found.warnings, " ")}") }
+    message.push(scene.text())
+    let action = if label.historical { "inspect" } else { "survey" }
+    let data = "{\"action\":\"$action\",${label.fields(e)},\"surface\":$surface,\"candidates\":$candidates,\"sites\":$sites,\"warnings\":${warnings_json(found.warnings)},\"entities\":${scene.json()}}"
+    if shown.format == .Some(.Text) {
+        message.push("\n${surface_maps(g.surface, scene.player)}")
+        return Outcome { success: true, message, data }
     }
-    let (from, to) = match name {
-        "iso_sw" => ("SW", "NE"),
-        "iso_ne" => ("NE", "SW"),
-        "iso_nw" => ("NW", "SE"),
-        _ => ("SE", "NW"),
+    let views = chosen_views(shown.views, .Top)
+    message.push("\nTop-map boxes: magenta=candidate (heuristic); yellow=SITE (unvalidated).\n${captions(views, .Terrain, false)}")
+    let regions = found.candidates.map({ c => map_region(c.id, c.box, CANDIDATE_COLOR) })
+    for i in 0..found.sites.len() { regions.push(map_region("SITE${i + 1}", found.sites[i], SITE_COLOR)) }
+    let input = render.TerrainViewInput {
+        bounds: render.TerrainBounds { x: g.bounds.min.x, z: g.bounds.min.z, x2: g.bounds.max.x, z2: g.bounds.max.z }
+        columns: g.surface.terrain_columns()
+        views, regions, player: scene.player, entities: scene.models()
     }
-    let above = if cut { "; blocks above the cut removed" } else { "" }
-    "3D, camera $from looking $to; compass shows N/E; entities use schematic models (generic player skins); glass/water translucent$above"
+    let images = if input.views.len() > 1 { render.render_terrain_views_parallel(input) } else { render.render_terrain_views(input) }
+    Outcome { success: true, message, data, images: encoded(images) }
 }
 
-// Images
-
-/// Draws `views` of `volume`, each on its own task, and returns one PNG file in base64 for each,
-/// in the same order. Blocks above `cut_y`, a world height inside the volume, are left out.
-fn render_images(move volume: render.Volume, entities: Vec<Entity>, views: Vec<str>, cut_y: Option<i64>) -> Vec<str>
-    needs { std.tasks.Tasks }
+fn show_blocks(label: SnapshotLabel, move seen: Observation, scene: Scene, shown: ScanRender, warnings: Vec<str>) -> Outcome
+    needs { std.tasks.Tasks } fails { Halted }
 {
-    let input = render.VoxelViewInput {
-        volume: move volume
-        views: views.map({ name => render.ViewName.parse(name) ?? .Iso })
-        cut_y
-        entities: entities.map({ e => e.model.clone() })
-    }
-    let images = if views.len() > 1 { render.render_voxel_views_parallel(input) } else { render.render_voxel_views(input) }
-    images.map({ image => render.to_base64(image.png) })
-}
-
-// The tool
-
-fn scan_failure(message: str) -> Outcome { Outcome { success: false, message: message.clone(), code: "TOOL_ERROR" } }
-
-const LEGEND: str = "ASCII legend: !=unknown/unread; #=solid; G=glass; D=door; ==panel; *=light; :=ground; ?=other; blank/·=observed air (no verified room identity)."
-
-fn scan(hub: Shared<Mutex<State>>, given: std.json.Cursor) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
-    let args = read_scan_args(given)?
-    let b = args.bounds
-    let now = std.sys.Clock.now()
-    if !Shared.with_mutex(hub, { s => s.alive(now) }) { return scan_failure("Minecraft behavior pack is not connected.") }
-    if b.cells() > MAX_VOLUME_CELLS { return scan_failure("Volume bounds exceed $MAX_VOLUME_CELLS cells.") }
-    if args.cut_y is .Some(cut) {
-        if cut < b.min.y || cut > b.max.y { return scan_failure("cut_y must be within the observed volume.") }
-    }
-    let epoch = Shared.with_mutex(hub, { s => s.epoch })
-    let seen = try { read_volume(hub, b)? } catch {
-        NotConnected {} | WorldChanged {} => return scan_failure("World connection changed"),
-    }
-    let scene = read_scene(hub, b)
-    if Shared.with_mutex(hub, { s => s.epoch }) != epoch { return scan_failure("World connection changed") }
-
+    let e = seen.evidence()
+    let b = seen.bounds
     let counts = materials(seen.volume)
     let blocks = counts.fold(0u64, { sum, c => sum + c.n })
     let listed = materials_json(counts)
-    let requested = b.cells()
-    let unknown = requested - seen.observed
-    let state = if unknown == 0 { "complete" } else { "incomplete" }
-    let cut_off = if scene.truncated { " (truncated)" } else { "" }
-    let message = "Fresh observation. minecraft:overworld; inclusive bounds ${b.json()}.\nCoverage: ${seen.observed}/$requested observed, $unknown unknown; $state; resolution 1. Captured ${iso_time(seen.started_ms)} to ${iso_time(seen.done_ms)}.\n$blocks non-air blocks. Materials: $listed.\nObserved volume only; this is not a building identity or a site clearance check.\nEntities captured after blocks: ${entity_summary(scene.entities)}$cut_off"
-    let entities = std.text.join(scene.entities.map({ e => e.json.clone() }), ",")
-    let data = "{\"action\":\"inspect\",\"historical\":false,\"dimension\":\"minecraft:overworld\",\"bounds\":${b.json()},\"resolution\":1,\"coverage\":{\"requested\":$requested,\"observed\":${seen.observed},\"unknown\":$unknown,\"complete\":${unknown == 0}},\"capture\":{\"startedAt\":${seen.started_ms},\"completedAt\":${seen.done_ms}},\"readCalls\":${seen.read_calls},\"nonAir\":$blocks,\"materials\":$listed,\"warnings\":[],\"entities\":[$entities]}"
-    if args.text {
-        let height = if args.cut_y is .Some(cut) { cut - b.min.y + 1 } else { b.size().y }
-        message.push("\n${cross_section(seen.volume, height)}\n$LEGEND")
+    let message = "${e.text(label.historical, "Coverage")}\nSnapshot: ${label.id}. $blocks non-air blocks. Materials: $listed.\nObserved volume only; this is not a building identity or a site clearance check."
+    if warnings.len() > 0 { message.push("\nWarnings: ${std.text.join(warnings, " ")}") }
+    message.push(scene.text())
+    let data = "{\"action\":\"inspect\",${label.fields(e)},\"nonAir\":$blocks,\"materials\":$listed,\"warnings\":${warnings_json(warnings)},\"entities\":${scene.json()}}"
+    if shown.cut_y is .Some(cut) {
+        if cut < b.min.y || cut > b.max.y { fail Halted { why: "cut_y must be within the observed volume." } }
+    }
+    let format = shown.format ?? .Image
+    if format != .Image {
+        let height = if shown.cut_y is .Some(cut) { cut - b.min.y + 1 } else { b.size().y }
+        let text = VolumeText.of(seen.volume, height)
+        message.push("\n${text.cross_section()}")
+        if format == .Plans { message.push("\n${text.plans()}") }
+        message.push("\n$LEGEND")
         return Outcome { success: true, message, data }
     }
-    for name in args.views { message.push("\n${view_caption(name, args.cut_y is .Some(_))}") }
-    Outcome { success: true, message, data, images: render_images(move seen.volume, scene.entities, args.views, args.cut_y) }
+    let views = chosen_views(shown.views, .Iso)
+    message.push("\n${captions(views, .Voxel, shown.cut_y is .Some(_))}")
+    let input = render.VoxelViewInput { volume: move seen.volume, views, cut_y: shown.cut_y, entities: scene.models() }
+    let images = if input.views.len() > 1 { render.render_voxel_views_parallel(input) } else { render.render_voxel_views(input) }
+    Outcome { success: true, message, data, images: encoded(images) }
+}
+
+// ── The tool ───────────────────────────────────────────────────────────────
+
+/// One call of the tool.
+struct ScanCall { hub_epoch: u64, owner: str }
+
+/// Ends the call when the connection that it began with is over.
+fn ScanCall.stay(c: ScanCall, hub: Shared<Mutex<State>>) fails { Halted } {
+    if Shared.with_mutex(hub, { s => s.epoch }) != c.hub_epoch { fail Halted { why: WORLD_CHANGED } }
+}
+
+/// Keeps what was seen, adds the entities that are there now, and returns both.
+fn ScanCall.keep(c: ScanCall, hub: Shared<Mutex<State>>, move seen: Seen, box: Bounds, player: Option<render.ScenePlayer>) -> (SnapshotLabel, ScanView)
+    needs { std.sys.Clock } fails { Halted }
+{
+    c.stay(hub)?
+    let id = uuid_from(fresh_bytes(hub))
+    let now_ms = wall_ms()
+    let cells = seen.cells()
+    let label = Shared.with_mutex(hub, { mut s => s.open_snapshot(id.clone(), c.owner, cells, now_ms) })
+    let view = ScanView { seen, scene: read_scene(hub, box, player) }
+    c.stay(hub)?
+    let copy = view.clone()
+    Shared.with_mutex(hub, { mut s => s.fill_snapshot(label.id, copy.clone()) })
+    (label, view)
+}
+
+/// Refuses corners outside the world, which only a margin around a valid box can reach.
+fn check_corners(low: (f64, f64), high: (f64, f64)) fails { Halted } {
+    for corner in [("min.x", low.0), ("min.z", low.1), ("max.x", high.0), ("max.z", high.1)] {
+        if corner.1.abs() > MAX_SAFE { fail Halted { why: "bounds.${corner.0} must be a safe integer." } }
+        if corner.1.abs() > MAX_XZ.to_f64() { fail Halted { why: "bounds.${corner.0} must be between -$MAX_XZ and $MAX_XZ." } }
+    }
+}
+
+/// The square around a place.
+fn square_around(x: f64, z: f64, radius: i64) -> Bounds fails { Halted } {
+    let r = radius.to_f64()
+    check_corners((x - r, z - r), (x + r, z + r))?
+    Bounds { min: render.Cell { x: (x - r).to_i64(), y: 0, z: (z - r).to_i64() }, max: render.Cell { x: (x + r).to_i64(), y: 0, z: (z + r).to_i64() } }
+}
+
+/// Where a player stands, if that is in the Overworld.
+fn find_survey_player(hub: Shared<Mutex<State>>, name: str) -> render.ScenePlayer needs { std.sys.Clock } fails { Halted } {
+    if !Shared.with_mutex(hub, { s => s.players.any({ p => p.name == name }) }) { fail Halted { why: "Player '$name' is not online." } }
+    let quoted: str = std.json.encode(name)
+    let data = try { need_data(ask_ok(hub, "", "\"type\":\"playerOp\",\"op\":\"query\",\"playerName\":$quoted")?, "")? } catch {
+        Outcome { message, .. } => fail Halted { why: message },
+    }
+    let c = std.json.Cursor.new(data)
+    if (text_member(c, "dimension") ?? "") != "minecraft:overworld" {
+        fail Halted { why: "Player dimension must be confirmed as minecraft:overworld. Supply Overworld coordinates or use a current behavior pack." }
+    }
+    try {
+        let at = c.field("location")?
+        render.ScenePlayer { x: at.field("x")?.as_f64()?, y: at.field("y")?.as_f64()?, z: at.field("z")?.as_f64()?, yaw: number_in(data, "yRot") }
+    } catch { std.json.Bad { .. } => fail Halted { why: "Player query did not return a valid same-tick location." } }
+}
+
+/// The heights at which a survey looks for entities.
+fn Ground.entity_box(g: Ground) -> Bounds {
+    let (low, high) = (MAX_Y, MIN_Y)
+    for c in g.surface.columns {
+        if c.block == 0 { continue }
+        low = std.num.min(low, c.y.to_i64())
+        high = std.num.max(high, c.y.to_i64())
+    }
+    let (from, to): (i64, i64) = if low > high { (64, 72) } else { (low, high + 8) }
+    Bounds { min: render.Cell { y: from, ..g.bounds.min }, max: render.Cell { y: to, ..g.bounds.max } }
+}
+
+fn ScanCall.survey(c: ScanCall, hub: Shared<Mutex<State>>, a: SurveyAsk) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Halted } {
+    if (a.side.len() > 0 || a.setback is .Some(_)) && a.reference is .None { fail Halted { why: "side/setback require reference bounds." } }
+    let player: Option<render.ScenePlayer> = .None
+    let area = match a.place {
+        .Box(b) => b,
+        .Around { x, z } => square_around(x.to_f64(), z.to_f64(), a.radius)?,
+        .Player(name) => {
+            let found = find_survey_player(hub, name)?
+            player = .Some(found)
+            square_around(found.x.floor(), found.z.floor(), a.radius)?
+        },
+    }
+    if area.cells() > MAX_SURFACE_COLUMNS { fail Halted { why: "Surface bounds exceed $MAX_SURFACE_COLUMNS columns." } }
+    c.stay(hub)?
+    let ground = read_ground(hub, area) catch { NotConnected {} | WorldChanged {} => fail Halted { why: WORLD_CHANGED } }
+    let wish: Option<SiteWish> = if a.footprint is .Some(size) {
+        .Some(SiteWish { size, reference: a.reference, side: a.side.clone(), setback: a.setback ?? 0 })
+    } else { .None }
+    let survey = survey_ground(ground.surface, area, wish)
+    let box = ground.entity_box()
+    let (label, view) = c.keep(hub, Seen.Terrain { ground, survey }, box, player)?
+    view.show(label, a.render, [])?
+}
+
+fn ScanView.show(move v: ScanView, label: SnapshotLabel, shown: ScanRender, warnings: Vec<str>) -> Outcome needs { std.tasks.Tasks } fails { Halted } {
+    let ScanView { seen, scene } = move v
+    match move seen {
+        .Terrain { ground, survey } => show_ground(label, ground, survey, scene, shown),
+        .Blocks(o) => show_blocks(label, move o, scene, shown, warnings)?,
+    }
+}
+
+fn ScanCall.inspect(c: ScanCall, hub: Shared<Mutex<State>>, b: Bounds, shown: ScanRender, warnings: Vec<str>) -> Outcome
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Halted }
+{
+    let seen = observe(hub, b)?
+    let (label, view) = c.keep(hub, Seen.Blocks(move seen), b, .None)?
+    let out = view.show(label, shown, warnings)?
+    c.stay(hub)?
+    out
+}
+
+/// The volume to read for a candidate: its columns with one more around them, from below the lowest
+/// ground there.
+fn Ground.volume_of(g: Ground, b: Bounds) -> Bounds fails { Halted } {
+    let s = g.surface
+    let (x0, z0, x1, z1) = (b.min.x - 1, b.min.z - 1, b.max.x + 1, b.max.z + 1)
+    let bottom = b.min.y - 16
+    for z in std.num.max(z0, s.z)..std.num.min(z1 + 1, s.z + s.depth) {
+        for x in std.num.max(x0, s.x)..std.num.min(x1 + 1, s.x + s.width) {
+            let c = s.columns[(x - s.x + (z - s.z) * s.width).to_u64()]
+            if c.block > 0 { bottom = std.num.min(bottom, (if c.ground > 0 { c.ground_y } else { c.y }).to_i64() - 1) }
+        }
+    }
+    check_corners((x0.to_f64(), z0.to_f64()), (x1.to_f64(), z1.to_f64()))?
+    Bounds {
+        min: render.Cell { x: x0, y: std.num.max(MIN_Y, bottom), z: z0 }
+        max: render.Cell { x: x1, y: std.num.min(MAX_Y, b.max.y + 1), z: z1 }
+    }
+}
+
+/// Shows a snapshot again, or reads the volume of one of its candidates.
+fn ScanCall.look_back(c: ScanCall, hub: Shared<Mutex<State>>, snapshot: str, candidate: str, shown: ScanRender) -> Outcome
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Halted }
+{
+    let now_ms = wall_ms()
+    let kept = Shared.with_mutex(hub, { mut s => s.recall_snapshot(snapshot, c.owner, now_ms) })
+    let (label, view) = kept ?? fail Halted { why: NO_SNAPSHOT }
+    if candidate.len() > 0 {
+        let (box, clipped) = match view.seen {
+            .Blocks(_) => fail Halted { why: "candidate_id requires a survey snapshot." },
+            .Terrain { ground, survey } => {
+                let i = survey.candidates.find_index({ k => k.id == candidate }) ?? fail Halted { why: "Unknown candidate_id for this survey snapshot." }
+                (ground.volume_of(survey.candidates[i].box)?, survey.candidates[i].clipped)
+            },
+        }
+        let warnings: Vec<str> = ["Candidate membership and depth are inferred from the historical survey within the footprint and its one-column margin. This volume may include other objects or clip buried or tall structures. Use explicit bounds for more depth."]
+        if clipped { warnings.push("The candidate touched the survey boundary; its full horizontal extent is unknown.") }
+        return c.inspect(hub, box, shown, warnings)?
+    }
+    if view.seen is .Terrain { .. } {
+        if shown.format == .Some(.Plans) || shown.cut_y is .Some(_) {
+            fail Halted { why: "Surface snapshots support terrain images/text only. Pass candidate_id or explicit volume bounds for plans/cutaways." }
+        }
+        if shown.views.any({ v => !is_among(TERRAIN_VIEWS, v) }) { fail Halted { why: "Surface snapshots support only top and iso views." } }
+        return view.show(label, shown, [])?
+    }
+    let out = view.show(label, shown, [])?
+    c.stay(hub)?
+    out
+}
+
+fn ScanCall.validate(c: ScanCall, hub: Shared<Mutex<State>>, a: SiteAsk) -> Outcome needs { std.sys.Clock } fails { Halted } {
+    if a.bounds.cells() > MAX_VOLUME_CELLS { fail Halted { why: "Volume bounds exceed $MAX_VOLUME_CELLS cells." } }
+    let box = a.read_box()?
+    let seen = observe(hub, box)?
+    c.stay(hub)?
+    let r = a.check(seen.volume, box)
+    let e = seen.evidence()
+    let report = r.fields(a.bounds, box)
+    Outcome {
+        success: true
+        message: "${e.text(false, "Enclosing read-box coverage")}\nRequired-cell coverage: ${r.observed}/${r.requested} observed, ${r.unknown_cells()} unknown. This covers construction/clearance air and support directly below the footprint; cells below the surrounding clearance margin are not required.\nSite status: ${r.status()}.\n{$report}\nRevalidate after changes and immediately before building."
+        data: "{\"action\":\"validate_site\",\"dimension\":\"minecraft:overworld\",\"resolution\":1,\"capture\":${e.capture()},\"readCalls\":${e.read_calls},\"readCoverage\":${e.coverage()},$report}"
+    }
+}
+
+/// Runs one call. `caller` names the controller that it comes from, which owns the snapshots it makes.
+fn scan(hub: Shared<Mutex<State>>, given: std.json.Cursor, caller: str) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
+    let ask = read_scan_args(given)?
+    let link = current_link(hub)
+    if !link.connected { return failed("Minecraft behavior pack is not connected.") }
+    let c = ScanCall { hub_epoch: link.epoch, owner: caller.clone() }
+    try {
+        match ask {
+            .Survey(a) => c.survey(hub, a)?,
+            .Inspect { bounds, render: shown } => c.inspect(hub, bounds, shown, [])?,
+            .Look { snapshot, candidate, render: shown } => c.look_back(hub, snapshot, candidate, shown)?,
+            .Site(a) => c.validate(hub, a)?,
+        }
+    } catch { Halted { why } => failed(why) }
 }

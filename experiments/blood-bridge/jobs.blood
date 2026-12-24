@@ -51,8 +51,8 @@ fn JobRequest.send(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outc
     } catch {
         lost => {
             let told = lost.clone()
-            // TypeScript names its error class. Failures with a receipt are worded differently anyway.
-            if lost.code == "PACK_NOT_CONNECTED" || lost.code == "WORLD_CHANGED" {
+            // As in TypeScript, which names the class of its error here.
+            if lost.outcome.len() > 0 && lost.message.starts_with(JOB_ERROR) {
                 told.message = "${JOB_ERROR}PackTaskError: ${lost.message[JOB_ERROR.len()..]}"
             }
             told.data = "{${r.key}}"

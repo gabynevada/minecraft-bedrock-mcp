@@ -1,0 +1,254 @@
+/// Scans as text: a cross-section and floor plans of a volume, and maps of the ground. Ported from
+/// `src/utils/render/volume-ascii.ts`.
+namespace bridge
+
+/// What a block means in a cross-section. Later cases win when one character covers several cells.
+@derive(Copy, std.Eq, std.Ord)
+enum Glyph { Open, Ground, Other, Light, Panel, Solid, Glass, Door, Unknown }
+
+fn Glyph.text(g: Glyph) -> str {
+    match g {
+        .Open => " ",
+        .Ground => ":",
+        .Other => "?",
+        .Light => "*",
+        .Panel => "=",
+        .Solid => "#",
+        .Glass => "G",
+        .Door => "D",
+        .Unknown => "!",
+    }
+}
+
+fn mentions(b: str, parts: [str]) -> bool {
+    for part in parts { if b.contains(part) { return true } }
+    false
+}
+
+/// The order matters: `trapdoor` is a door, and `stone_bricks` is built, not ground.
+fn classify(id: str) -> Glyph {
+    if render.is_air(id) { return .Open }
+    let b: view str = if id.starts_with("minecraft:") { id[10..] } else { id }
+    if b.contains("glass") { return .Glass }
+    if mentions(b, ["door", "fence_gate"]) { return .Door }
+    if mentions(b, ["slab", "stairs"]) { return .Panel }
+    if mentions(b, ["torch", "lantern", "glowstone", "lamp", "candle", "campfire", "shroomlight", "froglight"]) { return .Light }
+    let built = mentions(b, [
+        "plank", "log", "stripped", "stem", "brick", "concrete", "wool", "terracotta", "quartz", "copper", "iron_block",
+        "prismarine", "purpur", "polished", "chiseled", "cut_", "smooth_", "tile", "cobble", "nylium", "blackstone",
+        "deepslate_", "basalt", "sandstone", "fence", "pillar", "glazed",
+    ])
+    if built || b.ends_with("wall") { return .Solid }
+    match b {
+        "stone" | "grass_block" | "dirt" | "podzol" | "mycelium" | "moss_block" | "coarse_dirt" | "rooted_dirt" => .Ground,
+        "sand" | "red_sand" | "gravel" | "clay" | "water" | "flowing_water" | "lava" | "granite" | "diorite" => .Ground,
+        "andesite" | "tuff" | "calcite" | "bedrock" | "mud" | "deepslate" | "netherrack" | "end_stone" | "snow" => .Ground,
+        "snow_layer" | "ice" | "packed_ice" | "blue_ice" | "grass_path" | "dirt_path" => .Ground,
+        _ => .Other,
+    }
+}
+
+/// How much a cell tells about a building.
+fn Glyph.score(g: Glyph) -> i64 {
+    match g {
+        .Door => 6,
+        .Glass => 4,
+        .Solid | .Panel => 2,
+        _ => 0,
+    }
+}
+
+/// The z, from the origin, of the plane that shows the most. Planes near the middle win ties.
+fn best_plane(v: render.Volume, kinds: Vec<Glyph>, height: i64) -> i64 {
+    let mid = (v.size.z - 1).to_f64() / 2.0
+    let best = std.f64.NEG_INFINITY
+    let plane: i64 = 0
+    for z in 0..v.size.z {
+        let score: i64 = 0
+        for y in 0..height {
+            for x in 0..v.size.x { score += kinds[v.indices[v.slot(x, y, z)].to_u64()].score() }
+        }
+        let off = z.to_f64() - mid
+        let total = score.to_f64() - (if off < 0.0 { -off } else { off }) * 0.01
+        if total > best {
+            best = total
+            plane = z
+        }
+    }
+    plane
+}
+
+/// The text views of a volume.
+struct VolumeText {
+    v: render.Volume
+    /// What each cell means, by its number in the volume.
+    kinds: Vec<Glyph>
+    /// How many of the lowest layers to show.
+    height: i64
+    /// Boxes wider than 64 cells show this many cells, in x and z, as one character.
+    step: i64
+}
+
+fn VolumeText.of(v: render.Volume, height: i64) -> VolumeText {
+    let kinds: Vec<Glyph> = [Glyph.Unknown]
+    for kind in v.palette { kinds.push(classify(kind.id)) }
+    VolumeText { v: v.clone(), kinds, height, step: (std.num.max(v.size.x, v.size.z) + 63) / 64 }
+}
+
+/// Appends one line for the cells from `z` in layer `y`. Returns whether it shows more than open air
+/// and ground.
+fn VolumeText.push_line(t: VolumeText, mut out: str, y: i64, z: i64) -> bool {
+    let size = t.v.size
+    let shows = false
+    let from: i64 = 0
+    while from < size.x {
+        let best = Glyph.Open
+        for row in z..std.num.min(z + t.step, size.z) {
+            let start = t.v.slot(from, y, row)
+            for i in 0..std.num.min(t.step, size.x - from).to_u64() { best = std.num.max(best, t.kinds[t.v.indices[start + i].to_u64()]) }
+        }
+        out.push(best.text())
+        if best != .Open && best != .Ground { shows = true }
+        from += t.step
+    }
+    shows
+}
+
+/// A vertical cut, seen from the south.
+fn VolumeText.cross_section(t: VolumeText) -> str {
+    let cut = best_plane(t.v, t.kinds, t.height)
+    let out: str = "CROSS-SECTION at z=${t.v.origin.z + cut}  (Y↑, +X→E)"
+    for down in 0..t.height {
+        let y = t.height - 1 - down
+        out.push("\ny")
+        std.text.push_pad_start(mut out, "${t.v.origin.y + y}", 5, std.text.Char(' '))
+        out.push(" ")
+        let _ = t.push_line(mut out, y, cut)
+    }
+    out
+}
+
+const PLAN_LEGEND: str = "#=wall/solid  ·=room(enclosed air)  (blank)=open air  G=glass/window  D=door  ==panel(slab/stair/trapdoor)  *=light  :=ground  ?=other  !=unread  &=player"
+
+/// Every layer from above that shows more than open air and ground. Alike layers in a row are shown
+/// once.
+fn VolumeText.plans(t: VolumeText) -> str {
+    let groups: Vec<(i64, i64, u64)> = []
+    let bodies: Vec<str> = []
+    for y in 0..t.height {
+        let body: str = ""
+        let shows = false
+        let z: i64 = 0
+        while z < t.v.size.z {
+            if z > 0 { body.push("\n") }
+            if t.push_line(mut body, y, z) { shows = true }
+            z += t.step
+        }
+        if !shows { continue }
+        let last = bodies.len()
+        if last > 0 && bodies[last - 1] == body {
+            groups[last - 1].1 = y
+            groups[last - 1].2 += 1
+            continue
+        }
+        groups.push((y, y, 1))
+        bodies.push(move body)
+    }
+    let out: str = "FLOOR PLANS (N↑, +X→E)  ${groups.len()} level group(s)\nlegend: $PLAN_LEGEND\n\n"
+    for i in 0..groups.len() {
+        if i > 0 { out.push("\n\n") }
+        let (first, last, count) = groups[i]
+        out.push("y=${t.v.origin.y + first}")
+        if count > 1 { out.push("..${t.v.origin.y + last} (×$count identical)") }
+        out.push("\n")
+        out.push(bodies[i])
+    }
+    out
+}
+
+const LEGEND: str = "ASCII legend: !=unknown/unread; #=solid; G=glass; D=door; ==panel; *=light; :=ground; ?=other; blank/·=observed air (no verified room identity)."
+
+// ── Terrain ────────────────────────────────────────────────────────────────
+
+const RELIEF_RAMP: [str; 10] = [" ", ".", ":", "-", "=", "+", "*", "#", "%", "@"]
+/// The most characters in a row of a map.
+const MAX_MAP_EDGE: i64 = 64
+
+/// The character of a surface block on the material map, and what the legend calls it.
+fn material_glyph(block: str) -> (str, str) {
+    let b: view str = if block.starts_with("minecraft:") { block[10..] } else { block[..] }
+    if b.contains("water") { return ("~", "water") }
+    if b.contains("lava") { return ("x", "lava") }
+    if mentions(b, ["grass", "dirt", "podzol", "mycelium", "moss"]) { return (".", "grass/dirt") }
+    if mentions(b, ["sand", "gravel", "clay"]) { return (",", "sand/gravel") }
+    if mentions(b, ["leaves", "log", "wood", "vine"]) { return ("v", "foliage") }
+    if mentions(b, ["snow", "ice"]) { return ("s", "snow/ice") }
+    if mentions(b, ["stone", "ore", "deepslate", "granite", "diorite", "andesite"]) { return ("^", "stone/ore") }
+    let built = mentions(b, [
+        "planks", "brick", "concrete", "glass", "wool", "terracotta", "slab", "stairs", "fence", "door", "iron", "copper",
+        "quartz", "prismarine", "polished", "cut_", "smooth_", "tiles",
+    ])
+    if built { return ("#", "built (planks/brick/concrete/etc.)") }
+    ("?", "other")
+}
+
+/// Whether two coordinates are less than `step` apart, as in a map that shows `step` columns as one.
+fn is_by_column(place: f64, column: i64, step: i64) -> bool { (place - column.to_f64()).abs() < step.to_f64() }
+
+/// The maps of heights and of materials, north up. Ported from
+/// `src/utils/render/heightmap-ascii.ts`.
+fn surface_maps(s: Surface, player: Option<render.ScenePlayer>) -> str {
+    let low = MAX_Y + 1
+    let high = MIN_Y - 1
+    for c in s.columns {
+        if c.block == 0 { continue }
+        low = std.num.min(low, c.y.to_i64())
+        high = std.num.max(high, c.y.to_i64())
+    }
+    let any = low <= high
+    let span = std.num.max(1, high - low).to_f64()
+    let step = (std.num.max(s.width, s.depth) + MAX_MAP_EDGE - 1) / MAX_MAP_EDGE
+    let glyphs = s.names.map({ n => material_glyph(n) })
+    let used: Vec<(str, str)> = []
+    let relief: str = ""
+    let material: str = ""
+    let z: i64 = 0
+    while z < s.depth {
+        relief.push("\n")
+        material.push("\n")
+        let x: i64 = 0
+        while x < s.width {
+            // The highest column stands for all, so that a thin tower does not vanish.
+            let best = Column {}
+            for dz in z..std.num.min(z + step, s.depth) {
+                for dx in x..std.num.min(x + step, s.width) {
+                    let c = s.columns[(dx + dz * s.width).to_u64()]
+                    if c.block > 0 && (best.block == 0 || c.y > best.y) { best = c }
+                }
+            }
+            let here = if player is .Some(p) { is_by_column(p.x, s.x + x, step) && is_by_column(p.z, s.z + z, step) } else { false }
+            x += step
+            if here {
+                relief.push("@")
+                material.push("@")
+                continue
+            }
+            if best.block == 0 {
+                relief.push(" ")
+                material.push(" ")
+                continue
+            }
+            let level = render.js_round((best.y.to_i64() - low).to_f64() / span * 9.0)
+            relief.push(RELIEF_RAMP[level.to_u64()])
+            let glyph = glyphs[best.block.to_u64() - 1]
+            material.push(glyph.0)
+            if !used.any({ u => u.0 == glyph.0 }) { used.push(glyph.clone()) }
+        }
+        z += step
+    }
+    let corners = "(N↑)  NW=(x${s.x},z${s.z})  SE=(x${s.x + s.width - 1},z${s.z + s.depth - 1})  +X→E  +Z→S"
+    let scale: str = if any { "relief ramp \".:-=+*#%@\"  low=y$low  high=y$high" } else { "no surface found" }
+    if step > 1 { scale.push("  (downsampled ${step}× — 1 glyph ≈ ${step}×${step} blocks)") }
+    let legend = std.text.join(used.map({ u => "${u.0}=${u.1}" }), "  ")
+    "RELIEF  $corners$relief\n$scale\nMATERIAL  $corners$material\nlegend: $legend  @=player  (blank)=no data\n$legend"
+}
