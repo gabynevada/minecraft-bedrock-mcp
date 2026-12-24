@@ -467,7 +467,8 @@ answers, stopping during an action took 31 seconds on both bridges.
 action, a look, a question or a wait, with a shield held up, with a pack that is slow, silent or gone, and
 with several goals and embodied runs at once. It compares the tasks of every character and their order,
 the orders that remain, who is free, the memory files, and how long it takes. That is done in 45 seconds.
-Without `--bridge` it builds a bridge first. `--only=TEXT` picks scenes by name.
+Without `--bridge` it builds a bridge first. `--only=TEXT` picks scenes by name. `parity/stopping-real.ts` stops both
+bridges on a real server while a goal walks its character. Its first lines show how.
 
 With a key, the bridge reads the system's certificates as soon as it starts. The first secure question
 then takes 5 ms on this machine, not counting the network, and nobody waits for the 0.2 to 0.8 s of reading.
