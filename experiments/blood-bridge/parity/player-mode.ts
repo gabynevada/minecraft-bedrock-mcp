@@ -557,7 +557,8 @@ const refused: Array<[string, JsonObject | string]> = [
   ["craft", { recipe: "diamond_sword" }],
   ["chat", {}],
   ["chat", { message: " \t\u3000" }],
-  ["chat", { message: "😀".repeat(161) }],
+  ["chat", { message: "a".repeat(161) }],
+  ["chat", { message: "😀".repeat(81) }],
   ["chat", { message: ["a"] }],
   ["wait", { duration_ms: 10_001 }],
   ["wait", { after: -1 }],
@@ -606,9 +607,8 @@ const writtenCases = (): Case[] => [
   use(PIP, "look", { observe_after: true, yaw: 30 }),
   use(PIP, "look", { observe_after: false, yaw: -30 }),
   use(PIP, "wait", { observe_after: true, duration_ms: 70 }),
-  // The schema counts characters, and the policy behind it units of UTF-16.
+  // An emoji is two of the 160 characters.
   use(PIP, "chat", { message: "😀".repeat(80) }),
-  no(PIP, "chat", { message: "😀".repeat(81) }, "PLAYER_ACTION_FORBIDDEN"),
   no(PIP, "chat", { message: " /kill" }, "PLAYER_ACTION_FORBIDDEN"),
   no(PIP, "chat", { message: "a§b" }, "PLAYER_ACTION_FORBIDDEN"),
   no(PIP, "attack", {}, "NO_TARGET"),

@@ -52,11 +52,6 @@ interface Play {
   says: string[];
 }
 
-/** The accepted difference. The script fails when it no longer occurs. */
-const RELEASE_AFTER_DROP =
-  "After a dropped connection to the same world, closing a bound player tells the pack to release it. TypeScript sends nothing, because the binding still names the old connection, so the pack keeps the player from everybody until its lease ends after 15 seconds.";
-let releasesAfterDrop = 0;
-
 const claim: Step = { op: "claim" };
 const close: Step = { op: "close" };
 const observe: Step = { op: "observe" };
@@ -514,12 +509,6 @@ await withExecutable(
               );
           }
         tasksCompared += ts.tasks.length;
-        const last = blood.tasks.at(-1);
-        if (play.name === "lost answers" && last?.["op"] === "release") {
-          assert.notEqual(ts.tasks.at(-1)?.["op"], "release");
-          blood.tasks.pop();
-          releasesAfterDrop++;
-        }
         if (!isDeepStrictEqual(ts.tasks, blood.tasks)) {
           const [a, b] = [ts, blood].map(({ tasks }) =>
             JSON.stringify(tasks, sorted)
@@ -535,8 +524,6 @@ await withExecutable(
   },
   true
 );
-if (releasesAfterDrop) console.log(`known difference: ${RELEASE_AFTER_DROP}`);
-else if (!only) fail("the known difference no longer occurs");
 console.log(
   `${steps} steps and ${tasksCompared} tasks compared, ${failures} mismatches`
 );

@@ -130,7 +130,7 @@ fn read_player_fields(name: str, given: Fields, mut known: Vec<str>) -> Fields f
         "chat" => {
             known = ["message"]
             let text = trim_js(need(given.text("message")?, "message")?)
-            if text.len() == 0 || is_longer(text, 160) { fail BadArgs { why: "message: Invalid input: expected 1 to 160 characters" } }
+            if text.len() == 0 || utf16_len(text) > 160 { fail BadArgs { why: "message: Invalid input: expected 1 to 160 characters" } }
             out.set_str("message", text)
         },
         "wait" => {
