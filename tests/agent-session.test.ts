@@ -1,3 +1,4 @@
+import { jsonFromEnv } from "../src/utils/env.js";
 import { modernRequest } from "./helpers/mcp-wire.js";
 import { test, expect } from "bun:test";
 import { z } from "zod";
@@ -119,4 +120,74 @@ test("explicit controller release frees admission capacity immediately", async (
     await server.stop();
   }
   expect(closed).toHaveLength(4);
+});
+
+test("a malformed Host header is refused, not an internal error", async () => {
+  const server = new McpHttpServer({
+    port: 9949,
+    token: "admin",
+    registerTools: () => {},
+  });
+  server.start();
+  try {
+    for (const [host, status] of [
+      ["10.1.999.1", 403],
+      ["localhost", 401],
+    ] as const) {
+      const response = await fetch("http://localhost:9949/mcp", {
+        method: "POST",
+        headers: { Host: host },
+      });
+      expect(response.status).toBe(status);
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
+test("a credential whose name would be dropped stops the start", () => {
+  const credentials = JSON.parse('{"__proto__": {"token": "a"}}') as Record<
+    string,
+    { token: string }
+  >;
+  for (const option of ["agentCredentials", "playerCredentials"])
+    expect(
+      () =>
+        new McpHttpServer({
+          port: 0,
+          token: "admin",
+          registerTools: () => {},
+          [option]: credentials,
+        })
+    ).toThrow("Invalid name of an MCP credential");
+});
+
+test("malformed credentials are named without quoting them", () => {
+  process.env["TEST_CREDENTIALS"] = '{"a": secret-token}';
+  try {
+    expect(() => jsonFromEnv("TEST_CREDENTIALS", "{}")).toThrow(
+      /^TEST_CREDENTIALS must be valid JSON$/
+    );
+  } finally {
+    delete process.env["TEST_CREDENTIALS"];
+  }
+  expect(jsonFromEnv("TEST_CREDENTIALS", "{}")).toEqual({});
+});
+
+test("a bridge that cannot start says so in its exit code", async () => {
+  const bridge = Bun.spawn(["bun", "src/cli.ts"], {
+    env: {
+      ...process.env,
+      MCP_BRIDGE_TOKEN: "admin",
+      MCP_AGENT_CREDENTIALS: '{"a": secret-token}',
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const said =
+    (await new Response(bridge.stderr).text()) +
+    (await new Response(bridge.stdout).text());
+  expect(await bridge.exited).toBe(1);
+  expect(said).toContain("MCP_AGENT_CREDENTIALS must be valid JSON");
+  expect(said).not.toContain("secret-token");
 });

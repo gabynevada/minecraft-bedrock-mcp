@@ -1,6 +1,6 @@
 import { PROJECT_VERSION } from "../version.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import type { AgentContext } from "../agent/context.js";
@@ -35,6 +35,11 @@ const playerSchema = z.record(
   z.strictObject({ token: z.string().min(1) })
 );
 export type PlayerCredentials = z.input<typeof playerSchema>;
+
+const digest = (text: string) => createHash("sha256").update(text).digest();
+/** Takes equally long however much of the token is right. */
+const isBearer = (header: string | null, token: string): boolean =>
+  header !== null && timingSafeEqual(digest(header), digest(`Bearer ${token}`));
 
 function expandAllowedHost(host: string, port: number): string[] {
   const trimmed = host.trim();
@@ -98,6 +103,13 @@ export class McpHttpServer {
   constructor(private readonly opts: McpHttpServerOptions) {
     this.credentials = credentialSchema.parse(opts.agentCredentials ?? {});
     this.players = playerSchema.parse(opts.playerCredentials ?? {});
+    // The schemas leave out a member named __proto__ without a word.
+    for (const [given, kept] of [
+      [opts.agentCredentials, this.credentials],
+      [opts.playerCredentials, this.players],
+    ])
+      if (Object.keys(given ?? {}).length !== Object.keys(kept!).length)
+        throw new Error("Invalid name of an MCP credential");
     const tokens = [
       ...Object.values(this.players).map((c) => c.token),
       opts.token,
@@ -220,6 +232,9 @@ export class McpHttpServer {
   }
 
   private async handleRequest(req: Request): Promise<Response> {
+    // The URL is made from the Host header, which can be malformed.
+    if (!URL.canParse(req.url))
+      return Response.json({ error: "Invalid Host header" }, { status: 403 });
     const path = new URL(req.url).pathname;
     if (path !== "/mcp" && path !== "/mcp/agent" && path !== "/mcp/player") {
       return Response.json({ error: "Not found" }, { status: 404 });
@@ -237,11 +252,11 @@ export class McpHttpServer {
     }
     const token = req.headers.get("authorization");
     let access: AgentContext["access"];
-    if (path === "/mcp" && token === `Bearer ${this.opts.token}`)
+    if (path === "/mcp" && isBearer(token, this.opts.token))
       access = { role: "admin", principal: "admin" };
     if (path === "/mcp/agent") {
       for (const [principal, credential] of Object.entries(this.credentials))
-        if (token === `Bearer ${credential.token}`)
+        if (isBearer(token, credential.token))
           access = {
             role: "agent",
             principal,
@@ -251,7 +266,7 @@ export class McpHttpServer {
     }
     if (path === "/mcp/player") {
       for (const [playerId, credential] of Object.entries(this.players))
-        if (token === `Bearer ${credential.token}`)
+        if (isBearer(token, credential.token))
           // An older pack sees a restricted principal that can never own a record.
           access = { role: "agent", principal: "player:" + playerId, playerId };
     }
