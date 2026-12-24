@@ -117,55 +117,17 @@ fn read_pages(hub: Shared<Mutex<State>>, route: WikiRoute, jobs: std.sync.Channe
     }
 }
 
-/// The certificates to trust, once a question needs them. Reading those of macOS takes a quarter of
-/// a second and 15 MB, and must happen on the main thread.
-struct RootShelf {
-    /// Certificates to trust besides those of the system, as PEM.
-    more: str
-    wanted: bool = false
-    /// Set when the bridge shuts down, and nobody reads them any more.
-    closed: bool = false
-    roots: Option<std.sys.RootSource> = .None
-}
+/// The certificates of the system and those in `more`, as PEM. They are read once, for the first
+/// connection, which takes a quarter of a second and 15 MB on macOS. Whoever comes meanwhile waits.
+layer KnownRoots(more: str): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    let known: Mutex<Option<std.sys.RootSource>> = Mutex.new<Option<std.sys.RootSource>>(.None)
 
-fn RootShelf.is_waited_for(s: RootShelf) -> bool { s.wanted && s.roots.is_none() }
-
-/// Reads the certificates of the system. A service of its own, because [[WikiRoots]] stands in for
-/// the usual one.
-service SystemRoots {
-    fn load() -> std.sys.RootSource fails { std.sys.IoError };
-}
-
-layer NativeRoots: SystemRoots needs { std.sys.TlsRoots } {
-    fn load() -> std.sys.RootSource fails { std.sys.IoError } { std.sys.TlsRoots.system_roots()? }
-}
-
-/// Asks the main thread for the certificates, and waits for them.
-layer WikiRoots(shelf: Shared<Mutex<RootShelf>>): std.sys.TlsRoots needs { std.sys.Clock } {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
-        loop {
-            let (found, closed) = Shared.with_mutex(shelf, { mut s =>
-                s.wanted = true
-                (s.roots.clone(), s.closed)
-            })
-            if found is .Some(roots) { return roots.clone() }
-            if closed { return .Pem { bytes: std.bytes.Bytes.new() } }
-            std.sys.Clock.sleep(std.time.millis(5))
+        known.with { mut roots =>
+            if roots is .None { roots = .Some(add_roots(std.sys.TlsRoots.system_roots()?, more)) }
+            if roots is .Some(kept) { kept.clone() } else { std.sys.TlsRoots.system_roots()? }
         }
     }
-}
-
-/// Puts the certificates on the shelf when somebody wants them: those of the system, and `more`.
-/// A system without any trusts nobody else.
-fn fill_shelf(shelf: Shared<Mutex<RootShelf>>) needs { SystemRoots, std.sys.Stdio } {
-    if !Shared.with_mutex(shelf, { s => s.is_waited_for() }) { return }
-    let known = SystemRoots.load() catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("The certificates of the system cannot be read: $kind $path")
-            std.sys.RootSource.Pem { bytes: std.bytes.Bytes.new() }
-        },
-    }
-    Shared.with_mutex(shelf, { mut s => s.roots = .Some(add_roots(known, s.more)) })
 }
 
 fn add_roots(known: std.sys.RootSource, more: str) -> std.sys.RootSource {

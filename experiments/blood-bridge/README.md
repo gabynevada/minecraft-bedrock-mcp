@@ -206,9 +206,8 @@ when the client hangs up, and its receipts belong to the caller. On other thread
 its `Link` decide, as described above: `State.open_ticket` makes the ticket for the link, and
 `State.close_ticket` ends it. A shutdown sets `State.stopping` and ends every wait.
 
-The certificates of the system are read once, on the main thread, when something first asks
-`std.sys.TlsRoots` for them inside `run`. This holds for every TLS client there, so the decision client
-gets them, too, and needs nothing else.
+`KnownRoots` reads the certificates of the system once, for the first connection of any TLS client inside
+`run`. The decision client gets them from there, too.
 
 ## The wiki
 
@@ -247,8 +246,8 @@ comparison of the languages.
 
 The bridge starts with 11 threads and 5 MB. Each call that finds all threads busy starts another, which
 holds some 200 KB and stays: after 120 calls at once it has 33 MB. The first question for the
-wiki adds some 15 MB, and holds up other new requests for a quarter of a second, because macOS reads its
-certificates on the main thread. Later ones take 5.6 ms on this machine, against 2.8 ms for TypeScript,
+wiki adds some 15 MB and takes a quarter of a second longer, because it reads the certificates of macOS.
+Later ones take 5.6 ms on this machine, against 2.8 ms for TypeScript,
 plus the time of the wiki.
 
 The scans are medians of a noisy, shared machine; the large ones varied by 0.5 s on both

@@ -62,7 +62,7 @@ fn State.close_ticket(mut s: State, id: u64) { s.tickets.retain({ t => t.id != i
 priv fn cancel_ticket(mut s: State, id: u64) { for t in mut s.tickets { if t.id == id { t.over = true } } }
 
 /// Ends the waits of the call that answers a client's request.
-fn State.hang_up(mut s: State, http: u64) { for t in mut s.tickets { if t.http == http { t.over = true } } }
+fn State.hang_up(mut s: State, http: u64) { for t in mut s.tickets { if http > 0 && t.http == http { t.over = true } } }
 
 /// Whether the call with a ticket must stop. It goes on under a shield. See [[raise_shield]].
 fn State.is_over(s: State, ticket: u64) -> bool {
