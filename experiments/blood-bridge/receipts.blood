@@ -22,6 +22,8 @@ fn Fate.name(f: Fate) -> str {
 
 struct TaskReceipt {
     id: str
+    /// Who may read it.
+    owner: str
     generation: Option<str>
     /// The task changes nothing, so its receipt goes first when room is short.
     read: bool
@@ -91,13 +93,13 @@ fn Receipts.shrink(mut r: Receipts, incoming: str) {
 }
 
 /// Opens the receipt of a new task.
-fn Receipts.start(mut r: Receipts, id: str, generation: Option<str>, read: bool, now_ms: i64) {
+fn Receipts.start(mut r: Receipts, id: str, owner: str, generation: Option<str>, read: bool, now_ms: i64) {
     // A clock that jumps back must not hide an earlier expiry behind a later one.
     r.last_created_ms = std.num.max(r.last_created_ms, now_ms)
     let turn = if read { 0 } else { r.next_turn() }
     r.bytes += RECEIPT_BASE_BYTES
     r.kept.push(TaskReceipt {
-        id: id.clone(), generation: generation.clone(), read, turn
+        id: id.clone(), owner: owner.clone(), generation: generation.clone(), read, turn
         created_ms: now_ms, expires_ms: r.last_created_ms + RECEIPT_TTL_MS
     })
     r.expire(now_ms)
@@ -150,10 +152,11 @@ fn TaskReceipt.json(r: TaskReceipt) -> str {
     out
 }
 
-/// The receipt of a task as JSON text, if it is still there.
-fn Receipts.read(mut r: Receipts, id: str, now_ms: i64) -> Option<str> {
+/// The receipt of a task as JSON text, if it is still there and `owner` may read it.
+fn Receipts.read(mut r: Receipts, id: str, owner: str, now_ms: i64) -> Option<str> {
     r.expire(now_ms)
-    .Some(r.kept[r.find(id) ?? return .None].json())
+    let i = r.find(id) ?? return .None
+    if r.kept[i].owner == owner { .Some(r.kept[i].json()) } else { .None }
 }
 
 /// The message of a failure whose receipt the caller can read.

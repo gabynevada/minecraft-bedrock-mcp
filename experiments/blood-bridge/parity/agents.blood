@@ -1,0 +1,34 @@
+/// Says what the restriction policies make of actions, for `agents.ts` to compare with TypeScript. Not
+/// part of the bridge. Each line of the input is `{"player":..,"op":..,"input":{..}}`, and each line of
+/// the output the refusal, or empty.
+namespace bridge.parity.agents
+
+fn verdict(line: str) -> str fails { std.json.Bad, bridge.BadArgs } {
+    let asked = std.json.Cursor.new(line)
+    let player = asked.field("player")?.as_str()?
+    let input = bridge.read_args(asked.field("input")?.raw()?, "input")?
+    if player.len() > 0 { bridge.player_refusal(input, player, asked.field("op")?.as_str()?) } else { bridge.gameplay_refusal(input) }
+}
+
+fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let text: str = std.text.from_utf8_lossy(data)
+    let out = std.bytes.Bytes.new()
+    for line in text.split("\n") {
+        if line.len() == 0 { continue }
+        out.push_str(verdict(line) catch { std.json.Bad { .. } => "bad line", bridge.BadArgs { why } => why })
+        out.push_str("\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("parity: $kind $path")
+            return 1
+        },
+    }
+    0
+}

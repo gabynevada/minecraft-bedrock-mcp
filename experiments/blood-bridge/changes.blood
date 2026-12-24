@@ -1,0 +1,103 @@
+/// What the pack reports about players and jobs without being asked: ported from
+/// `src/agent/events.ts`. A report only ends a wait early. Whoever waited still asks how things stand.
+namespace bridge
+
+/// The most players, actions and jobs whose last report is remembered. The oldest go first.
+const MAX_CHANGES: u64 = 4096
+/// The largest body of reports, and what one may hold.
+const REPORT_BYTES: u64 = 131_072
+const MAX_REPORTS: u64 = 256
+const MAX_JOB_REPORTS: u64 = 64
+
+/// Numbers every report, so that one that comes before the wait for it is not missed.
+struct ChangeLog {
+    turn: u64 = 0
+    seen: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>()
+    /// Only damage and threats.
+    fights: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>()
+}
+
+fn change_key(parts: [str]) -> str {
+    let out: str = "["
+    for part in parts {
+        out.push(quoted(part))
+        out.push(",")
+    }
+    out
+}
+
+/// The key of a player, or of one of its actions, for the controller that has its lease.
+fn player_key(agent: str, controller: str, action: str) -> str {
+    if action.len() > 0 { change_key([agent.clone(), controller.clone(), action.clone()]) } else { change_key([agent.clone(), controller.clone(), "", ""]) }
+}
+
+fn job_key(id: str, scope: str) -> str { change_key([id.clone(), scope.clone()]) }
+
+fn note_change(mut map: std.OrderedMap<str, u64>, key: str, turn: u64) {
+    let _ = map.remove(key)
+    map.insert(key.clone(), turn)
+    while map.len() > MAX_CHANGES {
+        let oldest = map.key_at(0) catch { NotFound => return }
+        let _ = map.remove(oldest)
+    }
+}
+
+fn ChangeLog.note(mut log: ChangeLog, key: str, fight: bool) {
+    log.turn += 1
+    note_change(mut log.seen, key, log.turn)
+    if fight { note_change(mut log.fights, key, log.turn) }
+}
+
+/// The number of the last report about `key`, or 0.
+fn ChangeLog.last(log: ChangeLog, key: str) -> u64 { log.seen.get_cloned(key) ?? 0 }
+
+/// Forgets everything, because the next world may report about others under the same names.
+fn ChangeLog.reset(mut log: ChangeLog) {
+    log.seen = std.OrderedMap.new<str, u64>()
+    log.fights = std.OrderedMap.new<str, u64>()
+}
+
+/// The pack reports something in a way that this bridge does not know.
+@derive(Copy)
+struct BadReport {}
+
+/// A text member of at most `most` JavaScript characters.
+fn report_text(c: std.json.Cursor, name: str, most: u64) -> str fails { std.json.Bad, BadReport } {
+    let text = c.field(name)?.as_str()?
+    if utf16_len(text) > most { fail BadReport {} }
+    text
+}
+
+/// One report: the key of its player, that of its action or empty, and whether it is about a fight.
+struct ChangeReport { player: str, action: str, fight: bool }
+
+fn read_change(c: std.json.Cursor) -> ChangeReport fails { std.json.Bad, BadReport } {
+    let (agent, controller) = (report_text(c, "agent", 128)?, report_text(c, "owner", 128)?)
+    let kind = c.field("kind")?.as_str()?
+    if !is_among(["damage", "threat", "navigation", "action"], kind) { fail BadReport {} }
+    let action: str = if member(c, "actionId") is .Some(_) { report_text(c, "actionId", 256)? } else { "" }
+    ChangeReport {
+        player: player_key(agent, controller, "")
+        action: if kind == "action" && action.len() > 0 { player_key(agent, controller, action) } else { "" }
+        fight: kind == "damage" || kind == "threat"
+    }
+}
+
+/// Files the reports in `body`. If any of them is wrong, none counts.
+fn apply_agent_events(mut s: State, body: [u8]) fails { std.json.Bad, BadReport } {
+    let given = std.json.Cursor.new(body)
+    let changes: Vec<ChangeReport> = []
+    let list = given.field("changes")?
+    while list.next_elem()? is .Some(item) { changes.push(read_change(item)?) }
+    let ended: Vec<str> = []
+    if member(given, "jobs") is .Some(jobs) {
+        if !s.features.job_events { fail BadReport {} }
+        while jobs.next_elem()? is .Some(job) { ended.push(job_key(report_text(job, "id", 96)?, report_text(job, "scope", 256)?)) }
+    }
+    if changes.len() > MAX_REPORTS || ended.len() > MAX_JOB_REPORTS { fail BadReport {} }
+    for change in changes {
+        s.changes.note(change.player, change.fight)
+        if change.action.len() > 0 { s.changes.note(change.action, false) }
+    }
+    for key in ended { s.changes.note(key, false) }
+}

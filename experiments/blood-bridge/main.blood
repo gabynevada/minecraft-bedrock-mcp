@@ -1,6 +1,8 @@
 /// An experimental Minecraft Bedrock MCP bridge in Blood.
 ///
 ///     MCP_BRIDGE_TOKEN=... bridge [--port=8059] [--mcp-port=8060]
+///
+/// The README lists the settings for managed players and restricted callers.
 namespace bridge
 
 /// Threads that serve the pack. A held poll occupies one while results arrive on another.
@@ -14,9 +16,10 @@ const MCP_REPLY_LIMIT: u64 = 41_943_040
 const STOP_CHECK_MS: i64 = 20
 /// How often the pack's server looks whether it should stop.
 const TICK_MS: u64 = 200
-/// How many tool calls may wait for the pack at once.
-const MCP_WORKERS: u64 = 32
-/// How many more may queue before new ones get `503`.
+/// Threads for the requests of clients: as many as may run at once, unless `MCP_MAX_IN_FLIGHT` lowers
+/// that, and some to tell others at once that there is no room.
+const MCP_WORKERS: u64 = 136
+/// How many more get far enough to be told that there is no room.
 const MCP_QUEUE: u64 = 256
 /// The largest MCP request, as in the TypeScript bridge. It holds a structure of some 600,000 runs.
 const MCP_BODY_LIMIT: u64 = 4_194_304
@@ -33,9 +36,14 @@ fn port_arg(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
     fallback
 }
 
-/// Ends every wait in the tools once the MCP server stops, so that it need not wait for them.
-fn pass_stop_on(hub: Shared<Mutex<State>>, handle: http.ServerHandle) needs { std.sys.Clock } {
-    while !handle.is_stopping() && !handle.is_done() { std.sys.Clock.sleep(std.time.millis(STOP_CHECK_MS)) }
+/// Renews leases and closes idle controllers. Once the MCP server stops, ends every wait in the tools,
+/// so that it need not wait for them.
+fn keep_house(hub: Shared<Mutex<State>>, handle: http.ServerHandle) needs { std.sys.Clock } {
+    while !handle.is_stopping() && !handle.is_done() {
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(hub, { mut s => s.keep_house(now) })
+        std.sys.Clock.sleep(std.time.millis(STOP_CHECK_MS))
+    }
     Shared.with_mutex(hub, { mut s => s.stopping = true })
 }
 
@@ -46,10 +54,10 @@ fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http
     provide { http.SseHub.None, McpWorker(hub, access) } {
         scope {
             let workers = fork { pool.run() }
-            let watcher = fork { pass_stop_on(hub, handle) }
+            let watcher = fork { keep_house(hub, handle) }
             defer pool.close()
             let ended: str = provide { http.WorkerLane.FromPool(pool) } {
-                provide { McpRoutes, http.Ticker.None, http.PipeLane.None } {
+                provide { McpRoutes(hub, access), http.Ticker.None, http.PipeLane.None } {
                     try {
                         srv.run_on_signals(signals)?
                         ""
@@ -107,15 +115,35 @@ fn remove_leftovers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
     while std.sys.Clock.now() < until && Shared.with_mutex(hub, { s => s.cleaning() }) { std.sys.Clock.sleep(std.time.millis(5)) }
 }
 
+/// A setting from the environment, or empty.
+fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+fn read_settings() -> AgentSettings needs { std.sys.Env } fails { BadSetting } {
+    let settings = AgentSettings.read(setting("MCP_AGENT_MODE"), setting("MCP_AGENT_SPAWN"), setting("MCP_AGENT_PROFILES"))?
+    settings.idle_ns = whole_setting("MCP_CONTROLLER_IDLE_MS", setting("MCP_CONTROLLER_IDLE_MS"), 2_147_483_647, 60_000)? * 1_000_000
+    settings.max_requests = std.num.min(whole_setting("MCP_MAX_IN_FLIGHT", setting("MCP_MAX_IN_FLIGHT"), 4096, 128)?, 128)
+    settings.max_controllers = whole_setting("MCP_MAX_CONTROLLERS", setting("MCP_MAX_CONTROLLERS"), 4096, 32)?
+    settings
+}
+
 /// Serves until SIGINT or SIGTERM. Returns why serving stopped early, or nothing.
-fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded } {
+fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded, BadSetting } {
     let pack_port = port_arg("--port=", 8059)
     let mcp_port = port_arg("--mcp-port=", 8060)
+    let settings = read_settings()?
+    let access = Access.read(token, mcp_port, AccessSettings {
+        agents: setting(AGENT_TOKENS)
+        players: setting(PLAYER_TOKENS)
+        hosts: setting("MCP_ALLOWED_HOSTS")
+        origins: setting("MCP_ALLOWED_ORIGINS")
+    })?
     let hub = Shared.new_mutex<State>(State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
     defer Shared.release_mutex(move hub)
+    Shared.with_mutex(hub, { mut s => s.settings = settings.clone() })
+    let workers = std.num.min(MCP_WORKERS, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig {
-        offload: http.OffloadOptions { max_in_flight: MCP_WORKERS + MCP_QUEUE },
-        workers: MCP_WORKERS,
+        offload: http.OffloadOptions { max_in_flight: workers + MCP_QUEUE },
+        workers,
         max_response_bytes: MCP_REPLY_LIMIT,
     })?
     defer pool.release()
@@ -131,10 +159,11 @@ fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: mcp_port, config: http.Config { max_body: MCP_BODY_LIMIT } })?
     defer handle.release()
     let stop: Atomic<bool> = Atomic.new<bool>(false)
-    std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp)")
+    std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp, /mcp/agent, /mcp/player)")
     scope {
         let pack = fork { serve_pack(hub, listener, pack_pool, stop) }
-        let fault = serve_mcp(hub, move srv, handle, pool, signals, Access { token: token.clone(), port: mcp_port })
+        let fault = serve_mcp(hub, move srv, handle, pool, signals, access)
+        close_controllers(hub)
         remove_leftovers(hub)
         stop.store(true, .Release)
         let said = pack.join_ok()
@@ -152,6 +181,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let fault = try { run(token)? } catch {
             std.sys.IoError { path, kind } => "$kind $path",
             std.os.Errno { .. } => "the system gave no random bytes",
+            BadSetting { name, why } => "$name $why",
             http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
         }
         if fault.len() == 0 { return 0 }

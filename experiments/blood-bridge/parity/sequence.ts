@@ -118,21 +118,18 @@ const KNOWN: Record<
   },
   unsupported: {
     reason:
-      "Blood lacks some tools (agent, agent_goal, minecraft_wiki) and options (managed players). It refuses a sequence with such a step before anything runs.",
+      "Blood lacks the tools agent_goal and minecraft_wiki. It refuses a sequence with such a step before anything runs.",
     parts: ["steps"],
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts the arguments");
       assert.doesNotMatch(messageOf(ts), /^Invalid \S+ step/);
       assert.deepEqual(blood.tasks, []);
-      if (blood.envelope) {
-        assert.equal(blood.envelope["success"], false);
-        assert.match(
-          messageOf(blood),
-          /^Tool '\w+' is not supported by this bridge$|^Invalid \w+ step: /
-        );
-      } else assert.match(blood.invalid!, /Unrecognized key: \\?"agent/);
+      assert.equal(blood.envelope!["success"], false);
+      assert.match(
+        messageOf(blood),
+        /^Tool '\w+' is not supported by this bridge$/
+      );
       Object.assign(ts, structuredClone(blood));
-      if (!blood.envelope) delete ts.envelope;
     },
   },
   halfCharacter: {
@@ -161,8 +158,8 @@ const KNOWN: Record<
 const OTHER_DIFFERENCES = [
   "TypeScript greets the world when a pack connects. The simulated pack answers that itself.",
   "Task, job and ticking-area names differ. The script checks that each is used throughout.",
-  "TypeScript ends a sequence when its caller hangs up. Blood does not notice that.",
-  "tools.ts compares the schemas and descriptions, scan.ts and first-person.ts the pictures.",
+  "TypeScript ends the sequence actions of world, blocks and system when their caller hangs up. Blood runs them to their end. agents.ts compares the sequence tool in that respect.",
+  "agents.ts compares steps for managed players, tools.ts the schemas and descriptions, scan.ts and first-person.ts the pictures.",
 ];
 
 // ── Calls ──────────────────────────────────────────────────────────────────
@@ -1375,31 +1372,26 @@ const refusedCases: Case[] = [
   fails("sequence", seq(step("world", {}), step("nope", {}))),
 ];
 
-/** The first step fails, so TypeScript runs none of the steps that Blood lacks. */
-const unsupportedCases: Case[] = [
-  step("agent", { action: "list" }),
-  step("agent_goal", { action: "list" }),
-  step("minecraft_wiki", { action: "search", query: "a" }),
-  step("player", { action: "get_info", agent: "a" }),
-  step("player", { action: "get_info", agent_id: "a" }),
-].map((bad) => ({
+/** The first step fails, so neither bridge runs the second one. */
+const afterFailure = (second: JsonObject, more: Partial<Case> = {}): Case => ({
   tool: "sequence",
-  args: seq(run("say a"), bad),
-  expect: "same" as const,
+  args: seq(run("say a"), second),
+  expect: "same",
   script: nthTask(0, refuse("no")),
-  known: ["unsupported"],
-}));
-unsupportedCases.push(
+  ...more,
+});
+const unsupportedCases: Case[] = [
   ...[
-    { steps: [{ type: "get_info", agent: "a" }] },
-    { steps: [wait(0)], agent_id: "a" },
-  ].map((args): Case => ({
-    tool: "player",
-    args: { action: "sequence", ...args },
-    expect: "same",
-    known: ["unsupported"],
-  }))
-);
+    step("agent", { action: "list" }),
+    step("player", { action: "get_info", agent: "a" }),
+    step("player", { action: "get_info", agent_id: "a" }),
+    step("look", { agent: "a" }),
+  ].map((second) => afterFailure(second)),
+  ...[
+    step("agent_goal", { action: "list" }),
+    step("minecraft_wiki", { action: "search", query: "a" }),
+  ].map((second) => afterFailure(second, { known: ["unsupported"] })),
+];
 
 /** Structures and exact reads as steps, given both ways. */
 const structure: JsonObject = {

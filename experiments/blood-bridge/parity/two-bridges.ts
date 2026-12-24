@@ -61,6 +61,8 @@ export interface Setup {
   promptJobs?: boolean;
   /** How long the pack stays away after a dropped connection. */
   away?: number;
+  /** Settings of both bridges, besides their tokens. */
+  env?: Record<string, string>;
 }
 
 export const GENERATION = "parity-world";
@@ -166,9 +168,13 @@ export class ScriptedWorld extends FakeWorld {
 /** A behavior pack as far as a bridge can tell. */
 export class Pack {
   readonly seen: Array<{ task: Task; at: number }> = [];
-  private readonly inbox = new ReadInbox(GENERATION);
-  private token = "";
-  private registered = false;
+  /** Changes when the world starts again. */
+  generation = GENERATION;
+  private inbox = new ReadInbox(GENERATION);
+  protected token = "";
+  protected registered = false;
+  /** What the bridge said that it understands. */
+  protected accepted: Partial<PackCapabilities> | undefined;
   private running = true;
   private awayUntil = 0;
   private readonly loop: Promise<void>;
@@ -178,14 +184,14 @@ export class Pack {
   constructor(
     private readonly url: string,
     readonly world: ScriptedWorld,
-    private readonly setup: Setup
+    protected readonly setup: Setup
   ) {
     this.loop = this.run();
     this.ticker = setInterval(() => this.tick(), 5);
   }
 
   /** Runs the jobs, and says which have ended. */
-  private tick(): void {
+  protected tick(): void {
     this.world.jobs.tick();
     if (!this.registered || !this.world.endedJobs.length) return;
     const jobs = this.world.endedJobs.splice(0);
@@ -206,8 +212,8 @@ export class Pack {
     };
   }
 
-  private async post(path: string, body: JsonObject | Json[]): Promise<Json> {
-    const generation = { generation: GENERATION };
+  protected async post(path: string, body: JsonObject | Json[]): Promise<Json> {
+    const generation = { generation: this.generation };
     const response = await fetch(`${this.url}${path}`, {
       method: "POST",
       headers: this.headers(),
@@ -219,6 +225,8 @@ export class Pack {
     });
     return (await response.json()) as Json;
   }
+
+  protected rosterRevision = 1;
 
   private async hello(): Promise<void> {
     const players = this.world.players.map(({ name }, i) => ({
@@ -244,9 +252,12 @@ export class Pack {
         : {
             protocolRevision: PACK_REVISION,
             limits: PACK_LIMITS,
-            rosterRevision: 1,
-            agentGeneration: GENERATION,
+            rosterRevision: this.rosterRevision,
           }),
+      // An old pack names its world only for its simulated players.
+      ...(!legacy || capabilities?.simulatedPlayer
+        ? { agentGeneration: this.generation }
+        : {}),
       capabilities: {
         ...PACK_CAPABILITIES,
         ...(legacy
@@ -261,7 +272,12 @@ export class Pack {
           : {}),
         ...capabilities,
       },
-    })) as { agentEventToken: string };
+    })) as {
+      agentEventToken: string;
+      capabilities?: Partial<PackCapabilities>;
+    };
+    this.inbox = new ReadInbox(this.generation);
+    this.accepted = reply.capabilities;
     if (!legacy) this.token = reply.agentEventToken;
     this.registered = true;
   }

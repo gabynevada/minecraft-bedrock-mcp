@@ -21,9 +21,9 @@ pub struct NotConnected {}
 @derive(Copy)
 pub struct Busy {}
 /// No answer came. If the pack had taken the task (`sent`), its effect is unknown; otherwise the
-/// task never ran. `lost` means that the connection ended, rather than the time. `why` says so and
-/// names the task's receipt.
-pub struct NoAnswer { pub sent: bool, pub lost: bool, pub why: str }
+/// task never ran. `lost` means that the connection ended, rather than the time, and `cancelled` that
+/// the caller gave up. `why` says so and names the task's receipt.
+pub struct NoAnswer { pub sent: bool, pub lost: bool, pub why: str, pub cancelled: bool = false }
 
 struct Task {
     id: str
@@ -81,7 +81,9 @@ pub struct Features {
     pub guarded_writes: bool = false
     /// Block writes may name a mode other than `replace`.
     pub write_modes: bool = false
-    /// The pack reports when a job ends.
+    /// The pack reports what happens to managed players..
+    pub agent_events: bool = false
+    /// ..and when a job ends.
     pub job_events: bool = false
 }
 
@@ -113,14 +115,14 @@ pub struct Registration {
     /// Set when both sides speak revision 2, which adds result receipts and offers.
     pub generation: Option<str> = .None
     pub features: Features = Features {}
-    /// Which world the pack's reports about ended jobs are for, or empty when it sends none.
+    /// Which world its managed players and jobs belong to, or empty when it has none.
     pub job_world: str = ""
 }
 
 pub struct State {
     /// Proves that a request comes from the registered pack. Tool results must never show it.
     pub token: str
-    /// Keeps task IDs unique across restarts. Callers see it.
+    /// Keeps the IDs of tasks and offers unique across restarts.
     run: str
     pub world: str = "Unknown"
     pub players: Vec<Player> = []
@@ -149,8 +151,19 @@ pub struct State {
     /// Boxes that recently held several materials. See [[State.expects_mixed]].
     mixed: Vec<MixedBox> = []
     pub job_world: str = ""
-    /// Jobs that the pack reported as ended.
-    ended_jobs: Vec<str> = []
+    /// What the pack reported about players and jobs.
+    changes: ChangeLog = ChangeLog {}
+    /// The settings about managed players and controllers.
+    settings: AgentSettings = AgentSettings {}
+    controllers: Vec<Controller> = []
+    errands: Vec<Errand> = []
+    /// Calls that may end early, and the last connections that ended.
+    tickets: Vec<Ticket> = []
+    left: Vec<u64> = []
+    /// Unfinished requests of clients.
+    requests: u64 = 0
+    renew_at_ns: u64 = 0
+    sweep_at_ns: u64 = 0
     /// The cameras that calls control, or will clear later.
     cameras: Vec<CameraHold> = []
     /// Set when the bridge shuts down, which ends every wait.
@@ -193,8 +206,9 @@ pub fn State.disconnect(mut s: State, why: str) {
     s.offer = .None
     s.dropped = std.mem.replace(mut s.pending, [])
     s.cleanups = []
+    s.lose_errands()
     s.mixed = []
-    s.ended_jobs = []
+    s.changes.reset()
     s.cameras.retain({ c => c.clear_at is .None })
     s.checkpoints = []
     s.usual_states = []
@@ -223,7 +237,10 @@ pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.ti
     s.generation = r.generation.clone()
     s.job_world = r.job_world.clone()
     // Reads that the lost connection interrupted could not clean up.
-    if returned { s.remove_areas(now) }
+    if returned {
+        s.remove_areas(now)
+        s.renew_leases(now)
+    }
 }
 
 /// Whether `token` is current. A pack without one is accepted only on the plain protocol.
@@ -271,12 +288,16 @@ fn State.receipt_world(s: State) -> Option<str> {
     if s.generation is .None && s.job_world.len() > 0 { .Some(s.job_world.clone()) } else { s.generation.clone() }
 }
 
-fn State.push_task(mut s: State, fields: str, cost: u64, now: u64) -> str {
-    let id = "${s.run}-${s.next_id}"
+/// The ID of the task with a number. Callers can see it, so it says nothing about other tasks.
+fn State.task_id(s: State, number: u64) -> str { uuid_from(std.crypto.hmac_sha256(s.token, "task ${s.run} $number")) }
+
+/// Queues a task for `owner`, who alone can read its receipt.
+fn State.push_task(mut s: State, owner: str, fields: str, cost: u64, now: u64) -> str {
+    let id = s.task_id(s.next_id)
     s.next_id += 1
     let read = is_read_task(fields)
     if !read { s.writes += 1 }
-    s.receipts.start(id, s.receipt_world(), read, (now / 1_000_000).to_i64() + s.wall_gap_ms)
+    s.receipts.start(id, owner, s.receipt_world(), read, (now / 1_000_000).to_i64() + s.wall_gap_ms)
     s.queue.push(Task { id: id.clone(), json: "{\"id\":\"$id\",$fields}", read: fields.starts_with("\"type\":\"blockQueryOp\""), cost })
     id
 }
@@ -288,10 +309,14 @@ pub fn State.enqueue(mut s: State, fields: str, now: u64) -> str fails { NotConn
 
 /// [[State.enqueue]] for a task that costs the game more than one block read.
 pub fn State.enqueue_sized(mut s: State, fields: str, cost: u64, now: u64) -> str fails { NotConnected, Busy } {
+    s.enqueue_as(ADMIN_OWNER, fields, cost, now)?
+}
+
+fn State.enqueue_as(mut s: State, owner: str, fields: str, cost: u64, now: u64) -> str fails { NotConnected, Busy } {
     s.expire(now)
     if !s.connected { fail NotConnected {} }
-    if s.pending.len() >= MAX_PENDING { fail Busy {} }
-    let id = s.push_task(fields, cost, now)
+    if s.pending.len() + s.errands.len() >= MAX_PENDING { fail Busy {} }
+    let id = s.push_task(owner, fields, cost, now)
     s.pending.push(Pending { id: id.clone(), kind: task_kind(fields) })
     id
 }
@@ -310,7 +335,7 @@ pub fn State.forget_area(mut s: State, name: str) { s.areas.retain({ a => a != n
 pub fn State.remove_areas(mut s: State, now: u64) {
     if !s.connected { return }
     for area in s.areas.clone() {
-        let task = s.push_task("\"type\":\"cmd\",\"cmd\":\"tickingarea remove $area\"", 1, now)
+        let task = s.push_task(ADMIN_OWNER, "\"type\":\"cmd\",\"cmd\":\"tickingarea remove $area\"", 1, now)
         s.cleanups.push(Cleanup { task: move task, area: area.clone() })
     }
 }
@@ -337,6 +362,7 @@ fn State.shift(mut s: State, n: u64) -> Vec<Task> {
     }
     s.queue = move rest
     for p in mut s.pending { if taken.any({ t => t.id == p.id }) { p.sent = true } }
+    for e in mut s.errands { if taken.any({ t => t.id == e.task }) { e.sent = true } }
     taken
 }
 
@@ -418,6 +444,7 @@ pub fn State.complete(mut s: State, id: str, move result: str) -> bool {
         }
     }
     s.camera_answered(id)
+    s.finish_errand(id, result)
     if s.cleanups.find_index({ c => c.task == id }) is .Some(i) {
         if succeeded(result) { s.forget_area(s.cleanups[i].area.clone()) }
         let _ = s.cleanups.swap_remove(i) ?? return false
@@ -473,14 +500,23 @@ pub fn start_task(hub: Shared<Mutex<State>>, fields: str) -> str
     Shared.with_mutex(hub, { mut s => s.enqueue(fields, now)? })
 }
 
+/// [[start_task]] for a task that belongs to `owner`.
+fn start_task_as(hub: Shared<Mutex<State>>, owner: str, fields: str) -> str needs { std.sys.Clock } fails { NotConnected, Busy } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { mut s => s.enqueue_as(owner, fields, 1, now)? })
+}
+
 /// Waits for the result object of a started task.
-pub fn wait_task(hub: Shared<Mutex<State>>, id: str) -> str needs { std.sys.Clock } fails { NoAnswer } {
+pub fn wait_task(hub: Shared<Mutex<State>>, id: str) -> str needs { std.sys.Clock } fails { NoAnswer } { wait_task_for(hub, id, 0)? }
+
+/// [[wait_task]] for a call that ends when its ticket does.
+fn wait_task_for(hub: Shared<Mutex<State>>, id: str, ticket: u64) -> str needs { std.sys.Clock } fails { NoAnswer } {
     let started = std.sys.Clock.now()
     while std.sys.Clock.now() - started < TASK_TIMEOUT_NS {
         let now = std.sys.Clock.now()
-        let progress = Shared.with_mutex(hub, { mut s =>
+        let (progress, over) = Shared.with_mutex(hub, { mut s =>
             s.expire(now)
-            s.check(id)
+            (s.check(id), s.is_over(ticket))
         })
         match move progress {
             .Ready(text) => return move text,
@@ -488,7 +524,14 @@ pub fn wait_task(hub: Shared<Mutex<State>>, id: str) -> str needs { std.sys.Cloc
                 let ended = Shared.with_mutex(hub, { s => s.lost_why.clone() })
                 fail NoAnswer { sent, lost: true, why: with_receipt("Pack disconnected: $ended", id) }
             },
-            .Waiting => {},
+            .Waiting => if over {
+                let sent = Shared.with_mutex(hub, { mut s =>
+                    let taken = s.pending.any({ p => p.id == id && p.sent })
+                    s.forget(id)
+                    taken
+                })
+                fail NoAnswer { sent, lost: false, why: with_receipt("REQUEST_CANCELLED", id), cancelled: true }
+            },
         }
         // The pack answers on 50 ms game ticks, so a 1 ms wait adds little.
         std.sys.Clock.sleep(std.time.millis(1))
@@ -517,10 +560,20 @@ pub fn run_task(hub: Shared<Mutex<State>>, fields: str) -> str
 /// How often a sleeping call looks whether its connection still lasts.
 const LINK_CHECK_NS: u64 = 5_000_000
 
-/// The connection that a call began with, or its absence. A call must not go on in another one,
-/// which may lead to another world.
-@derive(Copy, std.Eq)
-pub struct Link { pub epoch: u64, pub connected: bool }
+/// What a call depends on: the connection that it began with, or its absence, because another one may
+/// lead to another world, and its client.
+@derive(Copy)
+pub struct Link {
+    pub epoch: u64
+    pub connected: bool
+    /// The [[Ticket]] that ends when the client is gone, or 0.
+    ticket: u64 = 0
+    /// Whether the call may go on in another connection, like a goal that outlives several.
+    roams: bool = false
+}
+
+/// Whether the connection is still the same.
+fn Link.is_same(l: Link, s: State) -> bool { l.roams || (s.epoch == l.epoch && s.connected == l.connected) }
 
 pub fn current_link(hub: Shared<Mutex<State>>) -> Link needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
@@ -530,9 +583,14 @@ pub fn current_link(hub: Shared<Mutex<State>>) -> Link needs { std.sys.Clock } {
     })
 }
 
-/// Whether the call must stop, because its connection is over or the bridge shuts down.
+/// Whether the call must stop, because its connection is over, its client is gone or the bridge shuts
+/// down.
 pub fn Link.is_over(l: Link, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
-    current_link(hub) != l || Shared.with_mutex(hub, { s => s.stopping })
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { mut s =>
+        s.expire(now)
+        !l.is_same(s) || s.is_over(l.ticket) || s.stopping
+    })
 }
 
 /// Sleeps for as long as the connection lasts, and says whether it still does.
@@ -551,11 +609,20 @@ pub fn run_task_on(hub: Shared<Mutex<State>>, link: Link, fields: str) -> str
     needs { std.sys.Clock }
     fails { NotConnected, WorldChanged, Busy, NoAnswer }
 {
+    run_task_as(hub, .Some(link), ADMIN_OWNER, fields)?
+}
+
+/// [[run_task_on]] for a task that belongs to `owner`. Without a link it may go to any world.
+fn run_task_as(hub: Shared<Mutex<State>>, link: Option<Link>, owner: str, fields: str) -> str
+    needs { std.sys.Clock }
+    fails { NotConnected, WorldChanged, Busy, NoAnswer }
+{
     let now = std.sys.Clock.now()
+    let ticket: u64 = if link is .Some(l) { l.ticket } else { 0 }
     let id = Shared.with_mutex(hub, { mut s =>
         s.expire(now)
-        if s.connected && s.epoch != link.epoch { fail WorldChanged {} }
-        s.enqueue(fields, now)?
+        if s.connected && link is .Some(l) && !l.is_same(s) { fail WorldChanged {} }
+        s.enqueue_as(owner, fields, 1, now)?
     })
-    wait_task(hub, id)?
+    wait_task_for(hub, id, ticket)?
 }

@@ -110,11 +110,16 @@ fn ask(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std
 
 /// [[ask]] for a call that must stay in one world.
 fn ask_on(hub: Shared<Mutex<State>>, link: Link, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
-    let raw = try { run_task_on(hub, link, fields)? } catch {
+    ask_as(hub, .Some(link), ADMIN_OWNER, label, fields)?
+}
+
+/// [[ask_on]] for a task that belongs to `owner`.
+fn ask_as(hub: Shared<Mutex<State>>, link: Option<Link>, owner: str, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    let raw = try { run_task_as(hub, link, owner, fields)? } catch {
         NotConnected {} => fail not_connected(label),
         WorldChanged {} => fail not_started("$label$WORLD_CHANGED", "WORLD_CHANGED", false),
         Busy {} => fail too_busy(label),
-        NoAnswer { sent, lost, why } => fail unanswered(label, NoAnswer { sent, lost, why }),
+        gone => fail unanswered(label, gone),
     }
     read_answer(label, raw)?
 }
@@ -129,7 +134,7 @@ fn not_connected(label: str) -> Outcome { not_started("${label}Pack not connecte
 fn too_busy(label: str) -> Outcome { failed("${label}Too many tasks are waiting for the pack. Retry later.") }
 
 fn unanswered(label: str, how: NoAnswer) -> Outcome {
-    let code = if how.lost { "PACK_DISCONNECTED" } else { "PACK_TASK_TIMEOUT" }
+    let code = if how.cancelled { "REQUEST_CANCELLED" } else if how.lost { "PACK_DISCONNECTED" } else { "PACK_TASK_TIMEOUT" }
     if !how.sent { return not_started("$label${how.why}", code, true) }
     Outcome { success: false, message: "$label${how.why}", code, outcome: "unknown", retryable: .Some(false) }
 }
@@ -484,45 +489,48 @@ fn find_outcome(got: Answer, kind: str, now: i64) -> Outcome fails { std.json.Ba
     Outcome { success: complete, message, data: data.json(), code: if complete { "" } else { "TOOL_ERROR" } }
 }
 
-/// Runs a tool for the controller `caller`, or answers `None` when no tool has that name.
-pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor, caller: str) -> Option<Outcome>
+/// Runs a tool for `caller`, or answers `None` when the caller has no tool of that name.
+pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor, caller: Caller) -> Option<Outcome>
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     let raw = args.raw() catch { std.json.Bad { .. } => fail BadArgs { why: "arguments: Invalid JSON" } }
     let .Some(result) = run_tool(hub, name, read_args(raw, "arguments")?, caller)? else { return .None }
     let told = result.clone()
-    if !told.success { told.message = with_hint(told.message) }
+    if !told.success && caller.role != .Player { told.message = with_hint(told.message) }
     .Some(told)
 }
 
 /// [[call_tool]] without the advice on failures. A tool checks its arguments before it looks for a
 /// pack, so on a hub without one this only checks them. Sequences rely on that.
-fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: str) -> Option<Outcome>
+fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Caller) -> Option<Outcome>
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
+    if !caller.may_use(name) { return .None }
     let result = try {
         match name {
+            "agent" => agent(hub, given, caller)?,
+            "observe" => observe_player(hub, given, caller)?,
             "execute_command" => execute_command(hub, given)?,
             "world" => world(hub, given)?,
             "effects" => effects(hub, given)?,
             "sounds" => sounds(hub, given)?,
             "blocks" => blocks(hub, given)?,
             "block_query" => block_query(hub, given)?,
-            "look" => look(hub, given)?,
+            "look" => look(hub, given, caller)?,
             "scan" => {
                 let text = given.json()
-                scan(hub, std.json.Cursor.new(text), caller)?
+                scan(hub, std.json.Cursor.new(text), caller.controller)?
             },
             "entities" => entities(hub, given)?,
             "biome" => biome(hub, given)?,
-            "player" => player(hub, given)?,
+            "player" => player(hub, given, caller)?,
             "persistent_data" => persistent_data(hub, given)?,
             "build_shape" => build_shape(hub, given)?,
             "schematic" => schematic(hub, given)?,
             "system" => system(hub, given)?,
             "camera" => camera(hub, given)?,
             "batch" => batch(hub, given)?,
-            "jobs" => jobs(hub, given)?,
+            "jobs" => jobs(hub, given, caller)?,
             "sequence" => sequence(hub, given, caller)?,
             _ => return .None,
         }
