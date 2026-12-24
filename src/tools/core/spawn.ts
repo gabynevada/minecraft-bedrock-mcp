@@ -8,7 +8,7 @@ import { toolInputMetadata } from "../schema-helpers.js";
 import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import {
-  withLoadedRegion,
+  withLoadedWrite,
   RegionBounds,
 } from "../../utils/integration/ensure-loaded.js";
 
@@ -57,7 +57,7 @@ const inputFields = {
  *
  * `summon` silently no-ops in unloaded chunks, so a wave spawned away from any
  * player would otherwise vanish. The batch is wrapped in a temporary ticking
- * area covering the spawn footprint (the same `withLoadedRegion` guard the
+ * area covering the spawn footprint (the same loaded-region guard the
  * building tools and the raw `batch` tool use). Best-effort: if the ticking
  * area can't be added the spawn still runs.
  */
@@ -140,7 +140,7 @@ export class SpawnService {
       const groupId = randomUUID();
       const bounds = SpawnService.boundsOf(points)!;
       try {
-        const result = await withLoadedRegion(this.world, bounds, () =>
+        const result = await withLoadedWrite(this.world, bounds, () =>
           this.world!.entityOp({
             op: "spawn_owned",
             owner: `${access.role}:${access.principal}`,
@@ -199,10 +199,18 @@ export class SpawnService {
     // a partial wave is still useful; report the tally.
     const runBatch = () => this.run(commands);
     const bounds = SpawnService.boundsOf(points);
-    const batch =
-      this.world && bounds
-        ? await withLoadedRegion(this.world, bounds, runBatch)
-        : await runBatch();
+    let batch: ToolCallResult;
+    try {
+      batch =
+        this.world && bounds
+          ? await withLoadedWrite(this.world, bounds, runBatch)
+          : await runBatch();
+    } catch (error) {
+      return this.createErrorResponse(
+        `Spawn error: ${error instanceof Error ? error.message : String(error)}`,
+        error
+      );
+    }
 
     const data: Record<string, unknown> =
       batch.data && typeof batch.data === "object"

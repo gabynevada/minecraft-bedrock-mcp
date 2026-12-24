@@ -274,6 +274,37 @@ export async function withLoadedRegion<T>(
 }
 
 /**
+ * {@link withLoadedRegion} for work that changes the world. Losing the
+ * connection also ends the wait for the region, but it must not hide what the
+ * work did, or that it never started.
+ */
+export async function withLoadedWrite<T>(
+  world: World,
+  region: RegionBounds,
+  write: (context: LoadedRegionContext) => Promise<T>
+): Promise<T> {
+  const connection = world.connectionSignal;
+  let started = false;
+  let finished: { value: T } | undefined;
+  try {
+    return await withLoadedRegion(world, region, async (context) => {
+      started = true;
+      const value = await write(context);
+      finished = { value };
+      return value;
+    });
+  } catch (error) {
+    if (finished) return finished.value;
+    if (started || !connection?.aborted) throw error;
+    throw new PackTaskError(
+      "World connection changed",
+      "not_started",
+      "WORLD_CHANGED"
+    );
+  }
+}
+
+/**
  * True when a fill error is the benign "0 blocks filled" case — Bedrock
  * returns this (and some adapters throw on it) when every target block is
  * already the requested block. That is a successful no-op, not a failure.

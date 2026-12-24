@@ -207,7 +207,12 @@ export class JobService {
       !state.success &&
       !(submit && state.message?.startsWith("JOB_TRANSPORT_UNAVAILABLE"))
     )
-      return state;
+      // Without a job no command runs. A full scheduler has room again later.
+      return {
+        outcome: "not_started",
+        retryable: !!state.message?.includes("JOB_CAPACITY"),
+        ...state,
+      };
     // Once a job exists, even a pre-dispatch failure of a later status
     // request says nothing about commands already handed to the scheduler.
     const interrupted = (failure: ToolCallResult): ToolCallResult => ({

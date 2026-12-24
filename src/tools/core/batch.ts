@@ -5,6 +5,7 @@ import { BaseTool } from "../base/tool.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
 import {
   withLoadedRegion,
+  withLoadedWrite,
   RegionBounds,
 } from "../../utils/integration/ensure-loaded.js";
 
@@ -183,34 +184,22 @@ export class BatchTool extends BaseTool {
       const run = () =>
         this.batchExecutor!(commands, args.stop_on_error === true);
       if (!bounds) return run();
-      const connection = this.world.connectionSignal;
-      let started = false;
-      let finished: ToolCallResult | undefined;
       try {
-        return await withLoadedRegion(this.world, bounds, async (context) => {
-          started = true;
+        return await withLoadedWrite(this.world, bounds, async (context) => {
           const result = await run();
-          finished = {
+          return {
             ...result,
             data: {
               ...(result.data as Record<string, unknown>),
               chunkLoaded: context.chunkLoaded,
             },
           };
-          return finished;
         });
       } catch (error) {
-        // Losing the connection also ends the wait for the region. It must not
-        // hide what is known about the commands.
-        if (finished) return finished;
-        if (started || !connection?.aborted) throw error;
-        return {
-          success: false,
-          message: "Batch error: World connection changed",
-          code: "WORLD_CHANGED",
-          outcome: "not_started",
-          retryable: false,
-        };
+        return this.createErrorResponse(
+          `Batch error: ${error instanceof Error ? error.message : String(error)}`,
+          error
+        );
       }
     }
     const stopOnError = args.stop_on_error === true;
