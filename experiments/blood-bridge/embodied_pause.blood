@@ -19,7 +19,11 @@ pub fn RunPause.is_requested(p: RunPause) -> bool { p.request is .Some(_) }
 /// Asks the run to stop at the next safe point. [[RunPause.has_parked]] says for the result whether it has.
 pub fn RunPause.pause(mut p: RunPause) -> u64 {
     if p.is_over { return 0 }
-    if p.request is .Some(r) { return r.id }
+    if p.request is .Some(r) {
+        // The run may still be on its way to a stop that was resumed already.
+        if !r.is_waiting { p.request = .Some(PauseRequest { is_released: false, ..r }) }
+        return r.id
+    }
     p.asked += 1
     p.request = .Some(PauseRequest { id: p.asked })
     p.asked

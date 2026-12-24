@@ -263,7 +263,7 @@ fn Run.take(mut r: Run, move event: Event, at: bridge.goal.Moment, out: Outside)
         .Seen(frame) => r.seen(move frame, at, out)?,
         .Unseen(reason) => match r.stage {
             .Polling => r.watched(.Failed(reason), at, out)?,
-            .Looking(why) => if why == .After { r.act_failed(reason, at)? } else { fail fault(reason) },
+            .Looking(why) => if why == .After { r.unverified(reason, at, out)? } else { fail fault(reason) },
             _ => .Do(.Nothing),
         },
         .Pictured { ticket, glance } => r.settle(ticket, .Picture(move glance), at, out)?,
@@ -313,7 +313,7 @@ fn Run.seen(mut r: Run, move frame: Frame, at: bridge.goal.Moment, out: Outside)
                 r.recheck(move fresh, false, at, out)?
             },
             .After => {
-                let fresh = r.take_in(move frame, began, at) catch { bridge.goal.Fault { reason } => return r.act_failed(reason, at)? }
+                let fresh = r.take_in(move frame, began, at) catch { bridge.goal.Fault { reason } => return r.unverified(reason, at, out)? }
                 r.current = .Some(move fresh)
                 r.verify(at)?
             },
@@ -371,7 +371,7 @@ fn Run.abort_watch(mut r: Run, at: bridge.goal.Moment, out: Outside) {
     if is_late { r.watch.is_aborted = true }
     if r.watch.settled is .Some(_) || (!is_late && at.mono < r.watch.limit_at) { return }
     r.drops = true
-    r.watch.settled = .Some(if r.watch.is_glance { Settled.Picture(.None) } else { Settled.Refusal("CANCELLED") })
+    r.watch.settled = .Some(if r.watch.is_glance { Settled.Picture(.None) } else { Settled.Refusal(if aborts { "CANCELLED" } else { "JEV_STALE" }) })
 }
 
 /// An answer has come.
@@ -833,6 +833,16 @@ fn Run.act_failed(mut r: Run, reason: str, at: bridge.goal.Moment) -> Step fails
     .Do(.Save(r.memory.file_text()?))
 }
 
+/// What changes the world or the inventory has to be seen to have worked.
+fn Run.must_verify(r: Run) -> bool { bridge.goal.is_among(r.pick.command.tool(), ["craft", "mine", "place", "equip", "use", "interact"]) }
+
+/// The look after a confirmed action brought nothing. If the end of the run cut it short, the action is
+/// confirmed all the same, as if the run had ended before the look.
+fn Run.unverified(mut r: Run, reason: str, at: bridge.goal.Moment, out: Outside) -> Step fails { bridge.goal.Fault } {
+    if r.must_verify() || !r.is_over_at(at, out) || bridge.goal.is_among(reason, ["CHARACTER_NOT_ALIVE", "CHARACTER_CHANGED", "CONTROL_BUSY"]) { return r.act_failed(reason, at)? }
+    r.settle_action(true, at)?
+}
+
 fn Run.acted(mut r: Run, move receipt: Receipt, at: bridge.goal.Moment, out: Outside) -> Step fails { bridge.goal.Fault } {
     let skill = r.pick.skill.clone()
     let is_strike = r.pick.command is .Attack(_)
@@ -847,8 +857,7 @@ fn Run.acted(mut r: Run, move receipt: Receipt, at: bridge.goal.Moment, out: Out
         return r.settle_action(false, at)?
     }
     let is_closed = r.is_over_at(at, out)
-    // What changes the world or the inventory has to be seen to have worked.
-    if is_closed && bridge.goal.is_among(r.pick.command.tool(), ["craft", "mine", "place", "equip", "use", "interact"]) { return r.act_failed("VERIFY_INTERRUPTED", at)? }
+    if is_closed && r.must_verify() { return r.act_failed("VERIFY_INTERRUPTED", at)? }
     // Bedrock can refuse a strike too soon after the last one.
     if is_strike { r.next_strike = r.pick.acted.mono + STRIKE_MS }
     r.count_completed(skill)
