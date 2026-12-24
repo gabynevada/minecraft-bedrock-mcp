@@ -1,3 +1,4 @@
+import { jsonFromEnv } from "./utils/env.js";
 import { failureDetails } from "./transport/pack-errors.js";
 import { removeTrackedTickingAreas } from "./utils/integration/ensure-loaded.js";
 import { EmbodiedService } from "./controller/embodied/service.js";
@@ -133,14 +134,10 @@ export class MinecraftPackMCPServer {
       token,
       agentCredentials:
         agentCredentials ??
-        (JSON.parse(
-          process.env["MCP_AGENT_CREDENTIALS"] ?? "{}"
-        ) as AgentCredentials),
+        (jsonFromEnv("MCP_AGENT_CREDENTIALS", "{}") as AgentCredentials),
       playerCredentials:
         playerCredentials ??
-        (JSON.parse(
-          process.env["MCP_PLAYER_CREDENTIALS"] ?? "{}"
-        ) as PlayerCredentials),
+        (jsonFromEnv("MCP_PLAYER_CREDENTIALS", "{}") as PlayerCredentials),
       registerTools: (mcp, context): void =>
         this.registerAllTools(mcp, context),
       onControllerOpened: (context) => this.agents.opened(context),
@@ -598,14 +595,20 @@ const splitEnvList = (name: string): string[] | undefined => {
 export function main(): void {
   const server = new MinecraftPackMCPServer();
 
-  void server.start(
-    getPort(),
-    getMcpPort(),
-    getToken(),
-    getLocale(),
-    splitEnvList("MCP_ALLOWED_HOSTS"),
-    splitEnvList("MCP_ALLOWED_ORIGINS")
-  );
+  server
+    .start(
+      getPort(),
+      getMcpPort(),
+      getToken(),
+      getLocale(),
+      splitEnvList("MCP_ALLOWED_HOSTS"),
+      splitEnvList("MCP_ALLOWED_ORIGINS")
+    )
+    .catch((error: unknown) => {
+      // Without this the process ends as if all were well.
+      console.error("FATAL: the bridge could not start.", error);
+      process.exit(1);
+    });
 
   process.on("unhandledRejection", (reason) => {
     console.error("[unhandledRejection]", reason);

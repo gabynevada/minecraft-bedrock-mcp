@@ -1,3 +1,4 @@
+import { jsonFromEnv } from "../utils/env.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PackBridge } from "../transport/pack-bridge.js";
@@ -44,7 +45,7 @@ export class AgentService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private renewing = 0;
   private turn = 0;
-  private readonly profiles: Record<string, AgentProfile>;
+  private readonly profiles: ReadonlyMap<string, AgentProfile>;
   private readonly defaults: AgentProfile;
   constructor(
     private readonly bridge: Pick<
@@ -62,13 +63,17 @@ export class AgentService {
       >,
     env: Record<string, string | undefined> = process.env
   ) {
-    this.profiles = z
-      .record(z.string(), profileSchema)
-      .parse(JSON.parse(env["MCP_AGENT_PROFILES"] ?? "{}"));
+    this.profiles = new Map(
+      Object.entries(
+        z
+          .record(z.string(), profileSchema)
+          .parse(jsonFromEnv("MCP_AGENT_PROFILES", "{}", env))
+      )
+    );
     this.defaults = profileSchema.parse({
       mode: env["MCP_AGENT_MODE"] ?? "off",
       name: "Agent",
-      spawn: JSON.parse(env["MCP_AGENT_SPAWN"] ?? '{"x":0,"y":64,"z":0}'),
+      spawn: jsonFromEnv("MCP_AGENT_SPAWN", '{"x":0,"y":64,"z":0}', env),
     });
   }
   start(): void {
@@ -114,7 +119,7 @@ export class AgentService {
         dimension: "overworld",
         spawn: ctx.access.spawn ?? this.defaults.spawn,
       };
-    return this.profiles[ctx.agentId] ?? this.defaults;
+    return this.profiles.get(ctx.agentId) ?? this.defaults;
   }
   /** A hosted player must be usable by the restricted default player profile. */
   playerProvisioningError(ctx: AgentContext) {
@@ -385,11 +390,12 @@ export class AgentService {
       let snapshot = result.data as AgentSnapshot | undefined;
       if (
         snapshot?.agent_id &&
-        // A rejected physical action can still have acquired the player lease.
-        (result.success || ctx.access?.playerId === snapshot.agent_id) &&
+        // The pack answers with a snapshot only once the caller has control. An
+        // action that then fails keeps it, so the lease must be tracked too.
+        (result.success || input.action !== "create") &&
         !["status", "list", "inventory"].includes(input.action)
       ) {
-        if (input.action === "remove")
+        if (result.success && input.action === "remove")
           controller?.agents.delete(snapshot.agent_id);
         else if (generation)
           this.track(controller, snapshot.agent_id, generation);
@@ -520,8 +526,8 @@ export class AgentService {
       throw new Error("AGENT_TARGET_REQUIRED: specify agent or agent_id");
     const r = await this.execute({ action: "status", ...selector });
     const s = r.data as AgentSnapshot | undefined;
-    if (!r.success || !s?.player_name)
-      throw new Error(r.message ?? "NOT_JOINED");
+    if (!r.success) throw new Error(r.message ?? "NOT_JOINED");
+    if (!s?.player_name) throw new Error("NOT_JOINED");
     return s;
   }
   async visibleEntities(

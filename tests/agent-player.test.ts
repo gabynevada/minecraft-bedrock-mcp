@@ -666,3 +666,75 @@ test("renewal fanout is bounded and waiting owners get the next turn", async () 
   expect(new Set(renewed.slice(0, 40)).size).toBe(40);
   await h.service.stop();
 });
+
+test("a profile named like an object member cannot switch a disabled mode on", async () => {
+  const h = setup("off");
+  for (const agentId of ["constructor", "toString", "__proto__"]) {
+    h.ctx.agentId = agentId;
+    expect((await h.invoke({ action: "list" })).message).toContain(
+      "AGENT_DISABLED"
+    );
+  }
+  expect(h.calls).toHaveLength(0);
+});
+
+test("a refused action that took control is released with its controller", async () => {
+  const h = setup();
+  const send = h.bridge.enqueueTask;
+  let refusal: Partial<TaskResult> = {
+    statusCode: -1,
+    statusMessage: "TARGET_REQUIRED",
+  };
+  h.bridge.enqueueTask = async (task) => ({
+    ...(await send(task)),
+    ...refusal,
+  });
+  await h.invoke({ action: "attack", agent: "Builder" });
+  await h.service.closed(h.ctx);
+  expect(h.calls.map((c) => c.op)).toEqual(["command", "release"]);
+  // Without a snapshot the pack gave no control, so there is nothing to release.
+  h.calls.length = 0;
+  h.service.opened(h.ctx);
+  refusal = {
+    statusCode: -1,
+    statusMessage: "CONTROL_IN_USE",
+    data: undefined,
+  };
+  await h.invoke({ action: "attack", agent: "Builder" });
+  await h.service.closed(h.ctx);
+  expect(h.calls.map((c) => c.op)).toEqual(["command"]);
+});
+
+test("an absent character is reported as not joined", async () => {
+  const h = setup();
+  const { player_name: _name, ...absent } = {
+    identity: "id",
+    agent_id: "id",
+    name: "Builder",
+    generation: "g",
+    lifecycle: "alive" as const,
+    player_name: "Original",
+    display_name: "Builder",
+    entity_id: "entity",
+    action: null,
+  };
+  h.setResponse({ ...absent, player_name: null } as AgentSnapshot);
+  await expect(
+    agentContext.run(h.ctx, () => h.service.selfState({ agent: "Builder" }))
+  ).rejects.toThrow("NOT_JOINED");
+});
+
+test("malformed settings are named without quoting them", () => {
+  for (const name of ["MCP_AGENT_PROFILES", "MCP_AGENT_SPAWN"]) {
+    let message = "";
+    try {
+      new AgentService({} as ConstructorParameters<typeof AgentService>[0], {
+        [name]: '{"a": secret}',
+      });
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toContain(`${name} must be valid JSON`);
+    expect(message).not.toContain("secret");
+  }
+});
