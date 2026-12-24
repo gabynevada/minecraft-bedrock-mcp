@@ -633,7 +633,8 @@ export const guarding: Scene[] = [
   },
   {
     name: "loses its ward",
-    goal: { ...protect, lost_contact_timeout_ms: 1000 },
+    // It looks once a second then, so the time must not end near a look.
+    goal: { ...protect, lost_contact_timeout_ms: 1500 },
     play: () => ({
       setup: (s) => armed(s),
       look: (s, n) => {

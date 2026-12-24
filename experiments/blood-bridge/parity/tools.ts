@@ -215,11 +215,13 @@ const OTHER_DIFFERENCES = [
   "Ticking-area names differ. The script checks that each bridge adds and removes the same name.",
   "Group handles are random. The script checks that each is a new version 4 UUID and used throughout.",
   "agents.ts compares agent, observe and jobs for every caller, and the selectors of look and player.",
+  "goals.ts compares agent_goal.",
 ];
 
 /** The tools whose descriptions and schemas are compared here. */
 const COMPARED_TOOLS = [
   "agent",
+  "agent_goal",
   "execute_command",
   "world",
   "effects",

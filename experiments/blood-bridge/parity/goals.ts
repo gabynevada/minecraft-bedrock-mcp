@@ -763,10 +763,12 @@ async function compareMany(executable: string): Promise<void> {
   });
   await check("time that ends in a look", async () => {
     const lane = await openLane(executable);
-    await compareScenes(
-      lane,
-      Array.from({ length: 40 }, (_, i) => timeOver(i))
-    );
+    // Under load, one timer can win for all of them. Then they try again.
+    for (let i = 0; i < 5 && !seenKnown.has("timeOver"); i++)
+      await compareScenes(
+        lane,
+        Array.from({ length: 40 }, (_, n) => timeOver(n))
+      );
     await closeLane(lane);
   });
   await check("a long absence", async () => {

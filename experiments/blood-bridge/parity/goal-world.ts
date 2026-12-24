@@ -236,7 +236,12 @@ export class GoalWorld extends AgentWorld {
       s.looks++;
       s.tick += 2;
       const reply = play.look?.(s, s.looks, task, m);
-      if (s.lively) setTimeout(() => this.notify(m, "navigation"), 25);
+      // Late news about an earlier look would cause one more. An action's own report comes sooner.
+      const n = s.looks;
+      if (s.lively)
+        setTimeout(() => {
+          if (s.looks === n) this.notify(m, "navigation");
+        }, 50);
       return reply;
     }
     if (task.op === "protect" || task.op === "hunt") {

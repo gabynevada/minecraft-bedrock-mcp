@@ -46,11 +46,11 @@ shutdown on SIGINT and SIGTERM. The TypeScript bridge also has `embodied_agent`,
 
 ## Access
 
-| Endpoint      | Token                           | Can use                                                                              |
-| ------------- | ------------------------------- | ------------------------------------------------------------------------------------ |
-| `/mcp`        | `MCP_BRIDGE_TOKEN`              | Every tool but `observe`, and every resource                                         |
+| Endpoint      | Token                           | Can use                                                                                            |
+| ------------- | ------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `/mcp`        | `MCP_BRIDGE_TOKEN`              | Every tool but `observe`, and every resource                                                       |
 | `/mcp/agent`  | One in `MCP_AGENT_CREDENTIALS`  | `agent`, `agent_goal`, `observe` and `jobs`, for its own players, and its own results and receipts |
-| `/mcp/player` | One in `MCP_PLAYER_CREDENTIALS` | Nothing yet but its own kept results, because its tools are missing                  |
+| `/mcp/player` | One in `MCP_PLAYER_CREDENTIALS` | Nothing yet but its own kept results, because its tools are missing                                |
 
 A token works at its own endpoint only. The settings are those of the TypeScript bridge:
 
@@ -181,7 +181,7 @@ character. It needs `blood` in the `PATH`, because it builds a bridge (`parity/g
 fake service on this machine. The worlds follow a script (`goal-scenes.ts`): what a player sees depends
 on how often it looked and acted, not on the clock (`goal-world.ts`). The script checks each time for
 being plausible, and then leaves it out. `--part=simple|guarding|persistent|hunting|control|lost|many|random`
-runs one part, `--only=TEXT` one scene, and `--seed=N` changes the 180 random fights. `--bridge=PATH`
+runs one part, `--only=TEXT` one scene, and `--seed=N` changes the 150 random fights. `--bridge=PATH`
 takes a bridge that `bun parity/goals-real.ts build PATH` made.
 
 `parity/goals-real.ts` runs 12 goals on a real server: follow, farm and retreat, and protect and hunt
@@ -323,6 +323,8 @@ Each goal that runs has a thread, and owns its player through a controller of th
 `agents.blood`. The thread shows how it stands before every wait: for the pack, for the service or for
 time. None of these waits holds a lock, so a goal that is stuck holds up nobody. All goals share the four
 turns of one decision scheduler. A thread beside them starts goals and halts those whose time is over.
+`embodied_agent` can work the same way: `run_goals` shows how to own threads, `GoalRun` how to look, act and
+ask, and `State.open_timed_ticket` how to end a wait.
 
 Goals survive the client that started them, and lost connections as far as their kind allows. After the
 world starts again, a persistent `protect` goal brings its player back and goes on. When the bridge itself
@@ -371,5 +373,6 @@ bridge with a real key.
 - Equal reads of a structure at the same time each go to the pack. TypeScript shares one.
 - The decision service must speak TLS 1.3 and answer with at most 8 MiB. A name lookup cannot be
   interrupted, and neither can the reading of the certificates in the first second.
+- `src/controller/cli.ts`, a client that pursues one goal from a terminal, has no counterpart.
 - When the bridge stops, actions of goals end at once. The TypeScript bridge lets them finish first.
 - State names that are not ASCII may come in another order. Minecraft has none.
