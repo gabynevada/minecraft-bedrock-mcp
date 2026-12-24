@@ -721,9 +721,8 @@ test("a stop or the time limit during the look after an action keeps the action 
       seen.inventory.slots = [{ slot: 0, type: "minecraft:bread", count: 1 }];
     }
     const stop = new AbortController();
-    const observe = client.observe;
     client.observe = async (signal) => {
-      if (!actions.length) return observe(signal);
+      if (!actions.length) return structuredClone(seen);
       if (cancel) setTimeout(() => stop.abort(), 5);
       return new Promise((_, reject) => {
         signal.addEventListener("abort", () => reject(new Error("aborted")), {
