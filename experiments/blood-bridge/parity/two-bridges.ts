@@ -286,6 +286,11 @@ export class Pack {
     if (pause) await Bun.sleep(pause);
   }
 
+  /** Sends an answer that nobody waits for any more. */
+  async report(result: TaskResult): Promise<void> {
+    await this.post("/api/results", { results: [result as never] });
+  }
+
   /** Ends the connection. The pack comes back on its own. */
   async drop(): Promise<void> {
     this.registered = false;

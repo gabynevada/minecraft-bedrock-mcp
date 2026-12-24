@@ -7,9 +7,9 @@ namespace bridge
 const PACK_THREADS: u64 = 4
 /// How many of the pack's requests may wait for them.
 const PACK_QUEUE: u64 = 64
-/// The largest reply to an MCP client. It holds every result twice, once as text in JSON text, and a
-/// sequence keeps up to 31 MiB of results.
-const MCP_REPLY_LIMIT: u64 = 134_217_728
+/// The largest reply to an MCP client: a picture of a kept result, which may take all the room for
+/// such results. Other replies stay below 3 MiB.
+const MCP_REPLY_LIMIT: u64 = 41_943_040
 /// How often to look whether the MCP server was told to stop.
 const STOP_CHECK_MS: i64 = 20
 /// How often the pack's server looks whether it should stop.

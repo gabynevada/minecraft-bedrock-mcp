@@ -291,7 +291,7 @@ const SLICE = 200;
 const text = (from: Point, to: Point) => `${from.join(" ")} ${to.join(" ")}`;
 
 /** Lists every block of a box but air. The slices keep each answer under the 32 KB
- * above which the TypeScript bridge hands out a resource instead. */
+ * above which both bridges hand out a resource instead. */
 async function blocksOf({ low, high }: Site): Promise<string[]> {
   const cells: { x: number; y: number; z: number }[] = [];
   for (let y = low[1]; y <= high[1]; y++)
@@ -316,7 +316,7 @@ async function blocksOf({ low, high }: Site): Promise<string[]> {
   return found;
 }
 
-/** A scan without its times and without the TypeScript bridge's snapshot. */
+/** A scan without its times and without its snapshot. */
 function comparableScan({ message, data }: Result): unknown {
   const { snapshot_id: _id, expires_at: _at, capture: _when, ...rest } = data!;
   return [

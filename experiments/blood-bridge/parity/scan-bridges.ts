@@ -30,6 +30,7 @@ import {
   McpTestClient,
   type ToolCallOutcome,
 } from "../../../tests/helpers/mcp-client.js";
+import { difference } from "./delivery.js";
 import { decodePng } from "./harness.js";
 
 const TOKEN = "scan-parity-token";
@@ -657,17 +658,6 @@ export async function setPack(
     await side.pack.start();
   }
   bridges.pack = key;
-}
-
-/** Shows where two values begin to differ. */
-function difference(ts: unknown, blood: unknown): string {
-  const [a, b] = [ts, blood].map((value) =>
-    typeof value === "string" ? value : (JSON.stringify(value) ?? "nothing")
-  );
-  let same = 0;
-  while (same < a!.length && a![same] === b![same]) same++;
-  const from = Math.max(0, same - 150);
-  return `, from character ${same}\n    TypeScript ${a!.slice(from, same + 350)}\n    Blood      ${b!.slice(from, same + 350)}`;
 }
 
 /** Runs a case on both bridges and lists what differs. */

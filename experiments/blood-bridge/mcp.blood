@@ -79,7 +79,7 @@ fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: str
     let failing = !outcome.success
     let held = outcome.held
     let fields = tool_reply(deliver(hub, move outcome), failing)
-    let label = try { action_label(read_args(args.raw()?, "arguments")?) } catch { std.json.Bad { .. } | BadArgs { .. } => "execute" }
+    let label = action_label(args)
     let ms = (std.sys.Clock.now() - started).to_f64() / 1.0e6
     Shared.with_mutex(hub, { mut s =>
         s.sequence_bytes -= held

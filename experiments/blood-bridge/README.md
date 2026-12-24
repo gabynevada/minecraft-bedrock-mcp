@@ -15,30 +15,40 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 
 ## What it does
 
-| Tool              | Supported                                      | Missing                                       |
-| ----------------- | ---------------------------------------------- | --------------------------------------------- |
-| `execute_command` | All commands                                   |                                               |
-| `world`           | Every action                                   |                                               |
-| `effects`         | `add`, `list`, `remove`, `clear`               |                                               |
-| `sounds`          | `play_player`, `play_world`                    |                                               |
-| `blocks`          | Every action                                   |                                               |
-| `block_query`     | Every op                                       |                                               |
-| `look`            | Any player's eyes or a free camera             | Managed-player selectors                      |
-| `scan`            | `inspect` with `bounds`                        | `survey`, `validate_site`, snapshots, `plans` |
-| `entities`        | Every op; a spawn must set `owned:true`        | Other spawns (pack jobs)                      |
-| `biome`           | `list`, `get`, `locate`                        |                                               |
-| `player`          | Every action                                   | Managed-player selectors                      |
-| `persistent_data` | `get`, `set`, `delete`, `list_keys`            |                                               |
-| `build_shape`     | Every shape, `build` and `describe`            |                                               |
-| `schematic`       | Every action                                   |                                               |
-| `system`          | Every scoreboard and screen action, `sequence` |                                               |
-| `camera`          | Every action                                   |                                               |
-| `batch`           | Up to 1,000 commands                           |                                               |
-| `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools or missing options      |
+| Tool              | Supported                                      | Missing                                  |
+| ----------------- | ---------------------------------------------- | ---------------------------------------- |
+| `execute_command` | All commands                                   |                                          |
+| `world`           | Every action                                   |                                          |
+| `effects`         | `add`, `list`, `remove`, `clear`               |                                          |
+| `sounds`          | `play_player`, `play_world`                    |                                          |
+| `blocks`          | Every action                                   |                                          |
+| `block_query`     | Every op                                       |                                          |
+| `look`            | Any player's eyes or a free camera             | Managed-player selectors                 |
+| `scan`            | Every action                                   |                                          |
+| `entities`        | Every op; a spawn must set `owned:true`        | Other spawns (pack jobs)                 |
+| `biome`           | `list`, `get`, `locate`                        |                                          |
+| `player`          | Every action                                   | Managed-player selectors                 |
+| `persistent_data` | `get`, `set`, `delete`, `list_keys`            |                                          |
+| `build_shape`     | Every shape, `build` and `describe`            |                                          |
+| `schematic`       | Every action                                   |                                          |
+| `system`          | Every scoreboard and screen action, `sequence` |                                          |
+| `camera`          | Every action                                   |                                          |
+| `batch`           | Up to 1,000 commands                           |                                          |
+| `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools or missing options |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
-shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, resources, jobs,
-agents and per-player access, none of which exist here.
+shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, jobs, agents and per-player
+access, which do not exist here.
+
+These resources match the TypeScript bridge:
+
+- `minecraft://results/{id}/{part}`: a result over 32 KB, or its pictures after the fourth. It is kept
+  for five minutes and read in pages.
+- `minecraft://operations/{id}`: what became of a task. Messages about lost answers name it.
+- `minecraft://blocks/{block}` and `minecraft://block-catalog/{prefix}/{offset}`: the game's blocks.
+- `minecraft://diagnostics/tools`: how often each action ran, and how long it took.
+
+`minecraft://help/agent-goal` is missing, because it explains a tool that is missing.
 
 A sequence checks every step before it runs the first. It refuses `agent`, `agent_goal`, `jobs`,
 `schematic` and `minecraft_wiki`, and every option that the table above lists as missing.
@@ -53,7 +63,14 @@ A sequence checks every step before it runs the first. It refuses `agent`, `agen
 - `system.blood`, `camera.blood`: one tool each. The hub keeps which call controls which camera.
 - `areas.blood`: temporary ticking areas for the tools that change or read far chunks.
 - `reader.blood`: reads a box of blocks, in slices, with its chunks loaded if necessary.
-- `scan.blood`: the `scan` tool.
+- `scan.blood`, `scan_args.blood`: the `scan` tool and its argument checks.
+- `surface.blood`: reads the surface of the ground, with the same sending and loading as `reader.blood`.
+- `survey.blood`, `site.blood`: the analysis for `survey` and `validate_site`.
+- `text_views.blood`: cross-sections, floor plans and maps as text.
+- `snapshots.blood`: what scans saw, for 30 seconds and one controller each.
+- `results.blood`: splits a result into the reply and what is kept, and reads the pages.
+- `receipts.blood`: what became of each task.
+- `resources.blood`: the MCP resources, and the timings of the tools.
 - `entities.blood`, `biome.blood`: one tool each. `biome` keeps the biome list and the queue of
   `locate` calls in the hub.
 - `player.blood`, `persistent.blood`: the `player` and `persistent_data` tools.
@@ -82,6 +99,10 @@ Accepted differences are listed in the script with their reasons.
 `bun parity/sequence.ts` does the same for `sequence`, `batch`, `camera` and `system`, about 2,300
 calls in 20 seconds. Its simulated packs also stop polling, lose answers and drop the connection.
 `--part=tools|steps|lost|random` runs one part, and `--seed=N` changes the random calls.
+
+`bun parity/resources.ts` compares lists, receipts, kept results page by page, odd addresses and
+what is dropped when room runs out, in 15 seconds.
+
 `parity/sequence-real.ts` compares such calls on a real server, but the server has no players, so it
 cannot show a camera or a title.
 
@@ -117,7 +138,12 @@ parity/real.sh parity/scan-real.ts blood=/tmp/blood-bridge ts=../../dist/bedrock
 ```
 
 `bun parity/scan.ts /tmp/blood-bridge` compares `scan` with the TypeScript bridge on fake
-worlds, without Minecraft. Its `DIFFERENCES` list names every intended difference.
+worlds, without Minecraft. `--parts=4 --part=0` runs a quarter of it.
+
+`bun parity/survey.ts /tmp/blood-bridge` does the same for surveys, site checks, plans and
+snapshots: some 1,700 cases in 35 seconds, with changed arguments, unloaded and unreadable ground,
+invalid answers, lost connections, and expired and foreign snapshots. Both scripts compare the exact
+text of the results and every pixel, and accept no difference but random handles and times.
 
 ## The first-person view
 
@@ -143,6 +169,27 @@ Medians in milliseconds from `parity/render-speed.ts`, one thread, on a busy M1 
 
 Four views on four tasks take 14 and 23 ms. PNG compression now takes most of the time,
 and is no faster than zlib.
+
+## Surveys
+
+Medians in milliseconds from `parity/survey-speed.ts`, one thread, on a busy M1 Max. Pictures
+include the PNG and its base64.
+
+| Scene                                | Part       | TS → Blood |
+| ------------------------------------ | ---------- | ---------- |
+| Hills, trees, a lake and houses, 64² | Analysis   | 4.1 → 0.08 |
+|                                      | Text maps  | 1.0 → 0.07 |
+|                                      | Map        | 12 → 5.0   |
+|                                      | 3D picture | 170 → 19   |
+| Checkerboard, 64²                    | Analysis   | 9.1 → 0.42 |
+| Clear site, 32³                      | Site check | 1.7 → 0.04 |
+| Town, 32³                            | Site check | 1.7 → 0.26 |
+|                                      | Plans      | 1.7 → 0.18 |
+
+On a real server both bridges give the same text, pictures and resources for 39 calls
+(`parity/survey-real.ts`). There a survey of 64x64 takes 1.1 s on both sides, because the game reads
+the ground, and 1.2 instead of 1.4 s with four pictures. Showing it again in 3D takes 14 instead of
+73 ms.
 
 ## Shapes
 
@@ -170,7 +217,7 @@ set the pace.
 ## Structures
 
 `schematic` sends the same tasks in the same order as the TypeScript bridge, and `block_query` `read`
-returns the same structures. Results over 32 KB are sent inline, not as a resource.
+returns the same structures.
 
 `bun parity/schematic.ts` sends the same calls to both bridges, with a fake world each: about 2,500
 calls in half a minute, with partial and failed writes, lost answers, dropped connections and older
@@ -204,7 +251,10 @@ have 4 MiB on both bridges, so a structure without repetition ends at about 650,
 - A call notices between its steps that the connection was lost. Within a step, only batches, block
   writes, scans, builds, cameras and owned spawns do. Other steps with several tasks, such as
   `get_location`, could end in the next world.
-- Results over 32 KB are sent inline, because there are no resources to hold them. A sequence keeps
-  up to 31 MB of results, as in the TypeScript bridge, but there is no limit for all calls together.
+- All callers have the same rights, so they can read each other's kept results and receipts, but not
+  snapshots. A controller names itself with `X-MCP-Controller-Id`. `X-MCP-Agent-Id` has no effect.
+- There is no `subscriptions/listen`, so the bridge does not promise to report changed lists. They
+  never change.
+- The `Mcp-Name` header is not compared with the body of the request.
 - Equal reads of a structure at the same time each go to the pack. TypeScript shares one.
 - State names that are not ASCII may come in another order. Minecraft has none.

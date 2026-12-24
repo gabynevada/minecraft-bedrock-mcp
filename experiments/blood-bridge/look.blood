@@ -56,6 +56,9 @@ fn LookArgs.read(args: Fields) -> LookArgs fails { BadArgs } {
 /// Where a camera stands and faces, and whose eyes it uses.
 struct Pose { eye: bridge.render.Vec3, yaw: f64 = 0.0, pitch: f64 = 0.0, player: str = "" }
 
+/// A failure on the way to a picture. Unlike other tools, this one does not say whether to try again.
+fn look_failed(why: str) -> Outcome { Outcome { success: false, message: "$LOOK_ERROR$why", code: "TOOL_ERROR" } }
+
 fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { std.sys.Clock } fails { Outcome } {
     let found = Shared.with_mutex(hub, { s =>
         match wanted {
@@ -68,7 +71,9 @@ fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { s
         fail failed("No player online to look through. Pass x, y, z (the camera's eye position) and aim with yaw/pitch or look_at_x/y/z.")
     }
     let name: str = std.json.encode(found)
-    let data = need_data(ask_ok(hub, LOOK_ERROR, "\"type\":\"playerOp\",\"op\":\"query\",\"playerName\":$name")?, LOOK_ERROR)?
+    let data = try { need_data(ask_ok(hub, "", "\"type\":\"playerOp\",\"op\":\"query\",\"playerName\":$name")?, "")? } catch {
+        Outcome { message, .. } => fail look_failed(message),
+    }
     try {
         let pose = std.json.Cursor.new(data)
         let feet = pose.field("location")?
@@ -82,17 +87,17 @@ fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { s
             pitch: number_in(data, "xRot") ?? 0.0
             player: found
         }
-    } catch { std.json.Bad { .. } => fail failed("$LOOK_ERROR$BAD_RESULT") }
+    } catch { std.json.Bad { .. } => fail look_failed(BAD_RESULT) }
 }
 
 /// Casts the rays, and says plainly what went wrong if that fails.
 fn cast_or_fail(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.ViewFrame needs { std.sys.Clock } fails { Outcome } {
     cast_view(hub, camera) catch {
-        ViewFailed { why } => fail failed("$LOOK_ERROR$why"),
-        NotConnected {} => fail Outcome { success: false, message: "$LOOK_ERROR$NO_WORLD", code: "TOOL_ERROR" },
-        Busy {} => fail failed("${LOOK_ERROR}Too many tasks are waiting for the pack. Retry later."),
-        NoAnswer { why, .. } => fail failed("$LOOK_ERROR$why"),
-        std.json.Bad { .. } => fail failed("$LOOK_ERROR$BAD_RESULT"),
+        ViewFailed { why } => fail look_failed(why),
+        NotConnected {} => fail look_failed("Pack not connected"),
+        Busy {} => fail look_failed("Too many tasks are waiting for the pack. Retry later."),
+        NoAnswer { why, .. } => fail look_failed(why),
+        std.json.Bad { .. } => fail look_failed(BAD_RESULT),
     }
 }
 
@@ -113,7 +118,7 @@ fn cast_anywhere(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.Vie
     let link = current_link(hub)
     let ground = AreaBox.between(low, high)
     if ground.is_loaded(hub, link) { return cast_or_fail(hub, camera)? }
-    let area = ground.hold(hub, link) catch { WorldChanged {} => fail failed("$LOOK_ERROR$WORLD_CHANGED") }
+    let area = ground.hold(hub, link) catch { WorldChanged {} => fail look_failed(WORLD_CHANGED) }
     let cast = try { Result<bridge.render.ViewFrame, Outcome>.Ok(cast_or_fail(hub, camera)?) } catch { why => .Err(why) }
     area.release(hub)
     match move cast {

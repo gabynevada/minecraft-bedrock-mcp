@@ -130,7 +130,7 @@ function pixels(png: Buffer): Buffer {
   return out;
 }
 
-/** What must be the same: everything but times, and the snapshot that only TypeScript keeps. */
+/** What must be the same: everything but times and snapshots. */
 function settle(message: string, data: Record<string, unknown>): string {
   const {
     capture: _capture,

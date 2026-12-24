@@ -1,0 +1,104 @@
+/// Unit tests for surveys, site checks and snapshots. `parity/survey.ts` compares them with the
+/// TypeScript bridge.
+namespace bridge
+
+const GRASS: str = "minecraft:grass_block"
+
+/// Ground drawn as text: `.` grass, `#` planks two blocks higher, `~` water, and a space for unknown.
+priv fn ground(rows: [str]) -> Surface {
+    let width = rows[0].len().to_i64()
+    let s = Surface { x: 10, z: 20, width, depth: rows.len().to_i64(), columns: [], names: [GRASS, "minecraft:oak_planks", "minecraft:water"] }
+    for row in rows {
+        for i in 0..row.len() {
+            s.columns.push(match row.byte(i) {
+                '.' => Column { block: 1, y: 64 },
+                '#' => Column { block: 2, y: 66 },
+                '~' => Column { block: 3, y: 63, ground: 1, ground_y: 60 },
+                _ => Column {},
+            })
+        }
+    }
+    s
+}
+
+priv fn area_of(s: Surface) -> Bounds {
+    Bounds { min: render.Cell { x: s.x, y: 0, z: s.z }, max: render.Cell { x: s.x + s.width - 1, y: 0, z: s.z + s.depth - 1 } }
+}
+
+test "neighbours of one kind make a candidate, and corners do not join" {
+    let s = ground([
+        "......",
+        ".##.~.",
+        ".##.~.",
+        "...#..",
+    ])
+    let found = survey_ground(s, area_of(s), .None)
+    let ids = found.candidates.map({ c => "${c.id} ${c.group.kind()} ${c.columns} ${c.clipped}" })
+    assert ids == ["candidate-1 construction 4 false", "candidate-2 construction 1 true", "candidate-3 terrain 17 true", "candidate-4 terrain 2 false"]
+    assert found.candidates[0].box == Bounds { min: render.Cell { x: 11, y: 66, z: 21 }, max: render.Cell { x: 12, y: 66, z: 22 } }
+    assert found.candidates[3].box.min.y == 60 && found.candidates[3].box.max.y == 63
+    assert found.warnings.len() == 3 && found.warnings[1].starts_with("Diagonal contacts")
+}
+
+test "sites are flat, near the middle and apart from each other" {
+    let s = ground(["........", "........", "...#....", "........"])
+    let wish = SiteWish { size: Footprint { width: 2, depth: 2, height: 3 }, reference: .None, side: "", setback: 0 }
+    let found = survey_ground(s, area_of(s), .Some(wish))
+    assert found.sites.len() == 5 && found.sites[0].min == render.Cell { x: 13, y: 65, z: 20 } && found.sites[0].max.y == 67
+    for i in 0..5 { for j in 0..i { assert are_separated(found.sites[i], found.sites[j], 0) } }
+    let near = SiteWish { size: Footprint { width: 2, depth: 2, height: 3 }, reference: .Some(Bounds { min: render.Cell { x: 13, y: 0, z: 22 }, max: render.Cell { x: 13, y: 9, z: 22 } }), side: "east", setback: 1 }
+    for b in survey_ground(s, area_of(s), .Some(near)).sites { assert b.min.x > 14 }
+    let tall = SiteWish { size: Footprint { width: 1, depth: 1, height: 256 }, reference: .None, side: "", setback: 0 }
+    assert survey_ground(s, area_of(s), .Some(tall)).warnings[2].starts_with("No fully observed")
+}
+
+test "words in block names decide what a block is" {
+    let names: Vec<str> = ["minecraft:oak_leaves", "minecraft:drywall", "minecraft:lava", "minecraft:sand", "my:leaves", "minecraft:seagrass"]
+    let kinds = names.map({ b => SurfaceGroup.of(b) })
+    assert kinds == [.Vegetation, .Construction, .Hazard, .Ground, .Other, .Other]
+    assert supports_building("minecraft:oak_log") && supports_building("minecraft:sand") && !supports_building("my:stone") && !supports_building("minecraft:ore")
+}
+
+test "a site needs air, firm ground and distance, and unknown cells only leave it open" {
+    // One layer of ground below two layers, 3 x 1 columns wide.
+    let palette: Vec<render.BlockKind> = [render.BlockKind { id: "minecraft:air" }, render.BlockKind { id: GRASS }]
+    let v = render.Volume { origin: render.Cell { x: 0, y: 9, z: 0 }, size: render.Cell { x: 3, y: 3, z: 1 }, indices: [2, 2, 2, 1, 1, 1, 1, 0, 1], palette }
+    let a = SiteAsk { bounds: Bounds { min: render.Cell { x: 0, y: 10, z: 0 }, max: render.Cell { x: 2, y: 11, z: 0 } } }
+    let box = a.read_box() catch { Halted { .. } => NOWHERE }
+    let r = a.check(v, box)
+    assert r.status() == "unknown" && r.requested == 9 && r.observed == 8 && r.issues == 1
+    a.exclude = [Bounds { min: render.Cell { x: 5, y: 0, z: 0 }, max: render.Cell { x: 6, y: 0, z: 0 } }]
+    assert a.check(v, box).status() == "unknown"
+    a.setback = 3
+    let near = a.check(v, box)
+    assert near.status() == "blocked" && !near.exclusions && near.fields(a.bounds, box).contains("\"issues\":[{\"x\":5,\"y\":0,\"z\":0,\"reason\":\"The construction")
+    a.bounds.min.y = -64
+    assert (try { let _ = a.read_box()?; "" } catch { Halted { why } => why }) == "site read bounds.min.y must be an integer between -64 and 319."
+}
+
+test "alike floors are shown once, and maps mark the player" {
+    let palette: Vec<render.BlockKind> = [render.BlockKind { id: "minecraft:air" }, render.BlockKind { id: "minecraft:glass" }]
+    let v = render.Volume { origin: render.Cell { x: 0, y: 5, z: 0 }, size: render.Cell { x: 2, y: 4, z: 1 }, indices: [2, 1, 2, 1, 1, 1, 2, 2], palette }
+    let plans = VolumeText.of(v, 4).plans()
+    assert plans.starts_with("FLOOR PLANS (N↑, +X→E)  2 level group(s)\n") && plans.ends_with("\n\ny=5..6 (×2 identical)\nG \n\ny=8\nGG")
+    let maps = surface_maps(ground([".#", " ~"]), .Some(render.ScenePlayer { x: 10.2, y: 0.0, z: 20.0 }))
+    assert maps.contains("+Z→S\n@@\n  \nrelief ramp \".:-=+*#%@\"  low=y63  high=y66\nMATERIAL")
+}
+
+test "snapshots belong to one controller and end after 30 seconds" {
+    let s = State.new("secret", "run")
+    let view = ScanView { seen: Seen.Terrain { ground: Ground { bounds: NOWHERE, surface: ground(["."]), observed: 1, read_calls: 1, started_ms: 0, done_ms: 0 }, survey: Survey {} }, scene: Scene {} }
+    let label = s.open_snapshot("a", "me", 1, 1000)
+    assert s.recall_snapshot("a", "me", 1000) is .None
+    s.fill_snapshot("a", view.clone())
+    assert label.expires_ms == 31_000 && s.recall_snapshot("a", "me", 30_999) is .Some(_) && s.recall_snapshot("a", "you", 1000) is .None
+    assert s.recall_snapshot("a", "me", 31_000) is .None && s.snapshots.len() == 0
+}
+
+test "old snapshots make room for new ones" {
+    let s = State.new("secret", "run")
+    for i in 0..17 { let _ = s.open_snapshot("$i", "me", 1, 0) }
+    assert s.snapshots.len() == 16 && s.snapshots[0].id == "1"
+    for i in 0..4 { let _ = s.open_snapshot("big$i", "me", 32_768, 0) }
+    assert s.snapshots.len() == 4 && s.snapshots[0].id == "big0"
+}

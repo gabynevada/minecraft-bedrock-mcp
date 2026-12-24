@@ -195,9 +195,10 @@ fn Export.json(e: Export, seen: Observation, full: bool) -> str {
     }
     out.push_str("],\"stats\":{\"cells\":${v.indices.len()},\"scanCalls\":${seen.read_calls},\"matched\":${e.matched},\"air\":${e.air},\"filtered\":${e.filtered},\"unknown\":${e.unknown}}")
     let regions = full && e.push_regions(v, mut out)
+    out.push_str(",\"regionsTruncated\":${!regions}")
     let cells = full && e.matched <= MAX_LISTED_CELLS
     if cells { e.push_cells(v, mut out) }
-    out.push_str(",\"regionsTruncated\":${!regions},\"cellsTruncated\":${!cells}}")
+    out.push_str(",\"cellsTruncated\":${!cells}}")
     std.text.from_utf8_lossy(out.view_of())
 }
 

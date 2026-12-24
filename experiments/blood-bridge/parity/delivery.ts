@@ -1,5 +1,5 @@
 /** Checks of the two places where a result names something else: the rest of a large result, and
- * the receipt of a task that got no answer. */
+ * the receipt of a task that got no answer. Also shows where two results differ. */
 import assert from "node:assert/strict";
 import type { Json, JsonObject } from "./bridges.js";
 
@@ -29,4 +29,15 @@ export function hideReceipts<T extends Json>(value: T, ids: string[]): T {
     }
   );
   return JSON.parse(text) as T;
+}
+
+/** Shows where two values begin to differ. */
+export function difference(ts: unknown, blood: unknown): string {
+  const [a, b] = [ts, blood].map((value) =>
+    typeof value === "string" ? value : (JSON.stringify(value) ?? "nothing")
+  );
+  let same = 0;
+  while (same < a!.length && a![same] === b![same]) same++;
+  const from = Math.max(0, same - 150);
+  return `, from character ${same}\n    TypeScript ${a!.slice(from, same + 350)}\n    Blood      ${b!.slice(from, same + 350)}`;
 }

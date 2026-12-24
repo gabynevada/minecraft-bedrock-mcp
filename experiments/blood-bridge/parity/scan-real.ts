@@ -39,7 +39,7 @@ const scan = ([x, y, z]: Corner, [x2, y2, z2]: Corner, render = {}) =>
     render: { format: "text", ...render },
   });
 
-/** A result without its times and without the TypeScript bridge's snapshot. */
+/** A result without its times and without its snapshot. */
 function comparable({ success, message, data }: Result): unknown {
   const { snapshot_id: _id, expires_at: _at, capture: _when, ...rest } = data;
   return {
