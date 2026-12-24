@@ -275,14 +275,11 @@ export function recordAction(
   if (input.action === "turn") state.searches++;
   else state.searches = 0;
   if (goal.type !== "farm") return false;
-  const parse = (
-    v: unknown
-  ): { type?: string; states?: Record<string, unknown> } => {
+  type Block = { type?: string; states?: Record<string, unknown> };
+  const parse = (v: unknown): Block => {
     try {
-      return JSON.parse(String(v)) as {
-        type?: string;
-        states?: Record<string, unknown>;
-      };
+      // The text may also say `null`.
+      return (JSON.parse(String(v)) as Block | null) ?? {};
     } catch {
       return {};
     }

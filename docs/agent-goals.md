@@ -95,8 +95,8 @@ protection should use the player name so it can resolve a new entity after
 relogging. The goal binds the entity identity; pause/resume retains that binding
 and clears old aggression evidence.
 Mob type alone does not authorize an attack. Unknown attackers and environmental
-damage never authorize retaliation; attacking players additionally requires
-`allow_player_retaliation:true`. The pack enforces evidence expiry, ownership,
+damage never authorize retaliation. Confirmed attackers may include players;
+set `allow_player_retaliation:false` to never fight players. The pack enforces evidence expiry, ownership,
 reach, line of sight, a chase leash, and friendly-target exclusions immediately
 before attacking or releasing an arrow. A recent observation of the protected
 player remains usable for up to two seconds while aiming, with a fresh native
@@ -257,7 +257,7 @@ reordering never changes the chosen entity; aim uses its fresh observed position
 Protection also records witnessed attacks on the guardian itself. These events
 have their own expiry and victim identity; self-damage is reported separately as
 `observed_self_damage`. An unseen attacker or environmental damage does not
-identify a retaliation target. Player retaliation remains opt-in, and the ward,
+identify a retaliation target. Player retaliation is on by default, and the ward,
 the guardian itself and other registered guardians of the same ward are excluded.
 Self-defense keeps the existing reach, line-of-sight, ward-contact, leash and
 living-protector checks. Low health alone does not invalidate an attack.

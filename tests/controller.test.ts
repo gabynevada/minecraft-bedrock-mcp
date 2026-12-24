@@ -450,3 +450,24 @@ test("cancel during an unknown mutation outcome requires planning, never resumab
     })
   ).toMatchObject({ state: "needs_plan", reason: "RESULT_UNKNOWN" });
 });
+
+test("block evidence of null counts as no evidence", () => {
+  const state = fresh();
+  for (const before of [null, "null"])
+    expect(
+      recordAction(
+        state,
+        { type: "farm", position: { x: 1, y: 0, z: 1 } },
+        { action: "mine" },
+        {
+          action_id: "1",
+          action: "mine",
+          state: "completed",
+          reason: null,
+          elapsed_ticks: 1,
+          evidence: { before, after: "null" },
+        }
+      )
+    ).toBe(false);
+  expect(state.harvested).toBe(false);
+});
