@@ -144,6 +144,15 @@ test "a controller that closes gives its players back" {
     assert s.errands.len() == 0
 }
 
+test "a task about a player expires by the time of day, even when the clock was corrected" {
+    let s = owned_world()
+    let expires = "\"expires\":"
+    s.note_wall(5_000_000, std.time.Timestamp { ns: 105_000_000 })
+    assert s.agent_task(Caller {}, "command", Fields {}, "", 7_000_000).contains("$expires${107 + AGENT_TASK_MS},")
+    s.note_wall(8_000_000, std.time.Timestamp { ns: 508_000_000 })
+    assert s.agent_task(Caller {}, "command", Fields {}, "", 9_000_000).contains("$expires${509 + AGENT_TASK_MS},")
+}
+
 test "clients share controllers by name, and there is a limit" {
     let s = State.new("secret", "run")
     s.settings.max_controllers = 2

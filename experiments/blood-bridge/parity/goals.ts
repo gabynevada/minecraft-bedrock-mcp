@@ -183,14 +183,15 @@ class Cleaner {
 
   private time(key: string, v: number, beside: JsonObject): Json {
     const now = Date.now();
+    // First, because a span can happen to be as long as LONG_AGO.
+    if (SPANS.has(key)) {
+      assert(v >= 0 && v <= 60_000, `odd ${key} ${v}`);
+      return "SPAN";
+    }
     if (v === FOREVER || v === LONG_AGO) return v;
     if (MOMENTS.has(key)) {
       assert(v >= this.since - 2 && v <= now + 2, `odd ${key} ${v}`);
       return "NOW";
-    }
-    if (SPANS.has(key)) {
-      assert(v >= 0 && v <= 60_000, `odd ${key} ${v}`);
-      return "SPAN";
     }
     if (key === "bridge_monotonic_ms") {
       assert(v > 0);
@@ -204,7 +205,10 @@ class Cleaner {
       return `+${wanted}`;
     }
     if (key === "expires") {
-      assert(v >= this.since + 8990 && v <= now + 9002, "odd expiry");
+      assert(
+        v >= this.since + 8990 && v <= now + 9002,
+        `odd expiry: ${v - now} ms from now, ${v - this.since} from the start`
+      );
       return "LATER";
     }
     if (key === "next_resupply_at") {

@@ -272,7 +272,7 @@ pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.ti
     s.reads_epoch += 1
     s.features = r.features
     s.last_poll_ns = now
-    s.wall_gap_ms = wall.ns / 1_000_000 - (now / 1_000_000).to_i64()
+    s.note_wall(now, wall)
     s.world = r.world.clone()
     s.players = r.players.clone()
     s.local = r.local.clone()
@@ -288,6 +288,10 @@ pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.ti
 
 /// Says something in the chat of the game. Nobody waits for the answer.
 fn State.greet(mut s: State, text: str, now: u64) { let _ = s.push_task(ADMIN_OWNER, command_task("say $text"), 1, now) }
+
+/// Notes the time of day that belongs to `now`. The difference changes whenever the system corrects its
+/// clock or wakes up, so [[keep_house]] does this all the time.
+fn State.note_wall(mut s: State, now: u64, wall: std.time.Timestamp) { s.wall_gap_ms = wall.ns / 1_000_000 - (now / 1_000_000).to_i64() }
 
 /// Whether `token` is current. A pack without one is accepted only on the plain protocol.
 pub fn State.knows(s: State, token: Option<str>) -> bool {

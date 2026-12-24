@@ -52,8 +52,11 @@ fn bind_address() -> u32 needs { std.sys.Env } fails { BadSetting } {
 /// for them.
 fn keep_house(hub: Shared<Mutex<State>>, handle: http.ServerHandle) needs { std.sys.Clock } {
     while !handle.is_stopping() && !handle.is_done() {
-        let now = std.sys.Clock.now()
-        Shared.with_mutex(hub, { mut s => s.keep_house(now) })
+        let (now, wall) = (std.sys.Clock.now(), std.sys.Clock.wall())
+        Shared.with_mutex(hub, { mut s =>
+            s.note_wall(now, wall)
+            s.keep_house(now)
+        })
         std.sys.Clock.sleep(std.time.millis(STOP_CHECK_MS))
     }
     Shared.with_mutex(hub, { mut s => s.stopping = true })
