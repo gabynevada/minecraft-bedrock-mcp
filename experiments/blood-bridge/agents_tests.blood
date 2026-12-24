@@ -226,7 +226,7 @@ test "a restricted caller is offered its own tools only" {
     let tools = std.json.Cursor.new(tool_list(Caller { role: Role.Agent, principal: "team" }))
     let names: Vec<str> = []
     while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
-    assert names == ["agent", "observe", "jobs"] && tool_list(Caller { role: Role.Player }) == "[]"
+    assert names == ["agent", "agent_goal", "observe", "jobs"] && tool_list(Caller { role: Role.Player }) == "[]"
     let schema = agent_schema(true)
     assert !schema.contains("\"spawn\"") && !schema.contains("\"leave\"") && !schema.contains("\"remove\"") && !jobs_schema(true).contains("\"commands\"")
 }

@@ -29,7 +29,11 @@ const ANSWER = {
 };
 const GOOD = JSON.stringify(ANSWER);
 
-function http(status: number, body: string, headers: string[] = []): string {
+export function http(
+  status: number,
+  body: string,
+  headers: string[] = []
+): string {
   const all = [
     "Content-Type: application/json",
     `Content-Length: ${Buffer.byteLength(body)}`,
@@ -146,6 +150,8 @@ export class FakeJev {
   /** For each path, how many requests are open, and the most that were at once. */
   readonly open = new Map<string, { now: number; most: number }>();
   private readonly sockets = new Set<Socket>();
+  /** Answers instead of the paths above: a whole HTTP response, or nothing to stay silent. */
+  answer: ((request: Heard) => Promise<string | undefined>) | undefined;
   private constructor(
     private readonly server: Server,
     readonly port: number
@@ -188,7 +194,11 @@ export class FakeJev {
       const open = this.open.get(path) ?? { now: 0, most: 0 };
       this.open.set(path, open);
       open.most = Math.max(open.most, ++open.now);
-      void reply(s, path).finally(() => open.now--);
+      const heard = this.heard.at(-1)!;
+      const said = this.answer
+        ? this.answer(heard).then((text) => void (text && s.write(text)))
+        : reply(s, path);
+      void said.finally(() => open.now--);
     });
   }
 

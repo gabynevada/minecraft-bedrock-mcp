@@ -181,6 +181,7 @@ pub struct State {
     /// Bytes of results that running sequences hold.
     sequence_bytes: u64 = 0
     timings: Vec<ToolTiming> = []
+    goals: GoalBook = GoalBook {}
 }
 
 pub fn State.new(move token: str, move run: str) -> State { State { token, run } }
@@ -216,8 +217,11 @@ pub fn State.disconnect(mut s: State, why: str) {
     s.local = .None
 }
 
-/// Drops a pack that stopped polling.
-fn State.expire(mut s: State, now: u64) { if s.connected && !s.alive(now) { s.disconnect("poll timeout") } }
+/// Drops a pack that stopped polling, and ends the tickets whose time is over.
+fn State.expire(mut s: State, now: u64) {
+    if s.connected && !s.alive(now) { s.disconnect("poll timeout") }
+    for t in mut s.tickets { if t.until_ns > 0 && now >= t.until_ns { t.over = true } }
+}
 
 /// Accepts a registration. Tasks already handed to an earlier world can no longer be answered.
 pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.time.Timestamp) {

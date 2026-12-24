@@ -157,7 +157,7 @@ fn cancel_action(hub: Shared<Mutex<State>>, caller: Caller, request: Fields) nee
     Shared.with_mutex(hub, { mut s =>
         // Another world does not know the action.
         if caller.link is .Some(link) && !link.is_same(s) { return }
-        let _ = s.send_errand_with(caller, "cancel", input, now)
+        let _ = s.send_errand_with(caller, "cancel", input, "", now)
     })
 }
 
@@ -230,7 +230,7 @@ fn wait_for_change(hub: Shared<Mutex<State>>, caller: Caller, agent: str, after:
 
 /// The number of the last report about a player that the caller owns, or 0. `fight` asks for damage and
 /// threats only.
-priv fn last_change(hub: Shared<Mutex<State>>, caller: Caller, agent: str, fight: bool) -> u64 {
+fn last_change(hub: Shared<Mutex<State>>, caller: Caller, agent: str, fight: bool) -> u64 {
     let key = player_key(agent, caller.controller, "")
     Shared.with_mutex(hub, { s =>
         let i = s.find_controller(caller.controller) ?? return 0
@@ -335,7 +335,7 @@ fn read_vec(c: std.json.Cursor) -> Option<bridge.render.Vec3> {
 
 /// Hands a player that the caller owns, or that nobody does, to another open controller. The pack does
 /// so in one step, so that no third one can take it in between.
-priv fn agent_delegate(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields, to: Caller) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+fn agent_delegate(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields, to: Caller) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
     if !is_open(hub, caller) { return agent_refused(NO_SESSION) }
     let now = std.sys.Clock.now()
     let ready = Shared.with_mutex(hub, { mut s =>
@@ -366,7 +366,7 @@ priv fn agent_delegate(hub: Shared<Mutex<State>>, caller: Caller, selector: Fiel
 
 /// Tells the pack whom a player protects or hunts, so that it reacts without the bridge. `op` is
 /// `protect` or `hunt`, and `config` its settings as JSON text or `null`, which ends the order.
-priv fn agent_assign(hub: Shared<Mutex<State>>, caller: Caller, agent: str, op: str, config: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+fn agent_assign(hub: Shared<Mutex<State>>, caller: Caller, agent: str, op: str, config: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
     if !is_open(hub, caller) { return agent_refused(NO_SESSION) }
     let name = if op == "protect" { "protection" } else { "hunt" }
     let now = std.sys.Clock.now()

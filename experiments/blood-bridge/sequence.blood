@@ -21,7 +21,7 @@ const SUMMARY_UNITS: u64 = 4096
 /// Seconds between two attempts at a step.
 const RETRY_WAIT: f64 = 0.5
 /// Tools of the TypeScript bridge that this one lacks.
-const MISSING_TOOLS: [str; 2] = ["agent_goal", "minecraft_wiki"]
+const MISSING_TOOLS: [str; 1] = ["minecraft_wiki"]
 
 // ── Schemas ────────────────────────────────────────────────────────────────
 
@@ -332,7 +332,7 @@ fn StepLog.add(mut log: StepLog, hub: Shared<Mutex<State>>, s: Step, attempts: u
     let index = log.records.len()
     if result.outcome == "unknown" { log.unknown = true }
     if log.summary_units < SUMMARY_UNITS {
-        let line = "\nStep ${index + 1}: ${utf16_start(result.message, SUMMARY_UNITS)}"
+        let line = "\nStep ${index + 1}: ${if result.is_wordless { "Executed" } else { utf16_start(result.message, SUMMARY_UNITS) }}"
         let room = SUMMARY_UNITS - log.summary_units
         log.summary_units += std.num.min(room, utf16_len(line))
         log.summary.push(utf16_start(line, room))

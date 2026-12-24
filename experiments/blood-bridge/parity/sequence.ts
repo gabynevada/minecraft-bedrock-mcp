@@ -118,7 +118,7 @@ const KNOWN: Record<
   },
   unsupported: {
     reason:
-      "Blood lacks the tools agent_goal and minecraft_wiki. It refuses a sequence with such a step before anything runs.",
+      "Blood lacks the tool minecraft_wiki. It refuses a sequence with such a step before anything runs.",
     parts: ["steps"],
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts the arguments");
@@ -1386,11 +1386,12 @@ const unsupportedCases: Case[] = [
     step("player", { action: "get_info", agent: "a" }),
     step("player", { action: "get_info", agent_id: "a" }),
     step("look", { agent: "a" }),
-  ].map((second) => afterFailure(second)),
-  ...[
     step("agent_goal", { action: "list" }),
-    step("minecraft_wiki", { action: "search", query: "a" }),
-  ].map((second) => afterFailure(second, { known: ["unsupported"] })),
+    { tool: "agent_goal", type: "list" },
+  ].map((second) => afterFailure(second)),
+  ...[step("minecraft_wiki", { action: "search", query: "a" })].map((second) =>
+    afterFailure(second, { known: ["unsupported"] })
+  ),
 ];
 
 /** Structures and exact reads as steps, given both ways. */
