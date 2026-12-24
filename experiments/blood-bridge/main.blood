@@ -23,14 +23,31 @@ const STREAM_TICK_MS: u64 = 200
 /// How long a shutdown waits for the pack to remove ticking areas.
 const LEFTOVERS_NS: u64 = 2_000_000_000
 
+fn read_port(text: str) -> Option<u16> {
+    let n = std.num.parse_u64(text) ?? 0
+    if n > 0 && n <= 65535 { .Some(n.to_u16()) } else { .None }
+}
+
 fn port_arg(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
     for arg in std.os.args() {
-        if arg.starts_with(name) {
-            let n = std.num.parse_u64(arg[name.len()..]) ?? 0
-            if n > 0 && n <= 65535 { return n.to_u16() }
-        }
+        if arg.starts_with(name) && read_port(arg[name.len()..]) is .Some(port) { return port }
     }
     fallback
+}
+
+/// The parts of a list in the environment.
+fn env_list(name: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for part in (std.sys.Env.var(name) ?? "").split(",") { if part.trim().len() > 0 { out.push(part.trim().clone()) } }
+    out
+}
+
+/// Where the pack's server listens, from `PACK_BIND_HOST`.
+fn bind_address() -> Option<u32> needs { std.sys.Env } {
+    let host = (std.sys.Env.var("PACK_BIND_HOST") ?? "").trim()
+    if host.len() == 0 { return .Some(http.ANY_ADDR) }
+    let ip = std.sys.Ipv4Addr.parse(if host == "localhost" { "127.0.0.1" } else { host }) catch { std.Malformed { .. } => return .None }
+    .Some(ip.bits())
 }
 
 /// Ends every wait in the tools and every stream once the MCP server stops, so that it need not wait
@@ -110,11 +127,11 @@ fn remove_leftovers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
 }
 
 /// Serves until SIGINT or SIGTERM. Returns why serving stopped early, or nothing.
-fn run(token: str, limits: Limits, route: WikiRoute) -> str
+fn run(token: str, pack_address: u32, limits: Limits, route: WikiRoute) -> str
     needs { http.Tls, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded }
 {
     let pack_port = port_arg("--port=", 8059)
-    let mcp_port = port_arg("--mcp-port=", 8060)
+    let mcp_port = port_arg("--mcp-port=", read_port((std.sys.Env.var("MCP_PORT") ?? "").trim()) ?? 8060)
     let hub = Shared.new_mutex<State>(State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
     defer Shared.release_mutex(move hub)
     // A small machine has fewer threads. Requests then wait for one.
@@ -134,18 +151,19 @@ fn run(token: str, limits: Limits, route: WikiRoute) -> str
         workers: PACK_THREADS,
     })?
     defer pack_pool.release()
-    let listener = http.listen_on(http.ANY_ADDR, pack_port)?
+    let listener = http.listen_on(pack_address, pack_port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: mcp_port, config: http.Config { max_body: MCP_BODY_LIMIT }, tick_ms: .Some(STREAM_TICK_MS) })?
     defer handle.release()
     let stop: Atomic<bool> = Atomic.new<bool>(false)
+    let access = Access { token: token.clone(), port: mcp_port, hosts: env_list("MCP_ALLOWED_HOSTS"), origins: env_list("MCP_ALLOWED_ORIGINS") }
     std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp)")
     scope {
         let pack = fork { serve_pack(hub, listener, pack_pool, stop) }
         let wiki = fork { provide { PatientTls(hub) } { serve_wiki(hub, route, WIKI_THREADS, stop) } }
-        let fault = serve_mcp(hub, move srv, handle, pool, signals, Access { token: token.clone(), port: mcp_port })
+        let fault = serve_mcp(hub, move srv, handle, pool, signals, access)
         remove_leftovers(hub)
         stop.store(true, .Release)
         let said = pack.join_ok()
@@ -166,6 +184,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         .Ok(limits) => limits,
         .Err(why) => return refuse_start(why),
     }
+    let pack_address = bind_address() ?? return refuse_start("PACK_BIND_HOST must be an IPv4 address")
     let route = match read_route() {
         .Ok(route) => route,
         .Err(why) => return refuse_start(why),
@@ -176,7 +195,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     provide { std.tasks.PoolTasks, WikiRoots(roots) } {
         provide { http.tls.Live } {
-            let fault = try { run(token, limits, route)? } catch {
+            let fault = try { run(token, pack_address, limits, route)? } catch {
                 std.sys.IoError { path, kind } => "$kind $path",
                 std.os.Errno { .. } => "the system gave no random bytes",
                 http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",

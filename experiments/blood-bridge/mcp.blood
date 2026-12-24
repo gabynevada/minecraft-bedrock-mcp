@@ -149,11 +149,38 @@ pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: str, head: RpcHead 
 
 /// Who may connect. The token is checked in constant time.
 @derive(std.Eq)
-pub struct Access { pub token: str, pub port: u16 }
+pub struct Access {
+    pub token: str
+    pub port: u16
+    /// More hosts that clients may use, from `MCP_ALLOWED_HOSTS`. See [[matches_host]].
+    pub hosts: Vec<str> = []
+    /// The only origins, from `MCP_ALLOWED_ORIGINS`. If there are none, those of the hosts are.
+    pub origins: Vec<str> = []
+}
+
+/// Whether a host is the one allowed, with or without the port. `10.0.0.0/24` and `10.0.0.*` allow
+/// the 254 hosts of a network.
+fn matches_host(allowed: str, host: str, port: u16) -> bool {
+    let net: str = if allowed.ends_with(".0/24") { allowed[..allowed.len() - 4].clone() } else if allowed.ends_with(".*") { allowed[..allowed.len() - 1].clone() } else { "" }
+    let local: str = ":$port"
+    let name = if host.ends_with(local) { host[..host.len() - local.len()].clone() } else { host.clone() }
+    if net.len() > 0 {
+        let first = std.sys.Ipv4Addr.parse("${net}0") catch { std.Malformed { .. } => return false }
+        let given = std.sys.Ipv4Addr.parse(name) catch { std.Malformed { .. } => return false }
+        let last = given.bits() & 0xff
+        return first.bits() == given.bits() - last && last > 0 && last < 255
+    }
+    host == allowed || (!allowed.contains(":") && name == allowed)
+}
 
 fn Access.allows_host(a: Access, host: str) -> bool {
-    for name in ["localhost", "127.0.0.1"] {
-        if host == name || host == "$name:${a.port}" { return true }
+    ["localhost", "127.0.0.1"].any({ name => matches_host(name, host, a.port) }) || a.hosts.any({ name => matches_host(name, host, a.port) })
+}
+
+fn Access.allows_origin(a: Access, origin: str) -> bool {
+    if a.origins.len() > 0 { return is_among(a.origins, origin) }
+    for scheme in ["https://", "http://"] {
+        if origin.starts_with(scheme) { return a.allows_host(origin[scheme.len()..].clone()) }
     }
     false
 }
@@ -165,8 +192,7 @@ fn Access.refusal(a: Access, req: http.Request) -> Option<http.Response> {
         return .Some(refusal_json(403, "{\"error\":${std.json.encode("Invalid Host header: $host")}}"))
     }
     if req.header("origin") is .Some(origin) {
-        let from: str = if origin.starts_with("https://") { origin[8..].clone() } else if origin.starts_with("http://") { origin[7..].clone() } else { "" }
-        if !a.allows_host(from) {
+        if !a.allows_origin(origin) {
             return .Some(refusal_json(403, "{\"error\":\"Invalid Origin header\"}"))
         }
     }

@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { connect } from "node:net";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { McpHttpServer } from "../../../src/transport/mcp-http.js";
 import type { Task } from "../../../src/transport/pack-bridge.js";
 import { difference } from "./delivery.js";
 import { option } from "./harness.js";
@@ -39,6 +40,11 @@ const PARTS = [
 type Part = (typeof PARTS)[number];
 
 const KNOWN: Record<string, { part: Part; reason: string }> = {
+  brokenHost: {
+    part: "requests",
+    reason:
+      "A Host header that is no valid address, such as 10.1.300.1, makes TypeScript answer with an internal error, 500. Blood refuses it with 403, or its HTTP library with 400.",
+  },
   cameraLeft: {
     part: "hangups2",
     reason:
@@ -1656,11 +1662,133 @@ async function worlds(pair: Pair, half: number): Promise<void> {
   }
 }
 
+/** The hosts and origins that the operator allows, and what the status says of waiting tasks. */
+const ACCESS = {
+  MCP_ALLOWED_HOSTS:
+    "bridge.example, other.example:9 ,10.1.2.0/24,10.1.3.*,10.1.300.*,,[::1]",
+  MCP_ALLOWED_ORIGINS: "https://only.example,null",
+};
+async function access(pair: Pair): Promise<void> {
+  const list = (name: keyof typeof ACCESS) =>
+    ACCESS[name]
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+  // The harness starts the TypeScript bridge without these settings, so this is its server alone.
+  for (const origins of [true, false]) {
+    const blood = origins
+      ? pair
+      : await withEnv({ MCP_ALLOWED_HOSTS: ACCESS.MCP_ALLOWED_HOSTS }, () =>
+          startPair(executable, {})
+        );
+    const bloodPort = Number(new URL(blood.blood.url).port);
+    const probe = Bun.serve({ port: 0, fetch: () => new Response() });
+    const own = probe.port!;
+    await probe.stop(true);
+    const server = new McpHttpServer({
+      port: own,
+      token: "parity-token",
+      registerTools: () => {},
+      allowedHosts: list("MCP_ALLOWED_HOSTS"),
+      ...(origins ? { allowedOrigins: list("MCP_ALLOWED_ORIGINS") } : {}),
+    });
+    server.start();
+    const ask = async (to: number, host: string, origin?: string) => {
+      const headers = headersOf(blood.blood, "server/discover");
+      const response = await fetch(`http://127.0.0.1:${to}/mcp`, {
+        method: "POST",
+        headers: {
+          ...(headers as Record<string, string>),
+          Host: host.replace("PORT", String(to)),
+          ...(origin ? { Origin: origin.replace("PORT", String(to)) } : {}),
+        },
+        body: JSON.stringify(message("server/discover")),
+      });
+      const text = await response.text();
+      return [
+        response.status,
+        response.status === 200 ? "" : text.replace(String(to), "PORT"),
+      ];
+    };
+    const hosts = [
+      "localhost",
+      "bridge.example",
+      "other.example",
+      "10.1.2.0",
+      "10.1.2.1",
+      "10.1.2.254",
+      "10.1.2.255",
+      "10.1.3.9",
+      "10.1.4.1",
+      "10.1.300.1",
+      "10.1.2.0/24",
+      "10.1.3.*",
+      "[::1]",
+      "only.example",
+      "Bridge.example",
+      "x.bridge.example",
+      "10.1.2.01",
+    ];
+    for (const host of hosts)
+      for (const end of ["", ":PORT", ":9"]) {
+        const given = `${host}${end}`;
+        const [a, b] = [await ask(own, given), await ask(bloodPort, given)];
+        if (a[0] === 500 && (b[0] === 403 || b[0] === 400)) {
+          assert.match(host, /300|\//);
+          seen.add("brokenHost");
+        } else same(`host ${given}`, a, b);
+        for (const origin of [`https://${given}`, `http://${given}`, given])
+          same(
+            `origin ${origin}, ${origins ? "named" : "of the hosts"}`,
+            await ask(own, "localhost", origin),
+            await ask(bloodPort, "localhost", origin)
+          );
+      }
+    for (const origin of ["null", "https://only.example/"])
+      same(
+        `origin ${origin}`,
+        await ask(own, "localhost", origin),
+        await ask(bloodPort, "localhost", origin)
+      );
+    await server.stop();
+    if (!origins) await blood.stop();
+  }
+  const [a, b] = await both(pair, async (side) => {
+    await side.pack.rest();
+    const call = callTool(side, CALLS["command"]!);
+    await Bun.sleep(100);
+    const { queueDepth, pendingCount, pendingBytes, playerCount } =
+      await statusOf(side);
+    side.pack.wake();
+    await call;
+    return { queueDepth, pendingCount, pendingBytes, playerCount };
+  });
+  same("status with a waiting task", a, b);
+}
+
+/** Runs `work` with more variables in the environment, for the bridges that it starts. */
+async function withEnv<T>(
+  more: Record<string, string>,
+  work: () => Promise<T>
+): Promise<T> {
+  Object.assign(process.env, more);
+  try {
+    return await work();
+  } finally {
+    for (const name of Object.keys(more)) delete process.env[name];
+  }
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────
 
-type Work = { setup?: Setup; run: (pair: Pair) => Promise<void>; ends?: true };
+type Work = {
+  setup?: Setup;
+  env?: Record<string, string>;
+  run: (pair: Pair) => Promise<void>;
+  ends?: true;
+};
 const WORK: Record<Part, Work[]> = {
-  requests: [{ run: requests }],
+  requests: [{ run: requests }, { run: access, env: ACCESS }],
   streams: [{ run: streams, ends: true }],
   hangups: [
     { run: (pair) => hangups(pair, 0) },
@@ -1674,7 +1802,17 @@ const WORK: Record<Part, Work[]> = {
       run: (pair) => randomTurns(pair, lane),
     })),
   ],
-  limits: [{ run: room }, { run: bytes }],
+  limits: [
+    {
+      run: room,
+      env: {
+        MCP_MAX_IN_FLIGHT: String(ROOM.inFlight),
+        MCP_MAX_CONTROLLERS: String(ROOM.controllers),
+        MCP_CONTROLLER_IDLE_MS: String(ROOM.idle),
+      },
+    },
+    { run: bytes },
+  ],
   worlds: [
     ...[0, 1].map((half): Work => ({
       setup: { away: 12 },
@@ -1697,18 +1835,10 @@ if (chosen) {
   if (name === "streams")
     process.env["MCP_SSE_KEEP_ALIVE_MS"] = String(KEEP_ALIVE);
   const pairs: Pair[] = [];
-  for (const [i, { setup }] of WORK[name].entries()) {
-    const small = name === "limits" && i === 0;
-    const limits = {
-      MCP_MAX_IN_FLIGHT: String(ROOM.inFlight),
-      MCP_MAX_CONTROLLERS: String(ROOM.controllers),
-      MCP_CONTROLLER_IDLE_MS: String(ROOM.idle),
-    };
-    for (const [key, value] of Object.entries(limits))
-      if (small) process.env[key] = value;
-      else delete process.env[key];
-    pairs.push(await startPair(executable, setup ?? {}));
-  }
+  for (const { setup, env } of WORK[name])
+    pairs.push(
+      await withEnv(env ?? {}, () => startPair(executable, setup ?? {}))
+    );
   await Promise.all(
     WORK[name].map(async ({ run, ends }, i) => {
       await run(pairs[i]!);

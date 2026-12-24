@@ -105,6 +105,15 @@ test "only local hosts on the right port may connect" {
     assert !a.allows_host("localhost:1") && !a.allows_host("evil.example") && !a.allows_host("")
 }
 
+test "the operator can allow more hosts and name the origins" {
+    let a = Access { token: "t", port: 8060, hosts: ["a.example", "b.example:9", "10.1.2.0/24", "10.1.3.*"] }
+    for host in ["a.example", "a.example:8060", "b.example:9", "10.1.2.7", "10.1.3.254:8060"] { assert a.allows_host(host) }
+    for host in ["a.example:9", "b.example", "10.1.2.0", "10.1.2.255", "10.1.4.1", "10.1.2.7:9"] { assert !a.allows_host(host) }
+    assert a.allows_origin("https://a.example") && !a.allows_origin("a.example")
+    a.origins.push("https://only.example")
+    assert a.allows_origin("https://only.example") && !a.allows_origin("https://a.example")
+}
+
 test "a poll needs the current token, and one without a token never waits" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))

@@ -314,7 +314,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
         },
         4 => Shared.with_mutex(hub, { s =>
             let world: str = std.json.encode(s.world)
-            reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()}}")
+            reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()},\"pendingBytes\":${s.waiting_bytes()}}")
         }),
         5 => {
             // A world that already has a successor must not disconnect it.
