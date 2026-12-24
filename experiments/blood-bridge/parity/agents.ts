@@ -2087,6 +2087,69 @@ const hangUpCases: Case[] = [
   agent(ADMIN, { action: "status", agent: "Ann" }),
 ];
 
+/** A restricted caller leaves while each task of a call has no answer, and while its actions run. */
+const teamHangUpCases: Case[] = [
+  create(TEAM, "Tim"),
+  ...[0, 1, 2, 3, 4, 5, 6].flatMap((n) =>
+    (
+      [
+        ["observe", { agent: "Tim" }],
+        ["observe", { agent: "Tim", quality: "glance" }],
+        ["observe", { agent: "Tim", image: false }],
+        ["agent", { action: "inventory", agent: "Tim" }],
+        ["agent", { action: "jump", agent: "Tim", wait_ms: 3000 }],
+        ["jobs", { action: "capabilities" }],
+      ] as Array<[string, JsonObject]>
+    ).map(([name, args]) =>
+      tool(name, TEAM, args, "same", {
+        hangUp: 150,
+        script: onTask(n, { silent: true }),
+      })
+    )
+  ),
+  ...[60, 160, 260, 420].flatMap((hangUp) => [
+    agent(TEAM, { ...move({ duration_ms: 900 }), agent: "Tim" }, "same", {
+      hangUp,
+    }),
+    agent(TEAM, { action: "status", agent: "Tim" }),
+    // What another controller asks meanwhile goes on.
+    agent(TEAM, { ...move({ duration_ms: 500 }), agent: "Tim" }, "same", {
+      hangUp,
+      during: [
+        20,
+        (side) =>
+          ask(
+            side,
+            OTHER,
+            "tools/call",
+            `"name":"agent","arguments":{"action":"list"},`
+          ),
+      ],
+    }),
+  ]),
+  agent(TEAM, { action: "status", agent: "Tim" }),
+  agent(TEAM, { action: "release" }),
+];
+/** The same for an administrator who looks through a managed player, or asks for its data. */
+const lookHangUpCases: Case[] = [
+  create(ADMIN, "Ann"),
+  ...[0, 1, 2, 3].flatMap((n) =>
+    (
+      [
+        ["look", { agent: "Ann", quality: "low" }],
+        ["player", { action: "get_info", agent: "Ann" }],
+        ["player", { action: "get_location", agent: "Ann" }],
+      ] as Array<[string, JsonObject]>
+    ).map(([name, args]) =>
+      tool(name, ADMIN, args, "same", {
+        hangUp: 150,
+        script: onTask(n, { silent: true }),
+      })
+    )
+  ),
+  agent(ADMIN, { action: "status", agent: "Ann" }),
+];
+
 const oldPackCases = (who: Who): Case[] => [
   create(who, "Ann"),
   agent(who, jump("Ann"), "same", { manyLooks: true }),
@@ -3267,6 +3330,8 @@ const lanesOf: Record<Part, () => Lane[]> = {
     { name: "trouble for an administrator", cases: troubleCases(ADMIN) },
     { name: "trouble for a restricted caller", cases: troubleCases(TEAM) },
     { name: "clients that hang up", cases: hangUpCases },
+    { name: "restricted clients that hang up", cases: teamHangUpCases },
+    { name: "looks whose client hangs up", cases: lookHangUpCases },
     { name: "large tasks", cases: sizeCases() },
     {
       name: "a pack without reports",

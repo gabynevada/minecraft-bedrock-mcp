@@ -36,6 +36,7 @@ const PARTS = [
   "turns",
   "limits",
   "worlds",
+  "roles",
 ] as const;
 type Part = (typeof PARTS)[number];
 
@@ -1753,6 +1754,340 @@ async function withEnv<T>(
   }
 }
 
+// ── Roles ──────────────────────────────────────────────────────────────────
+
+const ROLES = {
+  MCP_AGENT_MODE: "manual",
+  MCP_AGENT_CREDENTIALS:
+    '{"team":{"token":"parity-team"},"other":{"token":"parity-other"}}',
+  MCP_PLAYER_CREDENTIALS: '{"agent_x_1":{"token":"parity-player"}}',
+  MCP_MAX_CONTROLLERS: "5",
+  MCP_MAX_IN_FLIGHT: "7",
+  MCP_CONTROLLER_IDLE_MS: "60000",
+};
+const ENDPOINTS: Record<string, [string, string | undefined]> = {
+  admin: ["", undefined],
+  team: ["/agent", "parity-team"],
+  other: ["/agent", "parity-other"],
+  player: ["/player", "parity-player"],
+};
+
+/** Sends a message as somebody. Resolves with the status and the error, or "hung up". */
+async function askAs(
+  side: Side,
+  who: string,
+  controller: string,
+  body: JsonObject,
+  signal?: AbortSignal
+): Promise<{ status: number | string; error?: Json; body?: JsonObject }> {
+  const [path, token] = ENDPOINTS[who]!;
+  const params = (body["params"] ?? {}) as JsonObject;
+  try {
+    const response = await fetch(`${side.url}${path}`, {
+      method: "POST",
+      headers: {
+        ...(headersOf(
+          side,
+          body["method"] as string,
+          params["name"] as string | undefined
+        ) as Record<string, string>),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        "X-MCP-Controller-Id": controller,
+      },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    });
+    const text = await response.text();
+    const data = (text ? JSON.parse(text) : {}) as JsonObject;
+    return {
+      status: response.status,
+      ...(data["error"] ? { error: data["error"] } : {}),
+      body: data,
+    };
+  } catch (error) {
+    if (signal?.aborted) return { status: "hung up" };
+    throw error;
+  }
+}
+
+/** The client of the harness has a controller at the TypeScript bridge, so Blood gets one more. */
+const evenOut = ({ blood }: Pair) =>
+  askAs(blood, "admin", "harness", message("tools/list"));
+
+/** Controllers of several roles come, stay busy, hang up and send nonsense. None grows idle. */
+async function controllers(pair: Pair, lane: number): Promise<void> {
+  await evenOut(pair);
+  const next = random(seed * 31_337 + lane);
+  const pick = <T>(list: readonly T[]): T =>
+    list[Math.floor(next() * list.length)]!;
+  type Move =
+    | { do: "ask" | "nonsense" | "unknown"; who: string; name: string }
+    | { do: "hold"; who: string; name: string; ms: number; leave: boolean }
+    | { do: "sleep"; ms: number };
+  const moves = Array.from({ length: 45 }, (): Move => {
+    const who = pick(["admin", "team", "other", "player"]);
+    const name = pick(["a", "b", "default"]);
+    const dice = next();
+    if (dice < 0.4) return { do: "ask", who, name };
+    if (dice < 0.5) return { do: "nonsense", who, name };
+    if (dice < 0.58) return { do: "unknown", who, name };
+    if (dice < 0.85)
+      return {
+        do: "hold",
+        who: "admin",
+        name,
+        ms: pick([150, 450]),
+        leave: next() < 0.5,
+      };
+    return { do: "sleep", ms: 100 };
+  });
+  const run = async (side: Side) => {
+    const seen: Json[] = [];
+    const held: Array<Promise<Json>> = [];
+    for (const move of moves) {
+      if (move.do === "sleep") {
+        await Promise.all(held);
+        await Bun.sleep(move.ms);
+        continue;
+      }
+      if (move.do === "hold") {
+        const signal = move.leave
+          ? AbortSignal.timeout(move.ms / 3)
+          : undefined;
+        const args = { steps: [{ type: "wait", wait_time: move.ms / 1000 }] };
+        held.push(
+          askAs(
+            side,
+            move.who,
+            move.name,
+            message("tools/call", { name: "sequence", arguments: args }),
+            signal
+          ).then(({ status }) => status)
+        );
+        await Bun.sleep(25);
+        continue;
+      }
+      const body =
+        move.do === "nonsense"
+          ? { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }
+          : message(move.do === "ask" ? "tools/list" : "nope");
+      const { status, error } = await askAs(side, move.who, move.name, body);
+      seen.push([status, error ?? null]);
+    }
+    seen.push(await Promise.all(held));
+    return seen;
+  };
+  const [a, b] = await both(pair, run);
+  if (!same(`controllers ${lane}`, a, b))
+    console.log(`  moves: ${JSON.stringify(moves)}`);
+}
+
+/** Controllers go when they were idle for 700 ms, but not while a request is open. */
+async function expiry(pair: Pair): Promise<void> {
+  // The controller of the harness goes first.
+  await evenOut(pair);
+  await Bun.sleep(900);
+  const run = async (side: Side) => {
+    const out: Json[] = [];
+    const list = async (who: string, name: string) => {
+      const { status } = await askAs(side, who, name, message("tools/list"));
+      out.push([who, name, status]);
+    };
+    const hold = (name: string, ms: number, signal?: AbortSignal) =>
+      askAs(
+        side,
+        "admin",
+        name,
+        message("tools/call", {
+          name: "sequence",
+          arguments: { steps: [{ type: "wait", wait_time: ms / 1000 }] },
+        }),
+        signal
+      );
+    // Five controllers are all that fit.
+    for (const [who, name] of [
+      ["admin", "a"],
+      ["team", "a"],
+      ["other", "a"],
+      ["player", "a"],
+    ] as const)
+      await list(who, name);
+    const long = hold("busy", 1700);
+    await Bun.sleep(30);
+    await list("team", "b");
+    await Bun.sleep(350);
+    // Two of them stay in use.
+    await list("admin", "a");
+    await list("team", "a");
+    await Bun.sleep(520);
+    // The two others were idle for 900 ms, so there is room for two.
+    await list("team", "b");
+    await list("other", "b");
+    await list("other", "c");
+    await Bun.sleep(900);
+    // Only the busy one is left. It was silent, but never idle.
+    const [gone, client] = [hold("gone", 5000), new AbortController()];
+    void gone;
+    for (const name of ["d", "e", "f", "g"]) await list("team", name);
+    out.push((await long).status);
+    // A client that hangs up frees its request at once, and its controller after a while.
+    const left = hold("busy", 5000, client.signal);
+    await Bun.sleep(300);
+    client.abort();
+    out.push((await left).status);
+    await Bun.sleep(500);
+    await list("admin", "busy");
+    return out;
+  };
+  const [a, b] = await both(pair, run);
+  same("idle controllers", a, b);
+}
+
+/** What one caller leaves behind, no other role or principal can read. */
+async function secrets(pair: Pair): Promise<void> {
+  const run = async (side: Side) => {
+    const use = async (
+      who: string,
+      controller: string,
+      name: string,
+      args: JsonObject
+    ) => {
+      const { status, error, body } = await askAs(
+        side,
+        who,
+        controller,
+        message("tools/call", { name, arguments: args })
+      );
+      const result = body?.["result"] as JsonObject | undefined;
+      return {
+        status,
+        error: error ?? null,
+        result: (result?.["structuredContent"] ?? null) as JsonObject | null,
+      };
+    };
+    const read = async (who: string, controller: string, uri: string) => {
+      const { status, error, body } = await askAs(side, who, controller, {
+        ...message("resources/read", { uri }),
+      });
+      const known = !!(body?.["result"] as JsonObject | undefined)?.[
+        "contents"
+      ];
+      return [
+        who,
+        controller,
+        status,
+        known,
+        JSON.stringify(error ?? null).replaceAll(uri, "URI"),
+      ];
+    };
+    const out: Json[] = [];
+    // A result that is too large for its reply, and the receipt of a lost answer.
+    const large = await use("admin", "a", "block_query", {
+      op: "get_many",
+      locations: Array.from({ length: 512 }, (_, i) => ({ x: i, y: 64, z: 0 })),
+    });
+    const { uri } = large.result!["delivery"] as { uri: string };
+    side.pack.world.begin(() => ({ detailUnavailable: true }) as Reply);
+    const lost = await use("admin", "a", "world", { action: "get_time" });
+    side.pack.world.begin(undefined);
+    const receipt = /minecraft:\/\/operations\/[\w-]+/.exec(
+      JSON.stringify(lost.result)
+    )![0];
+    const parts = [uri, uri.replace("/index", "/data-0"), receipt];
+    for (const address of parts)
+      for (const who of Object.keys(ENDPOINTS)) {
+        out.push(await read(who, "a", address));
+        if (who === "admin") out.push(await read(who, "b", address));
+      }
+    // A snapshot belongs to one controller, a checkpoint to everyone with the same rights.
+    const scan = await use("admin", "a", "scan", inspect(6).args);
+    const snapshot = /"snapshot(?:_id)?":"([^"]+)"/.exec(
+      JSON.stringify(scan.result)
+    )![1]!;
+    const kept = await use("admin", "a", "schematic", {
+      action: "checkpoint",
+      bounds: box(2),
+    });
+    const checkpoint = /"checkpoint_id":"([^"]+)"/.exec(
+      JSON.stringify(kept.result)
+    )![1]!;
+    for (const controller of ["a", "b"])
+      for (const [name, args] of [
+        ["scan", { action: "view", snapshot_id: snapshot }],
+        [
+          "schematic",
+          {
+            action: "restore",
+            checkpoint_id: checkpoint,
+            conflict_policy: "abort",
+          },
+        ],
+      ] as Array<[string, JsonObject]>) {
+        const { status, result } = await use("admin", controller, name, args);
+        const { success, message: said } = result ?? {};
+        const plain =
+          typeof said === "string"
+            ? said
+                .replaceAll(snapshot, "SNAPSHOT")
+                .replaceAll(checkpoint, "CHECKPOINT")
+                .slice(0, 80)
+            : null;
+        out.push([controller, name, status, success ?? null, plain]);
+      }
+    // Tools of another role do not exist.
+    for (const who of ["team", "player"])
+      for (const name of ["scan", "schematic", "block_query", "minecraft_wiki"])
+        out.push(await use(who, "a", name, {}));
+    return out;
+  };
+  const [a, b] = await both(pair, run);
+  same("what callers can read of each other", a, b);
+}
+
+/** Streams and hang-ups of every role. */
+async function roleStreams(pair: Pair): Promise<void> {
+  await evenOut(pair);
+  const run = async (side: Side) => {
+    const out: Json[] = [];
+    for (const who of Object.keys(ENDPOINTS)) {
+      const listen = message("subscriptions/listen", {
+        notifications: { toolsListChanged: true },
+      });
+      const open = [1, 2, 3].map(() => new AbortController());
+      const streams = open.map(({ signal }) =>
+        askAs(side, who, "s", listen, signal)
+      );
+      await Bun.sleep(60);
+      // Three streams of seven requests are open.
+      const waits = Array.from({ length: 6 }, () =>
+        askAs(
+          side,
+          "admin",
+          "w",
+          message("tools/call", {
+            name: "sequence",
+            arguments: { steps: [{ type: "wait", wait_time: 0.25 }] },
+          })
+        )
+      );
+      const statuses = (await Promise.all(waits)).map(({ status }) => status);
+      for (const client of open) client.abort();
+      const ends = (await Promise.all(streams)).map(({ status }) => status);
+      await Bun.sleep(40);
+      const after = await askAs(side, who, "s", message("tools/list"));
+      out.push([
+        who,
+        statuses.sort((x, y) => Number(x) - Number(y)) as Json[],
+        ends,
+        after.status,
+      ]);
+    }
+    return out;
+  };
+  const [a, b] = await both(pair, run);
+  same("streams of every role", a, b);
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────
 
 type Work = {
@@ -1793,6 +2128,17 @@ const WORK: Record<Part, Work[]> = {
       run: (pair) => worlds(pair, half),
     })),
     { run: greetings },
+  ],
+  roles: [
+    // Room for all requests, so that the moment at which one ends decides nothing.
+    ...[0, 1, 2, 3].map((lane): Work => ({
+      env: { ...ROLES, MCP_MAX_IN_FLIGHT: "64" },
+      run: (pair) => controllers(pair, lane),
+    })),
+    { env: { ...ROLES, MCP_CONTROLLER_IDLE_MS: "700" }, run: expiry },
+    // Every caller of this one has two controllers.
+    { env: { ...ROLES, MCP_MAX_CONTROLLERS: "32" }, run: secrets },
+    { env: ROLES, run: roleStreams },
   ],
 };
 
