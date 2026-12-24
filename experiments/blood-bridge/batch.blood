@@ -123,6 +123,13 @@ fn PackJob.request(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str
     JobRequest { action: action.clone(), key: j.key.clone(), more: more.clone(), operations: operations.clone() }.send(hub, j.link)
 }
 
+/// Ends the job, even when the client has hung up. Whether that worked, the pack can still be asked.
+fn PackJob.cancel(j: PackJob, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+    raise_shield(hub)
+    defer lower_shield(hub)
+    let _ = j.request(hub, "cancel", "", "")
+}
+
 /// Asks how the job stands, once it has probably ended or a second has passed.
 fn PackJob.look(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str) -> Outcome needs { std.sys.Clock } {
     await_job_end(hub, j.link, Caller {}.scope(), j.id, j.generation, JOB_WAIT_MS)
@@ -190,7 +197,7 @@ fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bo
     if !made.success {
         // A submission without an answer may have started work.
         if whole && made.message.starts_with(JOB_ERROR) {
-            let _ = j.request(hub, "cancel", "", "")
+            j.cancel(hub)
             return made
         }
         // Without a job no command runs. A full scheduler has room again later.
@@ -200,7 +207,7 @@ fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bo
     }
     let result = try { j.finish(hub, commands, if whole { [] } else { pages }, made)? } catch {
         lost => {
-            let _ = j.request(hub, "cancel", "", "")
+            j.cancel(hub)
             return lost
         },
     }

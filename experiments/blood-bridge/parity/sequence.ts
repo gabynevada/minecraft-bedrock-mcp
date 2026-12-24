@@ -16,7 +16,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import type { Task } from "../../../src/transport/pack-bridge.js";
-import { hideReceipts, keptResult } from "./delivery.js";
+import { hidePort, hideReceipts, keptResult } from "./delivery.js";
 import { decodePng, option } from "./harness.js";
 import {
   random,
@@ -85,20 +85,6 @@ const KNOWN: Record<
     settle: (ts: Result, blood: Result) => void;
   }
 > = {
-  noPortInMessage: {
-    reason:
-      "Blood's tools do not know the pack port, so a command without a pack says 'this bridge' instead.",
-    parts: ["lost"],
-    applies: (ts) => /can reach port \d+/.test(JSON.stringify(ts.envelope)),
-    settle: (ts) => {
-      ts.envelope = JSON.parse(
-        JSON.stringify(ts.envelope).replace(
-          /can reach port \d+/g,
-          "can reach this bridge"
-        )
-      ) as JsonObject;
-    },
-  },
   stepWording: {
     reason:
       "TypeScript shows zod's list of problems with a step, Blood one sentence. Both must name the same tool, and nothing may have run.",
@@ -114,22 +100,6 @@ const KNOWN: Record<
       // The list of problems can be so long that the result is kept.
       delete ts.short;
       assert.deepEqual([ts.tasks, blood.tasks], [[], []]);
-    },
-  },
-  unsupported: {
-    reason:
-      "Blood lacks the tool minecraft_wiki. It refuses a sequence with such a step before anything runs.",
-    parts: ["steps"],
-    settle: (ts, blood) => {
-      assert(ts.envelope, "TypeScript accepts the arguments");
-      assert.doesNotMatch(messageOf(ts), /^Invalid \S+ step/);
-      assert.deepEqual(blood.tasks, []);
-      assert.equal(blood.envelope!["success"], false);
-      assert.match(
-        messageOf(blood),
-        /^Tool '\w+' is not supported by this bridge$/
-      );
-      Object.assign(ts, structuredClone(blood));
     },
   },
   halfCharacter: {
@@ -156,9 +126,7 @@ const KNOWN: Record<
 
 /** Differences outside single results. */
 const OTHER_DIFFERENCES = [
-  "TypeScript greets the world when a pack connects. The simulated pack answers that itself.",
   "Task, job and ticking-area names differ. The script checks that each is used throughout.",
-  "TypeScript ends the sequence actions of world, blocks and system when their caller hangs up. Blood runs them to their end. agents.ts compares the sequence tool in that respect.",
   "agents.ts compares steps for managed players, tools.ts the schemas and descriptions, scan.ts and first-person.ts the pictures.",
 ];
 
@@ -283,9 +251,12 @@ async function call(side: Side, c: Case): Promise<Result> {
     assert.deepEqual(images.slice(0, shown.length), shown);
   }
   const settled = (value: JsonObject) =>
-    hideReceipts(
-      settleValues(value, ids, started, jobs) as JsonObject,
-      seen.map(({ task }) => task.id)
+    hidePort(
+      hideReceipts(
+        settleValues(value, ids, started, jobs) as JsonObject,
+        seen.map(({ task }) => task.id)
+      ),
+      side.packUrl
     );
   return {
     ...base,
@@ -1380,19 +1351,16 @@ const afterFailure = (second: JsonObject, more: Partial<Case> = {}): Case => ({
   script: nthTask(0, refuse("no")),
   ...more,
 });
-const unsupportedCases: Case[] = [
-  ...[
-    step("agent", { action: "list" }),
-    step("player", { action: "get_info", agent: "a" }),
-    step("player", { action: "get_info", agent_id: "a" }),
-    step("look", { agent: "a" }),
-    step("agent_goal", { action: "list" }),
-    { tool: "agent_goal", type: "list" },
-  ].map((second) => afterFailure(second)),
-  ...[step("minecraft_wiki", { action: "search", query: "a" })].map((second) =>
-    afterFailure(second, { known: ["unsupported"] })
-  ),
-];
+const afterFailureCases: Case[] = [
+  step("agent", { action: "list" }),
+  step("player", { action: "get_info", agent: "a" }),
+  step("player", { action: "get_info", agent_id: "a" }),
+  step("look", { agent: "a" }),
+  step("agent_goal", { action: "list" }),
+  { tool: "agent_goal", type: "list" },
+  // Nothing asks the wiki here. See wiki.ts.
+  step("minecraft_wiki", { action: "search", query: "a" }),
+].map((second) => afterFailure(second));
 
 /** Structures and exact reads as steps, given both ways. */
 const structure: JsonObject = {
@@ -1619,7 +1587,7 @@ const offlineCases: Case[] = [
       step("world", { action: "get_time" }, { on_error: "retry" })
     )
   ),
-  fails("sequence", seq(run("say hi")), { known: ["noPortInMessage"] }),
+  fails("sequence", seq(run("say hi"))),
   ...invalid("sequence", { steps: [] }),
 ];
 
@@ -2121,7 +2089,9 @@ const lanesOf: Record<Part, () => Lane[]> = {
   steps: () => [
     ...chunks("sequence", stepCases, 4),
     { groups: [["refused sequences", refusedCases]] },
-    { groups: [["not in Blood", unsupportedCases]] },
+    {
+      groups: [["after a failure", afterFailureCases]],
+    },
     { groups: [["structures", structureCases]] },
     { groups: [["the tools' own sequences", ownCases]] },
   ],

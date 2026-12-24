@@ -34,13 +34,14 @@ struct Controller {
     leases: Vec<Lease> = []
     /// Which client it belongs to, or empty for one of the bridge itself.
     client: str = ""
-    /// Its unfinished requests, and when the last one began or ended.
-    active: u64 = 0
+    /// When its last request began or ended.
     last_ns: u64 = 0
+    /// Whether one of its requests was a proper message. Without one, the controller does not last.
+    used: bool = false
 }
 
 /// A task that no call waits for.
-struct Errand { task: str, sent: bool = false, until_ns: u64 }
+struct Errand { task: str, sent: bool = false, until_ns: u64, bytes: u64 = 0 }
 
 /// A call whose client may hang up, or whose maker may cancel it.
 @derive(Copy)
@@ -53,17 +54,12 @@ struct Ticket {
     until_ns: u64 = 0
 }
 
-/// Why a request cannot begin.
-@derive(Copy)
-enum Unadmitted { ProfileChanged, Full }
-
 // ── Tickets ────────────────────────────────────────────────────────────────
 
 /// Makes a ticket, which [[State.close_ticket]] must close. `http` is the client's request, or 0.
 fn State.open_ticket(mut s: State, http: u64) -> u64 {
     s.next_id += 1
-    // The client may have left while its request waited for a thread.
-    s.tickets.push(Ticket { id: s.next_id, http, over: http > 0 && s.left.contains(http) })
+    s.tickets.push(Ticket { id: s.next_id, http })
     s.next_id
 }
 
@@ -79,13 +75,15 @@ fn State.close_ticket(mut s: State, id: u64) { s.tickets.retain({ t => t.id != i
 /// Ends every wait of a call.
 fn cancel_ticket(mut s: State, id: u64) { for t in mut s.tickets { if t.id == id || (t.parent == id && id > 0) { t.over = true } } }
 
-fn State.is_over(s: State, ticket: u64) -> bool { ticket > 0 && s.tickets.any({ t => t.id == ticket && t.over }) }
-
-/// Notes that a connection is over, whether its request was answered or not.
+/// Ends the waits of the call that answers a client's request.
 fn State.hang_up(mut s: State, http: u64) {
-    for t in mut s.tickets { if t.http == http { t.over = true } }
-    if s.left.len() == MAX_PENDING { s.left.drop_front(1) }
-    s.left.push(http)
+    if s.tickets.find_index({ t => http > 0 && t.http == http }) is .Some(i) { cancel_ticket(mut s, s.tickets[i].id) }
+}
+
+/// Whether the call with a ticket must stop. It goes on under a shield. See [[raise_shield]].
+fn State.is_over(s: State, ticket: u64) -> bool {
+    if ticket == 0 || !s.tickets.any({ t => t.id == ticket && t.over }) { return false }
+    if s.this_call() is .Some(i) { s.calls[i].shields == 0 || s.calls[i].link().ticket != ticket } else { true }
 }
 
 // ── Opening and closing ────────────────────────────────────────────────────
@@ -130,9 +128,12 @@ fn State.send_errand(mut s: State, caller: Caller, op: str, agent: str, now: u64
 /// [[State.send_errand]] with other input. `more` are further members, each after a comma.
 fn State.send_errand_with(mut s: State, caller: Caller, op: str, input: Fields, more: str, now: u64) -> Option<str> {
     s.expire(now)
-    if !s.connected || s.job_world.len() == 0 || s.pending.len() + s.errands.len() >= MAX_PENDING { return .None }
-    let task = s.push_task(ADMIN_OWNER, s.agent_task(caller, op, input, more, now), 1, now)
-    s.errands.push(Errand { task: task.clone(), until_ns: now + TASK_TIMEOUT_NS })
+    if !s.connected || s.job_world.len() == 0 || s.waiting() >= MAX_PENDING { return .None }
+    let fields = s.agent_task(caller, op, input, more, now)
+    let bytes = fields.len() + TASK_ID_BYTES
+    if s.waiting_bytes() + bytes > MAX_PENDING_BYTES { return .None }
+    let task = s.push_task(ADMIN_OWNER, fields, 1, now)
+    s.errands.push(Errand { task: task.clone(), until_ns: now + TASK_TIMEOUT_NS, bytes })
     .Some(task)
 }
 
@@ -281,35 +282,42 @@ fn State.drop_errands(mut s: State, now: u64) {
 fn State.sweep_controllers(mut s: State, now: u64) {
     let idle = s.settings.idle_ns
     for c in s.controllers.clone() {
-        if c.client.len() > 0 && c.active == 0 && now > c.last_ns + idle { let _ = s.close_controller(c.caller.controller, now) }
+        if c.client.len() > 0 && now > c.last_ns + idle && s.open_requests(c.caller.controller) == 0 { let _ = s.close_controller(c.caller.controller, now) }
     }
 }
 
-/// Finds or opens the controller of a client's request and counts the request. `fresh` names a new
-/// controller. The caller must end the request with [[State.end_request]].
+/// Finds or opens the controller of a client's request, if there is room for both. `fresh` names a new
+/// controller.
 fn State.admit(mut s: State, who: Caller, name: str, profile: str, fresh: str, now: u64) -> Caller fails { Unadmitted } {
     s.sweep_controllers(now)
     let client = change_key([who.role.name(), who.principal.clone(), name.clone()])
     let found = s.controllers.find_index({ c => c.client == client })
     if found is .Some(i) && s.controllers[i].caller.profile != profile { fail Unadmitted.ProfileChanged }
     let clients = s.controllers.filter({ c => c.client.len() > 0 }).len()
-    if s.requests >= s.settings.max_requests || (found.is_none() && clients >= s.settings.max_controllers) { fail Unadmitted.Full }
+    if s.open_requests("") >= s.settings.max_requests || (found.is_none() && clients >= s.settings.max_controllers) { fail Unadmitted.Full }
     let i = found ?? s.controllers.len()
     if found.is_none() {
         s.open_controller(Caller { controller: fresh.clone(), profile: profile.clone(), ..who.clone() })
         s.controllers[i].client = client
     }
-    s.requests += 1
-    s.controllers[i].active += 1
     s.controllers[i].last_ns = now
     s.controllers[i].caller.clone()
 }
 
-fn State.end_request(mut s: State, caller: Caller, now: u64) {
-    s.requests -= 1
-    let i = s.find_controller(caller.controller) ?? return
-    s.controllers[i].active -= std.num.min(1, s.controllers[i].active)
-    s.controllers[i].last_ns = now
+/// Notes that a request of this controller began or ended.
+fn State.touch(mut s: State, key: str, now: u64) {
+    if s.find_controller(key) is .Some(i) { s.controllers[i].last_ns = now }
+}
+
+/// Notes that a controller sent a proper message.
+fn State.mark_used(mut s: State, key: str) {
+    if s.find_controller(key) is .Some(i) { s.controllers[i].used = true }
+}
+
+/// Forgets a client's controller that never sent a proper message, once nothing of it is open.
+fn State.drop_unused(mut s: State, key: str) {
+    let i = s.find_controller(key) ?? return
+    if s.controllers[i].client.len() > 0 && !s.controllers[i].used && s.open_requests(key) == 0 { let _ = s.controllers.try_remove(i) }
 }
 
 /// What must happen now and then, whether or not anyone calls.

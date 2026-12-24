@@ -76,10 +76,10 @@ fn State.serve_halt(mut s: State, i: u64, now: u64, wall: f64) {
 fn State.has_goals(s: State) -> bool { s.goals.records.any({ r => r.runs || r.halts.len() > 0 || !has_goal_ended(r.state) }) }
 
 /// Pursues goals until `closing` is set, which must not happen before every call has ended. All goals
-/// have stopped then.
-fn run_goals(hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, closing: Atomic<bool>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
-    let turns = Shared.new_mutex<bridge.goal.DecisionScheduler>(bridge.goal.DecisionScheduler {})
-    defer Shared.release_mutex(move turns)
+/// have stopped then. `turns` says who may ask the service next, whatever it is asked for.
+fn run_goals(hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, closing: Atomic<bool>)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+{
     scope {
         let jobs: Vec<u64> = []
         let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -491,8 +491,9 @@ fn GoalRun.sessions(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option
     loop {
         let end = try { run.session(hub, service, turns)? } catch {
             bridge.goal.Fault { reason } => {
+                if run.is_halted(hub) { return bridge.goal.GoalEnd { actions: run.actions - actions, decisions: run.decisions - decisions, input_tokens: run.input_tokens - tokens, ..goal_end("cancelled", "CANCELLED") } }
                 if !persistent { fail goal_fault(reason) }
-                goal_end(if run.is_halted(hub) { "cancelled" } else { "needs_plan" }, reason)
+                goal_end("needs_plan", reason)
             },
         }
         run.actions += end.actions
@@ -568,15 +569,16 @@ fn GoalRun.assign(run: GoalRun, hub: Shared<Mutex<State>>, fight: bridge.goal.Fi
     result.data
 }
 
-/// Ends the standing order. A lost connection makes this fail, and with it the whole session.
-fn GoalRun.revoke(run: GoalRun, hub: Shared<Mutex<State>>, fight: bridge.goal.Fight) needs { std.sys.Clock } fails { bridge.goal.Fault } {
+/// Ends the standing order after a session. A pack that is away cannot answer, but the order expires
+/// there by itself, and what the session did must not be lost.
+fn GoalRun.revoke(run: GoalRun, hub: Shared<Mutex<State>>, fight: bridge.goal.Fight) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let stopping = Shared.with_mutex(hub, { mut s =>
         if s.stopping { let _ = s.revoke_order(run.actor, run.agent, fight, now) }
         s.stopping
     })
     if stopping { return }
-    let _ = agent_assign(hub, run.actor, run.agent, order_op(fight), "null") catch { AgentLost { error, .. } => fail goal_fault(error_message(error)) }
+    let _ = try { agent_assign(hub, run.actor, run.agent, order_op(fight), "null")?.success } catch { AgentLost { .. } => false }
 }
 
 /// Brings a persistent goal's player back into the world, alive and equipped.

@@ -39,6 +39,7 @@ import {
   control,
   guarding,
   hunting,
+  leaving,
   lost,
   persistent,
   randomScene,
@@ -82,10 +83,10 @@ const KNOWN: Record<string, { parts: readonly Part[]; reason: string }> = {
     reason:
       "TypeScript shows zod's list of problems with a step of a sequence, Blood one sentence. Both must name the same tool, and nothing may have run.",
   },
-  timeOver: {
+  lastLook: {
     parts: ["many"],
     reason:
-      "When the time of a protect or hunt goal ends during a look, two timers race in TypeScript. If the one of the look is first, as for many goals here, the goal ends as needs_plan with OBSERVATION_TIMEOUT. In Blood such a goal always ends as limit with CONTROL_LIMIT, as documented.",
+      "When the time of a protect or hunt goal ends during a look, two timers race in TypeScript. The goal ends the same way, but its last look is recorded as OBSERVATION_TIMEOUT or as REQUEST_CANCELLED, by chance, and in the first case its order may be ended once instead of twice. Blood always records REQUEST_CANCELLED and ends the order twice.",
   },
 };
 const seenKnown = new Map<string, number>();
@@ -182,14 +183,15 @@ class Cleaner {
 
   private time(key: string, v: number, beside: JsonObject): Json {
     const now = Date.now();
+    // First, because a span can happen to be as long as LONG_AGO.
+    if (SPANS.has(key)) {
+      assert(v >= 0 && v <= 60_000, `odd ${key} ${v}`);
+      return "SPAN";
+    }
     if (v === FOREVER || v === LONG_AGO) return v;
     if (MOMENTS.has(key)) {
       assert(v >= this.since - 2 && v <= now + 2, `odd ${key} ${v}`);
       return "NOW";
-    }
-    if (SPANS.has(key)) {
-      assert(v >= 0 && v <= 60_000, `odd ${key} ${v}`);
-      return "SPAN";
     }
     if (key === "bridge_monotonic_ms") {
       assert(v > 0);
@@ -203,7 +205,10 @@ class Cleaner {
       return `+${wanted}`;
     }
     if (key === "expires") {
-      assert(v >= this.since + 8990 && v <= now + 9002, "odd expiry");
+      assert(
+        v >= this.since + 8990 && v <= now + 9002,
+        `odd expiry: ${v - now} ms from now, ${v - this.since} from the start`
+      );
       return "LATER";
     }
     if (key === "next_resupply_at") {
@@ -359,18 +364,18 @@ class Player implements Actor {
   goal(args: JsonObject, who?: Who) {
     return this.tool("agent_goal", args, who);
   }
+  private starting(more: JsonObject): JsonObject {
+    return {
+      action: "start",
+      agent: "Ann",
+      request_id: this.request,
+      goal: this.scene.goal,
+      ...this.scene.more,
+      ...more,
+    };
+  }
   async start(more: JsonObject = {}, who?: Who) {
-    const got = await this.goal(
-      {
-        action: "start",
-        agent: "Ann",
-        request_id: this.request,
-        goal: this.scene.goal,
-        ...this.scene.more,
-        ...more,
-      },
-      who
-    );
+    const got = await this.goal(this.starting(more), who);
     return ((got["data"] as JsonObject | undefined)?.["goal_id"] ??
       "") as string;
   }
@@ -389,6 +394,28 @@ class Player implements Actor {
       return got;
     }
     throw new Error("the goal did not end");
+  }
+  async leave(
+    work: "start" | JsonObject,
+    done: (s: Stage) => boolean,
+    ms: number
+  ) {
+    const args = this.named(work === "start" ? this.starting({}) : work);
+    const client = new AbortController();
+    const pending = ask(
+      this.side,
+      this.who,
+      "tools/call",
+      `"name":"agent_goal","arguments":${JSON.stringify(args)},`,
+      { signal: client.signal }
+    ).then(
+      () => "answered",
+      () => "left"
+    );
+    await this.until(done);
+    await Bun.sleep(ms);
+    client.abort();
+    this.results.push({ name: "leave", how: await pending });
   }
   async until(done: (s: Stage) => boolean) {
     for (let i = 0; i < 5000; i++) {
@@ -542,18 +569,24 @@ function compareTold(scene: Scene, ts: Told, blood: Told): void {
     ts.results[i] = blood.results[i] = start;
     note("stepWording");
   }
-  const late = '"state":"needs_plan","reason":"OBSERVATION_TIMEOUT"';
-  if (
-    /time is over in a look/.test(scene.name) &&
-    ts.results[1]?.includes(late)
-  ) {
-    assert(
-      blood.results[1]!.includes('"state":"limit","reason":"CONTROL_LIMIT"')
-    );
-    assert.equal(blood.results[0], ts.results[0]);
-    assert.equal(blood.left, ts.left);
-    note("timeOver");
-    return;
+  if (/time is over in a look/.test(scene.name)) {
+    const end = '"state":"limit","reason":"CONTROL_LIMIT"';
+    for (const { results } of [ts, blood]) assert(results[1]!.includes(end));
+    assert(!blood.results[1]!.includes("OBSERVATION_TIMEOUT"));
+    if (ts.results[1]!.includes("OBSERVATION_TIMEOUT")) {
+      ts.results[1] = ts.results[1]!.replaceAll(
+        "OBSERVATION_TIMEOUT",
+        "REQUEST_CANCELLED"
+      );
+      // If it ends before the timer of the goal, nobody halts it, and its order is ended only once.
+      const again = blood.tasks.findIndex(
+        (text, i) =>
+          text.includes('"protection":null') && text === blood.tasks[i - 1]
+      );
+      if (again > 0 && blood.tasks.length === ts.tasks.length + 1)
+        blood.tasks.splice(again, 1);
+      note("lastLook");
+    }
   }
   for (const part of ["results", "questions", "tasks"] as const) {
     const [a, b] = [ts[part], blood[part]];
@@ -691,7 +724,7 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
     guarding,
     persistent,
     hunting,
-    control,
+    control: [...control, ...leaving],
     lost,
     random: Array.from({ length: 100 }, (_, i) => randomScene(seed * 1000 + i)),
   };
@@ -764,7 +797,7 @@ async function compareMany(executable: string): Promise<void> {
   await check("time that ends in a look", async () => {
     const lane = await openLane(executable);
     // Under load, one timer can win for all of them. Then they try again.
-    for (let i = 0; i < 5 && !seenKnown.has("timeOver"); i++)
+    for (let i = 0; i < 5 && !seenKnown.has("lastLook"); i++)
       await compareScenes(
         lane,
         Array.from({ length: 40 }, (_, n) => timeOver(n))

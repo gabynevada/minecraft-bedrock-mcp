@@ -12,12 +12,15 @@ priv fn connected() -> State {
 /// The ID of the task with a number, for a hub whose token is `secret`.
 priv fn task(number: u64) -> str { State.new("secret", "run").task_id(number) }
 
+/// The tasks of the next poll as JSON text.
+fn State.take_tasks(mut s: State) -> str { task_array(s.take(0)) }
+
 priv fn State.collect(mut s: State, id: str) -> Option<str> {
     if s.check(id) is .Ready(text) { .Some(text.clone()) } else { .None }
 }
 
 priv fn rpc(method: str, params: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
 }
 
 test "a task goes to the pack once and its answer comes back once" {
@@ -59,8 +62,8 @@ test "results arrive as an array or inside a generation" {
     let s = connected()
     let a = s.enqueue("", 0)?
     let b = s.enqueue("", 0)?
-    let _ = file_results(mut s, "[{\"id\":\"${task(1)}\",\"statusCode\":0}]")?
-    let _ = file_results(mut s, "{\"generation\":\"g\",\"results\":[{\"id\":\"${task(2)}\",\"statusCode\":-1}]}")?
+    let _ = file_results(mut s, "[{\"id\":\"${task(1)}\",\"statusCode\":0}]", "")?
+    let _ = file_results(mut s, "{\"generation\":\"g\",\"results\":[{\"id\":\"${task(2)}\",\"statusCode\":-1}]}", "")?
     assert s.collect(a) == .Some("{\"id\":\"${task(1)}\",\"statusCode\":0}")
     assert s.collect(b) == .Some("{\"id\":\"${task(2)}\",\"statusCode\":-1}")
 }
@@ -77,6 +80,11 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
         defer Shared.release_mutex(move hub)
         let found = answer(hub, rpc("server/discover", ""), Caller {})
         assert found.status == 200 && found.body.contains(r#""supportedVersions":["2026-07-28"]"#) && found.body.ends_with(r#""id":7}"#)
+        let listed = std.json.Cursor.new(answer(hub, rpc("tools/list", ""), Caller {}).body.clone())
+        let tools = listed.field("result")?.field("tools")?
+        let names: Vec<str> = []
+        while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
+        assert names == ["agent", "agent_goal", "execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "minecraft_wiki", "scan", "entities", "biome", "player", "persistent_data", "build_shape", "schematic", "system", "camera", "batch", "jobs", "sequence"]
         assert answer(hub, rpc("nope", ""), Caller {}).status == 404
         assert answer(hub, "{", Caller {}).status == 400
         assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#, Caller {}).status == 400
@@ -103,6 +111,20 @@ test "only local hosts on the right port may connect" {
     assert !a.allows_host("localhost:1") && !a.allows_host("evil.example") && !a.allows_host("")
 }
 
+test "a host that no URL can have is told apart" {
+    for host in ["a", "a.b:80", "1.2.3.4", "10.1.2.01:9", "127.1", "[::1]:8060"] { assert is_address(host) }
+    for host in ["10.1.300.1", "1.2.3.4.5", "a.1", "1.2.3.256:80"] { assert !is_address(host) }
+}
+
+test "the operator can allow more hosts and name the origins" {
+    let a = Access.read("t", 8060, AccessSettings { hosts: "a.example, b.example:9,10.1.2.0/24,10.1.3.*,10.1.300.*" })?
+    for host in ["a.example", "a.example:8060", "b.example:9", "10.1.2.7", "10.1.3.254:8060"] { assert a.allows_host(host) }
+    for host in ["a.example:9", "b.example", "10.1.2.0", "10.1.2.255", "10.1.4.1", "10.1.2.7:9"] { assert !a.allows_host(host) }
+    assert a.origins.contains("https://a.example") && !a.origins.contains("a.example")
+    let named = Access.read("t", 8060, AccessSettings { hosts: "a.example", origins: "https://only.example" })?
+    assert named.origins == ["https://only.example"]
+}
+
 test "a poll needs the current token, and one without a token never waits" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
@@ -122,20 +144,21 @@ const READ: str = r#""type":"blockQueryOp","op":"get""#
 priv fn modern() -> State {
     let s = connected()
     s.generation = .Some("g")
+    s.features.first_offer = true
     s
 }
 
 test "an offer holds the leading reads, repeats until confirmed and then is gone" {
     let s = modern()
     for fields in [READ, READ, r#""type":"cmd""#, READ] { let _ = s.enqueue(fields, 0)? }
-    let offer = s.make_offer(task(0)) ?? ""
+    let offer = s.make_offer(task(0), 0) ?? ""
     assert offer == "{\"generation\":\"g\",\"dispatchId\":\"run-offer-5\",\"tasks\":[{\"id\":\"${task(1)}\",$READ},{\"id\":\"${task(2)}\",$READ}]}"
     assert s.queued() == 2 && s.open_offer() == .Some(offer)
     s.forget(task(1))
     assert !(s.open_offer() ?? "").contains("${task(1)}\"")
     assert !s.confirm_offer("other") && s.confirm_offer("run-offer-5") && s.open_offer() is .None
     // The command is next, and an offer must not overtake it.
-    assert s.make_offer("") is .None && s.queued() == 2
+    assert s.make_offer("", 0) is .None && s.queued() == 2
 }
 
 test "a result reply carries the next read only when the pack asks" {
@@ -161,11 +184,11 @@ test "revision 2 needs matching limits, and old player lists are ignored" {
     assert read_registration(hello.replace("8388608", "1"))?.generation is .None
     let s = modern()
     s.register(read_registration(hello)?, 0, std.time.Timestamp { ns: 0 })
-    apply_event(mut s, r#"{"type":"playerJoin","playerName":"Ada","rosterRevision":5}"#)?
-    apply_event(mut s, r#"{"type":"playerLeave","playerName":"Ada","rosterRevision":5}"#)?
-    apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#)?
+    apply_event(mut s, r#"{"type":"playerJoin","playerName":"Ada","rosterRevision":5}"#, 0)?
+    apply_event(mut s, r#"{"type":"playerLeave","playerName":"Ada","rosterRevision":5}"#, 0)?
+    apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#, 0)?
     assert s.players.len() == 1
-    apply_metrics(mut s, r#"{"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#)?
+    apply_metrics(mut s, r#"{"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#, 0)?
     assert s.players == [Player { name: "Bo", id: "7", is_valid: false, is_loaded: false }]
     assert !s.knows(.None) && s.knows(.Some("secret")) && !s.knows(.Some("other"))
 }
@@ -180,11 +203,11 @@ test "a player keeps every detail that the pack sends" {
 test "the usual player stays until they leave, even outside the list" {
     let s = connected()
     s.local = .Some(Player { name: "Lone", id: "" })
-    s.player_changed(Player { name: "Ada", id: "" }, true, -1)
+    let _ = s.player_changed(Player { name: "Ada", id: "" }, true, -1)
     assert s.local_name() == "Lone"
-    s.player_changed(Player { name: "Lone", id: "" }, false, -1)
+    let _ = s.player_changed(Player { name: "Lone", id: "" }, false, -1)
     assert s.local_name() == "Ada"
-    s.player_changed(Player { name: "Ada", id: "" }, false, -1)
+    let _ = s.player_changed(Player { name: "Ada", id: "" }, false, -1)
     assert s.local is .None
 }
 

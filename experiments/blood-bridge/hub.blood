@@ -8,11 +8,6 @@ namespace bridge
 const PACK_SILENCE_NS: u64 = 15_000_000_000
 /// How long a tool call waits for the pack to answer.
 const TASK_TIMEOUT_NS: u64 = 10_000_000_000
-/// The most tasks one poll or offer hands out, matching the TypeScript bridge.
-const MAX_TASKS_PER_POLL: u64 = 20
-/// How much work one poll or offer hands out: two full region slices. The pack runs a batch in
-/// one go, so more would hold up the game.
-const POLL_BUDGET: u64 = 80
 const MAX_PENDING: u64 = 512
 const MAX_OFFER_BYTES: u64 = 262_144
 
@@ -21,9 +16,9 @@ pub struct NotConnected {}
 @derive(Copy)
 pub struct Busy {}
 /// No answer came. If the pack had taken the task (`sent`), its effect is unknown; otherwise the
-/// task never ran. `lost` means that the connection ended, rather than the time, and `cancelled` that
-/// the caller gave up. `why` says so and names the task's receipt.
-pub struct NoAnswer { pub sent: bool, pub lost: bool, pub why: str, pub cancelled: bool = false }
+/// task never ran. `lost` means that the connection ended, rather than the time. `why` says so and
+/// names the task's receipt, and `code` says it to programs.
+pub struct NoAnswer { pub sent: bool, pub lost: bool, pub why: str, pub code: str = "" }
 
 struct Task {
     id: str
@@ -32,6 +27,11 @@ struct Task {
     read: bool
     /// Its share of [[POLL_BUDGET]].
     cost: u64
+    /// Whether it changes nothing, so that it may pass others of its kind.
+    passes: bool = false
+    /// The controller that waits for it, or empty.
+    owner: str = ""
+    queued_ns: u64 = 0
 }
 
 struct Pending {
@@ -42,6 +42,9 @@ struct Pending {
     sent: bool = false
     /// The type of the task.
     kind: str = ""
+    bytes: u64 = 0
+    /// Why the task was never queued: the end of the message, and the code.
+    refused: Option<(str, str)> = .None
 }
 
 /// Reads handed over outside a normal poll. The pack confirms an offer by naming its ID, so an
@@ -85,6 +88,10 @@ pub struct Features {
     pub agent_events: bool = false
     /// ..and when a job ends.
     pub job_events: bool = false
+    /// Views may first check that a box is loaded.
+    pub guarded_views: bool = false
+    /// A poll may answer with an offer.
+    pub first_offer: bool = false
 }
 
 /// The removal of a ticking area that no caller waits for.
@@ -157,11 +164,8 @@ pub struct State {
     settings: AgentSettings = AgentSettings {}
     controllers: Vec<Controller> = []
     errands: Vec<Errand> = []
-    /// Calls that may end early, and the last connections that ended.
+    /// Calls that may end early.
     tickets: Vec<Ticket> = []
-    left: Vec<u64> = []
-    /// Unfinished requests of clients.
-    requests: u64 = 0
     renew_at_ns: u64 = 0
     sweep_at_ns: u64 = 0
     /// The cameras that calls control, or will clear later.
@@ -178,9 +182,33 @@ pub struct State {
     receipts: Receipts = Receipts {}
     snapshots: Vec<Snapshot> = []
     results: Vec<KeptResult> = []
-    /// Bytes of results that running sequences hold.
-    sequence_bytes: u64 = 0
+    /// Bytes of results that the running sequences of each owner hold.
+    sequence_bytes: Vec<(str, u64)> = []
     timings: Vec<ToolTiming> = []
+    /// The port that the pack calls, which some messages name.
+    pub pack_port: u16 = 0
+    /// The requests that workers answer.
+    calls: Vec<ActiveCall> = []
+    /// The thread whose task this one queues, or 0. See [[State.send_admitted]].
+    acting_for: u64 = 0
+    /// Requests whose client hung up before a worker took them.
+    early_hang_ups: Vec<u64> = []
+    /// Requests whose reply is not out yet.
+    answered: Vec<u64> = []
+    /// Questions for the wiki, and whether anyone reads them. See [[serve_wiki]].
+    wiki: Vec<WikiAsk> = []
+    wiki_open: bool = false
+    listeners: Vec<Listener> = []
+    /// Who got the last read of a poll. See [[State.pick]].
+    last_owner: str = ""
+    pace: Pace = Pace {}
+    reads: Vec<SharedRead> = []
+    /// Counts what ends the time in which equal reads may be shared.
+    pub reads_epoch: u64 = 0
+    small_scans: ReadPool = ReadPool { capacity: SMALL_SCANS, free: SMALL_SCANS }
+    large_scans: ReadPool = ReadPool { capacity: LARGE_SCANS, free: LARGE_SCANS }
+    permits: ReadPool = ReadPool { capacity: PERMITS, free: PERMITS }
+    permit_reads: Vec<PermitRead> = []
     goals: GoalBook = GoalBook {}
 }
 
@@ -192,7 +220,14 @@ pub fn State.alive(s: State, now: u64) -> bool {
 }
 
 pub fn State.queued(s: State) -> u64 { s.queue.len() }
-pub fn State.waiting(s: State) -> u64 { s.pending.len() }
+/// How many tasks have no answer yet, and their size.
+pub fn State.waiting(s: State) -> u64 { s.pending.fold(s.errands.len(), { n, p => if p.is_waiting() { n + 1 } else { n } }) }
+fn State.waiting_bytes(s: State) -> u64 {
+    s.pending.fold(s.errands.fold(0u64, { n, e => n + e.bytes }), { n, p => if p.is_waiting() { n + p.bytes } else { n } })
+}
+fn Pending.is_open(p: Pending) -> bool { p.result is .None && p.refused is .None }
+/// Whether the pack still owes an answer. Places in a queue are no tasks.
+fn Pending.is_waiting(p: Pending) -> bool { p.bytes > 0 && p.is_open() }
 
 /// Drops the pack and everything that waits for it. Ticking areas stay listed, because the same
 /// world may come back.
@@ -215,6 +250,9 @@ pub fn State.disconnect(mut s: State, why: str) {
     s.usual_states = []
     s.players = []
     s.local = .None
+    s.last_owner = ""
+    s.pace = Pace {}
+    s.reads_epoch += 1
 }
 
 /// Drops a pack that stopped polling, and ends the tickets whose time is over.
@@ -231,21 +269,29 @@ pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.ti
     if !same_world { s.areas = [] }
     if returned { s.connected_at = .Some(wall) }
     s.connected = true
+    s.reads_epoch += 1
     s.features = r.features
     s.last_poll_ns = now
-    s.wall_gap_ms = wall.ns / 1_000_000 - (now / 1_000_000).to_i64()
+    s.note_wall(now, wall)
     s.world = r.world.clone()
     s.players = r.players.clone()
     s.local = r.local.clone()
     s.roster = r.roster
     s.generation = r.generation.clone()
     s.job_world = r.job_world.clone()
+    if !returned { return }
     // Reads that the lost connection interrupted could not clean up.
-    if returned {
-        s.remove_areas(now)
-        s.renew_leases(now)
-    }
+    s.remove_areas(now)
+    s.renew_leases(now)
+    s.greet("§a[MCP Server] Connected! AI tools are now available.", now)
 }
+
+/// Says something in the chat of the game. Nobody waits for the answer.
+fn State.greet(mut s: State, text: str, now: u64) { let _ = s.push_task(ADMIN_OWNER, command_task("say $text"), 1, now) }
+
+/// Notes the time of day that belongs to `now`. The difference changes whenever the system corrects its
+/// clock or wakes up, so [[keep_house]] does this all the time.
+fn State.note_wall(mut s: State, now: u64, wall: std.time.Timestamp) { s.wall_gap_ms = wall.ns / 1_000_000 - (now / 1_000_000).to_i64() }
 
 /// Whether `token` is current. A pack without one is accepted only on the plain protocol.
 pub fn State.knows(s: State, token: Option<str>) -> bool {
@@ -268,14 +314,14 @@ pub fn State.see_players(mut s: State, move players: Vec<Player>, roster: i64) {
 /// The name of the player that tools use when no name is given, or empty.
 pub fn State.local_name(s: State) -> str { if s.local is .Some(p) { p.name.clone() } else { "" } }
 
-/// Applies one join or leave. An event older than the current list is ignored.
-pub fn State.player_changed(mut s: State, move player: Player, present: bool, roster: i64) {
+/// Applies one join or leave, and says whether it did. An event older than the current list is ignored.
+pub fn State.player_changed(mut s: State, move player: Player, present: bool, roster: i64) -> bool {
     if roster >= 0 {
-        if roster <= s.roster { return }
+        if roster <= s.roster { return false }
         s.roster = roster
     } else if s.generation is .Some(_) {
         // Revision 2 numbers every change.
-        return
+        return false
     }
     let usual = s.local_name() == player.name
     s.players.retain({ p => p.name != player.name })
@@ -285,6 +331,7 @@ pub fn State.player_changed(mut s: State, move player: Player, present: bool, ro
     } else if usual {
         s.local = s.players.get_cloned(0)
     }
+    true
 }
 
 /// Which world a receipt is for. An older pack only names it for its simulated players.
@@ -300,9 +347,12 @@ fn State.push_task(mut s: State, owner: str, fields: str, cost: u64, now: u64) -
     let id = s.task_id(s.next_id)
     s.next_id += 1
     let read = is_read_task(fields)
-    if !read { s.writes += 1 }
+    if !read {
+        s.writes += 1
+        s.reads_epoch += 1
+    }
     s.receipts.start(id, owner, s.receipt_world(), read, (now / 1_000_000).to_i64() + s.wall_gap_ms)
-    s.queue.push(Task { id: id.clone(), json: "{\"id\":\"$id\",$fields}", read: fields.starts_with("\"type\":\"blockQueryOp\""), cost })
+    s.queue.push(Task { id: id.clone(), json: "{\"id\":\"$id\",$fields}", read: fields.starts_with("\"type\":\"blockQueryOp\""), cost: std.num.max(cost, usual_cost(fields)), passes: read, owner: s.this_controller(), queued_ns: now })
     id
 }
 
@@ -313,15 +363,28 @@ pub fn State.enqueue(mut s: State, fields: str, now: u64) -> str fails { NotConn
 
 /// [[State.enqueue]] for a task that costs the game more than one block read.
 pub fn State.enqueue_sized(mut s: State, fields: str, cost: u64, now: u64) -> str fails { NotConnected, Busy } {
-    s.enqueue_as(ADMIN_OWNER, fields, cost, now)?
+    s.enqueue_as("", fields, cost, now)?
 }
 
+/// [[State.enqueue_sized]] for a task that belongs to `owner`, or to the call of this thread when empty.
 fn State.enqueue_as(mut s: State, owner: str, fields: str, cost: u64, now: u64) -> str fails { NotConnected, Busy } {
     s.expire(now)
     if !s.connected { fail NotConnected {} }
-    if s.pending.len() + s.errands.len() >= MAX_PENDING { fail Busy {} }
-    let id = s.push_task(owner, fields, cost, now)
-    s.pending.push(Pending { id: id.clone(), kind: task_kind(fields) })
+    if s.is_elsewhere() { return s.refuse_task(WORLD_CHANGED, "WORLD_CHANGED") }
+    let bytes = fields.len() + TASK_ID_BYTES
+    if bytes > MAX_TASK_BYTES { return s.refuse_task(TASK_TOO_LARGE, "TOOL_ERROR") }
+    if s.waiting() >= MAX_PENDING || s.waiting_bytes() + bytes > MAX_PENDING_BYTES { fail Busy {} }
+    if s.is_abandoned() { return s.refuse_task(CALLER_GONE, CALLER_GONE) }
+    let id = s.push_task(if owner.len() > 0 { owner.clone() } else { s.this_owner() }, fields, cost, now)
+    s.pending.push(Pending { id: id.clone(), kind: task_kind(fields), bytes })
+    id
+}
+
+/// Notes a task that the pack never gets. Whoever waits for its answer learns why.
+fn State.refuse_task(mut s: State, why: str, code: str) -> str {
+    let id = s.task_id(s.next_id)
+    s.next_id += 1
+    s.pending.push(Pending { id: id.clone(), refused: .Some((why.clone(), code.clone())) })
     id
 }
 
@@ -356,46 +419,20 @@ fn task_array(tasks: Vec<Task>) -> str {
     out
 }
 
-/// Removes and returns the first `n` queued tasks.
-fn State.shift(mut s: State, n: u64) -> Vec<Task> {
-    let taken: Vec<Task> = []
-    let rest: Vec<Task> = []
-    let all = std.mem.replace(mut s.queue, [])
-    for task in move all {
-        if taken.len() < n { taken.push(move task) } else { rest.push(move task) }
-    }
-    s.queue = move rest
-    for p in mut s.pending { if taken.any({ t => t.id == p.id }) { p.sent = true } }
-    for e in mut s.errands { if taken.any({ t => t.id == e.task }) { e.sent = true } }
-    taken
+/// Notes that the pack gets these tasks.
+fn State.send_out(mut s: State, tasks: Vec<Task>) {
+    if tasks.len() > 0 { s.reads_epoch += 1 }
+    for p in mut s.pending { if tasks.any({ t => t.id == p.id }) { p.sent = true } }
+    for e in mut s.errands { if tasks.any({ t => t.id == e.task }) { e.sent = true } }
 }
 
-/// How many tasks one poll takes: at least one, and no more than the game can run at once.
-fn State.batch_len(s: State) -> u64 {
-    let n = std.num.min(s.queue.len(), MAX_TASKS_PER_POLL)
-    let cost: u64 = 0
-    for i in 0..n {
-        cost += s.queue[i].cost
-        if i > 0 && cost > POLL_BUDGET { return i }
-    }
-    n
-}
-
-/// Hands the oldest queued tasks to the pack as a JSON array.
-pub fn State.take_tasks(mut s: State) -> str {
-    let n = s.batch_len()
-    task_array(s.shift(n))
-}
-
-/// How many reads at the front of the queue fit in one offer. Any other task is a barrier.
-fn State.leading_reads(s: State) -> u64 {
-    let bytes: u64 = 0
-    let n = s.batch_len()
-    for i in 0..n {
-        bytes += s.queue[i].json.len()
-        if !s.queue[i].read || bytes > MAX_OFFER_BYTES { return i }
-    }
-    n
+/// Takes the next tasks for the pack.
+fn State.take(mut s: State, now: u64) -> Vec<Task> {
+    let queue = std.mem.replace(mut s.queue, [])
+    let tasks = s.pick(mut queue, now)
+    s.queue = move queue
+    s.send_out(tasks)
+    tasks
 }
 
 /// The current offer as JSON, without tasks whose callers have gone.
@@ -413,15 +450,40 @@ pub fn State.open_offer(mut s: State) -> Option<str> {
     .Some(out)
 }
 
-/// Offers the reads at the front of the queue, if there are any.
-pub fn State.make_offer(mut s: State, parent: str) -> Option<str> {
-    if s.generation is .None { return .None }
-    let n = s.leading_reads()
-    if n == 0 { return .None }
-    let tasks = s.shift(n)
+fn State.offer_tasks(mut s: State, parent: str, move tasks: Vec<Task>) -> Option<str> {
     s.offer = .Some(Offer { id: "${s.run}-offer-${s.next_id}", parent: parent.clone(), tasks: move tasks })
     s.next_id += 1
     s.open_offer()
+}
+
+/// Offers the block queries at the front of the queue, if there are any. Any other task is a barrier.
+pub fn State.make_offer(mut s: State, parent: str, now: u64) -> Option<str> {
+    if s.generation is .None { return .None }
+    let front: Vec<Task> = []
+    let rest: Vec<Task> = []
+    let bytes: u64 = 0
+    let queue = std.mem.replace(mut s.queue, [])
+    for task in move queue {
+        bytes += task.json.len()
+        if rest.len() == 0 && task.read && bytes <= MAX_OFFER_BYTES { front.push(move task) } else { rest.push(move task) }
+    }
+    let tasks = s.pick(mut front, now)
+    front.append_move(move rest)
+    s.queue = move front
+    if tasks.len() == 0 { return .None }
+    s.send_out(tasks)
+    s.offer_tasks(parent, move tasks)
+}
+
+/// The reply to a poll: the next tasks, as an offer when all of them are block queries.
+fn State.answer_poll(mut s: State, now: u64, may_offer: bool) -> str {
+    let tasks = s.take(now)
+    let bytes = tasks.fold(0u64, { n, t => n + t.json.len() })
+    let fits = tasks.len() > 0 && tasks.all({ t => t.read }) && bytes <= MAX_OFFER_BYTES
+    if fits && may_offer && s.generation is .Some(_) {
+        if s.offer_tasks("", tasks.clone()) is .Some(offer) { return "{\"tasks\":[],\"connected\":true,\"dispatch\":$offer}" }
+    }
+    "{\"tasks\":${task_array(tasks)},\"connected\":true}"
 }
 
 /// Closes the offer that the pack says it has.
@@ -432,11 +494,6 @@ pub fn State.confirm_offer(mut s: State, id: str) -> bool {
 }
 
 pub fn State.offer_parent(s: State) -> str { if s.offer is .Some(o) { o.parent.clone() } else { "" } }
-
-/// Whether everything one poll would take is a read, so the poll may answer with an offer.
-pub fn State.only_reads(s: State) -> bool {
-    s.queue.len() > 0 && s.leading_reads() == s.batch_len()
-}
 
 /// Files a result, and says whether a caller was waiting for it.
 pub fn State.complete(mut s: State, id: str, move result: str) -> bool {
@@ -468,31 +525,37 @@ pub enum Progress {
     Waiting,
     /// The connection was lost, so no answer will come. Says whether the pack had taken the task.
     Lost(bool),
+    /// The task was never queued: why, and the code.
+    Refused(str, str),
 }
 
 /// Looks for the answer to `id`, and hands it over at most once.
 pub fn State.check(mut s: State, id: str) -> Progress {
     let done = if s.pending.find_index({ p => p.id == id }) is .Some(i) {
-        if s.pending[i].result is .None { return .Waiting }
+        if s.pending[i].is_open() { return .Waiting }
         s.pending.swap_remove(i) ?? return .Lost(true)
     } else {
         // The answer may have arrived just before the connection ended.
         let i = s.dropped.find_index({ p => p.id == id }) ?? return .Lost(true)
         s.dropped.swap_remove(i) ?? return .Lost(true)
     }
-    let Pending { result, sent, .. } = move done
+    let Pending { result, sent, refused, .. } = move done
+    if refused is .Some(told) { return .Refused(told.0.clone(), told.1.clone()) }
     match move result {
         .Some(text) => .Ready(move text),
         .None => .Lost(sent),
     }
 }
 
-/// Stops waiting for `id`. A task that has not left the queue will not run.
-pub fn State.forget(mut s: State, id: str) {
-    let sent = s.pending.any({ p => p.id == id && p.sent })
+/// Stops waiting for `id`, and says whether the pack had it. A task that has not left the queue will
+/// not run.
+pub fn State.forget(mut s: State, id: str) -> bool {
+    let i = s.pending.find_index({ p => p.id == id }) ?? return false
+    let sent = s.pending[i].sent
     s.receipts.settle(id, if sent { .Unknown } else { .NotStarted })
     s.pending.retain({ p => p.id != id })
     s.queue.retain({ t => t.id != id })
+    sent
 }
 
 /// Queues one task. Its answer must be collected with [[wait_task]].
@@ -504,12 +567,6 @@ pub fn start_task(hub: Shared<Mutex<State>>, fields: str) -> str
     Shared.with_mutex(hub, { mut s => s.enqueue(fields, now)? })
 }
 
-/// [[start_task]] for a task that belongs to `owner`.
-fn start_task_as(hub: Shared<Mutex<State>>, owner: str, fields: str) -> str needs { std.sys.Clock } fails { NotConnected, Busy } {
-    let now = std.sys.Clock.now()
-    Shared.with_mutex(hub, { mut s => s.enqueue_as(owner, fields, 1, now)? })
-}
-
 /// Waits for the result object of a started task.
 pub fn wait_task(hub: Shared<Mutex<State>>, id: str) -> str needs { std.sys.Clock } fails { NoAnswer } { wait_task_for(hub, id, 0)? }
 
@@ -518,36 +575,35 @@ fn wait_task_for(hub: Shared<Mutex<State>>, id: str, ticket: u64) -> str needs {
     let started = std.sys.Clock.now()
     while std.sys.Clock.now() - started < TASK_TIMEOUT_NS {
         let now = std.sys.Clock.now()
-        let (progress, over) = Shared.with_mutex(hub, { mut s =>
+        let (progress, abandoned) = Shared.with_mutex(hub, { mut s =>
             s.expire(now)
-            (s.check(id), s.is_over(ticket))
+            let abandoned = s.is_abandoned() || s.is_over(ticket)
+            (s.check(id), abandoned)
         })
         match move progress {
             .Ready(text) => return move text,
             .Lost(sent) => {
                 let ended = Shared.with_mutex(hub, { s => s.lost_why.clone() })
-                fail NoAnswer { sent, lost: true, why: with_receipt("Pack disconnected: $ended", id) }
+                fail NoAnswer { sent, lost: true, why: with_receipt("Pack disconnected: $ended", id), code: "PACK_DISCONNECTED" }
             },
-            .Waiting => if over {
-                let sent = Shared.with_mutex(hub, { mut s =>
-                    let taken = s.pending.any({ p => p.id == id && p.sent })
-                    s.forget(id)
-                    taken
-                })
-                fail NoAnswer { sent, lost: false, why: with_receipt("REQUEST_CANCELLED", id), cancelled: true }
+            .Refused(why, code) => fail NoAnswer { sent: false, lost: false, why: why.clone(), code: code.clone() },
+            .Waiting => if abandoned {
+                let sent = Shared.with_mutex(hub, { mut s => s.forget(id) })
+                fail NoAnswer { sent, lost: false, why: with_receipt(CALLER_GONE, id), code: CALLER_GONE }
             },
         }
         // The pack answers on 50 ms game ticks, so a 1 ms wait adds little.
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    let (sent, kind) = Shared.with_mutex(hub, { mut s =>
-        let i = s.pending.find_index({ p => p.id == id })
-        let found = if i is .Some(at) { (s.pending[at].sent, s.pending[at].kind.clone()) } else { (true, "") }
-        s.forget(id)
-        found
-    })
+    fail Shared.with_mutex(hub, { mut s => s.time_out(id) })
+}
+
+/// Gives a task up that got no answer in time.
+fn State.time_out(mut s: State, id: str) -> NoAnswer {
+    let kind = if s.pending.find_index({ p => p.id == id }) is .Some(i) { s.pending[i].kind.clone() } else { "" }
+    let sent = s.forget(id)
     let outcome = if sent { "unknown" } else { "not_started" }
-    fail NoAnswer { sent, lost: false, why: with_receipt("Task timed out (${TASK_TIMEOUT_NS / 1_000_000}ms); outcome $outcome: $kind", id) }
+    NoAnswer { sent, lost: false, why: with_receipt("Task timed out (${TASK_TIMEOUT_NS / 1_000_000}ms); outcome $outcome: $kind", id), code: "PACK_TASK_TIMEOUT" }
 }
 
 /// Sends one task to the pack and waits for its result object.
@@ -587,13 +643,17 @@ pub fn current_link(hub: Shared<Mutex<State>>) -> Link needs { std.sys.Clock } {
     })
 }
 
-/// Whether the call must stop, because its connection is over, its client is gone or the bridge shuts
-/// down.
+/// Whether the call must stop: its connection is lost, or its client or maker has given up.
 pub fn Link.is_over(l: Link, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
+    l.is_lost(hub) || Shared.with_mutex(hub, { s => s.is_abandoned() || s.is_over(l.ticket) })
+}
+
+/// Whether the connection is over or the bridge shuts down, so that nothing can be tidied up now.
+pub fn Link.is_lost(l: Link, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     Shared.with_mutex(hub, { mut s =>
         s.expire(now)
-        !l.is_same(s) || s.is_over(l.ticket) || s.stopping
+        !l.is_same(s) || s.stopping
     })
 }
 
@@ -613,7 +673,7 @@ pub fn run_task_on(hub: Shared<Mutex<State>>, link: Link, fields: str) -> str
     needs { std.sys.Clock }
     fails { NotConnected, WorldChanged, Busy, NoAnswer }
 {
-    run_task_as(hub, .Some(link), ADMIN_OWNER, fields)?
+    run_task_as(hub, .Some(link), "", fields)?
 }
 
 /// [[run_task_on]] for a task that belongs to `owner`. Without a link it may go to any world.

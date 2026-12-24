@@ -58,7 +58,7 @@ test "the kept list is dropped with its connection" {
         assert kept_biomes(hub) is .None
         keep_biomes(hub, "[1]")
         keep_biomes(hub, "[2]")
-        assert kept_biomes(hub) == .Some("[2]") && Shared.with_mutex(hub, { s => s.waiting() }) == 1
+        assert kept_biomes(hub) == .Some("[2]") && Shared.with_mutex(hub, { s => s.pending.len() }) == 1
         Shared.with_mutex(hub, { mut s => s.generation = .Some("next") })
         assert kept_biomes(hub) is .None
     }
@@ -69,8 +69,8 @@ test "a locate leaves nothing behind" {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
         let turn = join_locates(hub)
-        assert Shared.with_mutex(hub, { s => s.waiting() }) == 1
+        assert Shared.with_mutex(hub, { s => s.pending.len() }) == 1
         leave_locates(hub, turn)
-        assert Shared.with_mutex(hub, { s => s.waiting() }) == 0
+        assert Shared.with_mutex(hub, { s => s.pending.len() }) == 0
     }
 }

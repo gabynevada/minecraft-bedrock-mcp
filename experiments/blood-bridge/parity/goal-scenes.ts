@@ -37,6 +37,14 @@ export interface Actor {
   start(more?: JsonObject, who?: Who): Promise<string>;
   /** Waits until a goal has ended or is paused, and records how it stands. */
   ended(id: string): Promise<JsonObject>;
+  /**
+   * Starts the scene's goal, or calls `agent_goal`, and hangs up `ms` after the world is that far.
+   */
+  leave(
+    work: "start" | JsonObject,
+    done: (s: Stage) => boolean,
+    ms: number
+  ): Promise<void>;
   /** Waits for the world, for at most ten seconds. */
   until(done: (s: Stage) => boolean): Promise<void>;
   /** The simulated pack and the bridge itself. */
@@ -1365,6 +1373,100 @@ const about = (action: string, goal_id: string, more: JsonObject = {}) => ({
   ...more,
 });
 
+/** Takes its time for the first task of one sort, and lets the scene know by `orders`. */
+const slowly =
+  (is: (task: AgentTask) => boolean): NonNullable<Play["task"]> =>
+  (s, task) => {
+    if (s.orders || !is(task)) return undefined;
+    s.orders = 1;
+    return { before: () => Bun.sleep(150) };
+  };
+const reached = (s: Stage) => s.orders === 1;
+
+/** Clients that hang up. Only what they wait for ends with them, never the goal. */
+export const leaving: Scene[] = [
+  ...(
+    [
+      ["the question about its player", ({ op }) => op === "command"],
+      ["the handoff", ({ op }) => op === "delegate"],
+    ] as Array<[string, (task: AgentTask) => boolean]>
+  ).map(([name, is]): Scene => ({
+    name: `begins although its client leaves during ${name}`,
+    goal: follow,
+    play: () => endless({ look: holdAt(3), task: slowly(is) }),
+    drive: async (a) => {
+      await a.leave("start", reached, 40);
+      await a.until((s) => s.looks >= 3);
+      await a.goal({ action: "list" });
+      // The same request finds the goal that it started.
+      const id = await a.start();
+      await a.goal(about("cancel", id));
+    },
+    says: "CANCELLED",
+  })),
+  {
+    name: "goes on when a client that waits for it leaves",
+    goal: follow,
+    play: () => endless({ look: holdAt(3) }),
+    drive: async (a) => {
+      const id = await a.start();
+      await a.until((s) => s.looks >= 3);
+      const other = a.goal(about("wait", id, { wait_ms: 10_000 }));
+      await a.leave(about("wait", id, { wait_ms: 10_000 }), () => true, 150);
+      await a.goal(about("status", id));
+      await a.goal(about("cancel", id));
+      await other;
+    },
+    says: "CANCELLED",
+  },
+  ...["pause", "cancel"].map((action): Scene => ({
+    name: `obeys a ${action} whose client leaves`,
+    goal: follow,
+    play: () =>
+      endless({
+        look: holdAt(3),
+        task: slowly(({ op }) => op === "release"),
+      }),
+    drive: async (a) => {
+      const id = await a.start();
+      await a.until((s) => s.looks >= 3);
+      // Its owner released the player before the goal began.
+      a.stage.orders = 0;
+      await a.leave(about(action, id), reached, 40);
+      await a.goal(about("wait", id, { wait_ms: 5000 }));
+      await a.goal(about(action, id));
+      await a.tool("agent", { action: "turn", agent: "Ann", yaw: 0 });
+      await a.goal(about("cancel", id));
+    },
+    says: action === "pause" ? "PAUSED" : "CANCELLED",
+  })),
+  {
+    name: "goes on although the client that resumes it leaves",
+    goal: follow,
+    play: () =>
+      endless({
+        look: both(
+          (_s, n) => (n === 3 ? { silent: true } : undefined),
+          holdAt(5)
+        ),
+        task: (s, task, m) =>
+          s.looks < 3
+            ? undefined
+            : slowly(({ op }) => op === "delegate")(s, task, m),
+      }),
+    drive: async (a) => {
+      const id = await a.start();
+      await a.until((s) => s.looks >= 3);
+      await a.goal(about("pause", id));
+      await a.leave(about("resume", id), reached, 40);
+      await a.until((s) => s.looks >= 5);
+      await a.goal(about("status", id));
+      await a.goal(about("cancel", id));
+    },
+    says: "CANCELLED",
+  },
+];
+
 export const control: Scene[] = [
   {
     name: "pauses, changes its behavior and goes on",
@@ -1850,7 +1952,10 @@ export const absent: Scene[] = [
         await a.goal(about("status", id));
         await Bun.sleep(1200);
       },
-      says: goal === follow ? "CONTROLLER_UNAVAILABLE" : "Pack not connected",
+      says:
+        goal === follow
+          ? "CONTROLLER_UNAVAILABLE"
+          : `"state":"${action === "pause" ? "paused" : "cancelled"}"`,
     }))
   ),
 ];

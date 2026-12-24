@@ -107,17 +107,17 @@ fn ask(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std
     let raw = try { run_task(hub, fields)? } catch {
         NotConnected {} => fail not_connected(label),
         Busy {} => fail too_busy(label),
-        NoAnswer { sent, lost, why } => fail unanswered(label, NoAnswer { sent, lost, why }),
+        NoAnswer { sent, lost, why, code } => fail unanswered(label, NoAnswer { sent, lost, why, code }),
     }
     read_answer(label, raw)?
 }
 
 /// [[ask]] for a call that must stay in one world.
 fn ask_on(hub: Shared<Mutex<State>>, link: Link, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
-    ask_as(hub, .Some(link), ADMIN_OWNER, label, fields)?
+    ask_as(hub, .Some(link), "", label, fields)?
 }
 
-/// [[ask_on]] for a task that belongs to `owner`.
+/// [[ask_on]] for a task that belongs to `owner`, or to the call of this thread when empty.
 fn ask_as(hub: Shared<Mutex<State>>, link: Option<Link>, owner: str, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     let raw = try { run_task_as(hub, link, owner, fields)? } catch {
         NotConnected {} => fail not_connected(label),
@@ -135,12 +135,21 @@ fn not_started(message: str, code: str, again: bool) -> Outcome {
 
 fn not_connected(label: str) -> Outcome { not_started("${label}Pack not connected", "PACK_NOT_CONNECTED", true) }
 
-fn too_busy(label: str) -> Outcome { failed("${label}Too many tasks are waiting for the pack. Retry later.") }
+fn too_busy(label: str) -> Outcome { failed("$label$BACKPRESSURE") }
 
 fn unanswered(label: str, how: NoAnswer) -> Outcome {
-    let code = if how.cancelled { "REQUEST_CANCELLED" } else if how.lost { "PACK_DISCONNECTED" } else { "PACK_TASK_TIMEOUT" }
-    if !how.sent { return not_started("$label${how.why}", code, true) }
-    Outcome { success: false, message: "$label${how.why}", code, outcome: "unknown", retryable: .Some(false) }
+    let message = "$label${how.why}"
+    if how.why == TASK_TOO_LARGE || how.why == BACKPRESSURE { return failed(message) }
+    if !how.sent { return not_started(message, how.code, how.code != "WORLD_CHANGED") }
+    Outcome { success: false, message, code: how.code.clone(), outcome: "unknown", retryable: .Some(false) }
+}
+
+/// Why a reply holds no result, if it says that its task did not run or that its result is gone.
+fn undelivered(raw: str) -> Option<str> {
+    let reply = std.json.Cursor.new(raw)
+    if !is_set(reply, "notStarted") && !is_set(reply, "detailUnavailable") { return .None }
+    let _ = read_answer("", raw) catch { Outcome { message, .. } => return .Some(message) }
+    .None
 }
 
 /// Reads the pack's reply, unless it says that the task did not run or that its result is gone.
@@ -188,20 +197,24 @@ fn task_fields(f: Fields) -> str {
 }
 
 /// What a command reports while no pack is connected.
-fn no_pack() -> Outcome {
+fn no_pack(hub: Shared<Mutex<State>>) -> Outcome {
+    let port = Shared.with_mutex(hub, { s => s.pack_port })
     Outcome {
         success: false
-        message: "Minecraft behavior pack is not connected. Deploy the behavior pack in BDS and ensure it can reach this bridge."
+        message: "Minecraft behavior pack is not connected. Deploy the behavior pack in BDS and ensure it can reach port $port."
         code: "TOOL_ERROR"
     }
 }
 
 /// Runs one Minecraft command and reports it as `execute_command` does.
 fn run_command(hub: Shared<Mutex<State>>, command: str) -> Outcome needs { std.sys.Clock } {
-    if !is_online(hub) { return no_pack() }
+    if !is_online(hub) { return no_pack(hub) }
     let text: str = std.json.encode(command)
     let got = ask(hub, "", command_task(command)) catch {
         Outcome { message, code, outcome, retryable, .. } => {
+            if outcome.len() == 0 && (message == BACKPRESSURE || message == TASK_TOO_LARGE) {
+                return Outcome { success: false, message: "Command execution failed: $message", code }
+            }
             return Outcome { success: false, message, code, outcome, retryable, data: "{\"command\":$text}" }
         },
     }
@@ -343,15 +356,31 @@ fn get_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sy
         list.push(at.json())
         once.push(at)
     }
-    let got = ask(hub, QUERY_ERROR, "\"type\":\"blockQueryOp\",\"op\":\"scan\",\"locations\":[$list]") catch {
-        // A read has no effect that could be unknown.
-        lost => fail if lost.code == "PACK_DISCONNECTED" { failed("$QUERY_ERROR$WORLD_CHANGED") } else { lost.clone() },
-    }
+    let got = read_places(hub, wanted.len(), "\"type\":\"blockQueryOp\",\"op\":\"scan\",\"locations\":[$list]")?
     if got.failed {
         let why = if got.message.len() > 0 { got.message.clone() } else { "Block scan failed" }
         return failed("$QUERY_ERROR$why")
     }
     locations_outcome(wanted, once, got.data) catch { std.json.Bad { .. } => failed("$QUERY_ERROR$BAD_RESULT") }
+}
+
+/// Reads single places with one task. It counts as a scan, so that it takes turns with the others.
+fn read_places(hub: Shared<Mutex<State>>, count: u64, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    let lost = failed("$QUERY_ERROR$WORLD_CHANGED")
+    let raw: Option<Landed> = .None
+    try {
+        let epoch = connected_epoch(hub)?
+        let room = enter_scan(hub, epoch, count)?
+        defer room.leave(hub)
+        let _ = send_reads(hub, epoch, [Request { task: task.clone(), permits: 1 }], false, { _i, _slot, end =>
+            raw = .Some(end.clone())
+            Verdict.More
+        })?
+    } catch { NotConnected {} | WorldChanged {} => fail lost }
+    match raw ?? fail lost {
+        .Answer(text) => read_answer(QUERY_ERROR, text)?,
+        .Failure(how) => fail unanswered(QUERY_ERROR, how),
+    }
 }
 
 fn read_locations(raw: str) -> Vec<Cell> fails { BadArgs } {
@@ -522,6 +551,7 @@ fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Caller)
             "blocks" => blocks(hub, given)?,
             "block_query" => block_query(hub, given)?,
             "look" => look(hub, given, caller)?,
+            "minecraft_wiki" => minecraft_wiki(hub, given, caller)?,
             "scan" => {
                 let text = given.json()
                 scan(hub, std.json.Cursor.new(text), caller.controller)?

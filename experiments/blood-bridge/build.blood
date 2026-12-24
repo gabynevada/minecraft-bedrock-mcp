@@ -18,9 +18,6 @@ const SMALL_WRITE_TEXT: u64 = 512
 const WRITE_BATCH_CELLS: f64 = 32_768.0
 /// A task of small fills takes half of what one poll hands out.
 const SMALL_WRITE_COST: u64 = 40
-const MAX_TASK_BYTES: u64 = 2_097_152
-/// What the ID, which the queue adds, takes in the TypeScript bridge's count of a task's bytes.
-const TASK_ID_BYTES: u64 = 46
 /// How far from the origin most shapes may reach.
 const SHAPE_EDGE: f64 = 30_000_000.0
 const SHAPE_LOW: f64 = -64.0
@@ -93,9 +90,15 @@ fn Work.ask(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> Answe
     w.finish(hub, id)?
 }
 
+/// [[Work.ask]] even when the client has hung up.
+fn Work.ask_anyway(w: Work, hub: Shared<Mutex<State>>, fields: str) -> Answer needs { std.sys.Clock } fails { Unconfirmed } {
+    raise_shield(hub)
+    defer lower_shield(hub)
+    w.ask(hub, fields, 1)?
+}
+
 /// Sends a task, whose reply must be collected with [[Work.finish]].
 fn Work.start(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> str needs { std.sys.Clock } fails { Unconfirmed } {
-    if fields.len() + TASK_ID_BYTES > MAX_TASK_BYTES { fail Unconfirmed { why: "TASK_BYTES_LIMIT" } }
     let now = std.sys.Clock.now()
     try {
         Shared.with_mutex(hub, { mut h =>
@@ -105,7 +108,7 @@ fn Work.start(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> str
         })
     } catch {
         NotConnected {} => fail Unconfirmed { why: "Pack not connected" },
-        Busy {} => fail Unconfirmed { why: "BRIDGE_BACKPRESSURE" },
+        Busy {} => fail Unconfirmed { why: BACKPRESSURE },
         Unconfirmed { why } => fail Unconfirmed { why },
     }
 }
@@ -127,12 +130,26 @@ fn is_set(c: std.json.Cursor, key: str) -> bool {
     if member(c, key) is .Some(value) { value.as_bool() ?? false } else { false }
 }
 
+/// Whether the writing must stop, because the connection is over or the client has hung up.
 fn Work.world_changed(w: Work, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
+    w.world_lost(hub) || Shared.with_mutex(hub, { h => h.is_abandoned() })
+}
+
+fn Work.world_lost(w: Work, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     Shared.with_mutex(hub, { mut h =>
         h.expire(now)
         h.epoch != w.hub_epoch
     })
+}
+
+/// Waits until a time, unless the writing must stop.
+fn Work.wait_until(w: Work, hub: Shared<Mutex<State>>, until: u64) needs { std.sys.Clock } {
+    while !w.world_changed(hub) {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, LINK_CHECK_NS)))
+    }
 }
 
 fn corner_json(p: geometry.Point) -> str {
@@ -347,6 +364,9 @@ fn Work.write_batches(w: Work, hub: Shared<Mutex<State>>, guarded: bool, mut a: 
         let end = w.batch_end(start)
         let receipts: Vec<Receipt> = []
         try {
+            // A batch that has left is awaited even without the client.
+            raise_shield(hub)
+            defer lower_shield(hub)
             if w.features.bulk_writes {
                 receipts = w.send_together(hub, start, end, guarded)?
             } else {
@@ -414,8 +434,7 @@ fn Work.settle_area(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid) n
             !got.failed && is_set(std.json.Cursor.new(got.data), "loaded")
         } catch { Unconfirmed { .. } => false }
     }
-    let now = std.sys.Clock.now()
-    if !ready && now < until { std.sys.Clock.sleep(std.time.nanos(until - now)) }
+    if !ready { w.wait_until(hub, until) }
 }
 
 /// The result of a try after which the world went away. That must not hide what was placed, or that
@@ -442,7 +461,7 @@ fn Work.write_held(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid, wa
     w.settle_area(hub, area)
     let last = Attempt {}
     for wait_ms in WRITE_WAITS {
-        if wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(wait_ms)) }
+        if wait_ms > 0 { w.wait_until(hub, std.sys.Clock.now() + wait_ms.to_u64() * 1_000_000) }
         if !w.world_changed(hub) { last = w.write_all(hub, false) }
         if w.world_changed(hub) {
             w.cut_short(mut last, area, wanted)?
@@ -458,6 +477,7 @@ fn Work.write_held(w: Work, hub: Shared<Mutex<State>>, area: geometry.Cuboid, wa
 fn Work.write_loaded(w: Work, hub: Shared<Mutex<State>>, wanted: f64) -> Attempt
     needs { std.sys.Clock } fails { Stopped }
 {
+    if w.world_changed(hub) { fail Stopped { why: WORLD_CHANGED, unsure: false } }
     let area = w.bounds()
     let name = area_name(hub)
     // Listed first, so that it is removed when the same world comes back after a lost connection.
@@ -465,7 +485,7 @@ fn Work.write_loaded(w: Work, hub: Shared<Mutex<State>>, wanted: f64) -> Attempt
     let low = "${show_number(area.from.x)} ${show_number(area.from.y)} ${show_number(area.from.z)}"
     let high = "${show_number(area.to.x)} ${show_number(area.to.y)} ${show_number(area.to.z)}"
     let added: Option<bool> = try {
-        .Some(!w.ask(hub, command_task("tickingarea add $low $high $name"), 1)?.failed)
+        .Some(!w.ask_anyway(hub, command_task("tickingarea add $low $high $name"))?.failed)
     } catch { Unconfirmed { .. } => .None }
     if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(name) }) }
     let result = try {
@@ -474,8 +494,8 @@ fn Work.write_loaded(w: Work, hub: Shared<Mutex<State>>, wanted: f64) -> Attempt
         Result<Attempt, Stopped>.Ok(a)
     } catch { why => .Err(why) }
     // An unanswered add may still have worked, and removing a missing area does no harm.
-    if added != .Some(false) && !w.world_changed(hub) {
-        let gone = try { !w.ask(hub, command_task("tickingarea remove $name"), 1)?.failed } catch { Unconfirmed { .. } => false }
+    if added != .Some(false) && !w.world_lost(hub) {
+        let gone = try { !w.ask_anyway(hub, command_task("tickingarea remove $name"))?.failed } catch { Unconfirmed { .. } => false }
         if gone { Shared.with_mutex(hub, { mut h => h.forget_area(name) }) }
     }
     match move result {

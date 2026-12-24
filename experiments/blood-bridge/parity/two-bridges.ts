@@ -4,7 +4,6 @@
  * the connection. `sequence.ts` compares what both bridges make of that.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { ReadInbox } from "../../../behavior-pack/src/task-results.js";
 import { JobEngine } from "../../../src/jobs/engine.js";
 import type { JobOperation } from "../../../src/jobs/protocol.js";
@@ -18,6 +17,7 @@ import {
 } from "../../../src/transport/task-protocol.js";
 import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
 import { startHarness } from "../../../tests/helpers/harness.js";
+import { onFreePorts, startNative } from "./ports.js";
 
 export type Json =
   | null
@@ -38,6 +38,8 @@ export type Reply = Partial<TaskResult> & {
   dropAfter?: number;
   /** Answers, and then does not poll for so many milliseconds. */
   pause?: number;
+  /** Runs before the answers of the poll go out. */
+  before?: () => Promise<unknown>;
 };
 /**
  * `nth` counts the tasks of a call from 0, and `same` those of the same type. The commands inside a
@@ -168,6 +170,8 @@ export class ScriptedWorld extends FakeWorld {
 /** A behavior pack as far as a bridge can tell. */
 export class Pack {
   readonly seen: Array<{ task: Task; at: number }> = [];
+  /** What the bridge said in the chat on its own. */
+  readonly greetings: string[] = [];
   /** Changes when the world starts again. */
   generation = GENERATION;
   private inbox = new ReadInbox(GENERATION);
@@ -177,6 +181,8 @@ export class Pack {
   protected accepted: Partial<PackCapabilities> | undefined;
   private running = true;
   private awayUntil = 0;
+  private resting = false;
+  private polling = false;
   private readonly loop: Promise<void>;
   private readonly ticker: ReturnType<typeof setInterval>;
   private busy = false;
@@ -285,6 +291,10 @@ export class Pack {
   private async run(): Promise<void> {
     while (this.running) {
       if (Date.now() < this.awayUntil || this.setup.legacy) await Bun.sleep(8);
+      if (this.resting && this.registered && this.running) {
+        await Bun.sleep(3);
+        continue;
+      }
       if (!this.running || Date.now() < this.awayUntil) continue;
       try {
         if (!this.registered) await this.hello();
@@ -298,12 +308,13 @@ export class Pack {
 
   private async poll(): Promise<void> {
     const token = this.token;
+    this.polling = true;
     const reply = (await (
       await fetch(`${this.url}/api/poll`, {
         headers: token
           ? { "X-MCP-Poll": token, "X-MCP-Dispatch": this.inbox.accepted }
           : {},
-      })
+      }).finally(() => (this.polling = false))
     ).json()) as PollResponse;
     if (!this.registered || token !== this.token) return;
     if (!reply.connected) {
@@ -326,9 +337,11 @@ export class Pack {
     const results: TaskResult[] = [];
     let pause = 0;
     let dropAfter: number | undefined;
+    const before: Array<() => Promise<unknown>> = [];
     for (const task of tasks) {
-      // The TypeScript bridge greets the world when a pack connects.
+      // A bridge greets the world when a pack connects, and players who join.
       if (task.type === "cmd" && task.cmd.startsWith("say §")) {
+        this.greetings.push(task.cmd);
         results.push({ id: task.id, statusCode: 0, statusMessage: "" });
         continue;
       }
@@ -338,13 +351,16 @@ export class Pack {
         drop,
         dropAfter: later,
         pause: rest,
+        before: first,
         ...result
       } = this.world.perform(task);
+      if (first) before.push(first);
       if (drop) return this.drop();
       if (!silent) results.push(result);
       pause = Math.max(pause, rest ?? 0);
       dropAfter ??= later;
     }
+    for (const wait of before) await wait();
     if (dropAfter !== undefined) setTimeout(() => void this.drop(), dropAfter);
     if (results.length)
       await this.post(
@@ -354,6 +370,17 @@ export class Pack {
           : { results: results as unknown as Json[] }
       );
     if (pause) await Bun.sleep(pause);
+  }
+
+  /** Asks for no more tasks, once the poll under way is over. */
+  async rest(): Promise<void> {
+    this.resting = true;
+    do await Bun.sleep(8);
+    while (this.polling || this.busy);
+  }
+
+  wake(): void {
+    this.resting = false;
   }
 
   /** Sends an answer that nobody waits for any more. */
@@ -416,68 +443,19 @@ export function newWorld(setup: Setup): ScriptedWorld {
   return world;
 }
 
-async function freePorts(): Promise<[number, number]> {
-  // Hold both probes open together so the ports differ.
-  const probes = [createServer(), createServer()];
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, fail) => {
-          probe.once("error", fail);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(
-    probes.map((probe) => new Promise((done) => probe.close(done)))
-  );
-  return [ports[0]!, ports[1]!];
-}
-
-/** Every Blood bridge of this process. None may outlive it, whatever goes wrong. */
-const servers = new Set<Bun.Subprocess>();
-process.on("exit", () => {
-  for (const server of servers) server.kill("SIGKILL");
-});
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
-  process.on(signal, () => process.exit(1));
-
-async function startBlood(executable: string, token: string) {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const [packPort, mcpPort] = await freePorts();
-    const server = Bun.spawn(
-      [executable, `--port=${packPort}`, `--mcp-port=${mcpPort}`],
-      {
-        env: { ...process.env, MCP_BRIDGE_TOKEN: token },
-        stdout: "ignore",
-        stderr: "ignore",
-      }
-    );
-    servers.add(server);
-    // It ends at once when another process has just taken one of its ports.
-    for (let i = 0; i < 200 && server.exitCode === null; i++) {
-      const ready = await fetch(`http://127.0.0.1:${packPort}/api/status`).then(
-        (r) => r.ok,
-        () => false
-      );
-      if (ready) return { server, packPort, mcpPort };
-      await Bun.sleep(25);
-    }
-    server.kill("SIGKILL");
-    servers.delete(server);
-  }
-  throw new Error("Blood did not start");
-}
-
 export async function startPair(executable: string, setup: Setup) {
-  const harness = await startHarness({ pollIntervalMs: 5 });
+  const harness = await onFreePorts(0, () =>
+    startHarness({ pollIntervalMs: 5 })
+  );
   await harness.pack.stop();
   const token = "parity-token";
-  const { server, packPort, mcpPort } = await startBlood(executable, token);
+  const { server, ports } = await onFreePorts(2, async (ports) => ({
+    ...(await startNative(executable, ports, {
+      ...process.env,
+      MCP_BRIDGE_TOKEN: token,
+    })),
+    ports: ports as [number, number],
+  }));
   const side = (
     name: Side["name"],
     [pack, mcp]: [number, number],
@@ -498,7 +476,7 @@ export async function startPair(executable: string, setup: Setup) {
     // startHarness puts its token here.
     process.env["MCP_BRIDGE_TOKEN"]!
   );
-  const blood = side("Blood", [packPort, mcpPort], token);
+  const blood = side("Blood", ports, token);
   await Promise.all([ts.pack.settle(), blood.pack.settle()]);
   const disconnect = () => Promise.all([ts.pack.stop(), blood.pack.stop()]);
   const stop = async () => {
@@ -506,7 +484,6 @@ export async function startPair(executable: string, setup: Setup) {
     await harness.stop();
     server.kill("SIGTERM");
     assert.equal(await server.exited, 0, "Blood did not shut down cleanly");
-    servers.delete(server);
   };
   return { ts, blood, server, disconnect, stop };
 }

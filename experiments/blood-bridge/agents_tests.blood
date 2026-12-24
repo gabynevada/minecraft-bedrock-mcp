@@ -144,6 +144,15 @@ test "a controller that closes gives its players back" {
     assert s.errands.len() == 0
 }
 
+test "a task about a player expires by the time of day, even when the clock was corrected" {
+    let s = owned_world()
+    let expires = "\"expires\":"
+    s.note_wall(5_000_000, std.time.Timestamp { ns: 105_000_000 })
+    assert s.agent_task(Caller {}, "command", Fields {}, "", 7_000_000).contains("$expires${107 + AGENT_TASK_MS},")
+    s.note_wall(8_000_000, std.time.Timestamp { ns: 508_000_000 })
+    assert s.agent_task(Caller {}, "command", Fields {}, "", 9_000_000).contains("$expires${509 + AGENT_TASK_MS},")
+}
+
 test "clients share controllers by name, and there is a limit" {
     let s = State.new("secret", "run")
     s.settings.max_controllers = 2
@@ -155,14 +164,14 @@ test "clients share controllers by name, and there is a limit" {
     assert one.controller == "k1" && again.controller == "k1" && other.controller == "k3"
     let refusals: Vec<str> = []
     for (name, profile) in [("b", "default"), ("a", "x")] {
-        refusals.push(try { s.admit(team, name, profile, "k4", 1)?.controller.clone() } catch { Unadmitted.Full => "full", Unadmitted.ProfileChanged => "profile" })
+        refusals.push(try { s.admit(team, name, profile, "k4", 1)?.controller.clone() } catch { Unadmitted.Full => "full", Unadmitted.ProfileChanged => "profile", Unadmitted.Gone => "gone" })
     }
     assert refusals == ["full", "profile"]
-    s.end_request(one, 5)
-    s.end_request(again, 5)
+    // Only `other` has an open request.
+    s.calls.push(ActiveCall { thread: 0, request: 1, caller: other.clone() })
     // The one with an open request stays, however long it takes.
     let next = s.admit(team, "a", "x", "k5", 100)?
-    assert next.controller == "k5" && s.has_controller(other) && s.requests == 2
+    assert next.controller == "k5" && s.has_controller(other)
 }
 
 test "reports count once, for their controller only" {

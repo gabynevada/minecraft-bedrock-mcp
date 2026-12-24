@@ -310,14 +310,20 @@ fn wait_for_goal(hub: Shared<Mutex<State>>, id: str, ms: u64, caller: Caller) ->
     goal_told(hub, serial)
 }
 
-/// The caller for work that goes on when its client hangs up. [[State.close_ticket]] must close its
-/// ticket, which ends the work when the bridge stops.
+/// The caller for work that goes on when its client hangs up. Its ticket ends the work when the bridge
+/// stops. Always paired with [[end_detached]].
 fn detached(hub: Shared<Mutex<State>>, caller: Caller) -> (Caller, u64) needs { std.sys.Clock } {
+    raise_shield(hub)
     let link = caller.own_link(hub)
     link.ticket = Shared.with_mutex(hub, { mut s => s.open_ticket(0) })
     let who = caller.clone()
     who.link = .Some(link)
     (who, link.ticket)
+}
+
+fn end_detached(hub: Shared<Mutex<State>>, ticket: u64) {
+    Shared.with_mutex(hub, { mut s => s.close_ticket(ticket) })
+    lower_shield(hub)
 }
 
 /// Pauses, updates, resumes or cancels a goal, once it is the call's turn.
@@ -337,7 +343,7 @@ fn change_goal(hub: Shared<Mutex<State>>, id: str, action: str, conduct: Option<
         "resume" => {
             let (who, ticket) = detached(hub, caller)
             let done = resume_goal(hub, serial, who)
-            Shared.with_mutex(hub, { mut s => s.close_ticket(ticket) })
+            end_detached(hub, ticket)
             done
         },
         _ => Shared.with_mutex(hub, { mut s =>
@@ -425,9 +431,9 @@ fn claim_goal(hub: Shared<Mutex<State>>, start: bridge.goal.GoalStart, caller: C
     }
     let (who, ticket) = detached(hub, caller)
     let result = start_goal(hub, start, who)
+    end_detached(hub, ticket)
     let wall = goal_wall()
     Shared.with_mutex(hub, { mut s =>
-        s.close_ticket(ticket)
         if s.goals.claims.find_index({ c => c.key == key }) is .Some(i) {
             s.goals.claims[i].settled_at = wall
             s.goals.claims[i].goal = text_member(std.json.Cursor.new(result.data), "goal_id") ?? ""

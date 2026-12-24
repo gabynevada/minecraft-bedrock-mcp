@@ -27,24 +27,8 @@ import {
 const PARTS = ["lists", "receipts", "results", "addresses", "room"] as const;
 type Part = (typeof PARTS)[number];
 
-const KNOWN = {
-  listChanged: {
-    part: "lists",
-    reason:
-      "TypeScript says that it reports changes of its lists, on a stream that a client may open. The lists never change on either bridge, and Blood offers no such stream.",
-  },
-  paramWording: {
-    part: "addresses",
-    reason:
-      "For a request without a uri, TypeScript shows zod's list of problems, Blood one sentence.",
-  },
-  headerCheck: {
-    part: "addresses",
-    reason:
-      "TypeScript refuses a request whose Mcp-Name header differs from the uri in its body. Blood goes by the body, for resources as for tools.",
-  },
-} as const;
-const seen = new Set<keyof typeof KNOWN>();
+const KNOWN: Record<string, { part: Part; reason: string }> = {};
+const seen = new Set<string>();
 
 let failures = 0;
 let checks = 0;
@@ -175,18 +159,7 @@ async function lists(pair: Pair): Promise<void> {
   const [tsAbout, bloodAbout] = await both(pair, (side) =>
     ask(side, "server/discover", {})
   );
-  const about = tsAbout.body["result"] as JsonObject;
-  const { capabilities } = about;
-  if (JSON.stringify(capabilities).includes('"listChanged":true'))
-    seen.add("listChanged");
-  about["capabilities"] = Object.fromEntries(
-    Object.keys(capabilities as JsonObject).map((key) => [key, {}])
-  );
   same("server/discover", tsAbout, bloodAbout);
-  const [listen] = await both(pair, (side) =>
-    ask(side, "subscriptions/listen", {}).then(({ status }) => status)
-  );
-  assert.equal(listen, 200, "TypeScript no longer has a stream of changes");
 
   for (const params of [{}, { cursor: "x" }] as JsonObject[]) {
     const [ts, blood] = await both(pair, (side) =>
@@ -541,10 +514,8 @@ async function receipts(pair: Pair): Promise<void> {
 
 /** Which of many receipts are left when there are too many. */
 async function manyReceipts(pair: Pair): Promise<void> {
-  // The TypeScript bridge has greeted two packs, that of its harness too, and each greeting has a
-  // receipt.
-  for (let i = 0; i < 2; i++)
-    await call(pair.blood, "execute_command", { command: "say one more" });
+  // The TypeScript bridge has greeted the pack of its harness too, and each greeting has a receipt.
+  await call(pair.blood, "execute_command", { command: "say one more" });
   const steps = (tool: string, args: JsonObject) => ({
     steps: Array.from({ length: 100 }, () => ({ tool, arguments: args })),
   });
@@ -1072,26 +1043,14 @@ async function addresses(pair: Pair, seed: number): Promise<void> {
     const [a, b] = await both(pair, (side) =>
       ask(side, "resources/read", uri === undefined ? {} : { uri })
     );
-    const [left, right] = [a, b].map(({ body }) => body["error"] as JsonObject);
-    assert.match(
-      left!["message"] as string,
-      /^Invalid params for resources\/read: \[/
-    );
-    assert.match(
-      right!["message"] as string,
-      /^Invalid params for resources\/read: uri: /
-    );
-    same("a request without a uri", left!["code"], right!["code"]);
-    seen.add("paramWording");
+    same(`a request with the uri ${JSON.stringify(uri)}`, a, b);
   }
   {
     const wrong = { "Mcp-Name": "minecraft://operations/other" };
     const [a, b] = await both(pair, (side) =>
       ask(side, "resources/read", { uri: "minecraft://operations/x" }, wrong)
     );
-    assert.equal(a.status, 400);
-    assert.equal(b.status, 200);
-    seen.add("headerCheck");
+    same("a header that names another resource", a, b);
   }
   for (const id of ["", "a b", "é", "x".repeat(64), "x".repeat(65), "A-z_9"]) {
     const name = encodeURIComponent(id) === id ? id : id === "a b" ? id : "%";
@@ -1142,7 +1101,7 @@ if (chosen) {
   for (const [key, { part: where, reason }] of Object.entries(KNOWN)) {
     if (where !== name) continue;
     console.log(`accepted: ${key}: ${reason}`);
-    if (seen.has(key as keyof typeof KNOWN)) continue;
+    if (seen.has(key)) continue;
     failures++;
     console.log(`MISMATCH the difference ${key} no longer occurs`);
   }

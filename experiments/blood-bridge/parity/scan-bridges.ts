@@ -1,7 +1,6 @@
 /** What `scan.ts` and `survey.ts` share: a fake world that scans can read, the two bridges in front
  * of it, and the comparison of what they make of the same calls. */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -32,6 +31,7 @@ import {
 } from "../../../tests/helpers/mcp-client.js";
 import { difference } from "./delivery.js";
 import { decodePng } from "./harness.js";
+import { onFreePorts, startNative } from "./ports.js";
 
 const TOKEN = "scan-parity-token";
 
@@ -323,28 +323,6 @@ globalThis.fetch = Object.assign(
   realFetch
 );
 
-async function freePorts(count: number): Promise<number[]> {
-  // Hold every probe open together so the ports differ.
-  const probes = Array.from({ length: count }, () => createServer());
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, fail) => {
-          probe.once("error", fail);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(
-    probes.map((probe) => new Promise((done) => probe.close(done)))
-  );
-  return ports;
-}
-
 export interface Side {
   world: ScanWorld;
   pack: FakePack;
@@ -386,19 +364,24 @@ export interface Bridges {
 
 /** Starts both bridges, each with a pack of its own. The process ends if Blood does. */
 export async function startBridges(executable: string): Promise<Bridges> {
-  const [tsPack, tsMcp, bloodPack, bloodMcp] = await freePorts(4);
   process.env["MCP_BRIDGE_TOKEN"] = TOKEN;
   const log = console.error;
   console.error = () => {}; // The bridge reports every reconnect.
-  const server = new MinecraftPackMCPServer();
-  await server.start(tsPack!, tsMcp!, TOKEN);
-  const native = Bun.spawn(
-    [resolve(executable), `--port=${bloodPack}`, `--mcp-port=${bloodMcp}`],
-    { env: { MCP_BRIDGE_TOKEN: TOKEN }, stdout: "ignore", stderr: "pipe" }
-  );
-  const said = new Response(native.stderr).text();
+  const [tsPack, tsMcp] = await onFreePorts(2, async (ports) => {
+    await new MinecraftPackMCPServer().start(ports[0]!, ports[1]!, TOKEN);
+    return ports;
+  });
+  const {
+    server: native,
+    all: said,
+    ports: [bloodPack, bloodMcp],
+  } = await onFreePorts(2, async (ports) => ({
+    ...(await startNative(resolve(executable), ports, {
+      MCP_BRIDGE_TOKEN: TOKEN,
+    })),
+    ports,
+  }));
   let finished = false;
-  process.on("exit", () => native.kill("SIGKILL"));
   void native.exited.then(async (status) => {
     if (finished) return;
     // Without this, every later case would wait for a bridge that is gone.

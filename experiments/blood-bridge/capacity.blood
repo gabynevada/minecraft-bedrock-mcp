@@ -1,0 +1,390 @@
+/// How much the bridge reads at once, shared fairly between controllers, and equal reads that several
+/// calls share: `src/utils/bounded-reads.ts` and `src/utils/shared-work.ts`.
+namespace bridge
+
+/// The cells that small scans may cover together, and larger ones. A backlog of the largest scans
+/// thus never keeps small ones waiting.
+const SMALL_SCAN: u64 = 4096
+const SMALL_SCANS: u64 = SMALL_SCAN * 4
+const LARGE_SCANS: u64 = MAX_VOLUME_CELLS * 4
+/// The most reads that one scan has under way, and the most units of [[CELL_BATCH]] that all have.
+const WINDOW: u64 = 4
+const PERMITS: u64 = 8
+
+struct PoolWaiter { ticket: u64, owner: str, cost: u64 }
+
+/// Room for work of different sizes. Controllers take turns, and one that needs much keeps its turn
+/// until there is enough.
+struct ReadPool {
+    capacity: u64
+    free: u64
+    /// Oldest first.
+    waiting: Vec<PoolWaiter> = []
+    /// The controllers that wait, the next one first.
+    turns: Vec<str> = []
+    /// Who has room, and how much, in the order in which they got it.
+    held: Vec<(u64, u64)> = []
+}
+
+fn ReadPool.enter(mut p: ReadPool, ticket: u64, owner: str, cost: u64) {
+    if !p.turns.contains(owner) { p.turns.push(owner.clone()) }
+    p.waiting.push(PoolWaiter { ticket, owner: owner.clone(), cost })
+    p.admit()
+}
+
+fn ReadPool.admit(mut p: ReadPool) {
+    while p.turns.len() > 0 {
+        let owner = p.turns[0].clone()
+        let i = p.waiting.find_index({ w => w.owner == owner }) ?? return
+        if p.waiting[i].cost > p.free { return }
+        let .Some(next) = p.waiting.try_remove(i) else { return }
+        p.free -= next.cost
+        p.held.push((next.ticket, next.cost))
+        p.turns.drop_front(1)
+        if p.waiting.any({ w => w.owner == owner }) { p.turns.push(owner) }
+    }
+}
+
+fn ReadPool.has(p: ReadPool, ticket: u64) -> bool { p.held.any({ h => h.0 == ticket }) }
+
+/// Gives the room back, or stops waiting for it.
+fn ReadPool.leave(mut p: ReadPool, ticket: u64) {
+    if p.held.find_index({ h => h.0 == ticket }) is .Some(i) {
+        p.free += p.held[i].1
+        let _ = p.held.try_remove(i)
+    } else if p.waiting.find_index({ w => w.ticket == ticket }) is .Some(i) {
+        let owner = p.waiting[i].owner.clone()
+        let _ = p.waiting.try_remove(i)
+        if !p.waiting.any({ w => w.owner == owner }) { p.turns.retain({ o => o != owner }) }
+    }
+    p.admit()
+}
+
+/// Room for a scan, reserved so that memory stays bounded however many callers scan.
+@derive(Copy)
+struct ScanRoom { ticket: u64, small: bool }
+
+/// Waits for room for `cells`, which [[ScanRoom.leave]] gives back.
+fn enter_scan(hub: Shared<Mutex<State>>, epoch: u64, cells: u64) -> ScanRoom needs { std.sys.Clock } fails { WorldChanged } {
+    let small = cells <= SMALL_SCAN
+    let ticket = Shared.with_mutex(hub, { mut s =>
+        s.next_id += 1
+        let owner = s.this_controller()
+        let ticket = s.next_id
+        if small { s.small_scans.enter(ticket, owner, cells) } else { s.large_scans.enter(ticket, owner, cells) }
+        ticket
+    })
+    let room = ScanRoom { ticket, small }
+    errdefer room.leave(hub)
+    loop {
+        let now = std.sys.Clock.now()
+        let admitted = Shared.with_mutex(hub, { mut s =>
+            s.expire(now)
+            if s.epoch != epoch || s.stopping || s.is_abandoned() { fail WorldChanged {} }
+            if small { s.small_scans.has(ticket) } else { s.large_scans.has(ticket) }
+        })
+        if admitted { return room }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+fn ScanRoom.leave(r: ScanRoom, hub: Shared<Mutex<State>>) {
+    Shared.with_mutex(hub, { mut s => if r.small { s.small_scans.leave(r.ticket) } else { s.large_scans.leave(r.ticket) } })
+}
+
+// ── Sending ────────────────────────────────────────────────────────────────
+
+/// A read that is ready to send, and how many units of [[CELL_BATCH]] it counts for.
+struct Request { task: str, permits: u64 }
+
+/// How a read ended.
+enum Landed { Answer(str), Failure(NoAnswer) }
+
+/// What to do after a read has ended.
+enum Verdict {
+    More
+    /// Sends nothing new. Reads under way still count.
+    Stop
+    /// Sends these instead, one after the other, before the read counts as done.
+    Again(Vec<Request>)
+}
+
+/// A read that needs a permit. Whoever gives a permit back queues the read that gets it, so that reads
+/// leave in the order of their turns.
+struct PermitRead {
+    ticket: u64
+    thread: u64
+    request: Request
+    /// The task, or the reason why it could not be queued.
+    sent: Option<Result<str, SendProblem>> = .None
+}
+
+@derive(Copy)
+enum SendProblem { Offline, Busy }
+
+/// Asks for a permit, and queues the read as soon as there is one.
+fn State.request_read(mut s: State, request: Request, now: u64) -> u64 {
+    s.next_id += 1
+    let ticket = s.next_id
+    s.permit_reads.push(PermitRead { ticket, thread: std.perf.thread_id(), request: request.clone() })
+    let owner = s.this_controller()
+    s.permits.enter(ticket, owner, std.num.min(PERMITS, std.num.max(1u64, request.permits)))
+    s.send_admitted(now)
+    ticket
+}
+
+/// Queues the reads that have just got their permit, in that order.
+fn State.send_admitted(mut s: State, now: u64) {
+    for at in 0..s.permits.held.len() {
+        let ticket = s.permits.held[at].0
+        let i = s.permit_reads.find_index({ r => r.ticket == ticket }) ?? continue
+        if s.permit_reads[i].sent is .Some(_) { continue }
+        s.acting_for = s.permit_reads[i].thread
+        let sent = s.send_read(s.permit_reads[i].request.clone(), now)
+        s.acting_for = 0
+        s.permit_reads[i].sent = .Some(sent)
+    }
+}
+
+fn State.send_read(mut s: State, request: Request, now: u64) -> Result<str, SendProblem> {
+    try { .Ok(s.enqueue_sized(request.task, request.permits * COST_PER_BATCH, now)?) } catch {
+        NotConnected {} => .Err(.Offline),
+        Busy {} => .Err(.Busy),
+    }
+}
+
+/// The reads that have not left because they wait for a permit.
+fn State.still_waiting(s: State, flights: Vec<Flight>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in s.permit_reads { if r.sent is .None && flights.any({ f => f.ticket == r.ticket }) { out.push(r.ticket) } }
+    out
+}
+
+/// Gives permits back, or stops waiting for them.
+fn State.release_permits(mut s: State, tickets: Vec<u64>, now: u64) {
+    s.permit_reads.retain({ r => !tickets.contains(r.ticket) })
+    for ticket in tickets { s.permits.leave(ticket) }
+    s.send_admitted(now)
+}
+
+/// A read under way, or the requests that take its place.
+struct Flight {
+    /// Its place in the window.
+    slot: u64
+    read: u64
+    ticket: u64
+    /// What to send next with the same permit, in order.
+    todo: Vec<Request> = []
+    /// The task that the pack has to answer now, or empty.
+    id: str = ""
+    started: u64 = 0
+}
+
+/// Collects what has landed. Returns how many tasks were queued, too.
+fn State.advance(mut s: State, mut flights: Vec<Flight>, now: u64) -> (u64, Vec<(Flight, Landed)>) fails { WorldChanged } {
+    let sent: u64 = 0
+    let landed: Vec<(Flight, Landed)> = []
+    let going: Vec<Flight> = []
+    for f in std.mem.replace(mut flights, []) {
+        let flight = f.clone()
+        if flight.id.len() == 0 {
+            let how: Result<str, SendProblem> = if flight.todo.len() > 0 {
+                let request = flight.todo[0].clone()
+                flight.todo.drop_front(1)
+                s.send_read(request, now)
+            } else {
+                let i = s.permit_reads.find_index({ r => r.ticket == flight.ticket }) ?? fail WorldChanged {}
+                let Option.Some { value: done } = s.permit_reads[i].sent.clone() else {
+                    going.push(move flight)
+                    continue
+                }
+                done
+            }
+            sent += 1
+            match how {
+                .Ok(id) => {
+                    flight.id = id.clone()
+                    flight.started = now
+                },
+                .Err(.Offline) => fail WorldChanged {},
+                .Err(.Busy) => {
+                    landed.push((flight, Landed.Failure(NoAnswer { sent: false, lost: false, why: BACKPRESSURE })))
+                    continue
+                },
+            }
+        }
+        let end: Option<Landed> = match s.check(flight.id) {
+            .Ready(text) => .Some(Landed.Answer(text.clone())),
+            .Lost(_) => fail WorldChanged {},
+            .Refused(why, code) => .Some(Landed.Failure(NoAnswer { sent: false, lost: false, why: why.clone(), code: code.clone() })),
+            .Waiting => if now < flight.started + TASK_TIMEOUT_NS { .None } else { .Some(Landed.Failure(s.time_out(flight.id))) },
+        }
+        if end is .Some(how) {
+            flight.id = ""
+            landed.push((flight, how.clone()))
+        } else {
+            going.push(move flight)
+        }
+    }
+    flights = move going
+    (sent, landed)
+}
+
+/// Sends `reads`, a few at a time, and hands the end of each to `take`, with its place in the window.
+/// Reads under way are awaited in any case, so none outlives the ticking area it relies on. With
+/// `rolling`, a new read leaves whenever one is done, and one that still waits for a permit after a
+/// failure is given up; otherwise a whole window leaves at a time. Returns how many tasks left and
+/// whether every end allowed more.
+fn send_reads(hub: Shared<Mutex<State>>, epoch: u64, reads: [Request], rolling: bool, take: (u64, u64, Landed) -> Verdict) -> (u64, bool)
+    needs { std.sys.Clock } fails { WorldChanged }
+{
+    let next: u64 = 0
+    let sent: u64 = 0
+    let more = true
+    let flights: Vec<Flight> = []
+    errdefer drop_flights(hub, flights)
+    loop {
+        if more && (rolling || flights.len() == 0) {
+            while next < reads.len() && flights.len() < WINDOW {
+                let slot: u64 = 0
+                while flights.any({ f => f.slot == slot }) { slot += 1 }
+                let now = std.sys.Clock.now()
+                let ticket = Shared.with_mutex(hub, { mut s => s.request_read(reads[next], now) })
+                flights.push(Flight { slot, read: next, ticket })
+                next += 1
+            }
+        }
+        if flights.len() == 0 { return (sent, more) }
+        let now = std.sys.Clock.now()
+        // All under one lock: answers that arrived together count together.
+        let (left, landed) = Shared.with_mutex(hub, { mut s =>
+            s.expire(now)
+            if s.epoch != epoch || s.is_abandoned() { fail WorldChanged {} }
+            s.advance(mut flights, now)?
+        })
+        sent += left
+        let done: Vec<u64> = []
+        for end in landed {
+            let flight = end.0.clone()
+            match take(flight.read, flight.slot, end.1) {
+                .More => {},
+                .Stop => {
+                    more = false
+                    flight.todo = []
+                    if rolling { for ticket in Shared.with_mutex(hub, { s => s.still_waiting(flights) }) { done.push(ticket) } }
+                    flights.retain({ f => !done.contains(f.ticket) })
+                },
+                .Again(instead) => flight.todo = instead.clone(),
+            }
+            if flight.todo.len() > 0 { flights.push(move flight) } else { done.push(flight.ticket) }
+        }
+        // Together, so that the next poll finds all that may leave now.
+        if done.len() > 0 { Shared.with_mutex(hub, { mut s => s.release_permits(done, now) }) }
+        if left == 0 && landed.len() == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+fn drop_flights(hub: Shared<Mutex<State>>, flights: Vec<Flight>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { mut s =>
+        for f in flights {
+            if f.id.len() > 0 { let _ = s.forget(f.id) }
+            // It may have left without this call having noticed.
+            let i = s.permit_reads.find_index({ r => r.ticket == f.ticket }) ?? continue
+            let how = s.permit_reads[i].sent.clone() ?? continue
+            if how is .Ok(id) { let _ = s.forget(id) }
+        }
+        s.release_permits(flights.map({ f => f.ticket }), now)
+    })
+}
+
+// ── Sharing ────────────────────────────────────────────────────────────────
+
+/// A read of a structure that calls of one owner share when they ask for the same before the pack has
+/// seen any of it. The first call does it, for as long as one of them still waits.
+struct SharedRead {
+    id: u64
+    key: str
+    /// The clients that have not hung up.
+    waiting: u64 = 1
+    /// The other calls that have not taken the result yet.
+    takers: u64 = 0
+    result: Option<Result<Observation, str>> = .None
+}
+
+fn State.is_read_abandoned(s: State, id: u64) -> bool {
+    let i = s.reads.find_index({ r => r.id == id }) ?? return true
+    s.reads[i].waiting == 0
+}
+
+/// Joins an equal read, or starts one. Returns its ID and whether this call has to do it.
+fn State.join_read(mut s: State, bounds: Bounds) -> (u64, bool) {
+    let key = "${s.reads_epoch} ${s.this_owner()} ${bounds.json()}"
+    if s.reads.find_index({ r => r.key == key && r.waiting > 0 && r.result is .None }) is .Some(i) {
+        s.reads[i].waiting += 1
+        s.reads[i].takers += 1
+        return (s.reads[i].id, false)
+    }
+    s.next_id += 1
+    let id = s.next_id
+    s.reads.push(SharedRead { id, key })
+    if s.this_call() is .Some(i) { s.calls[i].reading = id }
+    (id, true)
+}
+
+/// Notes that a client of a shared read has hung up.
+fn State.quit_read(mut s: State, id: u64) {
+    if s.reads.find_index({ r => r.id == id }) is .Some(i) && s.reads[i].waiting > 0 { s.reads[i].waiting -= 1 }
+}
+
+/// Files the result for the other calls.
+fn State.finish_read(mut s: State, id: u64, result: Result<Observation, str>) {
+    if s.this_call() is .Some(i) { s.calls[i].reading = 0 }
+    let i = s.reads.find_index({ r => r.id == id }) ?? return
+    if s.reads[i].takers > 0 { s.reads[i].result = .Some(result.clone()) } else { let _ = s.reads.swap_remove(i) ?? return }
+}
+
+fn State.take_read(mut s: State, id: u64) -> Option<Result<Observation, str>> {
+    let i = s.reads.find_index({ r => r.id == id }) ?? return .Some(Result<Observation, str>.Err(WORLD_CHANGED))
+    let found = s.reads[i].result.clone() ?? return .None
+    s.leave_read(i)
+    .Some(found)
+}
+
+fn State.leave_read(mut s: State, i: u64) {
+    s.reads[i].takers -= 1
+    if s.reads[i].takers == 0 && s.reads[i].result is .Some(_) { let _ = s.reads.swap_remove(i) ?? return }
+}
+
+/// [[observe]] for a structure that is only read out, which equal calls at the same time share.
+fn observe_shared(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { Halted } {
+    bounds.check_size()?
+    if !Shared.with_mutex(hub, { s => s.features.regions && s.this_call() is .Some(_) }) { return observe(hub, bounds)? }
+    let (id, leads) = Shared.with_mutex(hub, { mut s => s.join_read(bounds) })
+    if leads {
+        let result = try { Result<Observation, str>.Ok(observe(hub, bounds)?) } catch { Halted { why } => .Err(why) }
+        Shared.with_mutex(hub, { mut s => s.finish_read(id, result) })
+        match move result {
+            .Ok(seen) => return seen,
+            .Err(why) => fail Halted { why },
+        }
+    }
+    loop {
+        let (found, gone) = Shared.with_mutex(hub, { mut s =>
+            if s.is_abandoned() {
+                s.quit_read(id)
+                if s.reads.find_index({ r => r.id == id }) is .Some(i) { s.leave_read(i) }
+                return (Option<Result<Observation, str>>.None, true)
+            }
+            (s.take_read(id), false)
+        })
+        if gone { fail Halted { why: CALLER_GONE } }
+        if found is .Some(result) {
+            match result {
+                .Ok(seen) => return seen.clone(),
+                .Err(why) => fail Halted { why: why.clone() },
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}

@@ -14,14 +14,13 @@ const MAX_STEPS: u64 = 100
 /// The most bytes of results that one sequence keeps, and the most pictures.
 const DETAIL_BYTES: u64 = 32_505_856
 const MAX_STEP_IMAGES: u64 = 1000
-/// The most bytes that all running sequences keep together.
-const MAX_SEQUENCE_BYTES: u64 = 67_108_864
+/// The most bytes that all running sequences keep together, and those of one owner.
+const MAX_SEQUENCE_BYTES: u64 = 134_217_728
+const OWNER_SEQUENCE_BYTES: u64 = 67_108_864
 /// The most JavaScript characters of step messages in the message of the whole.
 const SUMMARY_UNITS: u64 = 4096
 /// Seconds between two attempts at a step.
 const RETRY_WAIT: f64 = 0.5
-/// Tools of the TypeScript bridge that this one lacks.
-const MISSING_TOOLS: [str; 1] = ["minecraft_wiki"]
 
 // ── Schemas ────────────────────────────────────────────────────────────────
 
@@ -60,6 +59,8 @@ struct Step {
     on_error: str = "stop"
     /// How many more attempts `retry` makes.
     retries: i64 = 3
+    /// The number of a step whose result `minecraft_wiki` cuts down, or 0.
+    brief: u64 = 0
     /// What every attempt at an action of a managed player is called.
     request: str = ""
 }
@@ -155,7 +156,7 @@ enum TypeMember { Always(str), UnlessExecute(str), Unknown }
 fn type_member(tool: str) -> TypeMember {
     match tool {
         "effects" | "entities" | "block_query" | "biome" | "sounds" => .Always("op"),
-        "world" | "player" | "blocks" | "system" | "camera" | "scan" => .Always("action"),
+        "world" | "player" | "blocks" | "system" | "camera" | "scan" | "minecraft_wiki" => .Always("action"),
         "build_shape" | "schematic" => .UnlessExecute("action"),
         _ => .Unknown,
     }
@@ -189,7 +190,7 @@ fn read_named_step(given: Fields) -> Step fails { BadArgs } {
 /// mean its type as `action` or as `op`.
 fn Step.check(mut s: Step, blank: Shared<Mutex<State>>) needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome } {
     if !has_tool(blank, s.tool) {
-        fail failed("Tool '${s.tool}' ${if is_among(MISSING_TOOLS, s.tool) { "is not supported by this bridge" } else { "not found in registry" }}")
+        fail failed("Tool '${s.tool}' not found in registry")
     }
     let is_nested = s.tool == "sequence" || ["action", "category"].any({ key => is_text_member(s.args, key, "sequence") })
     if is_nested { fail failed("Nested sequences are not supported") }
@@ -277,7 +278,8 @@ fn Step.attempt(s: Step, hub: Shared<Mutex<State>>, link: Link, caller: Caller) 
     let who = caller.clone()
     who.step = s.request.clone()
     // The checks ran before the first step.
-    (run_tool(hub, s.tool, s.args, who) catch { BadArgs { why } => return failed(why) }) ?? failed("Invalid sequence step")
+    let result = (run_tool(hub, s.tool, s.args, who) catch { BadArgs { why } => return failed(why) }) ?? failed("Invalid sequence step")
+    if s.brief > 0 { result.in_brief(s.args, s.brief) } else { result }
 }
 
 /// Runs a step, again if it may. Returns the last result and the number of attempts.
@@ -367,11 +369,23 @@ fn StepLog.add(mut log: StepLog, hub: Shared<Mutex<State>>, s: Step, attempts: u
     log.records.push("${kept[..kept.len() - 1]},${outcome[1..outcome.len() - 1]},\"imageStart\":$first,\"imageCount\":0,\"omittedImages\":$count,\"detailsOmitted\":true${if fits { ",\"omissionReason\":\"sequence_capacity\"" } else { "" }}}")
 }
 
-/// Reserves room for results that a sequence keeps until it is over, if there is some.
+/// Reserves room for results that a sequence keeps until it is over, if there is some: for all
+/// sequences together, and for those of one owner.
 fn State.hold_bytes(mut s: State, bytes: u64) -> bool {
-    if s.sequence_bytes + bytes > MAX_SEQUENCE_BYTES { return false }
-    s.sequence_bytes += bytes
+    let owner = s.this_owner()
+    let all = s.sequence_bytes.fold(0u64, { n, held => n + held.1 })
+    let i = s.sequence_bytes.find_index({ held => held.0 == owner }) ?? s.sequence_bytes.len()
+    let own: u64 = if i < s.sequence_bytes.len() { s.sequence_bytes[i].1 } else { 0 }
+    if own + bytes > OWNER_SEQUENCE_BYTES || all + bytes > MAX_SEQUENCE_BYTES { return false }
+    if i < s.sequence_bytes.len() { s.sequence_bytes[i].1 += bytes } else { s.sequence_bytes.push((owner, bytes)) }
     true
+}
+
+/// Gives room back.
+fn State.free_bytes(mut s: State, owner: str, bytes: u64) {
+    let i = s.sequence_bytes.find_index({ held => held.0 == owner }) ?? return
+    s.sequence_bytes[i].1 -= std.num.min(bytes, s.sequence_bytes[i].1)
+    if s.sequence_bytes[i].1 == 0 { let _ = s.sequence_bytes.try_remove(i) }
 }
 
 /// Runs checked steps in order, until one fails, the connection that the first one had is over or the

@@ -3,6 +3,8 @@ namespace bridge
 
 /// The most rays one task may cast.
 const RAYS_PER_TASK: i64 = 4096
+/// How many rays count for as much as [[CELL_BATCH]] cells.
+const RAYS_PER_PERMIT: i64 = 2048
 
 /// What the camera asks of the pack.
 pub struct Camera {
@@ -14,6 +16,10 @@ pub struct Camera {
     pub width: i64
     pub height: i64
     pub max_distance: f64
+    /// Whether the pack can leave empty pixels out.
+    pub compact: bool = true
+    /// The two corners of a box that must be loaded, as the members of a JSON object, or empty.
+    pub guard: str = ""
 }
 
 /// Why a view could not be cast.
@@ -27,18 +33,22 @@ fn Camera.task(c: Camera, basis: bridge.render.Basis, from: i64, to: i64) -> str
     let forward = vec_json(basis.forward)
     let right = vec_json(basis.right)
     let up = vec_json(basis.up)
-    "\"type\":\"blockQueryOp\",\"op\":\"view\",\"compact\":true,\"eye\":$eye,\"forward\":$forward,\"right\":$right,\"up\":$up,\"tanX\":${c.tan_x},\"tanY\":${c.tan_y},\"width\":${c.width},\"height\":${c.height},\"rowStart\":$from,\"rowEnd\":$to,\"maxDistance\":${c.max_distance}"
+    let guard: str = if c.guard.len() > 0 { "\"guard\":{${c.guard}}," } else { "" }
+    let compact: str = if c.compact { "\"compact\":true," } else { "" }
+    "\"type\":\"blockQueryOp\",\"op\":\"view\",$guard$compact\"eye\":$eye,\"forward\":$forward,\"right\":$right,\"up\":$up,\"tanX\":${c.tan_x},\"tanY\":${c.tan_y},\"width\":${c.width},\"height\":${c.height},\"rowStart\":$from,\"rowEnd\":$to,\"maxDistance\":${c.max_distance}"
 }
 
 /// Copies one reply into rows `from` up to `to` of `frame`. A negative number stands for that
-/// many empty pixels; anything else starts the six numbers of one ray.
-fn read_rows(mut frame: bridge.render.ViewFrame, reply: str, from: i64, to: i64) fails { ViewFailed, std.json.Bad } {
+/// many empty pixels; anything else starts the six numbers of one ray. False when the pack found the
+/// guarded box not loaded.
+fn read_rows(mut frame: bridge.render.ViewFrame, reply: str, from: i64, to: i64, guarded: bool) -> bool fails { ViewFailed, std.json.Bad } {
     let root = std.json.Cursor.new(reply)
     if root.field("statusCode")?.as_f64()? < 0.0 {
         let why = root.field("statusMessage")?.as_str()?
         fail ViewFailed { why: if why.len() > 0 { why } else { "view raycast failed" } }
     }
     let data = root.field("data")?
+    if guarded && (is_set(data, "notReady") || !is_set(data, "guarded")) { return false }
     let slots: Vec<i32> = []
     let names = data.field("palette")?
     while names.next_elem()? is .Some(name) {
@@ -69,35 +79,76 @@ fn read_rows(mut frame: bridge.render.ViewFrame, reply: str, from: i64, to: i64)
         at += stride
     }
     if at != end { fail ViewFailed { why: "Incomplete view ray batch" } }
+    true
 }
 
-/// Casts the whole frame. Every task is queued before the first reply is awaited, so the game
-/// can start on the next one at once. The tasks belong to `owner`.
-pub fn cast_view(hub: Shared<Mutex<State>>, camera: Camera, owner: str) -> bridge.render.ViewFrame
+/// A frame, how many reads were halved after they took too long, and whether the guarded box was loaded.
+pub struct CastView { pub frame: bridge.render.ViewFrame, pub splits: u64 = 0, pub ready: bool = true }
+
+/// Why a view failed: the pack's reply, or its absence.
+enum Miscast { Unanswered(NoAnswer), Refused(str) }
+
+/// The rows that a read asks for now.
+@derive(Copy)
+struct Band { from: i64, to: i64, whole: bool = true }
+
+/// Casts the whole frame, a few tasks at a time. A task that takes too long is sent again in halves.
+pub fn cast_view(hub: Shared<Mutex<State>>, camera: Camera) -> CastView
     needs { std.sys.Clock }
-    fails { ViewFailed, NotConnected, Busy, NoAnswer, std.json.Bad }
+    fails { ViewFailed, NotConnected, WorldChanged, NoAnswer }
 {
     let basis = bridge.render.camera_basis(camera.yaw, camera.pitch)
     let rows = std.num.max(1, RAYS_PER_TASK / camera.width)
     let size = (camera.width * camera.height).to_u64() * bridge.render.VIEW_STRIDE
-    let frame = bridge.render.ViewFrame { width: camera.width, height: camera.height, palette: [], rays: Vec.filled<i32>(size, 0) }
-    let ids: Vec<str> = []
-    let from: i64 = 0
-    // Whatever goes wrong, no queued task may outlive this call.
-    errdefer forget_all(hub, ids)
-    while from < camera.height {
-        ids.push(start_task_as(hub, owner, camera.task(basis, from, std.num.min(from + rows, camera.height)))?)
-        from += rows
+    let view = CastView { frame: bridge.render.ViewFrame { width: camera.width, height: camera.height, palette: [], rays: Vec.filled<i32>(size, 0) } }
+    let bands: Vec<Band> = []
+    let requests: Vec<Request> = []
+    while bands.len().to_i64() * rows < camera.height {
+        let from = bands.len().to_i64() * rows
+        let band = Band { from, to: std.num.min(from + rows, camera.height) }
+        requests.push(camera.request(basis, band))
+        bands.push(band)
     }
-    for i in 0..ids.len() {
-        let start = i.to_i64() * rows
-        let reply = wait_task(hub, ids[i])?
-        let _ = read_answer("", reply) catch { Outcome { message, .. } => fail ViewFailed { why: message } }
-        read_rows(mut frame, reply, start, std.num.min(start + rows, camera.height))?
+    // Of several failures, the one of the first place in the window counts.
+    let problem: Option<(u64, Miscast)> = .None
+    let _ = send_reads(hub, connected_epoch(hub)?, requests, true, { i, slot, end =>
+        let band = bands[i]
+        let bad: Miscast = match end {
+            .Answer(text) => if undelivered(text) is .Some(why) { Miscast.Refused(why) } else { try {
+                if !read_rows(mut view.frame, text, band.from, band.to, camera.guard.len() > 0)? {
+                    view.ready = false
+                    return Verdict.Stop
+                }
+                // After the first half comes the second.
+                if !band.whole { bands[i] = Band { from: band.to, to: std.num.min((i.to_i64() + 1) * rows, camera.height), whole: false } }
+                return Verdict.More
+            } catch {
+                ViewFailed { why } => Miscast.Refused(why),
+                std.json.Bad { .. } => Miscast.Refused(BAD_RESULT),
+            } },
+            .Failure(how) => {
+                if band.whole && band.to - band.from >= 2 && how.code == "PACK_TASK_TIMEOUT" {
+                    view.splits += 1
+                    let first = Band { from: band.from, to: (band.from + band.to) / 2, whole: false }
+                    bands[i] = first
+                    return Verdict.Again([camera.request(basis, first), camera.request(basis, Band { from: first.to, to: band.to })])
+                }
+                Miscast.Unanswered(how.clone())
+            },
+        }
+        let first = if problem is .Some(known) { slot < known.0 } else { true }
+        if first { problem = .Some((slot, bad)) }
+        Verdict.Stop
+    })?
+    if problem is .Some(found) {
+        match found.1 {
+            .Unanswered(how) => fail how.clone(),
+            .Refused(why) => fail ViewFailed { why: why.clone() },
+        }
     }
-    frame
+    view
 }
 
-fn forget_all(hub: Shared<Mutex<State>>, ids: Vec<str>) {
-    Shared.with_mutex(hub, { mut s => for id in ids { s.forget(id) } })
+fn Camera.request(c: Camera, basis: bridge.render.Basis, band: Band) -> Request {
+    Request { task: c.task(basis, band.from, band.to), permits: ((c.width * (band.to - band.from) + RAYS_PER_PERMIT - 1) / RAYS_PER_PERMIT).to_u64() }
 }

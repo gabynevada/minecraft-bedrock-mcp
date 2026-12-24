@@ -19,6 +19,7 @@ import { startHarness } from "../../../tests/helpers/harness.js";
 import { type JsonObject, rpc, type Side } from "./bridges.js";
 import { exactAtan2 } from "./exact-trig.js";
 import { option, Output, Report, Script, withDriver } from "./harness.js";
+import { onFreePorts } from "./ports.js";
 import {
   askTypeScript,
   CASES,
@@ -247,7 +248,9 @@ export function randomAsks(part: string): Ask[] {
 
 /** The description and the schema of the tool, as each bridge advertises them. */
 async function compareSchema(): Promise<boolean> {
-  const harness = await startHarness({ pollIntervalMs: 50 });
+  const harness = await onFreePorts(0, () =>
+    startHarness({ pollIntervalMs: 50 })
+  );
   let theirs: JsonObject;
   try {
     const side = {

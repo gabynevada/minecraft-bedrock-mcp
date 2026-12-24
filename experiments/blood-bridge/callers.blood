@@ -208,21 +208,41 @@ fn Access.identify(a: Access, path: str, header: str) -> Option<Caller> {
     found
 }
 
+/// Whether a `Host` header can be the host of an address. One that ends in a number must be an IPv4
+/// address, which a URL may shorten: `127.1`.
+fn is_address(host: str) -> bool {
+    let to = http.parse_url("http://$host/") catch { http.BadUrl { .. } => return false }
+    let labels = to.host.split(".")
+    if !is_digits(labels[labels.len() - 1]) { return true }
+    if labels.len() > 4 || !labels.all({ l => is_digits(l) }) { return false }
+    // The last number stands for all the parts that are missing.
+    let last: u64 = 1 << (8 * (5 - labels.len()))
+    for i in 0..labels.len() { if (std.num.parse_u64(labels[i]) ?? last) >= (if i + 1 < labels.len() { 256 } else { last }) { return false } }
+    true
+}
+
 fn Access.allows_host(a: Access, host: str) -> bool { a.hosts.contains(host) }
 
 /// The answer for a request that may not connect, or the caller that it comes from.
 fn Access.check(a: Access, req: http.Request) -> Caller fails { http.Response } {
     let host = req.header("host") ?? ""
-    if !a.allows_host(host) { fail reply_json(403, "{\"error\":${quoted("Invalid Host header: $host")}}") }
+    if !is_address(host) { fail refusal_json(403, "{\"error\":\"Invalid Host header\"}") }
+    if !a.allows_host(host) { fail refusal_json(403, "{\"error\":${quoted("Invalid Host header: $host")}}") }
     if req.header("origin") is .Some(origin) && !a.origins.contains(origin) {
-        fail reply_json(403, "{\"error\":\"Invalid Origin header\"}")
+        fail refusal_json(403, "{\"error\":\"Invalid Origin header\"}")
     }
     let header = req.header("authorization") ?? ""
     let path: str = std.text.from_utf8_lossy(req.path())
     if a.identify(path, header) is .Some(who) { return who.clone() }
     let why = if header.len() > 0 { "invalid_token" } else { "invalid_request" }
-    fail reply_json(401, "{\"error\":\"Unauthorized\"}")
+    fail refusal_json(401, "{\"error\":\"Unauthorized\"}")
         .with_header("WWW-Authenticate", "Bearer realm=\"minecraft-bedrock-mcp\", error=\"$why\"")
+}
+
+/// The answer for a request that may not connect, or `None` when it may.
+fn Access.refusal(a: Access, req: http.Request) -> Option<http.Response> {
+    let _ = a.check(req) catch { refused => return .Some(refused) }
+    .None
 }
 
 /// Whether a text has 1 to `most` letters, digits, `_` and `-`.
@@ -256,6 +276,8 @@ struct AgentSettings {
     idle_ns: u64 = 60_000_000_000
     max_requests: u64 = 128
     max_controllers: u64 = 32
+    /// How long a stream may be silent.
+    keep_alive_ms: u64 = KEEP_ALIVE_MS
 }
 
 fn AgentProfile.json(p: AgentProfile) -> str {

@@ -64,7 +64,7 @@ fn GoalRun.protect_session(mut run: GoalRun, hub: Shared<Mutex<State>>, service:
     } catch { bridge.goal.Fault { reason } => g.t.failed(reason, run.is_halted(hub), bridge.goal.now()) }
     run.show(hub, g.t.progress, g.t.reported)
     p = g.t.progress.clone()
-    run.revoke(hub, .Protect)?
+    run.revoke(hub, .Protect)
     end
 }
 
@@ -351,7 +351,7 @@ fn GoalRun.hunt_session(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Op
     } catch { bridge.goal.Fault { reason } => h.t.failed(reason, run.is_halted(hub), bridge.goal.now()) }
     run.show(hub, h.t.progress, h.t.reported)
     p = h.t.progress.clone()
-    run.revoke(hub, .Hunt)?
+    run.revoke(hub, .Hunt)
     end
 }
 

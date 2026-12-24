@@ -3,9 +3,9 @@
  * goals.ts: how to start and stop them, who calls them, and how to ask them something.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { MinecraftPackMCPServer } from "../../../src/server-pack.js";
 import { AgentPack, AgentWorld } from "./agent-world.js";
+import { onFreePorts, startNative } from "./ports.js";
 import type { JsonObject, Setup } from "./two-bridges.js";
 
 // ── Bridges ────────────────────────────────────────────────────────────────
@@ -48,35 +48,6 @@ export interface Side {
   stop(): Promise<void>;
 }
 
-/** Ports that are free now, and differ. */
-export async function freePorts(count: number): Promise<number[]> {
-  // Hold all probes open together so the ports differ.
-  const probes = Array.from({ length: count }, () => createServer());
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, reject) => {
-          probe.once("error", reject);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(probes.map((p) => new Promise((done) => p.close(done))));
-  return ports;
-}
-
-/** Every Blood bridge of this process. None may outlive it. */
-export const servers = new Set<Bun.Subprocess>();
-process.on("exit", () => {
-  for (const server of servers) server.kill("SIGKILL");
-});
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
-  process.on(signal, () => process.exit(1));
-
 export async function ready(port: number): Promise<void> {
   for (let i = 0; i < 200; i++) {
     const up = await fetch(`http://127.0.0.1:${port}/api/status`).then(
@@ -109,32 +80,31 @@ export async function startPair(
   executable: string,
   setup: PairSetup = {}
 ): Promise<Pair> {
-  const ports = await freePorts(4);
   const log: string[] = [];
   const env = { ...ENV, MCP_ALLOWED_HOSTS: "", ...setup.env };
   const side = (
     name: Side["name"],
-    packPort: number,
-    port: number,
-    run: () => Promise<() => Promise<void>>
+    run: (ports: [number, number]) => Promise<() => Promise<void>>
   ): Side => {
     let end: (() => Promise<void>) | undefined;
-    return {
+    const made: Side = {
       name,
-      packPort,
-      port,
+      packPort: 0,
+      port: 0,
       pack: undefined as unknown as AgentPack,
       ids: new Map(),
+      // Again on the same ports, if it ran before.
       start: async () => {
-        end = await run();
-        await ready(packPort);
+        end = await run([made.packPort, made.port]);
+        await ready(made.packPort);
       },
       stop: async () => {
         await end?.();
       },
     };
+    return made;
   };
-  const ts = side("TypeScript", ports[0]!, ports[1]!, async () => {
+  const ts = side("TypeScript", async ([packPort, port]) => {
     // The bridge in this process reads its settings when it is made.
     for (const [key, value] of Object.entries(env)) process.env[key] = value;
     const server = new MinecraftPackMCPServer();
@@ -146,38 +116,32 @@ export async function startPair(
         .filter(Boolean);
     const hosts = list("MCP_ALLOWED_HOSTS");
     await server.start(
-      ports[0]!,
-      ports[1]!,
+      packPort,
+      port,
       ADMIN.token,
       undefined,
       hosts?.length ? hosts : undefined
     );
     return () => server.stopForTest();
   });
-  const blood = side("Blood", ports[2]!, ports[3]!, async () => {
-    const child = Bun.spawn(
-      [executable, `--port=${ports[2]}`, `--mcp-port=${ports[3]}`],
-      {
-        env: {
-          ...process.env,
-          ...env,
-          ...setup.bloodEnv,
-          MCP_BRIDGE_TOKEN: ADMIN.token,
-        },
-        stdout: "ignore",
-        stderr: "pipe",
-      }
-    );
-    servers.add(child);
-    void new Response(child.stderr).text().then((text) => log.push(text));
+  const blood = side("Blood", async (ports) => {
+    const { server, all } = await startNative(executable, ports, {
+      ...process.env,
+      ...env,
+      ...setup.bloodEnv,
+      MCP_BRIDGE_TOKEN: ADMIN.token,
+    });
+    void all.then((text) => log.push(text));
     return async () => {
-      child.kill("SIGTERM");
-      assert.equal(await child.exited, 0, "Blood did not shut down cleanly");
-      servers.delete(child);
+      server.kill("SIGTERM");
+      assert.equal(await server.exited, 0, "Blood did not shut down cleanly");
     };
   });
   for (const s of [ts, blood]) {
-    await s.start();
+    await onFreePorts(2, async (ports) => {
+      [s.packPort, s.port] = ports as [number, number];
+      await s.start();
+    });
     const generation = setup.generation ?? "parity-world";
     const world = setup.world?.(generation) ?? new AgentWorld(generation);
     // What a request finds then does not depend on time.

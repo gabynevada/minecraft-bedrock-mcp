@@ -8,6 +8,8 @@ const MAX_CHECKPOINT_CELLS: u64 = 262_144
 
 struct Checkpoint {
     id: str
+    /// Who may use it.
+    owner: str = ""
     expires_ms: i64
     bounds: Bounds
     original: render.Volume
@@ -32,12 +34,13 @@ fn State.keep_checkpoint(mut s: State, move c: Checkpoint, now_ms: i64) fails { 
             why: "Checkpoint capacity reached (8 handles / 262144 retained cells); discard a checkpoint or wait for expiry"
         }
     }
+    c.owner = s.this_owner()
     s.checkpoints.push(move c)
 }
 
 fn State.checkpoint_at(mut s: State, id: str, now_ms: i64) -> u64 fails { Halted } {
     s.prune_checkpoints(now_ms)
-    let i = s.checkpoints.find_index({ c => c.id == id }) ?? fail Halted { why: NO_CHECKPOINT }
+    let i = s.checkpoints.find_index({ c => c.id == id && c.owner == s.this_owner() }) ?? fail Halted { why: NO_CHECKPOINT }
     if s.checkpoints[i].expires_ms <= now_ms { fail Halted { why: NO_CHECKPOINT } }
     i
 }

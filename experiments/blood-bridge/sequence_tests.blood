@@ -18,7 +18,6 @@ test "every step is checked before the first one runs" {
     let good = r#"{"tool":"world","type":"get_time"}"#
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"world\",\"type\":\"set_time\"}]}") == "Invalid world step: time: Required"
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"nope\",\"arguments\":{}}]}") == "Tool 'nope' not found in registry"
-    assert said("sequence", "{\"steps\":[$good,{\"tool\":\"minecraft_wiki\",\"arguments\":{}}]}") == "Tool 'minecraft_wiki' is not supported by this bridge"
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"blocks\",\"type\":\"sequence\"}]}") == "Nested sequences are not supported"
     assert said("sequence", "{\"steps\":[$good]}").starts_with("Sequence failed: 1/1 steps executed, 1 failed.\nStep 1: World not available")
 }
@@ -74,7 +73,7 @@ test "results that are too large together keep only their outcome" {
 test "sequences share the room for results, and say when it ran out" {
     let hub = Shared.new_mutex<State>(State.new("secret", "run"))
     defer Shared.release_mutex(move hub)
-    Shared.with_mutex(hub, { mut s => s.sequence_bytes = MAX_SEQUENCE_BYTES - 200 })
+    Shared.with_mutex(hub, { mut s => s.sequence_bytes = [(ADMIN_OWNER, OWNER_SEQUENCE_BYTES - 200)] })
     let log = StepLog {}
     log.add(hub, Step { kind: "execute" }, 1, Outcome { success: true, message: "x".repeat(10) })
     log.add(hub, Step { kind: "execute" }, 1, Outcome { success: true, message: "x".repeat(200) })
@@ -120,11 +119,11 @@ test "a newer call takes cameras over, and the rest are cleared one by one" {
     assert s.queued() == 0
     s.clear_due_cameras(100)
     s.clear_due_cameras(101)
-    let first = s.take_tasks()
+    let first = task_array(s.take(0))
     assert first.contains(r#"camera \"Ada\" clear"#) && !first.contains("Cy")
     let _ = s.complete(std.json.Cursor.new(first).index(0)?.field("id")?.as_str()?, "{}")
     s.clear_due_cameras(102)
-    assert s.take_tasks().contains(r#"camera \"Cy\" clear"#) && s.held_cameras(old).len() == 0
+    assert task_array(s.take(0)).contains(r#"camera \"Cy\" clear"#) && s.held_cameras(old).len() == 0
     s.disconnect("test")
     assert s.held_cameras(new) == ["Bo"]
 }
@@ -133,8 +132,9 @@ test "an answer that arrived just before the connection ended still counts" {
     let s = State.new("secret", "run")
     s.connected = true
     let ids: Vec<str> = []
-    for _ in 0..3 { ids.push(s.enqueue("\"n\":1", 0)?) }
-    let _ = s.shift(2)
+    for _ in 0..2 { ids.push(s.enqueue("\"n\":1", 0)?) }
+    let _ = task_array(s.take(0))
+    ids.push(s.enqueue("\"n\":1", 0)?)
     let _ = s.complete(ids[0], "done")
     s.disconnect("test")
     let told: Vec<str> = []
@@ -142,7 +142,7 @@ test "an answer that arrived just before the connection ended still counts" {
         told.push(match s.check(id) {
             .Ready(text) => text.clone(),
             .Lost(sent) => "$sent",
-            .Waiting => "waiting",
+            .Waiting | .Refused(_, _) => "waiting",
         })
     }
     assert told == ["done", "true", "false"]

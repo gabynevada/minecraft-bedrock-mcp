@@ -23,14 +23,12 @@ import {
   as,
   ask,
   both,
-  freePorts,
   named,
   OTHER,
   type Pair,
   type PairSetup,
   PLAYER,
   ready,
-  servers,
   type Side,
   startPair,
   TEAM,
@@ -39,6 +37,7 @@ import {
 } from "./agent-bridges.js";
 import { difference, hideReceipts, keptResult } from "./delivery.js";
 import { decodePng, option, withDriver } from "./harness.js";
+import { asTaken, isTaken, onFreePorts, servers } from "./ports.js";
 import {
   defensiveMobs,
   gameplayPolicyError,
@@ -72,28 +71,17 @@ type Part = (typeof PARTS)[number];
 const KNOWN: Record<string, { parts: readonly Part[]; reason: string }> = {
   missingTools: {
     parts: ["lists"],
-    reason:
-      "Blood lacks embodied_agent and minecraft_wiki. Nobody can see or call them.",
+    reason: "Blood lacks embodied_agent. Nobody can see or call it.",
   },
   playerTools: {
     parts: ["lists"],
     reason:
       "Blood lacks the 21 tools of player-mode.ts, so a player token can connect and read its kept results, but do nothing.",
   },
-  listChanged: {
-    parts: ["lists"],
-    reason:
-      "TypeScript says that it reports changes of its lists, on a stream that a client may open. The lists never change.",
-  },
   stepWording: {
     parts: ["views", "random"],
     reason:
       "TypeScript shows zod's list of problems with a step, Blood one sentence. Both must name the same tool, and nothing may have run.",
-  },
-  rayOrder: {
-    parts: ["views", "random"],
-    reason:
-      "Of the reads that wait, TypeScript sends the smallest first, so the last rows of a picture come before the others. Blood keeps their order. The same rays are cast.",
   },
 };
 const seenKnown = new Map<string, number>();
@@ -317,29 +305,6 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
     delete ts.short;
     assert.deepEqual([ts.tasks, blood.tasks], [[], []], "a task ran");
     note("stepWording");
-  }
-  const rows = ({ tasks }: Result) =>
-    tasks.flatMap((t) => (t["op"] === "view" ? [t["rowStart"]] : []));
-  if (!isDeepStrictEqual(rows(ts), rows(blood))) {
-    for (const { tasks } of [ts, blood])
-      tasks.sort((a, b) =>
-        a["op"] === "view" && b["op"] === "view"
-          ? (a["rowStart"] as number) - (b["rowStart"] as number)
-          : 0
-      );
-    // A failure names the receipt of the task by its place.
-    for (const r of [ts, blood])
-      if (r.envelope)
-        r.envelope = JSON.parse(
-          JSON.stringify(r.envelope).replace(/receipt of task \d+/g, "receipt")
-        ) as JsonObject;
-    // A lost connection leaves only the first ones.
-    if (/World connection changed/.test(message))
-      for (const { tasks } of [ts, blood])
-        for (const task of tasks)
-          if (task["op"] === "view")
-            task["rowStart"] = task["rowEnd"] = "FIRST";
-    note("rayOrder");
   }
   if (c.manyLooks) for (const r of [ts, blood]) dropLooks(r);
   assert.equal(blood.kind, ts.kind, "kind");
@@ -1902,6 +1867,69 @@ const hangUpCases: Case[] = [
   agent(ADMIN, { action: "status", agent: "Ann" }),
 ];
 
+/** A restricted caller leaves while each task of a call has no answer, and while its actions run. */
+const teamHangUpCases: Case[] = [
+  create(TEAM, "Tim"),
+  ...[0, 1, 2, 3, 4, 5, 6].flatMap((n) =>
+    (
+      [
+        ["observe", { agent: "Tim" }],
+        ["observe", { agent: "Tim", quality: "glance" }],
+        ["observe", { agent: "Tim", image: false }],
+        ["agent", { action: "inventory", agent: "Tim" }],
+        ["agent", { action: "jump", agent: "Tim", wait_ms: 3000 }],
+        ["jobs", { action: "capabilities" }],
+      ] as Array<[string, JsonObject]>
+    ).map(([name, args]) =>
+      tool(name, TEAM, args, "same", {
+        hangUp: 150,
+        script: onTask(n, { silent: true }),
+      })
+    )
+  ),
+  ...[60, 160, 260, 420].flatMap((hangUp) => [
+    agent(TEAM, { ...move({ duration_ms: 900 }), agent: "Tim" }, "same", {
+      hangUp,
+    }),
+    agent(TEAM, { action: "status", agent: "Tim" }),
+    // What another controller asks meanwhile goes on.
+    agent(TEAM, { ...move({ duration_ms: 500 }), agent: "Tim" }, "same", {
+      hangUp,
+      during: [
+        20,
+        (side) =>
+          ask(
+            side,
+            OTHER,
+            "tools/call",
+            `"name":"agent","arguments":{"action":"list"},`
+          ),
+      ],
+    }),
+  ]),
+  agent(TEAM, { action: "status", agent: "Tim" }),
+  agent(TEAM, { action: "release" }),
+];
+/** The same for an administrator who looks through a managed player, or asks for its data. */
+const lookHangUpCases: Case[] = [
+  create(ADMIN, "Ann"),
+  ...[0, 1, 2, 3].flatMap((n) =>
+    (
+      [
+        ["look", { agent: "Ann", quality: "low" }],
+        ["player", { action: "get_info", agent: "Ann" }],
+        ["player", { action: "get_location", agent: "Ann" }],
+      ] as Array<[string, JsonObject]>
+    ).map(([name, args]) =>
+      tool(name, ADMIN, args, "same", {
+        hangUp: 150,
+        script: onTask(n, { silent: true }),
+      })
+    )
+  ),
+  agent(ADMIN, { action: "status", agent: "Ann" }),
+];
+
 const oldPackCases = (who: Who): Case[] => [
   create(who, "Ann"),
   agent(who, jump("Ann"), "same", { manyLooks: true }),
@@ -2232,29 +2260,38 @@ async function compareSettings(executable: string): Promise<void> {
     MCP_MAX_CONTROLLERS: "",
   };
   for (const [good, given] of settings) {
-    const [a, b, c, d] = await freePorts(4);
     const env = { ...none, ...given };
     for (const [key, value] of Object.entries(env)) process.env[key] = value;
-    const server = new MinecraftPackMCPServer();
-    const started = await server.start(a!, b!, ADMIN.token).then(
-      () => true,
-      () => false
-    );
-    if (started) await server.stopForTest();
-    const child = Bun.spawn([executable, `--port=${c}`, `--mcp-port=${d}`], {
-      env: { ...process.env, ...env, MCP_BRIDGE_TOKEN: ADMIN.token },
-      stdout: "ignore",
-      stderr: "pipe",
+    const started = await onFreePorts(2, async ([a, b]) => {
+      const server = new MinecraftPackMCPServer();
+      try {
+        await server.start(a!, b!, ADMIN.token);
+      } catch (error) {
+        if (isTaken(error)) throw error;
+        return false;
+      }
+      await server.stopForTest();
+      return true;
     });
-    servers.add(child);
-    const up = await Promise.race([
-      child.exited.then(() => false),
-      ready(c!).then(() => true),
-    ]);
-    child.kill("SIGTERM");
-    const said = await new Response(child.stderr).text();
-    const code = await child.exited;
-    servers.delete(child);
+    const { said, code, up } = await onFreePorts(2, async ([c, d]) => {
+      const child = Bun.spawn([executable, `--port=${c}`, `--mcp-port=${d}`], {
+        env: { ...process.env, ...env, MCP_BRIDGE_TOKEN: ADMIN.token },
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      servers.add(child);
+      const up = await Promise.race([
+        child.exited.then(() => false),
+        ready(c!).then(() => true),
+      ]);
+      child.kill("SIGTERM");
+      const said = await new Response(child.stderr).text();
+      const code = await child.exited;
+      servers.delete(child);
+      const taken = asTaken(said);
+      if (taken) throw taken;
+      return { said, code, up };
+    });
     assert.equal(started, good, JSON.stringify(given));
     assert(!said.includes("s3cret") && !said.includes(ADMIN.token), said);
     assert.equal(code, up ? 0 : 1);
@@ -2489,7 +2526,7 @@ const stable = (v: Json): string =>
   );
 
 async function compareLists(pair: Pair): Promise<void> {
-  const MISSING = ["embodied_agent", "minecraft_wiki"];
+  const MISSING = ["embodied_agent"];
   for (const who of [ADMIN, TEAM, PLAYER]) {
     const [a, b] = await both(pair, (side) => ask(side, who, "tools/list", ""));
     const [theirs, ours] = [a, b].map(
@@ -2549,15 +2586,6 @@ async function compareLists(pair: Pair): Promise<void> {
       "server/discover",
     ]) {
       const [c, d] = await both(pair, (side) => ask(side, who, method, ""));
-      const result = c.body["result"] as JsonObject;
-      if (method === "server/discover") {
-        const { capabilities } = result;
-        if (JSON.stringify(capabilities).includes('"listChanged":true'))
-          note("listChanged");
-        result["capabilities"] = Object.fromEntries(
-          Object.keys(capabilities as JsonObject).map((key) => [key, {}])
-        );
-      }
       same(`${who.path} ${method}`, c, d);
     }
   }
@@ -3090,6 +3118,8 @@ const lanesOf: Record<Part, () => Lane[]> = {
     { name: "trouble for an administrator", cases: troubleCases(ADMIN) },
     { name: "trouble for a restricted caller", cases: troubleCases(TEAM) },
     { name: "clients that hang up", cases: hangUpCases },
+    { name: "restricted clients that hang up", cases: teamHangUpCases },
+    { name: "looks whose client hangs up", cases: lookHangUpCases },
     { name: "large tasks", cases: sizeCases() },
     {
       name: "a pack without reports",

@@ -340,20 +340,14 @@ fn locate_task(id: str, size: i64, from: str) -> str {
     "\"type\":\"biomeOp\",\"op\":\"locate\",\"biome\":$biome,\"size\":$size,$from"
 }
 
-enum SearchLost { Offline, Busy, NoAnswer(str), Garbled }
+enum SearchLost { Offline, Busy, Unanswered(NoAnswer), Garbled }
 
 /// The result for a search without a usable reply, worded as in `ask`.
 fn search_failure(why: SearchLost) -> Outcome {
     match why {
         .Offline => Outcome { success: false, message: NO_WORLD, code: "TOOL_ERROR" },
-        .Busy => failed("${BIOME_ERROR}Too many tasks are waiting for the pack. Retry later."),
-        .NoAnswer(what) => Outcome {
-            success: false
-            message: "$BIOME_ERROR$what"
-            code: "PACK_TASK_TIMEOUT"
-            outcome: "unknown"
-            retryable: .Some(false)
-        },
+        .Busy => too_busy(BIOME_ERROR),
+        .Unanswered(how) => unanswered(BIOME_ERROR, how),
         .Garbled => failed("$BIOME_ERROR$BAD_RESULT"),
     }
 }
@@ -369,11 +363,11 @@ fn search_all(hub: Shared<Mutex<State>>, tasks: Vec<str>) -> Vec<Answer> needs {
     } catch {
         NotConnected {} => .Some(.Offline),
         Busy {} => .Some(.Busy),
-        NoAnswer { why, .. } => .Some(.NoAnswer(why)),
+        NoAnswer { sent, lost, why, code } => .Some(.Unanswered(NoAnswer { sent, lost, why, code })),
         std.json.Bad { .. } => .Some(.Garbled),
     }
     if lost is .Some(why) {
-        Shared.with_mutex(hub, { mut s => for id in ids { s.forget(id) } })
+        Shared.with_mutex(hub, { mut s => for id in ids { let _ = s.forget(id) } })
         fail search_failure(why)
     }
     out
@@ -575,4 +569,4 @@ fn join_locates(hub: Shared<Mutex<State>>) -> str needs { std.sys.Clock } {
     "$BIOME_TURN_KEY$mine"
 }
 
-fn leave_locates(hub: Shared<Mutex<State>>, turn: str) { Shared.with_mutex(hub, { mut s => s.forget(turn) }) }
+fn leave_locates(hub: Shared<Mutex<State>>, turn: str) { Shared.with_mutex(hub, { mut s => s.pending.retain({ p => p.id != turn }) }) }

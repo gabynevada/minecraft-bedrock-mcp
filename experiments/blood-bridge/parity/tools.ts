@@ -8,7 +8,6 @@
  * shows up fails the run too, so the list cannot go stale.
  */
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { resolve } from "node:path";
 import type { Task, TaskResult } from "../../../src/transport/pack-bridge.js";
 import {
@@ -18,7 +17,8 @@ import {
 import { FakePack } from "../../../tests/helpers/fake-pack.js";
 import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
 import { startHarness } from "../../../tests/helpers/harness.js";
-import { hideReceipts, keptResult } from "./delivery.js";
+import { hidePort, hideReceipts, keptResult } from "./delivery.js";
+import { onFreePorts, startNative } from "./ports.js";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type JsonObject = { [key: string]: Json };
@@ -73,17 +73,6 @@ const KNOWN_DIFFERENCES = {
       assert(Math.abs(times[0]! - times[1]!) < 60_000);
       delete a!["connectedAt"];
       delete b!["connectedAt"];
-    },
-  },
-  noPortInMessage: {
-    reason:
-      "Blood's tools do not know the pack port, so execute_command says 'this bridge' instead.",
-    settle: (ts, blood) => {
-      const a = words(ts.envelope?.["message"]);
-      const b = words(blood.envelope?.["message"]);
-      assert.match(a, /port \d+\.$/);
-      assert.equal(a.replace(/port \d+\.$/, "this bridge."), b);
-      blood.envelope!["message"] = a;
     },
   },
   malformedReply: {
@@ -210,7 +199,6 @@ const KNOWN_DIFFERENCES = {
 
 /** Differences outside the results of calls. */
 const OTHER_DIFFERENCES = [
-  "TypeScript greets the world when a pack connects, and each player who joins. The script waits for the greetings before it compares calls.",
   "The advertised result schema leaves out `error` and `delivery`, which Blood never sends.",
   "Ticking-area names differ. The script checks that each bridge adds and removes the same name.",
   "Group handles are random. The script checks that each is a new version 4 UUID and used throughout.",
@@ -229,6 +217,8 @@ const COMPARED_TOOLS = [
   "blocks",
   "block_query",
   "look",
+  // wiki.ts compares its calls.
+  "minecraft_wiki",
   "entities",
   "biome",
   "player",
@@ -472,9 +462,10 @@ async function call(side: Side, c: Case): Promise<Outcome> {
     structuredContent?: JsonObject;
     content: Array<{ text: string }>;
   };
-  const tasks = side.pack.tasksSeen.map(
-    (task) => structuredClone(task) as unknown as JsonObject
-  );
+  const tasks = side.pack.tasksSeen
+    .map((task) => structuredClone(task) as unknown as JsonObject)
+    // A bridge greets packs and players when it likes. transport.ts compares what it says.
+    .filter(({ cmd }) => typeof cmd !== "string" || !cmd.startsWith("say §"));
   const ids = tasks.map((task) => task["id"]);
   for (const task of tasks) delete task["id"];
   hideAreaNames(tasks);
@@ -494,7 +485,7 @@ async function call(side: Side, c: Case): Promise<Outcome> {
   assert.equal(result.isError, envelope["success"] !== true);
   const kept = keptResult(envelope);
   if (kept) envelope = await readRetained(side, kept.uri);
-  envelope = hideReceipts(envelope, ids as string[]);
+  envelope = hidePort(hideReceipts(envelope, ids as string[]), side.packUrl);
   hideTimestamp(side, envelope, started);
   // A spawn that was refused before the pack heard of it names a group too.
   const named = (envelope["data"] as JsonObject | undefined)?.["group_id"];
@@ -2774,7 +2765,7 @@ const offlineCases: Case[] = [
   fails("block_query", { op: "get", ...at }),
   fails("block_query", { op: "get_many", locations: [p0] }),
   fails("block_query", { op: "find", from: at, to: at, blockType: "stone" }),
-  fails("execute_command", { command: "say hi" }, { known: "noPortInMessage" }),
+  fails("execute_command", { command: "say hi" }),
   fails("player", { action: "list_all_players" }),
   fails("player", { action: "get_info", player_name: "Gaby" }),
   fails("player", { action: "send_message", message: "hi" }),
@@ -2792,28 +2783,6 @@ const offlineCases: Case[] = [
 ];
 
 // ── Running ────────────────────────────────────────────────────────────────
-
-async function freePorts(): Promise<[number, number]> {
-  // Hold both probes open together so the ports differ.
-  const probes = [createServer(), createServer()];
-  const ports = await Promise.all(
-    probes.map(
-      (probe) =>
-        new Promise<number>((done, fail) => {
-          probe.once("error", fail);
-          probe.listen(0, "127.0.0.1", () => {
-            const address = probe.address();
-            assert(address && typeof address === "object");
-            done(address.port);
-          });
-        })
-    )
-  );
-  await Promise.all(
-    probes.map((probe) => new Promise((done) => probe.close(done)))
-  );
-  return [ports[0]!, ports[1]!];
-}
 
 /** A player as the behavior pack describes one, with some details changed. */
 function playerRecord(name: string, more: JsonObject = {}): JsonObject {
@@ -2882,50 +2851,16 @@ async function sayCapabilities(
   assert.equal(response.status, 200);
 }
 
-/** Every Blood bridge that this script started. None may outlive it, whatever goes wrong. */
-const servers = new Set<Bun.Subprocess>();
-process.on("exit", () => {
-  for (const server of servers) server.kill("SIGKILL");
-});
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
-  process.on(signal, () => process.exit(1));
-
-/** Starts the bridge, or returns nothing when another process just took one of its ports. */
-async function tryStartBlood(executable: string, token: string) {
-  const [packPort, mcpPort] = await freePorts();
-  const server = Bun.spawn(
-    [executable, `--port=${packPort}`, `--mcp-port=${mcpPort}`],
-    {
-      env: { ...process.env, MCP_BRIDGE_TOKEN: token },
-      stdout: "ignore",
-      stderr: "pipe",
-    }
-  );
-  servers.add(server);
-  let said = "";
-  void (async () => {
-    const decoder = new TextDecoder();
-    for await (const part of server.stderr) {
-      process.stderr.write(part);
-      said += decoder.decode(part, { stream: true });
-    }
-  })();
-  for (let i = 0; i < 200; i++) {
-    if (said.includes("pack API on")) return { server, packPort, mcpPort };
-    if (said.includes("Address already in use")) return undefined;
-    assert(server.exitCode === null, `Blood did not start: ${said}`);
-    await Bun.sleep(25);
-  }
-  throw new Error("Blood did not start in time");
-}
-
 async function startBlood(executable: string, setup: Setup) {
   const token = "parity-token";
-  let started: Awaited<ReturnType<typeof tryStartBlood>>;
-  for (let i = 0; i < 5 && !started; i++)
-    started = await tryStartBlood(executable, token);
-  assert(started, "Blood found no free ports");
-  const { server, packPort, mcpPort } = started;
+  const { server, packPort, mcpPort } = await onFreePorts(2, async (ports) => ({
+    ...(await startNative(executable, ports, {
+      ...process.env,
+      MCP_BRIDGE_TOKEN: token,
+    })),
+    packPort: ports[0]!,
+    mcpPort: ports[1]!,
+  }));
   const baseUrl = `http://127.0.0.1:${packPort}`;
   const world = newWorld(setup);
   const pack = new FakePack({ baseUrl, world });
@@ -2940,7 +2875,9 @@ async function startBlood(executable: string, setup: Setup) {
 
 /** One bridge of each kind, with its own pack and world. */
 async function startPair(executable: string, setup: Setup = {}) {
-  const harness = await startHarness({ pollIntervalMs: 5 });
+  const harness = await onFreePorts(0, () =>
+    startHarness({ pollIntervalMs: 5 })
+  );
   await harness.pack.stop();
   const world = newWorld(setup);
   const packUrl = `http://127.0.0.1:${harness.packPort}`;
@@ -2963,7 +2900,6 @@ async function startPair(executable: string, setup: Setup = {}) {
     await harness.stop();
     server.kill("SIGTERM");
     assert.equal(await server.exited, 0, "Blood did not shut down cleanly");
-    servers.delete(server);
   };
   return { ts, blood, disconnect, stop };
 }

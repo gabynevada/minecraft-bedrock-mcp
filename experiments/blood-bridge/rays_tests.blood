@@ -6,7 +6,7 @@ priv fn blank() -> bridge.render.ViewFrame {
 
 priv fn why(reply: str) -> str {
     let frame = blank()
-    try { read_rows(mut frame, reply, 0, 1)?; "" } catch {
+    try { let _ = read_rows(mut frame, reply, 0, 1, false)?; "" } catch {
         ViewFailed { why } => why,
         std.json.Bad { .. } => "bad JSON",
     }
@@ -15,7 +15,7 @@ priv fn why(reply: str) -> str {
 test "rows land in place, with sky runs and a shared palette" {
     let frame = blank()
     let reply: str = r#"{"statusCode":0,"data":{"palette":["minecraft:dirt","minecraft:stone"],"rays":[-1,1,9,-5,60,7,123]}}"#
-    read_rows(mut frame, reply, 1, 2)?
+    assert read_rows(mut frame, reply, 1, 2, false)?
     assert frame.palette == ["minecraft:stone", "minecraft:dirt"]
     assert frame.rays[12] == 0 && frame.rays[18] == 2 && frame.rays[20] == -5 && frame.rays[23] == 123
     let hit = bridge.render.ray_at(frame, 1, 1) ?? return
