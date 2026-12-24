@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { EmbodiedAgentController } from "../src/controller/embodied/controller.js";
 import { RunPause } from "../src/controller/embodied/pause.js";
+import { decideWhileWatching } from "../src/controller/embodied/perception.js";
 import { emptyMemory } from "../src/controller/embodied/memory.js";
 import type { Decision, DecisionProvider } from "../src/controller/jev.js";
 import type {
@@ -706,4 +707,93 @@ test("an urgent sighting cancels a pending picture before any model call", async
     model_calls: 0,
   });
   expect(actions[0]?.tool).toBe("attack");
+});
+
+test("a stop or the time limit during the look after an action keeps the action confirmed", async () => {
+  for (const [tool, cancel] of [
+    ["look", true],
+    ["look", false],
+    ["use", true],
+  ] as const) {
+    const { client, seen, actions } = fixture();
+    if (tool === "use") {
+      seen.view.hunger = 10;
+      seen.inventory.slots = [{ slot: 0, type: "minecraft:bread", count: 1 }];
+    }
+    const stop = new AbortController();
+    client.observe = async (signal) => {
+      if (!actions.length) return structuredClone(seen);
+      if (cancel) setTimeout(() => stop.abort(), 5);
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")), {
+          once: true,
+        });
+      });
+    };
+    let memory = emptyMemory();
+    const result = await new EmbodiedAgentController(
+      client,
+      {
+        choose: async () => ({
+          choice: tool === "use" ? "eat" : "inspect",
+          confidence: 1,
+        }),
+      },
+      {
+        load: async () => memory,
+        save: async (m) => {
+          memory = structuredClone(m);
+        },
+      }
+    ).run(
+      { self_defense: false, duration_ms: cancel ? 5000 : 200 },
+      stop.signal
+    );
+    expect(actions.map((a) => a.tool)).toEqual([tool]);
+    // Eating has to be seen to have worked, and a look has not.
+    expect([result.reason, memory.episodes[0]?.result]).toEqual(
+      tool === "use"
+        ? ["RESULT_UNKNOWN", "unknown"]
+        : [cancel ? "CANCELLED" : "CONTROL_LIMIT", "completed"]
+    );
+  }
+});
+
+test("a deadline that passes during a safety look makes the decision stale", async () => {
+  const cancelled = (signal: AbortSignal) =>
+    new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("CANCELLED")), {
+        once: true,
+      });
+    });
+  const slowLook = async () => {
+    await Bun.sleep(60);
+    return {
+      observation: { frame: frame(), deadline: Infinity },
+      urgent: false,
+    };
+  };
+  const stop = new AbortController();
+  const watch = () =>
+    decideWhileWatching(stop.signal, Date.now() + 40, cancelled, slowLook, 10);
+  await expect(watch()).rejects.toThrow("JEV_STALE");
+  setTimeout(() => stop.abort(), 20);
+  await expect(watch()).rejects.toThrow("CANCELLED");
+});
+
+test("a second pause holds even if the run has not yet stopped for the first", async () => {
+  const pause = new RunPause();
+  const first = pause.pause();
+  pause.resume();
+  const second = pause.pause();
+  let left = false;
+  const waiting = pause.wait(new AbortController().signal).then(() => {
+    left = true;
+  });
+  await Promise.all([first, second]);
+  await Bun.sleep(5);
+  expect(left).toBe(false);
+  pause.resume();
+  await waiting;
+  expect(pause.requested).toBe(false);
 });
