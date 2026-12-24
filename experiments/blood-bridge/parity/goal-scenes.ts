@@ -1430,6 +1430,8 @@ export const leaving: Scene[] = [
     drive: async (a) => {
       const id = await a.start();
       await a.until((s) => s.looks >= 3);
+      // Its owner released the player before the goal began.
+      a.stage.orders = 0;
       await a.leave(about(action, id), reached, 40);
       await a.goal(about("wait", id, { wait_ms: 5000 }));
       await a.goal(about(action, id));

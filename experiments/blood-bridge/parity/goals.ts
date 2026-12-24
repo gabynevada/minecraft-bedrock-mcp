@@ -86,7 +86,7 @@ const KNOWN: Record<string, { parts: readonly Part[]; reason: string }> = {
   lastLook: {
     parts: ["many"],
     reason:
-      "When the time of a protect or hunt goal ends during a look, two timers race in TypeScript. The goal ends the same way, but its last look is recorded as OBSERVATION_TIMEOUT or as REQUEST_CANCELLED, by chance. Blood always records REQUEST_CANCELLED.",
+      "When the time of a protect or hunt goal ends during a look, two timers race in TypeScript. The goal ends the same way, but its last look is recorded as OBSERVATION_TIMEOUT or as REQUEST_CANCELLED, by chance, and in the first case its order may be ended once instead of twice. Blood always records REQUEST_CANCELLED and ends the order twice.",
   },
 };
 const seenKnown = new Map<string, number>();
@@ -574,6 +574,13 @@ function compareTold(scene: Scene, ts: Told, blood: Told): void {
         "OBSERVATION_TIMEOUT",
         "REQUEST_CANCELLED"
       );
+      // If it ends before the timer of the goal, nobody halts it, and its order is ended only once.
+      const again = blood.tasks.findIndex(
+        (text, i) =>
+          text.includes('"protection":null') && text === blood.tasks[i - 1]
+      );
+      if (again > 0 && blood.tasks.length === ts.tasks.length + 1)
+        blood.tasks.splice(again, 1);
       note("lastLook");
     }
   }
