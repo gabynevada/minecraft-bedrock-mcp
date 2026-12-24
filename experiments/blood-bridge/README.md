@@ -24,6 +24,7 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `blocks`          | Every action                                   |                                          |
 | `block_query`     | Every op                                       |                                          |
 | `look`            | Any player's eyes or a free camera             | Managed-player selectors                 |
+| `minecraft_wiki`  | Every action, over HTTPS                       |                                          |
 | `scan`            | Every action                                   |                                          |
 | `entities`        | Every op                                       |                                          |
 | `biome`           | `list`, `get`, `locate`                        |                                          |
@@ -37,8 +38,11 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `jobs`            | Every action for commands, sets and fills      | `blueprint`, kind `agent`, `build` steps |
 | `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools or missing options |
 
-It also has bearer authentication, Host and Origin checks, held polls, and a clean
-shutdown on SIGINT and SIGTERM. The TypeScript bridge has 23 tools, agents and
+It also has bearer authentication, Host and Origin checks, held polls, `subscriptions/listen`, and a
+clean shutdown on SIGINT and SIGTERM. A call stops when its client hangs up, and controllers take
+turns. `MCP_PORT`, `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`, `PACK_BIND_HOST`, `MCP_MAX_IN_FLIGHT`,
+`MCP_MAX_CONTROLLERS`, `MCP_CONTROLLER_IDLE_MS` and `MCP_SSE_KEEP_ALIVE_MS` work as in the TypeScript
+bridge. The TypeScript bridge has 23 tools, agents and
 per-player access; only the tools above exist here.
 
 These resources match the TypeScript bridge:
@@ -51,12 +55,20 @@ These resources match the TypeScript bridge:
 
 `minecraft://help/agent-goal` is missing, because it explains a tool that is missing.
 
-A sequence checks every step before it runs the first. It refuses `agent`, `agent_goal`
-and `minecraft_wiki`, and every option that the table above lists as missing.
+A sequence checks every step before it runs the first. It refuses `agent` and `agent_goal`,
+and every option that the table above lists as missing.
 
 - `hub.blood`: the queue between tool calls and the pack.
+- `calls.blood`: which call a thread works for, and whether its client is still there.
+- `queue.blood`: what a poll gets next, and how much of it.
+- `capacity.blood`: room for scans and reads, and reads that equal calls share.
 - `pack.blood`: the HTTP API that the pack polls.
 - `mcp.blood`: the MCP endpoint.
+- `envelope.blood`: reads a message and checks it against its headers.
+- `admission.blood`: how many calls and controllers there may be.
+- `listen.blood`: the streams of `subscriptions/listen`.
+- `wiki.blood`: the `minecraft_wiki` tool.
+- `wiki_http.blood`: asks the wiki, on threads of its own.
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
 - `world.blood`, `effects.blood`, `sounds.blood`, `blocks.blood`: one tool each.
 - `sequence.blood`: the `sequence` tool, and the `sequence` actions of the other tools.
@@ -116,6 +128,31 @@ and `--seed=N` changes the random calls. `parity/jobs-real.ts` runs 53 such call
 
 Run one copy of `tools.ts` at a time: each leaves thousands of closed connections behind, and several
 copies can use up the outgoing ports of a Mac. Calls then fail with `EADDRNOTAVAIL`.
+
+`bun parity/transport.ts` compares what surrounds a call: headers and odd messages, streams, clients
+that hang up at every task of a call, turns between controllers, limits, and calls whose world changes.
+That is about 1,700 checks in half a minute. `bun parity/wiki.ts` compares `minecraft_wiki` against a
+wiki on this machine, with 1,480 checks in half a minute: odd, broken, slow, large and redirected
+answers, bad certificates, and clients that hang up. It needs `openssl` 3.4. Both scripts take
+`--part=NAME` and `--seed=N`.
+
+## The wiki
+
+`minecraft_wiki` asks `https://minecraft.wiki` with Blood's own TLS library. It checks the chain up to
+the certificates that the system trusts, the host name, the dates and what each certificate is for, and
+there is no way to turn that off. `HTTPS_PROXY`, `NO_PROXY` and `NODE_EXTRA_CA_CERTS` work.
+
+Do not use this library for secrets. It is young, nobody has audited it, and its authors list 21 chains
+in a public test suite that it accepts and should not. It does not ask whether a certificate was
+revoked. Here a request holds only the question, and a caller must not trust the text of a wiki anyway.
+
+It differs from the TypeScript bridge in these points:
+
+- It speaks TLS 1.3 only.
+- It does not follow a redirect from https to http.
+- It refuses an answer of more than 64 MiB, and asks 32 questions at once. More have to wait.
+- It opens a connection for each question. TypeScript keeps one open for the next.
+- Some texts for answers that are not JSON or have an odd form are its own.
 
 ## Measurements
 
@@ -249,21 +286,19 @@ have 4 MiB on both bridges, so a structure without repetition ends at about 650,
 
 ## Known limits
 
-- At most 32 tool calls wait for the game at once. Another 256 may queue. A sequence counts as one
-  call for as long as it runs, waits included.
-- A sequence goes on when its caller hangs up. The TypeScript bridge stops it.
-- Scans share the pack in the order they ask. The TypeScript bridge also shares fairly between
-  callers, limits how many scans run at once and stops when the caller hangs up.
 - Without managed players, `jobs` refuses jobs of kind `agent`, blueprints, and the operations `agent`
   and `build`. Its schema leaves them out. Events of managed players are ignored.
-- The TypeScript bridge refuses more than 8 MiB of waiting tasks. Here only their number is limited.
-- A call notices between its steps that the connection was lost. Within a step, only batches, jobs,
-  block writes, scans, builds, cameras and spawns do. Other steps with several tasks, such as
-  `get_location`, could end in the next world.
 - All callers have the same rights, so they can read each other's kept results and receipts, but not
-  snapshots. A controller names itself with `X-MCP-Controller-Id`. `X-MCP-Agent-Id` has no effect.
-- There is no `subscriptions/listen`, so the bridge does not promise to report changed lists. They
-  never change.
-- The `Mcp-Name` header is not compared with the body of the request.
-- Equal reads of a structure at the same time each go to the pack. TypeScript shares one.
+  snapshots. A controller names itself with `X-MCP-Controller-Id`.
+- Every call has a thread. There are eight more than `MCP_MAX_IN_FLIGHT`, or as many as the machine
+  allows. On a small one, further calls wait for a thread.
+- When one answer lets several calls go on, the order of their next tasks is open.
+- The TypeScript bridge refuses the eleventh large picture that waits to be drawn. This one draws it.
+- `/api/status` leaves out `performance`, which only measurements of the TypeScript bridge use.
+- JSON may have 128 levels. TypeScript reads deeper requests.
+- A `Host` header that is no valid address gives 403 or 400. TypeScript answers with an internal error.
+- A reply without a body names a media type, because the HTTP library always writes one.
+- When a client leaves a camera call for several players, the cameras of all of them are cleared.
+  TypeScript clears only the first.
+- `PACK_BIND_HOST` takes an IPv4 address or `localhost`.
 - State names that are not ASCII may come in another order. Minecraft has none.
