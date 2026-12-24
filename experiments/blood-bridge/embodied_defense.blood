@@ -1,0 +1,334 @@
+/// Defending itself: `src/controller/embodied/defense.ts`. The state is about what the player did and
+/// felt. No target is ever kept from one look to the next.
+namespace bridge.embodied
+
+const MOBS: [str; 7] = ["husk", "zombie", "zombie_villager", "drowned", "skeleton", "stray", "bogged"]
+
+/// The mob's plain name if it is one to defend against, or empty.
+fn mob_type(kind: str) -> str {
+    for mob in MOBS { if kind == mob || (kind.starts_with("minecraft:") && kind[10..] == mob) { return mob.clone() } }
+    ""
+}
+
+fn is_sword(kind: str) -> bool { bridge.goal.is_among(kind, ["minecraft:wooden_sword", "minecraft:stone_sword", "minecraft:iron_sword", "minecraft:golden_sword", "minecraft:diamond_sword", "minecraft:netherite_sword", "minecraft:copper_sword"]) }
+
+/// The turns of a search. The first only helps if the last view missed what is at eye level.
+const SWEEP: [f64; 6] = [0.0, 180.0, 65.0, 65.0, 100.0, 65.0]
+const SWEPT: u64 = 6
+
+/// At 50 degrees the outer row of the view meets the third level block on flat ground. At 45 it can
+/// miss it.
+const RETREAT_PITCH: f64 = 50.0
+
+/// For each way out: the turn to the next one if this one is blocked, and the turn back to the threat.
+const NEXT_WAYS: [f64; 3] = [-60.0, 120.0, 0.0]
+const WAYS_BACK: [f64; 3] = [180.0, -120.0, 120.0]
+
+@derive(Copy) struct Retreat { index: u64 = 0, steps: u64 = 0, was_rejected: bool = false, has_inspected: bool = false }
+
+/// The mobs close by, nearest first.
+struct Threats {
+    /// The mob under the crosshair, if it can be hit, or empty.
+    in_reach: str = ""
+    visible: Vec<Sighted> = []
+    creeper: Option<Sighted> = .None
+}
+
+fn Frame.threats(f: Frame) -> Threats {
+    let out = Threats {}
+    if f.aimed is .Some(e) && e.in_reach && e.distance <= 3.0 { out.in_reach = mob_type(e.kind) }
+    for e in f.visible { if e.distance <= 4.5 && (e.kind == "creeper" || mob_type(e.kind).len() > 0) { out.visible.push(e.clone()) } }
+    out.visible.sort_by({ a, b => bridge.goal.by_number(a.distance, b.distance) })
+    for e in out.visible { if e.kind == "creeper" { return Threats { in_reach: out.in_reach.clone(), creeper: .Some(e.clone()), visible: out.visible.clone() } } }
+    out
+}
+
+fn Threats.are_near(t: Threats) -> bool { t.in_reach.len() > 0 || t.visible.len() > 0 }
+
+pub fn Frame.has_threat(f: Frame) -> bool { f.threats().are_near() }
+
+/// A reflex.
+pub struct Response {
+    pub skill: str
+    pub command: Command
+    /// `flank`, `spread`, `cluster` or empty.
+    pub positioning: str = ""
+}
+
+/// What a reflex may do now, apart from what is seen.
+@derive(Copy) pub struct Footing {
+    /// Whether one short step forward is safe.
+    pub is_clear: bool = false
+    /// Whether the next strike can count already.
+    pub is_ready: bool = true
+    /// Whether there are actions and time left to move somewhere else.
+    pub has_room: bool = true
+}
+
+pub struct Defense {
+    is_proactive: bool = false
+    cursor: Option<f64> = .None
+    scan_index: u64 = SWEPT
+    search_yaw: Option<f64> = .None
+    retreat: Option<Retreat> = .None
+    is_blocked: bool = false
+    escapes: u64 = 0
+    has_turn_failed: bool = false
+    tracking: u64 = 0
+    /// The kind of mob that was struck last, or empty.
+    last_strike: str = ""
+    has_checked_reach: bool = false
+    recovers_view: bool = false
+    is_braced: bool = false
+    has_countered: bool = false
+    has_countered_late: bool = false
+    /// `check`, `return`, `spent` or empty.
+    positioning: str = ""
+    reverse_check: f64 = 180.0
+    calm_views: u64 = 0
+}
+
+pub fn Defense.new(is_proactive: bool) -> Defense { Defense { is_proactive } }
+
+fn Defense.is_moving_away(d: Defense) -> bool { d.positioning == "check" || d.positioning == "return" }
+
+/// Takes in a new view.
+fn Defense.observe(mut d: Defense, f: Frame) {
+    let health = f.health ?? 0.0
+    if health > 6.0 {
+        d.has_countered = false
+        d.has_countered_late = false
+    }
+    // A mob that is out of sight is forgotten. Only the first view without it can call for another
+    // pitch, and none for a strike.
+    d.recovers_view = false
+    if d.last_strike.len() > 0 && d.follow_up(f) is .None {
+        d.recovers_view = d.is_proactive && d.tracking < 3 && health > 6.0 && f.pitch.abs() > 25.0
+        d.last_strike = ""
+    }
+    let near = f.has_threat()
+    // A threat on the way that is looked at cancels the planned turn back.
+    if d.is_moving_away() && near { d.positioning = "spent" }
+    // Turning away hides a threat. It is over only once the player has looked back.
+    if d.retreat is .None && (d.is_blocked || d.escapes > 0 || d.positioning == "spent") {
+        if near { d.calm_views = 0 } else {
+            d.is_blocked = false
+            d.escapes = 0
+            d.calm_views += 1
+        }
+    }
+    // The first look can bring hits from before this run.
+    let previous = d.cursor
+    d.cursor = .Some(f.cursor)
+    d.search_yaw = .None
+    let .Some(seen) = previous else { return }
+    for e in f.events {
+        if e.id <= seen || e.kind != "damage" || e.amount <= 0.0 || (e.cause != "entityAttack" && e.cause != "projectile") { continue }
+        if d.scan_index == SWEPT { d.scan_index = if f.pitch.abs() > 25.0 { 0 } else { 1 } }
+        d.calm_views = 0
+        // Looks once against the push that was felt. A later hit may turn the next look, but it does
+        // not start the search again.
+        if e.push_yaw is .Some(push) { d.search_yaw = .Some(if push > 0.0 { push - 180.0 } else { push + 180.0 }) }
+    }
+    if d.calm_views >= 3 { d.positioning = "" }
+}
+
+/// The mob that was struck last, a little farther off. A push can carry it there. This may turn the
+/// view, but never lead to a strike.
+fn Defense.follow_up(d: Defense, f: Frame) -> Option<Sighted> {
+    if d.last_strike.len() == 0 || d.tracking >= 3 || (f.health ?? 0.0) <= 6.0 { return .None }
+    for e in f.visible { if e.distance <= 6.0 && mob_type(e.kind) == d.last_strike { return .Some(e.clone()) } }
+    .None
+}
+
+/// Whether to look once more because the mob that was struck is just out of reach and straight ahead.
+/// This is allowed once per strike.
+fn Defense.rechecks_reach(mut d: Defense, f: Frame) -> bool {
+    let .Some(aimed) = f.aimed else { return false }
+    if !d.is_proactive || d.has_checked_reach || d.last_strike.len() == 0 || d.scan_index != SWEPT { return false }
+    if aimed.in_reach || aimed.distance < 3.0 || aimed.distance > 3.5 || mob_type(aimed.kind) != d.last_strike { return false }
+    let near = f.threats()
+    if near.visible.len() == 0 { return false }
+    if mob_type(near.visible[0].kind) != d.last_strike || near.visible[0].distance < 3.0 || near.visible[0].yaw.abs() > 8.0 || (near.visible[0].pitch ?? 90.0).abs() > 12.0 { return false }
+    d.has_checked_reach = true
+    true
+}
+
+/// Whether the player is still in the air over a floor that looks good. Only a view from the ground may
+/// allow the step.
+fn Defense.awaits_landing(d: Defense, f: Frame) -> bool {
+    let is_leaving = if d.retreat is .Some(r) { !r.was_rejected && r.steps < 2 } else { false }
+    let sees_floor = if f.crosshair is .Some(hit) { hit.face == "Up" } else { false }
+    (d.positioning == "check" || is_leaving) && !d.has_turn_failed && f.on_ground == .Some(false) && sees_floor && f.aimed is .None && f.threats().visible.len() == 0
+}
+
+fn Frame.turn_to(f: Frame, yaw: f64, pitch: f64) -> Command { .Look { yaw, pitch: pitch - f.pitch } }
+
+fn respond(skill: str, move command: Command) -> Option<Response> { .Some(Response { skill: skill.clone(), command }) }
+
+/// The reflex that the view calls for, if any. Fails if there is no way out.
+fn Defense.next(d: Defense, f: Frame, on: Footing) -> Option<Response> fails { bridge.goal.Fault } {
+    let near = f.threats()
+    if d.has_turn_failed { fail fault("RETREAT_BLOCKED") }
+    let sees_floor = if f.crosshair is .Some(hit) { hit.face == "Up" } else { false }
+    let is_alone = near.visible.len() == 0
+    // Looks at one way out, goes only over a floor that is all in view, and faces the group again.
+    if d.is_moving_away() {
+        if d.positioning == "check" && on.is_clear && f.can_sprint() && sees_floor && f.aimed is .None && is_alone && !f.visible.any({ e => e.distance < 3.5 && e.yaw.abs() < 25.0 }) {
+            // To the side it takes more room until both sides are in view again.
+            return respond("reposition", .Move { forward: 1.0, strafe: .None, gait: "sprint", ms: if d.reverse_check.abs() == 90.0 { 450.0 } else { 350.0 } })
+        }
+        return respond("look_back", f.turn_to(d.reverse_check, 12.0))
+    }
+    if d.retreat is .Some(r) { return d.retreat_step(r, f, on.is_clear, is_alone) }
+    let bearings = [e.yaw for e in near.visible]
+    let (left, right) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for yaw in bearings {
+        left = bridge.goal.least(left, yaw)
+        right = bridge.goal.most(right, yaw)
+    }
+    let health = f.health ?? 0.0
+    let has_creeper = near.creeper is .Some(_)
+    if d.is_proactive && on.has_room && d.positioning.len() == 0 && d.escapes == 0 && !d.is_blocked && near.in_reach.len() == 0 && !has_creeper && health >= 14.0 && !is_alone {
+        // A push forward while a mob is close ahead can mean another one behind. Looks at the wider side.
+        if near.visible[0].distance <= 3.0 && d.search_yaw == .Some(180.0) {
+            return .Some(Response { skill: "check_position", positioning: "flank", command: f.turn_to(if near.visible[0].yaw > 0.0 { -90.0 } else { 90.0 }, RETREAT_PITCH) })
+        }
+        // After a strike even two mobs side by side can close in together. The gap is used while both
+        // are out of reach.
+        let is_spread = right - left >= 20.0
+        if near.visible.len() >= 2 && near.visible[0].distance >= 3.0 && (is_spread || (d.last_strike.len() > 0 && near.visible[0].distance >= 3.5)) {
+            let center = (left + right) / 2.0
+            return .Some(Response { skill: "check_position", positioning: if is_spread { "spread" } else { "cluster" }, command: f.turn_to(if center > 0.0 { center - 180.0 } else { center + 180.0 }, RETREAT_PITCH) })
+        }
+    }
+    if has_creeper || ((f.health ?? 20.0) <= 6.0 && near.are_near()) {
+        let middle = if near.creeper is .Some(e) { e.yaw } else if is_alone { 0.0 } else { (left + right) / 2.0 }
+        return .Some(d.escape(f, near, on.is_ready, middle)?)
+    }
+    if near.are_near() { d.fight(f, near) } else { d.search(f) }
+}
+
+/// The next step of a retreat that has begun.
+priv fn Defense.retreat_step(d: Defense, r: Retreat, f: Frame, is_clear: bool, is_alone: bool) -> Option<Response> {
+    if r.steps < 2 && !r.was_rejected && is_alone && f.aimed is .None {
+        // Moving can lift the view again. Then this way is looked at once more, because a floor out of
+        // view would pass for a blocked way.
+        if r.steps > 0 && !r.has_inspected && f.pitch < 30.0 { return respond("check_footing", f.turn_to(0.0, RETREAT_PITCH)) }
+        let is_wall = if f.crosshair is .Some(hit) { hit.face != "Up" && hit.distance < 3.5 } else { false }
+        if is_clear && !is_wall {
+            let runs = f.can_sprint()
+            return respond("retreat", .Move { forward: 1.0, strafe: .None, gait: if runs { "sprint" } else { "sneak" }, ms: if runs { 350.0 } else { 450.0 } })
+        }
+    }
+    if r.steps < 2 && r.index < 2 { return respond("check_retreat", f.turn_to(NEXT_WAYS[r.index], RETREAT_PITCH)) }
+    respond("look_back", f.turn_to(WAYS_BACK[r.index], 12.0))
+}
+
+/// A creeper is close, or the player is weak and a mob is near.
+fn Defense.escape(d: Defense, f: Frame, near: Threats, is_ready: bool, middle: f64) -> Response fails { bridge.goal.Fault } {
+    if d.is_blocked { fail fault("RETREAT_BLOCKED") }
+    let health = f.health ?? 0.0
+    let is_armed = if f.slots.find_index({ s => s.slot == f.selected_slot }) is .Some(i) { f.slots[i].count > 0.0 && is_sword(f.slots[i].kind) } else { false }
+    let can_counter = near.creeper is .None && is_ready && is_armed && near.in_reach.len() > 0
+    let stands = health >= 4.0 && f.on_ground == .Some(true)
+    // After both ways out one pursuer can already be under the crosshair. One strike is allowed then,
+    // but no turn and no chase.
+    if d.escapes >= 2 {
+        let around = 0u64
+        for e in f.visible { if e.distance <= 6.0 && (e.kind == "creeper" || mob_type(e.kind).len() > 0) { around += 1 } }
+        let is_duel = near.visible.len() > 0 && around == 1 && mob_type(near.visible[0].kind) == near.in_reach
+        if d.is_proactive && !d.has_countered_late && can_counter && stands && is_duel { return Response { skill: "retreat_counter", command: .Attack(near.in_reach.clone()) } }
+        fail fault("RETREAT_STALLED")
+    }
+    // Weak, the player never waits, changes items, chases or tries a failed strike again. A retreat can
+    // begin before the strike is ready. It is then kept for the first look back.
+    if can_counter && !d.has_countered && (d.escapes == 0 || (d.is_proactive && stands)) { return Response { skill: "counter", command: .Attack(near.in_reach.clone()) } }
+    // Away from the middle of the group, so that neither side leads towards the other.
+    Response { skill: "turn_away", command: f.turn_to(if middle > 0.0 { middle - 180.0 } else { middle + 180.0 }, RETREAT_PITCH) }
+}
+
+/// A mob is near and the player is well enough to fight it.
+fn Defense.fight(d: Defense, f: Frame, near: Threats) -> Option<Response> {
+    let has_nearest = near.visible.len() > 0
+    let is_out_of_reach = near.in_reach.len() == 0
+    // A push towards a mob far off can come from behind. That side goes first.
+    if is_out_of_reach && has_nearest && near.visible[0].distance > 3.0 && d.scan_index < SWEPT { if d.search_yaw is .Some(yaw) && yaw.abs() >= 135.0 { return respond("search_threat", f.turn_to(yaw, 28.0)) } }
+    let holds_sword = if f.slots.find_index({ s => s.slot == f.selected_slot }) is .Some(i) { is_sword(f.slots[i].kind) } else { false }
+    if !holds_sword { if f.slots.find_index({ s => s.count > 0.0 && is_sword(s.kind) }) is .Some(i) { return respond("ready_sword", .Equip { slot: f.slots[i].slot, hotbar: .None }) } }
+    if !is_out_of_reach { return respond("defend", .Attack(near.in_reach.clone())) }
+    // Only a few tries against a mob that does not come closer or is behind something.
+    if !has_nearest || d.tracking >= 3 { return .None }
+    let yaw = near.visible[0].yaw
+    if f.has_shield && !d.is_braced && yaw.abs() < 15.0 { return respond("brace", .Shield(550.0)) }
+    let pitch = if near.visible[0].pitch is .Some(p) { f.pitch + p } else if d.tracking % 2 == 1 { 28.0 } else { 12.0 }
+    respond("face_threat", f.turn_to(yaw, pitch))
+}
+
+/// No mob is near. Something may have struck the player, or got out of sight.
+fn Defense.search(d: Defense, f: Frame) -> Option<Response> {
+    if d.follow_up(f) is .Some(e) {
+        // One mob can vanish as another one strikes from the front. What is seen only goes first if the
+        // push fits it.
+        let fits = if d.search_yaw is .Some(yaw) { d.is_proactive && (e.yaw - yaw).abs() <= 30.0 } else { false }
+        if d.scan_index == SWEPT || fits { return respond("follow_threat", f.turn_to(e.yaw, if e.pitch is .Some(p) { f.pitch + p } else { 12.0 })) }
+    }
+    if d.scan_index < SWEPT { return respond("search_threat", f.turn_to(d.search_yaw ?? SWEEP[d.scan_index], 28.0)) }
+    if d.recovers_view { return respond("recover_view", f.turn_to(0.0, 15.0)) }
+    .None
+}
+
+/// A skill worked, whether it was a reflex or not.
+fn Defense.completed(mut d: Defense, skill: str, command: Command) {
+    d.recovers_view = false
+    if skill == "counter" || skill == "retreat_counter" { d.has_countered = true }
+    if skill == "retreat_counter" { d.has_countered_late = true }
+    if command is .Attack(mob) && skill == "defend" {
+        d.has_checked_reach = false
+        d.last_strike = mob.clone()
+    } else if skill != "face_threat" && skill != "follow_threat" { d.last_strike = "" }
+    d.tracking = if bridge.goal.is_among(skill, ["face_threat", "follow_threat", "brace"]) { d.tracking + 1 } else { 0 }
+    d.is_braced = skill == "brace" || (d.is_braced && skill == "face_threat")
+    if skill == "search_threat" { d.scan_index += 1 }
+    if bridge.goal.is_among(skill, ["defend", "counter", "retreat_counter", "face_threat", "follow_threat", "brace", "turn_away", "check_position", "look_back"]) { d.scan_index = SWEPT }
+    if skill == "check_position" {
+        d.positioning = "check"
+        d.reverse_check = if command is .Look { yaw, .. } { -yaw } else { 180.0 }
+        d.calm_views = 0
+    }
+    if skill == "reposition" {
+        d.positioning = "return"
+        d.reverse_check = 180.0
+    }
+    if skill == "look_back" && d.positioning.len() > 0 && d.retreat is .None { d.positioning = "spent" }
+    if skill == "turn_away" { d.retreat = .Some(Retreat {}) }
+    let .Some(r) = d.retreat else { return }
+    match skill {
+        "check_retreat" => {
+            r.index += 1
+            r.was_rejected = false
+        },
+        "retreat" => r.steps += 1,
+        "check_footing" => r.has_inspected = true,
+        "look_back" => {
+            d.is_blocked = r.steps == 0
+            d.escapes += 1
+            d.retreat = .None
+            return
+        },
+        _ => {},
+    }
+    d.retreat = .Some(r)
+}
+
+/// A skill was refused.
+fn Defense.failed(mut d: Defense, skill: str) {
+    d.recovers_view = false
+    d.last_strike = ""
+    if skill == "reposition" { d.positioning = "return" }
+    if skill == "counter" || skill == "retreat_counter" { d.has_countered = true }
+    if skill == "retreat_counter" { d.has_countered_late = true }
+    if skill == "retreat" { if d.retreat is .Some(r) { d.retreat = .Some(Retreat { was_rejected: true, ..r }) } }
+    // Without the turn nobody knows where the player looks.
+    if bridge.goal.is_among(skill, ["turn_away", "check_position", "check_retreat", "check_footing", "look_back"]) { d.has_turn_failed = true }
+}

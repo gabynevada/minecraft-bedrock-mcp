@@ -1,0 +1,255 @@
+/// What a player remembers from run to run: `src/controller/embodied/memory.ts`. Every direction in it
+/// says where something was when it was seen, never where to go now.
+namespace bridge.embodied
+
+pub struct Episode { pub at: f64, pub skill: str, pub result: str }
+
+pub struct Sighting { pub at: f64, pub block: str, pub yaw: f64, pub distance: f64 }
+
+pub struct Met {
+    pub name: str
+    pub at: f64
+    pub yaw: f64
+    pub distance: f64
+    /// Whether it came from the file. TypeScript then lists its members in another order.
+    is_old: bool = false
+}
+
+pub struct Remark { pub at: f64, pub from: str, pub message: str }
+
+pub struct Experience { pub skill: str, pub completed: f64 = 0.0, pub failed: f64 = 0.0 }
+
+pub struct Memory {
+    pub episodes: Vec<Episode> = []
+    pub sightings: Vec<Sighting> = []
+    pub people: Vec<Met> = []
+    pub conversations: Vec<Remark> = []
+    pub experience: Vec<Experience> = []
+    /// Whether it came from a file, for the order of the members.
+    is_old: bool = false
+}
+
+const MAX_EPISODES: u64 = 16
+const MAX_SIGHTINGS: u64 = 12
+const MAX_PEOPLE: u64 = 12
+const MAX_REMARKS: u64 = 8
+const MAX_EXPERIENCE: u64 = 32
+
+/// Drops the oldest until there is room for one more.
+fn make_room<T>(mut list: Vec<T>, most: u64) { if list.len() >= most { list.drop_front(list.len() + 1 - most) } }
+
+/// Whether the player remembers this kind of block.
+fn is_landmark(block: str) -> bool {
+    let name = plain_name(block)
+    bridge.goal.is_among(name, ["oak_log", "water", "crafting_table", "oak_planks", "lava", "fire", "cactus", "magma", "campfire", "powder_snow", "ladder"]) || is_fence_gate(name) || is_word_with(name, "_door") || is_word_with(name, "_stairs")
+}
+
+/// Notes who and what is in sight, and what was said.
+fn Memory.remember(mut m: Memory, f: Frame, now: f64) {
+    let people = f.players()
+    people.truncate(MAX_PEOPLE)
+    people.reverse()
+    for p in people {
+        m.people.retain({ e => !same_name(e.name, p.name) })
+        make_room(mut m.people, MAX_PEOPLE)
+        m.people.push(Met { name: p.name.clone(), at: now, yaw: p.yaw, distance: p.distance })
+    }
+    let nearest: Vec<u64> = []
+    for i in 0..f.blocks.len() {
+        let b = f.blocks[i]
+        if !is_landmark(b.kind) { continue }
+        if nearest.find_index({ n => f.blocks[n].kind == b.kind }) is .Some(at) { if b.distance < f.blocks[nearest[at]].distance { nearest[at] = i } } else { nearest.push(i) }
+    }
+    for i in nearest {
+        let latest: Option<f64> = .None
+        for s in m.sightings { if s.block == f.blocks[i].kind { latest = .Some(s.at) } }
+        if latest is .Some(at) && now - at < 30000.0 { continue }
+        make_room(mut m.sightings, MAX_SIGHTINGS)
+        m.sightings.push(Sighting { at: now, block: f.blocks[i].kind.clone(), yaw: f.blocks[i].yaw, distance: f.blocks[i].distance })
+    }
+    for e in f.events {
+        if e.kind != "chat" || m.conversations.any({ c => c.from == e.from && c.message == e.message && now - c.at < 60000.0 }) { continue }
+        make_room(mut m.conversations, MAX_REMARKS)
+        m.conversations.push(Remark { at: now, from: e.from.clone(), message: e.message.clone() })
+    }
+}
+
+/// Notes what became of a skill. `unknown` stands in the file while it runs.
+fn Memory.record(mut m: Memory, skill: str, result: str, now: f64) {
+    make_room(mut m.episodes, MAX_EPISODES)
+    m.episodes.push(Episode { at: now, skill: skill.clone(), result: result.clone() })
+    if result == "unknown" { return }
+    if m.experience.find_index({ e => e.skill == skill }) is .None {
+        make_room(mut m.experience, MAX_EXPERIENCE)
+        m.experience.push(Experience { skill: skill.clone() })
+    }
+    for e in mut m.experience { if e.skill == skill { if result == "completed" { e.completed += 1.0 } else { e.failed += 1.0 } } }
+}
+
+fn Memory.is_unsure(m: Memory) -> bool { m.episodes.len() > 0 && m.episodes[m.episodes.len() - 1].result == "unknown" }
+
+/// Whether one of the last few skills was this one.
+fn Memory.did_lately(m: Memory, skill: str, few: u64) -> bool {
+    for i in 0..m.episodes.len() { if i + few >= m.episodes.len() && m.episodes[i].skill == skill { return true } }
+    false
+}
+
+/// One person. The file always has the order of old ones.
+fn Met.json(e: Met, is_old: bool) -> str {
+    let out: str = "{"
+    bridge.goal.add_text(mut out, "name", e.name)
+    if is_old { bridge.goal.add_number(mut out, "at", e.at) }
+    bridge.goal.add_number(mut out, "yaw", e.yaw)
+    bridge.goal.add_number(mut out, "distance", e.distance)
+    if !is_old { bridge.goal.add_number(mut out, "at", e.at) }
+    "$out}"
+}
+
+/// The parts as JSON lists: episodes, sightings, conversations and experience.
+fn Memory.lists(m: Memory) -> (str, str, str, str) {
+    let episodes = ["{\"at\":${bridge.json_number(e.at)},\"skill\":${bridge.goal.quote(e.skill)},\"result\":\"${e.result}\"}" for e in m.episodes]
+    let sightings = ["{\"at\":${bridge.json_number(s.at)},\"block\":${bridge.goal.quote(s.block)},\"yaw\":${bridge.json_number(s.yaw)},\"distance\":${bridge.json_number(s.distance)}}" for s in m.sightings]
+    let remarks = ["{\"at\":${bridge.json_number(c.at)},\"from\":${bridge.goal.quote(c.from)},\"message\":${bridge.goal.quote(c.message)}}" for c in m.conversations]
+    let experience = ["{\"skill\":${bridge.goal.quote(e.skill)},\"completed\":${bridge.json_number(e.completed)},\"failed\":${bridge.json_number(e.failed)}}" for e in m.experience]
+    (joined(episodes), joined(sightings), joined(remarks), joined(experience))
+}
+
+/// The memory for the decision service. What was said is left out unless the player may talk.
+fn Memory.history(m: Memory, hears: bool) -> str {
+    let (episodes, sightings, remarks, experience) = m.lists()
+    let people = joined([e.json(e.is_old) for e in m.people])
+    if !hears { remarks = "[]" }
+    let middle = if m.is_old { "\"people\":$people,\"conversations\":$remarks" } else { "\"conversations\":$remarks,\"people\":$people" }
+    "{\"version\":1,\"episodes\":$episodes,\"sightings\":$sightings,$middle,\"experience\":$experience}"
+}
+
+/// The text for the file. Fails for what could not be read again.
+pub fn Memory.file_text(m: Memory) -> str fails { bridge.goal.Fault } {
+    if m.people.any({ e => e.distance < 0.0 }) || m.sightings.any({ s => bridge.is_longer(s.block, 128) }) { fail fault("") }
+    let (episodes, sightings, remarks, experience) = m.lists()
+    "{\"version\":1,\"episodes\":$episodes,\"sightings\":$sightings,\"people\":${joined([e.json(true) for e in m.people])},\"conversations\":$remarks,\"experience\":$experience}"
+}
+
+/// Reads one item of a list, which must have just these members.
+fn check_members(n: std.json.DocNode, names: [str]) fails { std.json.Bad } {
+    if !n.is_object() { fail refuse("item") }
+    let it = n.fields()
+    while it.next(n) is .Some(f) { if !bridge.goal.is_among(std.text.from_utf8_lossy(f.key()), names) { fail refuse("item") } }
+}
+
+/// Reads the text of a file.
+pub fn Memory.read(text: [u8]) -> Memory fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(bridge.goal.tidy(text)?)?
+    let n = doc.root()
+    check_members(n, ["version", "episodes", "sightings", "people", "conversations", "experience"])?
+    if number_at(n, "version", 1.0, 1.0)? != 1.0 { fail refuse("version") }
+    let m = Memory { is_old: true }
+    let episodes = list_at(n, "episodes", MAX_EPISODES)?
+    let it = episodes.elems()
+    while it.next(episodes) is .Some(e) {
+        check_members(e, ["at", "skill", "result"])?
+        let result = text_at(e, "result")?
+        if !bridge.goal.is_among(result, ["completed", "failed", "unknown"]) { fail refuse("result") }
+        m.episodes.push(Episode { at: count_at(e, "at", SAFE)?, skill: short_at(e, "skill", 48)?, result })
+    }
+    let sightings = list_at(n, "sightings", MAX_SIGHTINGS)?
+    let each = sightings.elems()
+    while each.next(sightings) is .Some(s) {
+        check_members(s, ["at", "block", "yaw", "distance"])?
+        m.sightings.push(Sighting { at: count_at(s, "at", SAFE)?, block: short_at(s, "block", 128)?, yaw: number_at(s, "yaw", -ANY, ANY)?, distance: number_at(s, "distance", -ANY, ANY)? })
+    }
+    if n.get("people") is .Some(_) {
+        let people = list_at(n, "people", MAX_PEOPLE)?
+        let every = people.elems()
+        while every.next(people) is .Some(p) {
+            check_members(p, ["name", "at", "yaw", "distance"])?
+            let name = text_at(p, "name")?
+            if !is_player_name(name) { fail refuse("name") }
+            m.people.push(Met { name, at: count_at(p, "at", SAFE)?, yaw: number_at(p, "yaw", -180.0, 180.0)?, distance: number_at(p, "distance", 0.0, ANY)?, is_old: true })
+        }
+    }
+    let remarks = list_at(n, "conversations", MAX_REMARKS)?
+    let all = remarks.elems()
+    while all.next(remarks) is .Some(c) {
+        check_members(c, ["at", "from", "message"])?
+        m.conversations.push(Remark { at: count_at(c, "at", SAFE)?, from: short_at(c, "from", 160)?, message: short_at(c, "message", 160)? })
+    }
+    let experience = list_at(n, "experience", MAX_EXPERIENCE)?
+    let some = experience.elems()
+    while some.next(experience) is .Some(e) {
+        check_members(e, ["skill", "completed", "failed"])?
+        m.experience.push(Experience { skill: short_at(e, "skill", 48)?, completed: count_at(e, "completed", SAFE)?, failed: count_at(e, "failed", SAFE)? })
+    }
+    m
+}
+
+// ── The file ───────────────────────────────────────────────────────────────
+
+/// Where a player's memory is kept.
+pub struct MemoryFile { dir: str, name: str }
+
+fn hex_digest(text: str) -> str {
+    let out: str = ""
+    for byte in std.crypto.sha256(text) { out.push(bridge.hex_byte(byte)) }
+    out
+}
+
+/// The file of a player that the bridge hosts.
+pub fn MemoryFile.hosted(dir: str, agent_id: str) -> MemoryFile { MemoryFile { dir: dir.clone(), name: "hosted-${hex_digest(agent_id)}.json" } }
+
+/// The file of a player that has a token of its own. Another token starts afresh. `url` must be written
+/// as `new URL(url).href` gives it.
+pub fn MemoryFile.owned(dir: str, url: str, token: str) -> MemoryFile { MemoryFile { dir: dir.clone(), name: "${hex_digest("[${bridge.goal.quote(url)},${bridge.goal.quote(token)}]")}.json" } }
+
+pub fn MemoryFile.path(f: MemoryFile) -> str { "${f.dir}/${f.name}" }
+
+/// The memory from the file, or an empty one if there is no file. Fails if the file is damaged, because
+/// starting afresh would lose what it says about an action that nobody checked.
+pub fn MemoryFile.load(f: MemoryFile) -> Memory needs { std.sys.Fs } fails { bridge.goal.Fault } {
+    let bytes = std.sys.Fs.read(f.path()) catch { std.sys.IoError { kind, .. } => if kind is .NotFound { return Memory {} } else { fail fault("PLAYER_MEMORY_UNREADABLE") } }
+    Memory.read(bytes) catch { std.json.Bad { .. } => fail fault("PLAYER_MEMORY_UNREADABLE") }
+}
+
+/// Replaces the file. Nobody ever sees half of it, and nobody but its owner can read it.
+pub fn MemoryFile.save(f: MemoryFile, text: str) needs { std.sys.Fs, std.sys.Random } fails { bridge.goal.Fault } {
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail fault("") }
+    f.replace(text, "${f.path()}.${id.text()}") catch { std.sys.IoError { .. } => fail fault("") }
+}
+
+fn MemoryFile.replace(f: MemoryFile, text: str, temp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private_dirs(f.dir)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+    let wrote = try { std.sys.Fs.write_all(fd, text)? }
+    std.sys.Fs.close_quiet(move fd)
+    let moved: Result<(), std.sys.IoError> = if wrote is .Ok(_) { try { std.sys.Fs.rename(temp, f.path())? } } else { wrote }
+    if moved is .Err(why) {
+        if std.sys.Fs.exists(temp)? { std.sys.Fs.remove(temp)? }
+        fail why
+    }
+}
+
+/// Makes a directory and those above it, for their owner only. Those that are there stay as they are.
+fn make_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => {
+                let above = std.path.OsPath.from_str(dir).parent() ?? fail std.sys.IoError { kind, path }
+                make_private_dirs(std.text.from_utf8_lossy(above))?
+                make_private_dirs(dir)?
+            },
+            // Something is there. If it is no directory, opening a file in it will say so.
+            .Exists => {},
+            _ => fail std.sys.IoError { kind, path },
+        },
+    }
+}
+
+/// Forgets everything.
+pub fn MemoryFile.remove(f: MemoryFile) needs { std.sys.Fs } fails { bridge.goal.Fault } {
+    let path = f.path()
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail fault("") }) { return }
+    // What is there may be a directory, and `remove` would take an empty one away.
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail fault("") }
+    if stat.kind is .Dir { fail fault("") }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail fault("") }
+}

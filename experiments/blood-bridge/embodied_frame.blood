@@ -1,0 +1,508 @@
+/// What an embodied agent sees and does: the answers of the player tools, checked as strictly as in
+/// `src/controller/embodied/transport.ts`, and the commands for them.
+///
+/// The files of this namespace port `src/controller/embodied/`, except the service that owns the runs.
+/// They do no input or output, except `embodied_memory.blood`. `embodied_run.blood` puts them together.
+namespace bridge.embodied
+
+/// How old a view may be when an action rests on it.
+const VIEW_WINDOW_MS: f64 = bridge.goal.OBSERVATION_WINDOW_MS
+
+/// A block, as seen from the player's eyes. The angles are relative to where the player looks.
+pub struct Block {
+    pub kind: str = ""
+    pub face: str = ""
+    pub step_height: Option<f64> = .None
+    pub open: Option<bool> = .None
+    pub panel_clearance: Option<f64> = .None
+    pub panel_turn: Option<f64> = .None
+    pub distance: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    /// Only for the block under the crosshair.
+    pub in_range: bool = false
+}
+
+/// The entity under the crosshair.
+pub struct Aimed { pub kind: str, pub distance: f64, pub in_reach: bool }
+
+pub struct Sighted { pub kind: str = "", pub name: Option<str> = .None, pub distance: f64 = 0.0, pub yaw: f64 = 0.0, pub pitch: Option<f64> = .None }
+
+/// Something that the player heard or felt.
+pub struct Sense {
+    pub id: f64 = 0.0
+    /// `chat`, `damage`, `block_place` or `block_break`.
+    pub kind: str = ""
+    pub from: str = ""
+    pub message: str = ""
+    pub amount: f64 = 0.0
+    pub cause: str = ""
+    pub push_yaw: Option<f64> = .None
+    json: str = "{}"
+}
+
+pub struct Stack { pub slot: f64, pub kind: str, pub count: f64 }
+
+/// One look: the view and the inventory of the same moment.
+pub struct Frame {
+    pub name: str = ""
+    pub lifecycle: str = "alive"
+    /// The state of the last action, or empty, and how far it moved the player.
+    pub acting: str = ""
+    pub moved: Option<f64> = .None
+    pub health: Option<f64> = .None
+    pub hunger: Option<f64> = .None
+    pub pitch: f64 = 0.0
+    pub on_ground: Option<bool> = .None
+    pub is_level: bool = false
+    pub floor: Vec<str> = []
+    pub has_shield: bool = false
+    pub crosshair: Option<Block> = .None
+    pub aimed: Option<Aimed> = .None
+    pub blocks: Vec<Block> = []
+    pub visible: Vec<Sighted> = []
+    pub events: Vec<Sense> = []
+    pub cursor: f64 = 0.0
+    pub selected_slot: f64 = 0.0
+    pub slots: Vec<Stack> = []
+    /// The JSON of the view up to its events, and of the inventory.
+    head: str = "{"
+    inventory: str = "{}"
+    /// JSON of parts that are compared with those of another view.
+    crosshair_json: str = "null"
+    aimed_json: str = "null"
+    scene: str = ""
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+fn refuse(name: str) -> std.json.Bad { bridge.goal.absent(name) }
+
+/// A number that is there and is within limits.
+fn number_at(n: std.json.DocNode, name: str, low: f64, high: f64) -> f64 fails { std.json.Bad } {
+    let x = (n.get(name) ?? fail refuse(name)).as_f64() ?? fail refuse(name)
+    if x >= low && x <= high { x } else { fail refuse(name) }
+}
+
+/// A number that may be missing, but not null.
+fn number_if(n: std.json.DocNode, name: str, low: f64, high: f64) -> Option<f64> fails { std.json.Bad } {
+    if n.get(name) is .None { .None } else { .Some(number_at(n, name, low, high)?) }
+}
+
+fn count_at(n: std.json.DocNode, name: str, most: f64) -> f64 fails { std.json.Bad } {
+    let x = number_at(n, name, 0.0, most)?
+    if std.f64.trunc(x) == x { x } else { fail refuse(name) }
+}
+
+fn text_at(n: std.json.DocNode, name: str) -> str fails { std.json.Bad } { (n.get(name) ?? fail refuse(name)).as_str() ?? fail refuse(name) }
+
+/// A text of at most `most` characters.
+fn short_at(n: std.json.DocNode, name: str, most: u64) -> str fails { std.json.Bad } {
+    let text = text_at(n, name)?
+    if bridge.is_longer(text, most) { fail refuse(name) }
+    text
+}
+
+fn flag_at(n: std.json.DocNode, name: str) -> bool fails { std.json.Bad } { (n.get(name) ?? fail refuse(name)).as_bool() ?? fail refuse(name) }
+
+fn flag_if(n: std.json.DocNode, name: str) -> Option<bool> fails { std.json.Bad } { if n.get(name) is .None { .None } else { .Some(flag_at(n, name)?) } }
+
+/// A list of at most `most` items.
+fn list_at(n: std.json.DocNode, name: str, most: u64) -> std.json.DocNode from { n } fails { std.json.Bad } {
+    let list = n.get(name) ?? fail refuse(name)
+    if list.is_array() && list.len() <= most { list } else { fail refuse(name) }
+}
+
+const ANY: f64 = std.f64.MAX
+const SAFE: f64 = 9007199254740991.0
+const NO_LIMIT: u64 = std.u64.MAX
+
+fn read_block(n: std.json.DocNode, aimed: bool) -> Block fails { std.json.Bad } {
+    if !n.is_object() { fail refuse("block") }
+    Block {
+        kind: text_at(n, "block")?
+        face: text_at(n, "face")?
+        step_height: number_if(n, "step_height", -ANY, ANY)?
+        open: flag_if(n, "open")?
+        panel_clearance: number_if(n, "panel_clearance", 0.0, ANY)?
+        panel_turn: number_if(n, "panel_turn", -90.0, 90.0)?
+        distance: number_at(n, "distance", 0.0, ANY)?
+        yaw: number_at(n, "yaw", -180.0, 180.0)?
+        pitch: number_at(n, "pitch", -180.0, 180.0)?
+        in_range: if aimed { flag_at(n, "in_range")? } else { false }
+    }
+}
+
+fn Block.json(b: Block, aimed: bool) -> str {
+    let out: str = "{"
+    bridge.goal.add_text(mut out, "block", b.kind)
+    bridge.goal.add_text(mut out, "face", b.face)
+    bridge.goal.add_maybe(mut out, "step_height", b.step_height)
+    if b.open is .Some(open) { bridge.goal.add_flag(mut out, "open", open) }
+    bridge.goal.add_maybe(mut out, "panel_clearance", b.panel_clearance)
+    bridge.goal.add_maybe(mut out, "panel_turn", b.panel_turn)
+    bridge.goal.add_number(mut out, "distance", b.distance)
+    bridge.goal.add_number(mut out, "yaw", b.yaw)
+    bridge.goal.add_number(mut out, "pitch", b.pitch)
+    if aimed { bridge.goal.add_flag(mut out, "in_range", b.in_range) }
+    "$out}"
+}
+
+fn read_sighted(n: std.json.DocNode) -> Sighted fails { std.json.Bad } {
+    if !n.is_object() { fail refuse("visible") }
+    Sighted {
+        kind: text_at(n, "type")?
+        name: if n.get("name") is .None { .None } else { .Some(text_at(n, "name")?) }
+        distance: number_at(n, "distance", -ANY, ANY)?
+        yaw: number_at(n, "yaw", -180.0, 180.0)?
+        pitch: number_if(n, "pitch", -180.0, 180.0)?
+    }
+}
+
+fn Sighted.json(e: Sighted) -> str {
+    let out: str = "{"
+    bridge.goal.add_text(mut out, "type", e.kind)
+    if e.name is .Some(name) { bridge.goal.add_text(mut out, "name", name) }
+    bridge.goal.add_number(mut out, "distance", e.distance)
+    bridge.goal.add_number(mut out, "yaw", e.yaw)
+    bridge.goal.add_maybe(mut out, "pitch", e.pitch)
+    "$out}"
+}
+
+/// Whether the number is a multiple of 45, as far as doubles can tell.
+fn is_eighth(x: f64) -> bool {
+    let ratio = x / 45.0
+    (ratio - bridge.render.js_round(ratio)).abs() < 4.0 * std.f64.EPSILON * bridge.goal.most(ratio.abs(), 1.0)
+}
+
+fn read_sense(n: std.json.DocNode) -> Sense fails { std.json.Bad } {
+    if !n.is_object() { fail refuse("events") }
+    let s = Sense { kind: text_at(n, "kind")?, id: count_at(n, "id", SAFE)? }
+    let out: str = "{"
+    bridge.goal.add_number(mut out, "id", s.id)
+    bridge.goal.add_text(mut out, "kind", s.kind)
+    match s.kind {
+        "chat" => {
+            s.from = short_at(n, "from", 160)?
+            s.message = short_at(n, "message", 160)?
+            bridge.goal.add_text(mut out, "from", s.from)
+            bridge.goal.add_text(mut out, "message", s.message)
+        },
+        "damage" => {
+            s.amount = number_at(n, "amount", -ANY, ANY)?
+            s.cause = text_at(n, "cause")?
+            s.push_yaw = number_if(n, "push_yaw", -180.0, 180.0)?
+            if !is_eighth(s.push_yaw ?? 0.0) { fail refuse("push_yaw") }
+            bridge.goal.add_number(mut out, "amount", s.amount)
+            bridge.goal.add_text(mut out, "cause", s.cause)
+            bridge.goal.add_maybe(mut out, "push_yaw", s.push_yaw)
+        },
+        "block_place" | "block_break" => {
+            let side = text_at(n, "direction")?
+            if !bridge.goal.is_among(side, ["front", "back", "left", "right"]) { fail refuse("direction") }
+            bridge.goal.add_text(mut out, "direction", side)
+        },
+        _ => fail refuse("kind"),
+    }
+    s.json = "$out}"
+    s
+}
+
+/// The state of the last action, or empty for none, and how far it moved the player.
+fn read_action(n: std.json.DocNode) -> (str, Option<f64>) fails { std.json.Bad } {
+    let action = n.get("action") ?? fail refuse("action")
+    if action.is_null() { return ("", .None) }
+    if !action.is_object() { fail refuse("action") }
+    let moved = number_if(action, "moved", 0.0, ANY)?
+    let state = text_at(action, "state")?
+    if !bridge.goal.is_among(state, ["completed", "failed", "cancelled", "running", "queued"]) { fail refuse("state") }
+    (state, moved)
+}
+
+fn joined(parts: Vec<str>) -> str { bridge.goal.list_json(parts) }
+
+/// Reads what `observe` says, or the view that comes with an action. Other members are left out: they
+/// may not reach the decision service.
+fn read_frame(n: std.json.DocNode) -> Frame fails { std.json.Bad } {
+    if !n.is_object() { fail refuse("view") }
+    let (acting, moved) = read_action(n)?
+    let f = Frame {
+        name: text_at(n, "name")?
+        lifecycle: text_at(n, "lifecycle")?
+        acting
+        moved
+        health: number_if(n, "health", -ANY, ANY)?
+        hunger: number_if(n, "hunger", -ANY, ANY)?
+        pitch: number_at(n, "pitch", -90.0, 90.0)?
+        on_ground: flag_if(n, "on_ground")?
+        cursor: count_at(n, "cursor", SAFE)?
+    }
+    if f.name.len() == 0 || !bridge.goal.is_among(f.lifecycle, ["alive", "dead", "absent"]) { fail refuse("name") }
+    let out: str = "{"
+    let action: str = "null"
+    if f.acting.len() > 0 {
+        action = "{"
+        bridge.goal.add_maybe(mut action, "moved", f.moved)
+        bridge.goal.add_text(mut action, "state", f.acting)
+        action.push("}")
+    }
+    bridge.goal.add(mut out, "action", action)
+    bridge.goal.add_text(mut out, "name", f.name)
+    bridge.goal.add_text(mut out, "lifecycle", f.lifecycle)
+    bridge.goal.add_maybe(mut out, "health", f.health)
+    bridge.goal.add_maybe(mut out, "hunger", f.hunger)
+    bridge.goal.add_number(mut out, "pitch", f.pitch)
+    if f.on_ground is .Some(on) { bridge.goal.add_flag(mut out, "on_ground", on) }
+    if flag_if(n, "level_walk_ahead")? is .Some(level) {
+        f.is_level = level
+        bridge.goal.add_flag(mut out, "level_walk_ahead", level)
+    }
+    if n.get("visible_floor_ahead") is .Some(_) {
+        let list = list_at(n, "visible_floor_ahead", NO_LIMIT)?
+        let it = list.elems()
+        while it.next(list) is .Some(item) { f.floor.push(item.as_str() ?? fail refuse("visible_floor_ahead")) }
+        bridge.goal.add(mut out, "visible_floor_ahead", bridge.goal.texts_json(f.floor))
+    }
+    if flag_if(n, "shield_equipped")? is .Some(shield) {
+        f.has_shield = shield
+        bridge.goal.add_flag(mut out, "shield_equipped", shield)
+    }
+    let crosshair = n.get("crosshair") ?? fail refuse("crosshair")
+    if !crosshair.is_null() {
+        let b = read_block(crosshair, true)?
+        f.crosshair_json = b.json(true)
+        f.crosshair = .Some(move b)
+    }
+    bridge.goal.add(mut out, "crosshair", f.crosshair_json)
+    let aimed = n.get("crosshair_entity") ?? fail refuse("crosshair_entity")
+    if !aimed.is_null() {
+        if !aimed.is_object() { fail refuse("crosshair_entity") }
+        let e = Aimed { kind: text_at(aimed, "type")?, distance: number_at(aimed, "distance", -ANY, ANY)?, in_reach: flag_at(aimed, "in_reach")? }
+        f.aimed_json = "{\"type\":${bridge.goal.quote(e.kind)},\"distance\":${bridge.json_number(e.distance)},\"in_reach\":${e.in_reach}}"
+        f.aimed = .Some(move e)
+    }
+    bridge.goal.add(mut out, "crosshair_entity", f.aimed_json)
+    let blocks = list_at(n, "blocks", NO_LIMIT)?
+    let block_parts: Vec<str> = []
+    let it = blocks.elems()
+    while it.next(blocks) is .Some(item) {
+        let b = read_block(item, false)?
+        block_parts.push(b.json(false))
+        f.blocks.push(move b)
+    }
+    bridge.goal.add(mut out, "blocks", joined(block_parts))
+    let visible = list_at(n, "visible", NO_LIMIT)?
+    let visible_parts: Vec<str> = []
+    let each = visible.elems()
+    while each.next(visible) is .Some(item) {
+        let e = read_sighted(item)?
+        visible_parts.push(e.json())
+        f.visible.push(move e)
+    }
+    bridge.goal.add(mut out, "visible", joined(visible_parts))
+    let ground: str = if f.on_ground is .Some(on) { bridge.goal.flag_text(on) } else { "null" }
+    f.scene = "${bridge.goal.quote(f.name)},${f.lifecycle},$ground,${bridge.json_number(f.pitch)},${f.crosshair_json},${f.aimed_json},${joined(block_parts)},${joined(visible_parts)}"
+    f.head = out
+    let events = list_at(n, "events", 12)?
+    let every = events.elems()
+    while every.next(events) is .Some(item) { f.events.push(read_sense(item)?) }
+    read_belongings(mut f, n.get("inventory") ?? fail refuse("inventory"))?
+    f
+}
+
+fn read_belongings(mut f: Frame, n: std.json.DocNode) fails { std.json.Bad } {
+    if !n.is_object() { fail refuse("inventory") }
+    f.selected_slot = count_at(n, "selected_slot", 8.0)?
+    let slots = list_at(n, "slots", 36)?
+    let parts: Vec<str> = []
+    let it = slots.elems()
+    while it.next(slots) is .Some(item) {
+        if !item.is_object() { fail refuse("slots") }
+        let s = Stack { slot: count_at(item, "slot", 35.0)?, kind: text_at(item, "type")?, count: count_at(item, "count", SAFE)? }
+        parts.push("{\"slot\":${bridge.json_number(s.slot)},\"type\":${bridge.goal.quote(s.kind)},\"count\":${bridge.json_number(s.count)}}")
+        f.slots.push(move s)
+    }
+    f.inventory = "{\"selected_slot\":${bridge.json_number(f.selected_slot)},\"slots\":${joined(parts)}}"
+}
+
+/// The frame as the decision service gets it.
+pub fn Frame.json(f: Frame) -> str {
+    let events = joined([e.json.clone() for e in f.events])
+    "{\"view\":${f.head},\"events\":$events,\"cursor\":${bridge.json_number(f.cursor)}},\"inventory\":${f.inventory}}"
+}
+
+pub fn Frame.read(json: str) -> Frame fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(json)?
+    read_frame(doc.root())?
+}
+
+// ── Commands ───────────────────────────────────────────────────────────────
+
+/// What the player shall do. Nothing here names a place or picks an entity.
+pub enum Command {
+    Look { yaw: f64, pitch: f64 },
+    Move { forward: f64, strafe: Option<f64>, gait: str, ms: f64 },
+    Craft(str),
+    Equip { slot: f64, hotbar: Option<f64> },
+    Chat(str),
+    Wait { after: f64, ms: f64 },
+    Place { jump: bool },
+    Attack(str),
+    Shield(f64),
+    /// Operates the block under the crosshair if it is this one, and closed where that is asked.
+    Operate { block: str, closed: bool },
+    /// Interacts with the entity under the crosshair if it is of this type.
+    Meet(str),
+    Mine,
+    Use,
+    Jump,
+}
+
+/// The name of the player tool.
+pub fn Command.tool(c: Command) -> str {
+    match c {
+        .Look { .. } => "look",
+        .Move { .. } => "move",
+        .Craft(_) => "craft",
+        .Equip { .. } => "equip",
+        .Chat(_) => "chat",
+        .Wait { .. } => "wait",
+        .Place { .. } => "place",
+        .Attack(_) => "attack",
+        .Shield(_) => "block",
+        .Operate { .. } | .Meet(_) => "interact",
+        .Mine => "mine",
+        .Use => "use",
+        .Jump => "jump",
+    }
+}
+
+/// The arguments of the tool, as an object that is not closed.
+fn Command.args(c: Command) -> str {
+    let out: str = "{"
+    match c {
+        .Look { yaw, pitch } => {
+            bridge.goal.add_number(mut out, "yaw", yaw)
+            bridge.goal.add_number(mut out, "pitch", pitch)
+        },
+        .Move { forward, strafe, gait, ms } => {
+            bridge.goal.add_number(mut out, "forward", forward)
+            bridge.goal.add_maybe(mut out, "strafe", strafe)
+            bridge.goal.add_text(mut out, "gait", gait)
+            bridge.goal.add_number(mut out, "duration_ms", ms)
+        },
+        .Craft(recipe) => bridge.goal.add_text(mut out, "recipe", recipe),
+        .Equip { slot, hotbar } => {
+            bridge.goal.add_number(mut out, "slot", slot)
+            bridge.goal.add_maybe(mut out, "hotbar_slot", hotbar)
+        },
+        .Chat(message) => bridge.goal.add_text(mut out, "message", message),
+        .Wait { after, ms } => {
+            bridge.goal.add_number(mut out, "after", after)
+            bridge.goal.add_number(mut out, "duration_ms", ms)
+        },
+        .Place { jump } => if jump { bridge.goal.add(mut out, "jump", "true") },
+        .Attack(mob) => bridge.goal.add_text(mut out, "if_mob", mob),
+        .Shield(ms) => bridge.goal.add_number(mut out, "duration_ms", ms),
+        .Operate { block, closed } => {
+            bridge.goal.add_text(mut out, "if_block", block)
+            if closed { bridge.goal.add(mut out, "if_open", "false") }
+        },
+        .Meet(kind) => bridge.goal.add_text(mut out, "if_entity", kind),
+        .Mine | .Use | .Jump => {},
+    }
+    out
+}
+
+/// The command as JSON. Two commands are the same if this is.
+pub fn Command.json(c: Command) -> str {
+    let args = c.args()
+    if args.len() == 1 { "{\"tool\":\"${c.tool()}\"}" } else { "{\"tool\":\"${c.tool()}\",\"args\":$args}}" }
+}
+
+/// Whether a new view can come with the end of the action.
+pub fn Command.shows(c: Command) -> bool { c is .Look { .. } || c is .Move { .. } || c is .Wait { .. } }
+
+/// The arguments for the player tool, as JSON. `request_id` must be new, because the pack runs each only once.
+pub fn Command.call(c: Command, request_id: str) -> str {
+    let out = c.args()
+    bridge.goal.add_text(mut out, "request_id", request_id)
+    if c.shows() { bridge.goal.add(mut out, "observe_after", "true") }
+    "$out}"
+}
+
+/// The arguments of `observe` for a view, and for one with a small picture.
+pub const LOOK_CALL: str = "{\"image\":false}"
+pub const GLANCE_CALL: str = "{\"image\":true,\"quality\":\"glance\"}"
+
+// ── Answers ────────────────────────────────────────────────────────────────
+
+/// The answer of a player tool.
+pub struct Reply {
+    pub success: bool = false
+    pub message: str = ""
+    /// Whether nobody knows what became of the call.
+    pub is_unknown: bool = false
+    /// The data as JSON, or empty.
+    pub data: str = ""
+    /// The first picture that came along, as a PNG in base64, or empty.
+    pub picture: str = ""
+}
+
+/// What became of an action.
+pub struct Receipt {
+    /// `completed`, `failed`, or for a strike also `NO_TARGET` or `ACTION_REJECTED`.
+    pub result: str
+    /// A view from after the action, and how many milliseconds after the start of the call it was
+    /// taken, at least.
+    pub view: Option<Frame> = .None
+    pub view_after_ms: f64 = 0.0
+}
+
+fn fault(reason: str) -> bridge.goal.Fault { bridge.goal.Fault { reason: reason.clone() } }
+
+/// Refusals that change nothing, so that the run may go on.
+fn is_harmless(message: str) -> bool {
+    bridge.goal.is_among(message, ["NO_TARGET", "NO_ITEM", "SHIELD_REQUIRED", "BLOCK_INTERRUPTED", "ACTION_REJECTED", "MISSING_INGREDIENTS", "CHAT_COOLDOWN", "PLACE_REJECTED", "FACE_NOT_VISIBLE", "NO_BLOCK_CHANGE", "JUMP_REJECTED", "JUMP_INTERRUPTED", "MINE_REJECTED", "OUT_OF_REACH"])
+}
+
+/// Whether the call worked. Fails if the run cannot go on.
+fn Reply.worked(r: Reply) -> bool fails { bridge.goal.Fault } {
+    if r.is_unknown { fail fault("RESULT_UNKNOWN") }
+    if r.success { return true }
+    if r.message == "DEAD" || r.message == "NOT_JOINED" { fail fault("CHARACTER_NOT_ALIVE") }
+    if is_harmless(r.message) { return false }
+    fail fault("PLAYER_OPERATION_FAILED")
+}
+
+/// The view that `observe` answered with. A fault without a reason means an answer that makes no sense.
+pub fn Reply.look(r: Reply) -> Frame fails { bridge.goal.Fault } {
+    if !r.worked()? { fail fault("PLAYER_OPERATION_FAILED") }
+    Frame.read(r.data) catch { std.json.Bad { .. } => fail fault("") }
+}
+
+/// The view and the picture, if there is a view. The picture may be empty.
+pub fn Reply.glance(r: Reply) -> Option<Glance> {
+    if !r.success { return .None }
+    let frame = Frame.read(r.data) catch { std.json.Bad { .. } => return .None }
+    .Some(Glance { frame, picture: r.picture.clone() })
+}
+
+pub struct Glance { pub frame: Frame, pub picture: str = "" }
+
+/// What became of the command that this answers.
+pub fn Reply.receipt(r: Reply, command: Command) -> Receipt fails { bridge.goal.Fault } {
+    if !r.worked()? {
+        let told = command is .Attack(_) && (r.message == "NO_TARGET" || r.message == "ACTION_REJECTED")
+        return Receipt { result: if told { r.message.clone() } else { "failed" } }
+    }
+    let doc = std.json.Doc.parse(r.data) catch { std.json.Bad { .. } => fail fault("") }
+    let n = doc.root()
+    let (state, _) = read_action(n) catch { std.json.Bad { .. } => fail fault("") }
+    if state == "failed" || state == "cancelled" { return Receipt { result: "failed" } }
+    if state != "completed" { fail fault("RESULT_UNKNOWN") }
+    let out = Receipt { result: state }
+    if command.shows() { if n.get("observation") is .Some(seen) { if try { read_frame(seen)? } is .Ok(frame) { out.view = .Some(frame.clone()) } } }
+    out.view_after_ms = count_at(n, "observation_after_ms", SAFE) ?? 0.0
+    out
+}
