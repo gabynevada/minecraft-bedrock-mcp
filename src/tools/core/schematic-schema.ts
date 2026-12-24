@@ -3,6 +3,10 @@ import { bounds3Schema } from "../../scan/schema.js";
 
 export const MAX_SCHEMATIC_CELLS = 2_000_000;
 const MAX_REGIONS = 8000;
+/** The edge of the world. */
+const MAX_COORDINATE = 30_000_000;
+export const isWithinWorld = (x: number, z: number): boolean =>
+  Math.abs(x) <= MAX_COORDINATE && Math.abs(z) <= MAX_COORDINATE;
 const integer = z.number().int();
 const count = integer.min(0).max(MAX_SCHEMATIC_CELLS);
 const blockId = z.string().regex(/^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/);
@@ -132,8 +136,11 @@ const placement = z
       z: number,
       path: Array<string | number>
     ) => {
-      if (![x, y, z].every(Number.isSafeInteger))
-        issue("Coordinates plus origin must remain safe integers", path);
+      if (!isWithinWorld(x, z))
+        issue(
+          `Placed X and Z coordinates must be within ±${MAX_COORDINATE} after applying origin`,
+          path
+        );
       if (y < -64 || y > 319)
         issue(
           "Placed Y coordinates must be within -64..319 after applying origin",
