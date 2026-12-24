@@ -242,7 +242,7 @@ fn player_sequence(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
             if step.args.raw("player_name") is .None { step.args.set_str("player_name", wanted) }
         }
     }
-    run_steps(hub, steps)
+    run_steps(hub, steps, "")
 }
 
 fn need_player_world(hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { Outcome } {

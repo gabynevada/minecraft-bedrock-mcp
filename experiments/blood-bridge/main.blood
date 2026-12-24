@@ -102,7 +102,8 @@ fn serve_pack(hub: Shared<Mutex<State>>, listener: std.os.Fd, pool: http.WorkerP
 /// Removes ticking areas whose first removal failed. The pack must still be served.
 fn remove_leftovers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
     let until = std.sys.Clock.now() + LEFTOVERS_NS
-    Shared.with_mutex(hub, { mut s => s.remove_areas() })
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { mut s => s.remove_areas(now) })
     while std.sys.Clock.now() < until && Shared.with_mutex(hub, { s => s.cleaning() }) { std.sys.Clock.sleep(std.time.millis(5)) }
 }
 

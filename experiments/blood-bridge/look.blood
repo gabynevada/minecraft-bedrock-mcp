@@ -91,7 +91,7 @@ fn cast_or_fail(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.View
         ViewFailed { why } => fail failed("$LOOK_ERROR$why"),
         NotConnected {} => fail Outcome { success: false, message: "$LOOK_ERROR$NO_WORLD", code: "TOOL_ERROR" },
         Busy {} => fail failed("${LOOK_ERROR}Too many tasks are waiting for the pack. Retry later."),
-        NoAnswer { .. } => fail failed("${LOOK_ERROR}The pack did not answer in time."),
+        NoAnswer { why, .. } => fail failed("$LOOK_ERROR$why"),
         std.json.Bad { .. } => fail failed("$LOOK_ERROR$BAD_RESULT"),
     }
 }

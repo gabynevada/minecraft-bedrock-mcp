@@ -1,0 +1,317 @@
+/// The arguments of `scan`, checked and refused as `src/scan/schema.ts` does.
+///
+/// The TypeScript schema is a union of five branches. It describes a mistake only when exactly one
+/// branch has everything of the right type; for anything else it says "Invalid input".
+namespace bridge
+
+const SCAN_ABOUT: str = "Survey terrain for candidate objects and unvalidated sites; inspect explicit volumes or re-render historical snapshots; validate_site freshly checks the full construction envelope, support and exclusions. Explicit bounds or target required. Candidates are heuristic, not building identities. Use survey → validate_site → build; inspect only to resolve remaining uncertainty. Overworld only; inclusive integer bounds. Exact readback: block_query.read. Export: schematic.capture."
+
+const SCAN_SURVEY: str = r##""properties":{"action":{"type":"string","const":"survey"},"dimension":{"$ref":"#/$defs/world"},"footprint":{"type":"object","properties":{"width":{"type":"integer","minimum":1,"maximum":64},"depth":{"type":"integer","minimum":1,"maximum":64},"height":{"type":"integer","minimum":1,"maximum":128}},"required":["width","depth","height"],"additionalProperties":false},"reference":{"$ref":"#/$defs/box"},"side":{"type":"string","enum":["north","south","east","west"]},"setback":{"$ref":"#/$defs/setback"},"render":{"type":"object","properties":{"views":{"minItems":1,"maxItems":4,"type":"array","items":{"type":"string","enum":["top","iso","iso_se","iso_sw","iso_ne","iso_nw"]}},"format":{"type":"string","enum":["image","text"]}},"additionalProperties":false}"##
+const SCAN_INSPECT: str = r##""properties":{"action":{"type":"string","const":"inspect"},"dimension":{"$ref":"#/$defs/world"},"render":{"type":"object","properties":{"views":{"minItems":1,"maxItems":4,"type":"array","items":{"type":"string","enum":["top","iso","iso_se","iso_sw","iso_ne","iso_nw","north","south","east","west"]}},"cut_y":{"$ref":"#/$defs/height"},"format":{"type":"string","enum":["image","text","plans"]}},"additionalProperties":false}"##
+const SCAN_SITE: str = r##"{"type":"object","properties":{"action":{"type":"string","const":"validate_site"},"dimension":{"$ref":"#/$defs/world"},"bounds":{"$ref":"#/$defs/box"},"clearance":{"type":"integer","minimum":0,"maximum":8},"exclude":{"maxItems":32,"type":"array","items":{"$ref":"#/$defs/box"}},"setback":{"$ref":"#/$defs/setback"}},"required":["action","bounds"],"additionalProperties":false}"##
+const SCAN_DEFS: str = r##""$defs":{"world":{"type":"string","const":"minecraft:overworld"},"across":{"type":"integer","minimum":-30000000,"maximum":30000000},"height":{"type":"integer","minimum":-64,"maximum":319},"setback":{"type":"integer","minimum":0,"maximum":32},"name":{"type":"string","minLength":1,"maxLength":128},"spot":{"type":"object","properties":{"x":{"$ref":"#/$defs/across"},"z":{"$ref":"#/$defs/across"}},"required":["x","z"],"additionalProperties":false},"point":{"type":"object","properties":{"x":{"$ref":"#/$defs/across"},"y":{"$ref":"#/$defs/height"},"z":{"$ref":"#/$defs/across"}},"required":["x","y","z"],"additionalProperties":false},"box":{"type":"object","properties":{"min":{"$ref":"#/$defs/point"},"max":{"$ref":"#/$defs/point"}},"required":["min","max"],"additionalProperties":false}}"##
+
+fn scan_schema() -> str {
+    let end = "],\"additionalProperties\":false}"
+    let branches: Vec<str> = [
+        "$SCAN_SURVEY,\"bounds\":{\"type\":\"object\",\"properties\":{\"min\":{\"$$ref\":\"#/$$defs/spot\"},\"max\":{\"$$ref\":\"#/$$defs/spot\"}},\"required\":[\"min\",\"max\"],\"additionalProperties\":false}},\"required\":[\"action\",\"bounds\"$end",
+        "$SCAN_SURVEY,\"target\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/spot\"},{\"type\":\"object\",\"properties\":{\"player_name\":{\"$$ref\":\"#/$$defs/name\"}},\"required\":[\"player_name\"],\"additionalProperties\":false}]},\"radius\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":31}},\"required\":[\"action\",\"target\"$end",
+        "$SCAN_INSPECT,\"bounds\":{\"$$ref\":\"#/$$defs/box\"}},\"required\":[\"action\",\"bounds\"$end",
+        "$SCAN_INSPECT,\"snapshot_id\":{\"$$ref\":\"#/$$defs/name\"},\"candidate_id\":{\"$$ref\":\"#/$$defs/name\"}},\"required\":[\"action\",\"snapshot_id\"$end",
+    ]
+    let list = std.text.join(branches.map({ b => "{\"type\":\"object\",$b" }), ",")
+    "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[$list,$SCAN_SITE],$SCAN_DEFS}"
+}
+
+fn entry_for_scan() -> str { tool_entry("scan", SCAN_ABOUT, scan_schema(), true) }
+
+const MAX_XZ: i64 = 30_000_000
+const MAX_SAFE: f64 = 9007199254740991.0
+const TERRAIN_VIEWS: [str; 6] = ["top", "iso", "iso_se", "iso_sw", "iso_ne", "iso_nw"]
+const VIEWS: [str; 10] = ["top", "iso", "iso_se", "iso_sw", "iso_ne", "iso_nw", "north", "south", "east", "west"]
+const SIDES: [str; 4] = ["north", "south", "east", "west"]
+/// The most characters of a name or an ID.
+const MAX_NAME: u64 = 128
+
+@derive(Copy, std.Eq)
+enum ScanFormat { Image, Text, Plans }
+
+/// How to show what was seen.
+struct ScanRender {
+    /// Distinct view names, in the order given. Empty when none were named.
+    views: Vec<str> = []
+    cut_y: Option<i64> = .None
+    format: Option<ScanFormat> = .None
+}
+
+@derive(Copy)
+struct Footprint { width: i64, depth: i64, height: i64 }
+
+/// Where to survey.
+enum SurveyPlace {
+    /// Two corners, whose heights mean nothing.
+    Box(Bounds),
+    Around { x: i64, z: i64 },
+    Player(str),
+}
+
+struct SurveyAsk {
+    place: SurveyPlace
+    radius: i64 = 16
+    footprint: Option<Footprint> = .None
+    reference: Option<Bounds> = .None
+    side: str = ""
+    setback: Option<i64> = .None
+    render: ScanRender = ScanRender {}
+}
+
+struct SiteAsk { bounds: Bounds, clearance: i64 = 0, exclude: Vec<Bounds> = [], setback: i64 = 0 }
+
+enum ScanAsk {
+    Survey(SurveyAsk),
+    Inspect { bounds: Bounds, render: ScanRender },
+    Look { snapshot: str, candidate: str, render: ScanRender },
+    Site(SiteAsk),
+}
+
+// ── Checks ─────────────────────────────────────────────────────────────────
+
+/// What is wrong with the arguments for one branch of the schema.
+struct Problems { wrong_type: bool = false, details: Vec<str> = [] }
+
+fn Problems.is_clean(p: Problems) -> bool { !p.wrong_type && p.details.len() == 0 }
+
+fn Problems.note(mut p: Problems, path: str, message: str) {
+    p.details.push(if path.len() > 0 { "$path: $message" } else { message.clone() })
+}
+
+/// Notes every member of `v` that is not in `known`.
+fn Problems.only(mut p: Problems, v: std.json.Value, known: [str], path: str) {
+    let extra: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let quoted = "\"${keys[i]}\""
+            if !is_among(known, keys[i]) && !extra.contains(quoted) { extra.push(move quoted) }
+        }
+    }
+    if extra.len() == 0 { return }
+    p.note(path, "Unrecognized key${if extra.len() > 1 { "s" } else { "" }}: ${std.text.join(extra, ", ")}")
+}
+
+fn Problems.integer(mut p: Problems, given: Option<view std.json.Value>, path: str, low: i64, high: i64) -> i64 {
+    let n: f64 = if given is .Some(v) { v.as_f64() ?? std.f64.NAN } else { std.f64.NAN }
+    if !std.f64.is_finite(n) || std.f64.trunc(n) != n {
+        p.wrong_type = true
+        return 0
+    }
+    if n > MAX_SAFE { p.note(path, "Too big: expected int to be <=9007199254740991") }
+    if n < -MAX_SAFE { p.note(path, "Too small: expected int to be >=-9007199254740991") }
+    if n < low.to_f64() { p.note(path, "Too small: expected number to be >=$low") }
+    if n > high.to_f64() { p.note(path, "Too big: expected number to be <=$high") }
+    if n < low.to_f64() || n > high.to_f64() { 0 } else { n.to_i64() }
+}
+
+/// [[Problems.integer]] for a member that may be absent.
+fn Problems.optional(mut p: Problems, v: std.json.Value, key: str, low: i64, high: i64) -> Option<i64> {
+    let given = v.get_view(key)
+    if given is .None { return .None }
+    .Some(p.integer(given, key, low, high))
+}
+
+/// A point, flat or with a height.
+fn Problems.point(mut p: Problems, box: std.json.Value, corner: str, path: str, tall: bool) -> render.Cell {
+    let at = "$path.$corner"
+    let .Some(v) = box.get_view(corner) else {
+        p.wrong_type = true
+        return render.Cell { x: 0, y: 0, z: 0 }
+    }
+    let x = p.integer(v.get_view("x"), "$at.x", -MAX_XZ, MAX_XZ)
+    let y = if tall { p.integer(v.get_view("y"), "$at.y", MIN_Y, MAX_Y) } else { 0 }
+    let z = p.integer(v.get_view("z"), "$at.z", -MAX_XZ, MAX_XZ)
+    if tall { p.only(v, ["x", "y", "z"], at) } else { p.only(v, ["x", "z"], at) }
+    render.Cell { x, y, z }
+}
+
+fn Problems.corners(mut p: Problems, box: std.json.Value, path: str, tall: bool) -> Bounds {
+    let min = p.point(box, "min", path, tall)
+    let max = p.point(box, "max", path, tall)
+    p.only(box, ["min", "max"], path)
+    Bounds.of(min, max)
+}
+
+const NOWHERE: Bounds = Bounds { min: render.Cell { x: 0, y: 0, z: 0 }, max: render.Cell { x: 0, y: 0, z: 0 } }
+
+/// The member `bounds`, which must be there.
+fn Problems.bounds(mut p: Problems, v: std.json.Value, tall: bool) -> Bounds {
+    if v.get_view("bounds") is .Some(box) { return p.corners(box, "bounds", tall) }
+    p.wrong_type = true
+    NOWHERE
+}
+
+/// A text of 1 to [[MAX_NAME]] characters.
+fn Problems.name(mut p: Problems, given: Option<view std.json.Value>, path: str) -> str {
+    let text = if given is .Some(v) { v.as_str() } else { Option<str>.None }
+    let .Some(name) = text else {
+        p.wrong_type = true
+        return ""
+    }
+    if name.len() == 0 { p.note(path, "Too small: expected string to have >=1 characters") }
+    if is_longer(name, MAX_NAME) { p.note(path, "Too big: expected string to have <=$MAX_NAME characters") }
+    name.clone()
+}
+
+/// One of a few words, or empty when the member is absent.
+fn Problems.word(mut p: Problems, v: std.json.Value, key: str, among: [str]) -> str {
+    let .Some(given) = v.get_view(key) else { return "" }
+    let word = given.as_str() ?? ""
+    if !is_among(among, word) { p.wrong_type = true }
+    word
+}
+
+fn Problems.common(mut p: Problems, v: std.json.Value, action: str) {
+    if p.word(v, "action", [action.clone()]) == "" { p.wrong_type = true }
+    let _ = p.word(v, "dimension", ["minecraft:overworld"])
+}
+
+fn Problems.render(mut p: Problems, v: std.json.Value, views: [str], volume: bool) -> ScanRender {
+    let out = ScanRender {}
+    let .Some(given) = v.get_view("render") else { return out }
+    if !given.is_object() {
+        p.wrong_type = true
+        return out
+    }
+    if given.get_view("views") is .Some(list) {
+        // Longer lists are refused before a look at what is in them.
+        if !list.is_array() || list.len() > 4 { p.wrong_type = true } else {
+            for i in 0..list.len() {
+                let .Some(item) = list.at_view(i) else { break }
+                let name = item.as_str() ?? ""
+                if !is_among(views, name) { p.wrong_type = true }
+                if !out.views.contains(name) { out.views.push(move name) }
+            }
+            if list.len() == 0 { p.note("render.views", "Too small: expected array to have >=1 items") }
+        }
+    }
+    if volume && given.get_view("cut_y") is .Some(cut) { out.cut_y = .Some(p.integer(.Some(cut), "render.cut_y", MIN_Y, MAX_Y)) }
+    let format = p.word(given, "format", ["image", "text", "plans"])
+    if format == "plans" && !volume { p.wrong_type = true }
+    match format {
+        "image" => out.format = .Some(.Image),
+        "text" => out.format = .Some(.Text),
+        "plans" => out.format = .Some(.Plans),
+        _ => {},
+    }
+    if volume { p.only(given, ["views", "cut_y", "format"], "render") } else { p.only(given, ["views", "format"], "render") }
+    out
+}
+
+// ── Branches ───────────────────────────────────────────────────────────────
+
+fn Problems.footprint(mut p: Problems, v: std.json.Value) -> Option<Footprint> {
+    let .Some(given) = v.get_view("footprint") else { return .None }
+    let width = p.integer(given.get_view("width"), "footprint.width", 1, 64)
+    let depth = p.integer(given.get_view("depth"), "footprint.depth", 1, 64)
+    let height = p.integer(given.get_view("height"), "footprint.height", 1, 128)
+    p.only(given, ["width", "depth", "height"], "footprint")
+    .Some(Footprint { width, depth, height })
+}
+
+/// A target is a spot or a player. Like the whole schema, this union names a mistake only when one
+/// of the two has the right types.
+fn Problems.target(mut p: Problems, v: std.json.Value) -> SurveyPlace {
+    let nowhere = SurveyPlace.Around { x: 0, z: 0 }
+    let .Some(given) = v.get_view("target") else {
+        p.wrong_type = true
+        return nowhere
+    }
+    let spot = Problems {}
+    let x = spot.integer(given.get_view("x"), "target.x", -MAX_XZ, MAX_XZ)
+    let z = spot.integer(given.get_view("z"), "target.z", -MAX_XZ, MAX_XZ)
+    spot.only(given, ["x", "z"], "target")
+    if spot.is_clean() { return SurveyPlace.Around { x, z } }
+    let named = Problems {}
+    let name = named.name(given.get_view("player_name"), "target.player_name")
+    named.only(given, ["player_name"], "target")
+    if named.is_clean() { return SurveyPlace.Player(name) }
+    if spot.wrong_type == named.wrong_type { p.wrong_type = true } else {
+        p.details.append_move(if spot.wrong_type { move named.details } else { move spot.details })
+    }
+    nowhere
+}
+
+fn Problems.survey(mut p: Problems, v: std.json.Value, by_box: bool) -> ScanAsk {
+    p.common(v, "survey")
+    let footprint = p.footprint(v)
+    let reference: Option<Bounds> = if v.get_view("reference") is .Some(box) { .Some(p.corners(box, "reference", true)) } else { .None }
+    let side = p.word(v, "side", SIDES)
+    let setback = p.optional(v, "setback", 0, 32)
+    let shown = p.render(v, TERRAIN_VIEWS, false)
+    let place = if by_box { SurveyPlace.Box(p.bounds(v, false)) } else { p.target(v) }
+    let radius = if by_box { Option<i64>.None } else { p.optional(v, "radius", 1, 31) }
+    let known: Vec<str> = ["action", "dimension", "footprint", "reference", "side", "setback", "render"]
+    if by_box { known.push("bounds") } else {
+        known.push("target")
+        known.push("radius")
+    }
+    p.only(v, known, "")
+    ScanAsk.Survey(SurveyAsk { place, radius: radius ?? 16, footprint, reference, side, setback, render: shown })
+}
+
+fn Problems.inspect(mut p: Problems, v: std.json.Value) -> ScanAsk {
+    p.common(v, "inspect")
+    let shown = p.render(v, VIEWS, true)
+    let bounds = p.bounds(v, true)
+    p.only(v, ["action", "dimension", "render", "bounds"], "")
+    ScanAsk.Inspect { bounds, render: shown }
+}
+
+fn Problems.look_back(mut p: Problems, v: std.json.Value) -> ScanAsk {
+    p.common(v, "inspect")
+    let shown = p.render(v, VIEWS, true)
+    let snapshot = p.name(v.get_view("snapshot_id"), "snapshot_id")
+    let given = v.get_view("candidate_id")
+    let candidate: str = if given is .Some(_) { p.name(given, "candidate_id") } else { "" }
+    p.only(v, ["action", "dimension", "render", "snapshot_id", "candidate_id"], "")
+    ScanAsk.Look { snapshot, candidate, render: shown }
+}
+
+fn Problems.site(mut p: Problems, v: std.json.Value) -> ScanAsk {
+    p.common(v, "validate_site")
+    let bounds = p.bounds(v, true)
+    let clearance = p.optional(v, "clearance", 0, 8)
+    let exclude: Vec<Bounds> = []
+    if v.get_view("exclude") is .Some(list) {
+        if !list.is_array() || list.len() > 32 { p.wrong_type = true } else {
+            for i in 0..list.len() {
+                let .Some(box) = list.at_view(i) else { break }
+                exclude.push(p.corners(box, "exclude.$i", true))
+            }
+        }
+    }
+    let setback = p.optional(v, "setback", 0, 32)
+    p.only(v, ["action", "dimension", "bounds", "clearance", "exclude", "setback"], "")
+    ScanAsk.Site(SiteAsk { bounds, clearance: clearance ?? 0, exclude, setback: setback ?? 0 })
+}
+
+fn read_scan_args(given: std.json.Cursor) -> ScanAsk fails { BadArgs } {
+    let v = try { std.json.Value.parse_bytes(given.raw()?)? } catch { std.json.Bad { .. } => fail BadArgs { why: "Invalid input" } }
+    // The one branch, if any, whose problems can be described.
+    let described: Option<str> = .None
+    let candidates: u64 = 0
+    for branch in 0..5u64 {
+        let p = Problems {}
+        let ask = match branch {
+            0 => p.survey(v, true),
+            1 => p.survey(v, false),
+            2 => p.inspect(v),
+            3 => p.look_back(v),
+            _ => p.site(v),
+        }
+        if p.is_clean() { return ask }
+        if !p.wrong_type {
+            candidates += 1
+            described = .Some(std.text.join(p.details, ", "))
+        }
+    }
+    fail BadArgs { why: if candidates == 1 { described ?? "Invalid input" } else { "Invalid input" } }
+}

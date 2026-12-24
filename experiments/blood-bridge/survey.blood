@@ -1,0 +1,299 @@
+/// What a survey makes of the ground: groups of alike columns that may be objects, and flat places
+/// to build on. Ported from `analyzeSurvey` in `src/scan/analysis.ts`.
+namespace bridge
+
+const MAX_CANDIDATES: u64 = 24
+const MAX_SITES: u64 = 5
+const SURVEY_NOTICE: str = "Candidates are heuristic surface components, not verified buildings or full building volumes. Paths can join buildings; natural-material buildings and vegetation can be ambiguous."
+
+/// The ID without `minecraft:`, or `None` for a block of another namespace.
+fn vanilla_name(block: str) -> Option<view str> from { block } {
+    if block.starts_with("minecraft:") { return .Some(block[10..]) }
+    if block.contains(":") { .None } else { .Some(block[..]) }
+}
+
+fn is_natural_ground(id: str) -> bool {
+    match id {
+        "stone" | "granite" | "diorite" | "andesite" | "deepslate" | "tuff" | "calcite" | "grass_block" | "dirt" => true,
+        "coarse_dirt" | "rooted_dirt" | "podzol" | "mycelium" | "moss_block" | "sand" | "red_sand" | "gravel" => true,
+        "clay" | "bedrock" | "netherrack" | "end_stone" | "snow_block" | "ice" | "packed_ice" | "blue_ice" => true,
+        _ => false,
+    }
+}
+
+/// Whether `id` ends with one of `words`, as a whole word between underscores.
+fn ends_with_word(id: str, words: [str]) -> bool {
+    for word in words {
+        if id.ends_with(word) && (id.len() == word.len() || id.byte(id.len() - word.len() - 1) == '_') { return true }
+    }
+    false
+}
+
+/// What a column belongs to. Neighbours of one group make one candidate.
+@derive(Copy, std.Eq)
+enum SurfaceGroup { Construction, Vegetation, Hazard, Ground, Other }
+
+fn SurfaceGroup.of(block: str) -> SurfaceGroup {
+    let id: view str = vanilla_name(block) ?? block[..]
+    if ends_with_word(id, ["leaves", "log", "wood", "stem", "hyphae", "sapling", "flower", "tulip", "roots", "vine", "vines", "fern", "grass", "bush"]) {
+        return .Vegetation
+    }
+    match id {
+        "bamboo" | "cactus" | "sugar_cane" | "mangrove_roots" | "azalea" => return .Vegetation,
+        "flowering_azalea" | "dandelion" | "poppy" | "deadbush" => return .Vegetation,
+        _ => {},
+    }
+    if mentions(id, ["water", "lava", "fire", "magma", "powder_snow"]) { return .Hazard }
+    let built = mentions(id, [
+        "plank", "brick", "concrete", "terracotta", "wool", "glass", "copper", "quartz", "prismarine", "purpur", "polished",
+        "chiseled", "smooth_", "cut_", "cobble", "deepslate_tile", "door", "slab", "stairs", "fence", "lantern", "torch", "rail", "chest",
+    ])
+    if built || id.ends_with("wall") { return .Construction }
+    if is_natural_ground(id) { .Ground } else { .Other }
+}
+
+/// Hazards, bare ground and the rest all count as terrain.
+fn SurfaceGroup.kind(g: SurfaceGroup) -> str {
+    match g {
+        .Construction => "construction",
+        .Vegetation => "vegetation",
+        _ => "terrain",
+    }
+}
+
+fn SurfaceGroup.priority(g: SurfaceGroup) -> u64 {
+    match g {
+        .Construction => 0,
+        .Vegetation => 1,
+        _ => 2,
+    }
+}
+
+/// Neighbouring columns of one group.
+struct Candidate {
+    id: str = ""
+    group: SurfaceGroup
+    box: Bounds
+    columns: u64
+    /// Sorted IDs of its surface blocks.
+    materials: Vec<str>
+    /// Whether it touches the edge of the survey.
+    clipped: bool
+}
+
+fn Candidate.json(c: Candidate) -> str {
+    let materials = std.text.join(c.materials.map({ m => "\"$m\"" }), ",")
+    "{\"id\":\"${c.id}\",\"kind\":\"${c.group.kind()}\",\"bounds\":${c.box.json()},\"columns\":${c.columns},\"materials\":[$materials],\"clipped\":${c.clipped},\"heuristic\":true}"
+}
+
+fn site_json(b: Bounds) -> str {
+    "{\"bounds\":${b.json()},\"status\":\"unvalidated\",\"groundY\":${b.min.y - 1},\"reason\":\"Flat, dry, fully observed natural surface. Exact support and volume clearance still require validation.\"}"
+}
+
+struct Survey { candidates: Vec<Candidate> = [], sites: Vec<Bounds> = [], warnings: Vec<str> = [] }
+
+fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn Survey.candidates_json(s: Survey) -> str { json_list(s.candidates.map({ c => c.json() })) }
+
+fn Survey.sites_json(s: Survey) -> str { json_list(s.sites.map({ b => site_json(b) })) }
+
+/// The ground as the analysis sees it.
+struct Terrace {
+    width: i64
+    depth: i64
+    /// One for each column. `None` where the surface is unknown, which includes bare air.
+    groups: Vec<Option<SurfaceGroup>>
+}
+
+fn Terrace.of(s: Surface) -> Terrace {
+    let groups: Vec<Option<SurfaceGroup>> = s.names.map({ n => if render.is_air(n) { Option<SurfaceGroup>.None } else { .Some(SurfaceGroup.of(n)) } })
+    Terrace { width: s.width, depth: s.depth, groups: s.columns.map({ c => if c.block == 0 { Option<SurfaceGroup>.None } else { groups[c.block.to_u64() - 1] } }) }
+}
+
+@inline
+fn Terrace.is(t: Terrace, x: i64, z: i64, g: SurfaceGroup) -> bool {
+    x >= 0 && x < t.width && z >= 0 && z < t.depth && t.groups[(x + z * t.width).to_u64()] == .Some(g)
+}
+
+/// Whether a column touches one of its own group at a corner only.
+fn Terrace.meets_at_corner(t: Terrace, x: i64, z: i64, g: SurfaceGroup) -> bool {
+    for dx in [-1i64, 1] {
+        for dz in [-1i64, 1] {
+            if t.is(x + dx, z + dz, g) && !t.is(x + dx, z, g) && !t.is(x, z + dz, g) { return true }
+        }
+    }
+    false
+}
+
+/// Every candidate, unsorted, and whether some meet at corners.
+fn find_candidates(s: Surface, t: Terrace) -> (Vec<Candidate>, bool) {
+    let out: Vec<Candidate> = []
+    let corners = false
+    let total = s.columns.len()
+    let seen: Vec<bool> = Vec.filled(total, false)
+    let queue: Vec<u64> = []
+    let uses: Vec<bool> = []
+    for start in 0..total {
+        if seen[start] { continue }
+        let g = t.groups[start] ?? continue
+        seen[start] = true
+        queue.clear()
+        queue.push(start)
+        uses.clear()
+        for _ in s.names { uses.push(false) }
+        let (x0, x1, z0, z1): (i64, i64, i64, i64) = (s.width, 0, s.depth, 0)
+        let (y0, y1): (i64, i64) = (MAX_Y, MIN_Y)
+        let done: u64 = 0
+        while done < queue.len() {
+            let at = queue[done]
+            done += 1
+            let c = s.columns[at]
+            let x = at.to_i64() % s.width
+            let z = at.to_i64() / s.width
+            uses[c.block.to_u64() - 1] = true
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x)
+            z0 = std.num.min(z0, z)
+            z1 = std.num.max(z1, z)
+            y0 = std.num.min(y0, (if c.ground > 0 { c.ground_y } else { c.y }).to_i64())
+            y1 = std.num.max(y1, c.y.to_i64())
+            for step in [(1i64, 0i64), (-1i64, 0i64), (0i64, 1i64), (0i64, -1i64)] {
+                if !t.is(x + step.0, z + step.1, g) { continue }
+                let next = (x + step.0 + (z + step.1) * s.width).to_u64()
+                if seen[next] { continue }
+                seen[next] = true
+                queue.push(next)
+            }
+            if !corners && g.priority() < 2 { corners = t.meets_at_corner(x, z, g) }
+        }
+        let materials = [ s.names[i].clone() for i in 0..s.names.len() if uses[i] ]
+        materials.sort()
+        let box = Bounds { min: render.Cell { x: s.x + x0, y: y0, z: s.z + z0 }, max: render.Cell { x: s.x + x1, y: y1, z: s.z + z1 } }
+        let clipped = x0 == 0 || x1 == s.width - 1 || z0 == 0 || z1 == s.depth - 1
+        out.push(Candidate { group: g, box, columns: queue.len(), materials, clipped })
+    }
+    (out, corners)
+}
+
+/// Whether two boxes lie `setback` empty columns apart, seen from above. Diagonal gaps count as the
+/// larger of both distances, and 0 lets the boxes touch.
+fn are_separated(a: Bounds, b: Bounds, setback: i64) -> bool {
+    let dx = std.num.max(b.min.x - a.max.x - 1, a.min.x - b.max.x - 1)
+    let dz = std.num.max(b.min.z - a.max.z - 1, a.min.z - b.max.z - 1)
+    let gap = std.num.max(dx, dz)
+    gap >= 0 && gap >= setback
+}
+
+/// What sites have to fit.
+struct SiteWish { size: Footprint, reference: Option<Bounds>, side: str, setback: i64 }
+
+fn SiteWish.accepts(w: SiteWish, b: Bounds) -> bool {
+    let .Some(r) = w.reference else { return true }
+    if !are_separated(b, r, w.setback) { return false }
+    match w.side {
+        "north" => b.max.z < r.min.z - w.setback,
+        "south" => b.min.z > r.max.z + w.setback,
+        "west" => b.max.x < r.min.x - w.setback,
+        "east" => b.min.x > r.max.x + w.setback,
+        _ => true,
+    }
+}
+
+/// Every place on level, dry, natural ground that the wish accepts. Goes over the columns once, in
+/// rows. A run of level columns that is wide enough adds a row to the rectangle above it.
+fn find_sites(s: Surface, w: SiteWish) -> Vec<Bounds> {
+    let out: Vec<Bounds> = []
+    let f = w.size
+    if f.width > s.width || f.depth > s.depth { return out }
+    let natural = s.names.map({ n => if vanilla_name(n) is .Some(id) { is_natural_ground(id) } else { false } })
+    let heights: Vec<i64> = Vec.filled(s.width.to_u64(), 0i64)
+    let rows: Vec<i64> = Vec.filled(s.width.to_u64(), 0i64)
+    let at: u64 = 0
+    for z in 0..s.depth {
+        let run: i64 = 0
+        let run_y: i64 = 0
+        for x in 0..s.width {
+            let c = s.columns[at]
+            at += 1
+            let i = x.to_u64()
+            let y = c.y.to_i64()
+            let fits = c.block > 0 && natural[c.block.to_u64() - 1] && y + f.height <= MAX_Y && (c.ground == 0 || c.ground_y == c.y)
+            if !fits {
+                run = 0
+                rows[i] = 0
+                continue
+            }
+            run = if run > 0 && run_y == y { run + 1 } else { 1 }
+            run_y = y
+            if run < f.width {
+                rows[i] = 0
+                continue
+            }
+            rows[i] = if rows[i] > 0 && heights[i] == y { rows[i] + 1 } else { 1 }
+            heights[i] = y
+            if rows[i] < f.depth { continue }
+            let b = Bounds {
+                min: render.Cell { x: s.x + x - f.width + 1, y: y + 1, z: s.z + z - f.depth + 1 }
+                max: render.Cell { x: s.x + x, y: y + f.height, z: s.z + z }
+            }
+            if w.accepts(b) { out.push(b) }
+        }
+    }
+    out
+}
+
+/// Twice the distance between the middles of two boxes, squared.
+fn middle_distance(a: Bounds, b: Bounds) -> i64 {
+    let dx = a.min.x + a.max.x - b.min.x - b.max.x
+    let dz = a.min.z + a.max.z - b.min.z - b.max.z
+    dx * dx + dz * dz
+}
+
+/// The nearest sites that do not overlap, nearest first.
+fn choose_sites(move found: Vec<Bounds>, target: Bounds) -> Vec<Bounds> {
+    let out: Vec<Bounds> = []
+    // Taking the best a few times is cheaper than sorting them all.
+    while out.len() < MAX_SITES && found.len() > 0 {
+        let best = found[0]
+        let nearest = middle_distance(best, target)
+        for b in found {
+            let d = middle_distance(b, target)
+            if d < nearest || (d == nearest && (b.min.z < best.min.z || (b.min.z == best.min.z && b.min.x < best.min.x))) {
+                best = b
+                nearest = d
+            }
+        }
+        out.push(best)
+        found.retain({ b => are_separated(b, best, 0) })
+    }
+    out
+}
+
+/// Analyses the ground within `area`.
+fn survey_ground(s: Surface, area: Bounds, wish: Option<SiteWish>) -> Survey {
+    let t = Terrace.of(s)
+    let out = Survey { warnings: [SURVEY_NOTICE] }
+    let unknown = t.groups.fold(0u64, { n, g => if g is .None { n + 1 } else { n } })
+    if unknown > 0 { out.warnings.push("$unknown surface columns are unknown; unknown columns cannot support a site proposal.") }
+    let (candidates, corners) = find_candidates(s, t)
+    candidates.sort_by({ a, b =>
+        let order = a.group.priority().cmp(b.group.priority())
+        if order != .Equal { return order }
+        if a.columns != b.columns { return b.columns.cmp(a.columns) }
+        if a.box.min.z != b.box.min.z { a.box.min.z.cmp(b.box.min.z) } else { a.box.min.x.cmp(b.box.min.x) }
+    })
+    if corners { out.warnings.push("Diagonal contacts remain separate surface components; object identity is ambiguous.") }
+    if candidates.any({ c => c.clipped }) { out.warnings.push("Some candidates touch the survey boundary and may continue beyond it.") }
+    if candidates.len() > MAX_CANDIDATES { out.warnings.push("Only $MAX_CANDIDATES of ${candidates.len()} candidates are returned.") }
+    candidates.truncate(MAX_CANDIDATES)
+    for i in 0..candidates.len() { candidates[i].id = "candidate-${i + 1}" }
+    out.candidates = move candidates
+    if wish is .Some(w) {
+        out.sites = choose_sites(find_sites(s, w), w.reference ?? area)
+        if out.sites.len() == 0 {
+            out.warnings.push("No fully observed flat natural-ground rectangle fits the requested footprint and constraints.")
+        }
+    }
+    out
+}

@@ -399,14 +399,21 @@ fn Scan.take(mut s: Scan, r: Read, answer: str) -> bool {
     }
 }
 
+/// A read that is ready to send, and how many units of [[CELL_BATCH]] it counts for.
+struct Request { task: str, permits: u64 }
+
 /// A read that the pack has not answered yet.
 struct Flight { read: u64, id: str, started: u64, permits: u64 }
 
-/// Sends `reads`, a few at a time, and stores each answer. An answer that says to stop ends the
-/// sending, but reads in flight are still awaited, so none outlives the ticking area it relies on.
+/// The world that a scan reads from, and the box that it needs loaded. `corners` names the box in
+/// the question whether it is, with members in the order that the TypeScript bridge gives them.
+struct Reading { epoch: u64, features: Features, box: Bounds, corners: str }
+
+/// Sends `reads`, a few at a time, and hands each answer to `take`, which says whether to send more.
+/// Reads in flight are awaited in any case, so none outlives the ticking area it relies on.
 /// With `rolling`, a new read leaves whenever one is done; otherwise a whole window at a time.
-/// Returns whether every answer allowed more reads.
-fn Scan.send(mut s: Scan, hub: Shared<Mutex<State>>, reads: [Read], rolling: bool) -> bool
+/// Returns how many reads left and whether every answer allowed more.
+fn Reading.send(r: Reading, hub: Shared<Mutex<State>>, reads: [Request], rolling: bool, take: (u64, str) -> bool) -> (u64, bool)
     needs { std.sys.Clock } fails { WorldChanged }
 {
     let next: u64 = 0
@@ -415,33 +422,31 @@ fn Scan.send(mut s: Scan, hub: Shared<Mutex<State>>, reads: [Read], rolling: boo
     loop {
         let used = flights.fold(0u64, { sum, f => sum + f.permits })
         if more && (rolling || flights.len() == 0) {
-            while next < reads.len() && flights.len() < WINDOW && used + reads[next].permits() <= PERMITS {
-                let permits = reads[next].permits()
-                let task = s.task(reads[next])
+            while next < reads.len() && flights.len() < WINDOW && used + reads[next].permits <= PERMITS {
+                let permits = reads[next].permits
                 let now = std.sys.Clock.now()
-                s.read_calls += 1
                 let id = Shared.with_mutex(hub, { mut h =>
-                    if h.epoch != s.epoch { fail WorldChanged {} }
-                    try { Option<str>.Some(h.enqueue_sized(task, permits * COST_PER_BATCH, now)?) } catch {
+                    if h.epoch != r.epoch { fail WorldChanged {} }
+                    try { Option<str>.Some(h.enqueue_sized(reads[next].task, permits * COST_PER_BATCH, now)?) } catch {
                         NotConnected {} => fail WorldChanged {},
                         Busy {} => .None,
                     }
                 })
+                next += 1
                 let .Some(sent) = id else {
                     more = false
                     break
                 }
-                flights.push(Flight { read: next, id: sent.clone(), started: now, permits })
+                flights.push(Flight { read: next - 1, id: sent.clone(), started: now, permits })
                 used += permits
-                next += 1
             }
         }
-        if flights.len() == 0 { return more }
+        if flights.len() == 0 { return (next, more) }
         let now = std.sys.Clock.now()
         // Look at all of them under one lock: answers that arrived together count together.
         let answers = Shared.with_mutex(hub, { mut h =>
             h.expire(now)
-            if h.epoch != s.epoch { fail WorldChanged {} }
+            if h.epoch != r.epoch { fail WorldChanged {} }
             flights.map({ f => h.check(f.id) })
         })
         let waiting: Vec<Flight> = []
@@ -450,7 +455,7 @@ fn Scan.send(mut s: Scan, hub: Shared<Mutex<State>>, reads: [Read], rolling: boo
             match answers[i] {
                 .Ready(text) => {
                     arrived = true
-                    if !s.take(reads[flights[i].read], text) { more = false }
+                    if !take(flights[i].read, text) { more = false }
                 },
                 .Lost(_) => more = false,
                 .Waiting => {
@@ -466,6 +471,79 @@ fn Scan.send(mut s: Scan, hub: Shared<Mutex<State>>, reads: [Read], rolling: boo
         flights = move waiting
         if !arrived { std.sys.Clock.sleep(std.time.millis(1)) }
     }
+}
+
+/// Runs a command for the scan. `None` means that the pack did not say what happened.
+fn Reading.command(r: Reading, hub: Shared<Mutex<State>>, command: str) -> Option<bool>
+    needs { std.sys.Clock } fails { WorldChanged }
+{
+    let answer = try { Option<str>.Some(run_task(hub, "\"type\":\"cmd\",\"cmd\":\"$command\"")?) } catch {
+        NotConnected {} | Busy {} | NoAnswer { .. } => .None,
+    }
+    r.same_world(hub)?
+    if answer is .Some(text) { .Some(succeeded(text)) } else { .None }
+}
+
+fn Reading.same_world(r: Reading, hub: Shared<Mutex<State>>) fails { WorldChanged } {
+    if Shared.with_mutex(hub, { h => h.epoch }) != r.epoch { fail WorldChanged {} }
+}
+
+/// Waits until the box's chunks are loaded, or long enough that they should be.
+fn Reading.settle(r: Reading, hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { WorldChanged } {
+    let until = std.sys.Clock.now() + SETTLE_NS
+    let ready = false
+    if r.features.readiness {
+        let task = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",${r.corners}"
+        ready = try {
+            std.json.Cursor.new(run_task(hub, task)?).field("data")?.field("loaded")?.as_bool()?
+        } catch {
+            NotConnected {} | Busy {} | NoAnswer { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+    }
+    let now = std.sys.Clock.now()
+    if !ready && now < until { std.sys.Clock.sleep(std.time.nanos(until - now)) }
+    r.same_world(hub)?
+}
+
+/// Has `again` read the rest with the box kept loaded, then lets go of it. `again` says whether
+/// nothing is missing any more, or `None` when the connection was lost. The area then stays listed
+/// in [[State]], which removes it when the same world comes back.
+fn Reading.load_and_retry(r: Reading, hub: Shared<Mutex<State>>, again: () -> Option<bool>)
+    needs { std.sys.Clock } fails { WorldChanged }
+{
+    let now_ms = wall_ms()
+    let area = Shared.with_mutex(hub, { mut h => h.claim_area(now_ms) })
+    let b = r.box
+    let added = r.command(hub, "tickingarea add ${b.min.x} ${b.min.y} ${b.min.z} ${b.max.x} ${b.max.y} ${b.max.z} $area")?
+    if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(area) }) }
+    // Even without the area, another try can make up for a read that failed.
+    for _ in 0..(if added == .Some(true) { 2u64 } else { 1u64 }) {
+        if added == .Some(true) { r.settle(hub)? }
+        let complete = again() ?? fail WorldChanged {}
+        if complete { break }
+    }
+    // A command without an answer may still have run.
+    if added != .Some(false) {
+        if r.command(hub, "tickingarea remove $area")? == .Some(true) { Shared.with_mutex(hub, { mut h => h.forget_area(area) }) }
+    }
+}
+
+/// Sends reads of blocks and stores each answer. Returns whether every answer allowed more reads.
+fn Scan.send(mut s: Scan, hub: Shared<Mutex<State>>, reads: [Read], rolling: bool) -> bool
+    needs { std.sys.Clock } fails { WorldChanged }
+{
+    let requests: Vec<Request> = []
+    for r in reads { requests.push(Request { task: s.task(r), permits: r.permits() }) }
+    let on = s.reading()
+    let (sent, more) = on.send(hub, requests, rolling, { i, text => s.take(reads[i], text) })?
+    s.read_calls += sent
+    more
+}
+
+fn Scan.reading(s: Scan) -> Reading {
+    let corners = "\"from\":${cell_json(s.bounds.min)},\"to\":${cell_json(s.bounds.max)}"
+    Reading { epoch: s.epoch, features: s.features, box: s.bounds, corners }
 }
 
 /// Reads what is still unknown, once.
@@ -485,59 +563,6 @@ fn Scan.sweep(mut s: Scan, hub: Shared<Mutex<State>>, expect_mixed: bool) needs 
         let _ = s.send(hub, slices, true)?
     }
     let _ = s.send(hub, plan.cells.view_of(), false)?
-}
-
-/// Runs a command for the scan. `None` means that the pack did not say what happened.
-fn Scan.command(s: Scan, hub: Shared<Mutex<State>>, command: str) -> Option<bool>
-    needs { std.sys.Clock } fails { WorldChanged }
-{
-    let answer = try { Option<str>.Some(run_task(hub, "\"type\":\"cmd\",\"cmd\":\"$command\"")?) } catch {
-        NotConnected {} | Busy {} | NoAnswer { .. } => .None,
-    }
-    s.same_world(hub)?
-    if answer is .Some(text) { .Some(succeeded(text)) } else { .None }
-}
-
-fn Scan.same_world(s: Scan, hub: Shared<Mutex<State>>) fails { WorldChanged } {
-    if Shared.with_mutex(hub, { h => h.epoch }) != s.epoch { fail WorldChanged {} }
-}
-
-/// Waits until the box's chunks are loaded, or long enough that they should be.
-fn Scan.settle(s: Scan, hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { WorldChanged } {
-    let until = std.sys.Clock.now() + SETTLE_NS
-    let ready = false
-    if s.features.readiness {
-        let task = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${cell_json(s.bounds.min)},\"to\":${cell_json(s.bounds.max)}"
-        ready = try {
-            std.json.Cursor.new(run_task(hub, task)?).field("data")?.field("loaded")?.as_bool()?
-        } catch {
-            NotConnected {} | Busy {} | NoAnswer { .. } => false,
-            std.json.Bad { .. } => false,
-        }
-    }
-    let now = std.sys.Clock.now()
-    if !ready && now < until { std.sys.Clock.sleep(std.time.nanos(until - now)) }
-    s.same_world(hub)?
-}
-
-/// Reads the rest with the box kept loaded, then lets go of it. After a lost connection the area
-/// stays listed in [[State]], which removes it when the same world comes back.
-fn Scan.load_and_retry(mut s: Scan, hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { WorldChanged } {
-    let now_ms = wall_ms()
-    let area = Shared.with_mutex(hub, { mut h => h.claim_area(now_ms) })
-    let b = s.bounds
-    let added = s.command(hub, "tickingarea add ${b.min.x} ${b.min.y} ${b.min.z} ${b.max.x} ${b.max.y} ${b.max.z} $area")?
-    if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(area) }) }
-    // Even without the area, another try can make up for a read that failed.
-    for _ in 0..(if added == .Some(true) { 2u64 } else { 1u64 }) {
-        if added == .Some(true) { s.settle(hub)? }
-        s.sweep(hub, false)?
-        if s.complete() { break }
-    }
-    // A command without an answer may still have run.
-    if added != .Some(false) {
-        if s.command(hub, "tickingarea remove $area")? == .Some(true) { Shared.with_mutex(hub, { mut h => h.forget_area(area) }) }
-    }
 }
 
 /// Reads every block in `bounds`, which must hold at most [[MAX_VOLUME_CELLS]].
@@ -565,9 +590,14 @@ pub fn read_volume(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation
         if asks { Shared.with_mutex(hub, { mut h => h.saw_mixed(bounds, mixed, writes, now) }) }
     } else {
         s.first = false
-        s.load_and_retry(hub)?
+        s.reading().load_and_retry(hub, { =>
+            try {
+                s.sweep(hub, false)?
+                Option.Some(s.complete())
+            } catch { WorldChanged {} => .None }
+        })?
     }
-    s.same_world(hub)?
+    s.reading().same_world(hub)?
     let observed = s.volume.indices.fold(0u64, { n, i => if i > 0 { n + 1 } else { n } })
     let read_calls = s.read_calls
     Observation { bounds, volume: move s.volume, observed, read_calls, started_ms, done_ms: wall_ms() }

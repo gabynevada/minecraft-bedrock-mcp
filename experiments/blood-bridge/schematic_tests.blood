@@ -147,7 +147,7 @@ test "checkpoints expire, fill up and belong to one call at a time" {
     let gone = try { let _ = s.borrow_checkpoint("0", 1000)?; false } catch { Halted { .. } => true }
     assert gone && s.checkpoints.len() == 7
     s.connected = true
-    s.disconnect()
+    s.disconnect("test")
     assert s.checkpoints.len() == 0
 }
 

@@ -1,0 +1,32 @@
+/** Checks of the two places where a result names something else: the rest of a large result, and
+ * the receipt of a task that got no answer. */
+import assert from "node:assert/strict";
+import type { Json, JsonObject } from "./bridges.js";
+
+const RESULT = /^minecraft:\/\/results\/[0-9a-f-]{36}\/index$/;
+
+/** The address of a result that was kept, and the short result without what is random in it. */
+export function keptResult(
+  envelope: JsonObject
+): { uri: string; short: JsonObject } | undefined {
+  const given = envelope["delivery"] as JsonObject | undefined;
+  if (typeof given?.["uri"] !== "string") return undefined;
+  const { uri, expiresAt, ...delivery } = given;
+  assert.match(uri as string, RESULT);
+  const left = (expiresAt as number) - Date.now();
+  assert(left > 240_000 && left <= 300_002, `expires in ${left} ms`);
+  return { uri: uri as string, short: { ...envelope, delivery } };
+}
+
+/** Replaces the receipts that a result names by the place of their task among those of the call. A
+ * task that the pack never got is called unsent. */
+export function hideReceipts<T extends Json>(value: T, ids: string[]): T {
+  const text = JSON.stringify(value).replace(
+    /minecraft:\/\/operations\/([\w-]+)/g,
+    (_, id: string) => {
+      const i = ids.indexOf(id);
+      return `receipt of ${i < 0 ? "an unsent task" : `task ${i}`}`;
+    }
+  );
+  return JSON.parse(text) as T;
+}

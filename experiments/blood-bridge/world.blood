@@ -59,7 +59,7 @@ fn world(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
         "sequence" => {
             let steps = own_steps("world", args, [])?
             need_world(hub, .None)?
-            run_steps(hub, steps)
+            run_steps(hub, steps, "")
         },
         _ => {
             args.only(["action"])?

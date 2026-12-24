@@ -21,9 +21,9 @@ pub struct NotConnected {}
 @derive(Copy)
 pub struct Busy {}
 /// No answer came. If the pack had taken the task (`sent`), its effect is unknown; otherwise the
-/// task never ran. `lost` means that the connection ended, rather than the time.
-@derive(Copy)
-pub struct NoAnswer { pub sent: bool, pub lost: bool }
+/// task never ran. `lost` means that the connection ended, rather than the time. `why` says so and
+/// names the task's receipt.
+pub struct NoAnswer { pub sent: bool, pub lost: bool, pub why: str }
 
 struct Task {
     id: str
@@ -40,6 +40,8 @@ struct Pending {
     result: Option<str> = .None
     /// Whether the pack has taken the task.
     sent: bool = false
+    /// The type of the task.
+    kind: str = ""
 }
 
 /// Reads handed over outside a normal poll. The pack confirms an offer by naming its ID, so an
@@ -64,6 +66,8 @@ pub struct Features {
     pub sparse: bool = false
     /// `loaded`, which says whether a box can be read.
     pub readiness: bool = false
+    /// Slices of the surface of the ground.
+    pub compact: bool = false
     /// Entities that are spawned, found and removed as a group.
     pub entity_groups: bool = false
     pub biomes: bool = false
@@ -154,6 +158,16 @@ pub struct State {
     checkpoints: Vec<Checkpoint> = []
     /// The usual states of blocks, oldest first. See [[look_up_defaults]].
     usual_states: Vec<UsualStates> = []
+    /// How the last connection ended.
+    lost_why: str = ""
+    /// Milliseconds between the clock that `now` comes from and the time of day.
+    wall_gap_ms: i64 = 0
+    receipts: Receipts = Receipts {}
+    snapshots: Vec<Snapshot> = []
+    results: Vec<KeptResult> = []
+    /// Bytes of results that running sequences hold.
+    sequence_bytes: u64 = 0
+    timings: Vec<ToolTiming> = []
 }
 
 pub fn State.new(move token: str, move run: str) -> State { State { token, run } }
@@ -168,9 +182,12 @@ pub fn State.waiting(s: State) -> u64 { s.pending.len() }
 
 /// Drops the pack and everything that waits for it. Ticking areas stay listed, because the same
 /// world may come back.
-pub fn State.disconnect(mut s: State) {
+pub fn State.disconnect(mut s: State, why: str) {
     if !s.connected { return }
     s.connected = false
+    s.lost_why = why.clone()
+    for p in s.pending { if p.result is .None { s.receipts.settle(p.id, if p.sent { .Unknown } else { .NotStarted }) } }
+    s.snapshots = []
     s.epoch += 1
     s.queue = []
     s.offer = .None
@@ -186,18 +203,19 @@ pub fn State.disconnect(mut s: State) {
 }
 
 /// Drops a pack that stopped polling.
-fn State.expire(mut s: State, now: u64) { if s.connected && !s.alive(now) { s.disconnect() } }
+fn State.expire(mut s: State, now: u64) { if s.connected && !s.alive(now) { s.disconnect("poll timeout") } }
 
 /// Accepts a registration. Tasks already handed to an earlier world can no longer be answered.
 pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.time.Timestamp) {
     let same_world = s.generation is .Some(_) && s.generation == r.generation && s.world == r.world
-    if !same_world { s.disconnect() }
+    if !same_world { s.disconnect("world restarted") }
     let returned = !s.connected
     if !same_world { s.areas = [] }
     if returned { s.connected_at = .Some(wall) }
     s.connected = true
     s.features = r.features
     s.last_poll_ns = now
+    s.wall_gap_ms = wall.ns / 1_000_000 - (now / 1_000_000).to_i64()
     s.world = r.world.clone()
     s.players = r.players.clone()
     s.local = r.local.clone()
@@ -205,7 +223,7 @@ pub fn State.register(mut s: State, move r: Registration, now: u64, wall: std.ti
     s.generation = r.generation.clone()
     s.job_world = r.job_world.clone()
     // Reads that the lost connection interrupted could not clean up.
-    if returned { s.remove_areas() }
+    if returned { s.remove_areas(now) }
 }
 
 /// Whether `token` is current. A pack without one is accepted only on the plain protocol.
@@ -248,18 +266,17 @@ pub fn State.player_changed(mut s: State, move player: Player, present: bool, ro
     }
 }
 
-/// Whether a task leaves the world as it is. Any type not listed may change it.
-fn only_looks(fields: str) -> bool {
-    for kind in ["\"type\":\"blockQueryOp\"", "\"type\":\"worldOp\"", "\"type\":\"entityOp\",\"op\":\"query\""] {
-        if fields.starts_with(kind) { return true }
-    }
-    false
+/// Which world a receipt is for. An older pack only names it for its simulated players.
+fn State.receipt_world(s: State) -> Option<str> {
+    if s.generation is .None && s.job_world.len() > 0 { .Some(s.job_world.clone()) } else { s.generation.clone() }
 }
 
-fn State.push_task(mut s: State, fields: str, cost: u64) -> str {
+fn State.push_task(mut s: State, fields: str, cost: u64, now: u64) -> str {
     let id = "${s.run}-${s.next_id}"
     s.next_id += 1
-    if !only_looks(fields) { s.writes += 1 }
+    let read = is_read_task(fields)
+    if !read { s.writes += 1 }
+    s.receipts.start(id, s.receipt_world(), read, (now / 1_000_000).to_i64() + s.wall_gap_ms)
     s.queue.push(Task { id: id.clone(), json: "{\"id\":\"$id\",$fields}", read: fields.starts_with("\"type\":\"blockQueryOp\""), cost })
     id
 }
@@ -274,8 +291,8 @@ pub fn State.enqueue_sized(mut s: State, fields: str, cost: u64, now: u64) -> st
     s.expire(now)
     if !s.connected { fail NotConnected {} }
     if s.pending.len() >= MAX_PENDING { fail Busy {} }
-    let id = s.push_task(fields, cost)
-    s.pending.push(Pending { id: id.clone() })
+    let id = s.push_task(fields, cost, now)
+    s.pending.push(Pending { id: id.clone(), kind: task_kind(fields) })
     id
 }
 
@@ -290,10 +307,10 @@ pub fn State.claim_area(mut s: State, now_ms: i64) -> str {
 pub fn State.forget_area(mut s: State, name: str) { s.areas.retain({ a => a != name }) }
 
 /// Asks the pack to remove every listed area. Its answers unlist them.
-pub fn State.remove_areas(mut s: State) {
+pub fn State.remove_areas(mut s: State, now: u64) {
     if !s.connected { return }
     for area in s.areas.clone() {
-        let task = s.push_task("\"type\":\"cmd\",\"cmd\":\"tickingarea remove $area\"", 1)
+        let task = s.push_task("\"type\":\"cmd\",\"cmd\":\"tickingarea remove $area\"", 1, now)
         s.cleanups.push(Cleanup { task: move task, area: area.clone() })
     }
 }
@@ -393,6 +410,7 @@ pub fn State.only_reads(s: State) -> bool {
 
 /// Files a result, and says whether a caller was waiting for it.
 pub fn State.complete(mut s: State, id: str, move result: str) -> bool {
+    s.receipts.complete(id, s.receipt_world(), result)
     for i in 0..s.pending.len() {
         if s.pending[i].id == id {
             s.pending[i].result = .Some(move result)
@@ -440,6 +458,8 @@ pub fn State.check(mut s: State, id: str) -> Progress {
 
 /// Stops waiting for `id`. A task that has not left the queue will not run.
 pub fn State.forget(mut s: State, id: str) {
+    let sent = s.pending.any({ p => p.id == id && p.sent })
+    s.receipts.settle(id, if sent { .Unknown } else { .NotStarted })
     s.pending.retain({ p => p.id != id })
     s.queue.retain({ t => t.id != id })
 }
@@ -464,18 +484,23 @@ pub fn wait_task(hub: Shared<Mutex<State>>, id: str) -> str needs { std.sys.Cloc
         })
         match move progress {
             .Ready(text) => return move text,
-            .Lost(sent) => fail NoAnswer { sent, lost: true },
+            .Lost(sent) => {
+                let ended = Shared.with_mutex(hub, { s => s.lost_why.clone() })
+                fail NoAnswer { sent, lost: true, why: with_receipt("Pack disconnected: $ended", id) }
+            },
             .Waiting => {},
         }
         // The pack answers on 50 ms game ticks, so a 1 ms wait adds little.
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    let sent = Shared.with_mutex(hub, { mut s =>
-        let taken = s.pending.any({ p => p.id == id && p.sent })
+    let (sent, kind) = Shared.with_mutex(hub, { mut s =>
+        let i = s.pending.find_index({ p => p.id == id })
+        let found = if i is .Some(at) { (s.pending[at].sent, s.pending[at].kind.clone()) } else { (true, "") }
         s.forget(id)
-        taken
+        found
     })
-    fail NoAnswer { sent, lost: false }
+    let outcome = if sent { "unknown" } else { "not_started" }
+    fail NoAnswer { sent, lost: false, why: with_receipt("Task timed out (${TASK_TIMEOUT_NS / 1_000_000}ms); outcome $outcome: $kind", id) }
 }
 
 /// Sends one task to the pack and waits for its result object.

@@ -140,9 +140,11 @@ fn JobRequest.task(r: JobRequest) -> str {
 }
 
 fn JobRequest.send(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outcome needs { std.sys.Clock } {
-    let got = ask_on(hub, link, JOB_ERROR, r.task()) catch {
+    let got = ask_on(hub, link, "", r.task()) catch {
         lost => {
             let told = lost.clone()
+            // As in TypeScript, which names the class of its error here.
+            told.message = "$JOB_ERROR${if lost.outcome.len() > 0 { "PackTaskError: " } else { "" }}${lost.message}"
             told.data = "{${r.key}}"
             return told
         },

@@ -340,17 +340,16 @@ fn locate_task(id: str, size: i64, from: str) -> str {
     "\"type\":\"biomeOp\",\"op\":\"locate\",\"biome\":$biome,\"size\":$size,$from"
 }
 
-@derive(Copy)
-enum SearchLost { Offline, Busy, NoAnswer, Garbled }
+enum SearchLost { Offline, Busy, NoAnswer(str), Garbled }
 
 /// The result for a search without a usable reply, worded as in `ask`.
 fn search_failure(why: SearchLost) -> Outcome {
     match why {
         .Offline => Outcome { success: false, message: NO_WORLD, code: "TOOL_ERROR" },
         .Busy => failed("${BIOME_ERROR}Too many tasks are waiting for the pack. Retry later."),
-        .NoAnswer => Outcome {
+        .NoAnswer(what) => Outcome {
             success: false
-            message: "${BIOME_ERROR}The pack did not answer in time. The effect is unknown."
+            message: "$BIOME_ERROR$what"
             code: "PACK_TASK_TIMEOUT"
             outcome: "unknown"
             retryable: .Some(false)
@@ -370,7 +369,7 @@ fn search_all(hub: Shared<Mutex<State>>, tasks: Vec<str>) -> Vec<Answer> needs {
     } catch {
         NotConnected {} => .Some(.Offline),
         Busy {} => .Some(.Busy),
-        NoAnswer { .. } => .Some(.NoAnswer),
+        NoAnswer { why, .. } => .Some(.NoAnswer(why)),
         std.json.Bad { .. } => .Some(.Garbled),
     }
     if lost is .Some(why) {

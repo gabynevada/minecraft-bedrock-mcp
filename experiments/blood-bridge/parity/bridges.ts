@@ -6,6 +6,7 @@ import type { Task, TaskResult } from "../../../src/transport/pack-bridge.js";
 import { FakePack } from "../../../tests/helpers/fake-pack.js";
 import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
 import { startHarness } from "../../../tests/helpers/harness.js";
+import { hideReceipts, keptResult } from "./delivery.js";
 
 export type Json =
   | null
@@ -30,6 +31,8 @@ export interface Result {
   /** Set when the arguments were refused. */
   invalid?: true;
   envelope?: JsonObject;
+  /** What the reply held of a result that was kept, without its address. */
+  short?: JsonObject;
   tasks: JsonObject[];
   /** Every block of the world, in the order in which it was first written. */
   world: string[];
@@ -264,7 +267,7 @@ export async function rpc(
   return reply.result;
 }
 
-/** Joins the pages of a result that the TypeScript bridge kept as a resource. */
+/** Joins the pages of a result that a bridge kept as a resource. */
 export async function readRetained(
   side: Side,
   index: string
@@ -309,6 +312,7 @@ export async function call(
     .map((task) => structuredClone(task) as unknown as JsonObject)
     // The TypeScript bridge greets a pack that comes back.
     .filter(({ cmd }) => typeof cmd !== "string" || !cmd.startsWith("say §"));
+  const ids = tasks.map((task) => task["id"] as string);
   for (const task of tasks) {
     delete task["id"];
     if (typeof task["cmd"] !== "string") continue;
@@ -335,7 +339,15 @@ export async function call(
   }
   assert.deepEqual(JSON.parse(result.content[0]!.text), envelope);
   assert.equal(result.isError, envelope["success"] !== true);
-  return { envelope, tasks, world };
+  const kept = keptResult(envelope);
+  if (!kept) return { envelope: hideReceipts(envelope, ids), tasks, world };
+  const whole = await readRetained(side, kept.uri);
+  return {
+    envelope: hideReceipts(whole, ids),
+    short: hideReceipts(kept.short, ids),
+    tasks,
+    world,
+  };
 }
 
 /** Replaces references with what they point to. */

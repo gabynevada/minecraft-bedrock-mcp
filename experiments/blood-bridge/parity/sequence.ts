@@ -16,6 +16,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import type { Task } from "../../../src/transport/pack-bridge.js";
+import { hideReceipts, keptResult } from "./delivery.js";
 import { decodePng, option } from "./harness.js";
 import {
   readRetained,
@@ -51,6 +52,8 @@ interface Result {
   /** Set when the arguments were refused. */
   invalid?: string;
   envelope?: JsonObject;
+  /** What the reply held of a result that was kept, without its address. */
+  short?: JsonObject;
   images: string[];
   tasks: JsonObject[];
   /** When each task arrived, in milliseconds after the call. */
@@ -81,53 +84,6 @@ const KNOWN: Record<
     settle: (ts: Result, blood: Result) => void;
   }
 > = {
-  noReceipt: {
-    reason:
-      "Blood keeps no operation receipts and cannot name one, so a missing answer is worded differently. The outcome, the code and the kind of loss must match.",
-    parts: ["tools", "steps", "lost", "random"],
-    applies: (ts) =>
-      JSON.stringify(ts.envelope ?? null).includes("minecraft://operations/"),
-    settle: (ts, blood) => {
-      const receipt = String.raw`\. Reconcile receipt: minecraft://operations/[\w-]+`;
-      const change = (r: Result, ...rules: Array<[RegExp, string]>) => {
-        let text = JSON.stringify(r.envelope);
-        for (const [from, to] of rules) text = text.replace(from, to);
-        r.envelope = JSON.parse(text) as JsonObject;
-      };
-      change(
-        ts,
-        [/PackTaskError: /g, ""],
-        [
-          new RegExp(
-            String.raw`Task timed out \(10000ms\); outcome (\w+): \w+${receipt}`,
-            "g"
-          ),
-          "<timeout $1>",
-        ],
-        [
-          new RegExp(String.raw`Pack disconnected: [\w ]+${receipt}`, "g"),
-          "<disconnected>",
-        ],
-        [new RegExp(receipt, "g"), ""]
-      );
-      const time = "The pack did not answer in time";
-      change(
-        blood,
-        [
-          new RegExp(`${time}\\. The effect is unknown\\.`, "g"),
-          "<timeout unknown>",
-        ],
-        [
-          new RegExp(`${time}\\. It had not started the task\\.`, "g"),
-          "<timeout not_started>",
-        ],
-        [
-          /The pack disconnected\. (?:The effect is unknown|It had not started the task)\./g,
-          "<disconnected>",
-        ]
-      );
-    },
-  },
   noPortInMessage: {
     reason:
       "Blood's tools do not know the pack port, so a command without a pack says 'this bridge' instead.",
@@ -154,12 +110,14 @@ const KNOWN: Record<
       const start = /^Invalid \S+ step: /.exec(messageOf(ts))![0];
       assert(messageOf(blood).startsWith(start), messageOf(blood));
       ts.envelope!["message"] = blood.envelope!["message"] = start;
+      // The list of problems can be so long that the result is kept.
+      delete ts.short;
       assert.deepEqual([ts.tasks, blood.tasks], [[], []]);
     },
   },
   unsupported: {
     reason:
-      "Blood lacks some tools (agent, agent_goal, jobs, minecraft_wiki) and options (managed players, scan plans, spawns that are not owned). It refuses a sequence with such a step before anything runs.",
+      "Blood lacks some tools (agent, agent_goal, jobs, minecraft_wiki) and options (managed players, spawns that are not owned). It refuses a sequence with such a step before anything runs.",
     parts: ["steps"],
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts the arguments");
@@ -174,32 +132,6 @@ const KNOWN: Record<
       } else assert.match(blood.invalid!, /Unrecognized key: \\?"agent/);
       Object.assign(ts, structuredClone(blood));
       if (!blood.envelope) delete ts.envelope;
-    },
-  },
-  largeResultInline: {
-    reason:
-      "Blood has no MCP resources, so it sends results over 32 KB and more than four pictures inline. The retained TypeScript result must hold the same.",
-    parts: ["steps", "tools", "random"],
-    applies: (ts) => ts.envelope?.["delivery"] !== undefined,
-    settle: () => {
-      throw new Error("call() has already fetched the retained result");
-    },
-  },
-  snapshots: {
-    reason:
-      "TypeScript keeps what a scan saw for a while and names it. Blood keeps no snapshots.",
-    parts: ["steps"],
-    applies: (ts) => JSON.stringify(ts.envelope).includes('"snapshot_id"'),
-    settle: (ts) => {
-      const text = JSON.stringify(ts.envelope);
-      const id = String.raw`[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}`;
-      ts.envelope = JSON.parse(
-        text
-          .replace(new RegExp(`Snapshot: ${id}\\. `, "g"), "")
-          .replace(new RegExp(`"snapshot_id":"${id}",?`, "g"), "")
-          .replace(/"expires_at":\d+,?/g, "")
-          .replaceAll(",}", "}")
-      ) as JsonObject;
     },
   },
   halfCharacter: {
@@ -234,6 +166,9 @@ const OTHER_DIFFERENCES = [
 
 // ── Calls ──────────────────────────────────────────────────────────────────
 
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 /** Replaces what must differ, after checking it. `ids` are the tasks of this call. */
 function settleValues(
   value: Json,
@@ -250,8 +185,17 @@ function settleValues(
         return [key, "TASK"];
       if (/^(?:timestamp|startedAt|completedAt)$/.test(key)) {
         assert(typeof v === "number");
-        assert(v >= since - 2 && v <= Date.now() + 2, `odd time ${v}`);
+        assert(v >= since - 2 && v <= Date.now() + 2, "odd time");
         return [key, "NOW"];
+      }
+      if (key === "expires_at") {
+        assert(typeof v === "number" && v >= since + 29_998);
+        assert(v <= Date.now() + 30_002, "odd expiry");
+        return [key, "LATER"];
+      }
+      if (key === "snapshot_id") {
+        assert.match(v as string, UUID);
+        return [key, "SNAPSHOT"];
       }
       if (key === "durationMs") {
         assert(typeof v === "number" && Number.isInteger(v) && v >= 0);
@@ -270,7 +214,9 @@ function settleValues(
       if (key === "message" && typeof v === "string")
         return [
           key,
-          v.replace(/Captured [\d.:TZ-]+ to [\d.:TZ-]+\./g, "Captured NOW."),
+          v
+            .replace(/Captured [\d.:TZ-]+ to [\d.:TZ-]+\./g, "Captured NOW.")
+            .replace(/Snapshot: [0-9a-f-]{36}\. /g, "Snapshot: SNAPSHOT. "),
         ];
       return [key, settleValues(v, ids, since, jobs)];
     })
@@ -332,17 +278,23 @@ async function call(side: Side, c: Case): Promise<Result> {
   let images = reply.content
     .filter((part) => part.type === "image")
     .map((part) => part.data!);
-  const delivery = envelope["delivery"] as JsonObject | undefined;
-  if (delivery) {
-    assert.equal(side.name, "TypeScript");
-    ({ envelope, images } = await readRetained(
-      side,
-      delivery["uri"] as string
-    ));
-    note("largeResultInline");
+  const kept = keptResult(envelope);
+  if (kept) {
+    const shown = images;
+    ({ envelope, images } = await readRetained(side, kept.uri));
+    assert.deepEqual(images.slice(0, shown.length), shown);
   }
-  envelope = settleValues(envelope, ids, started, jobs) as JsonObject;
-  return { ...base, envelope, images };
+  const settled = (value: JsonObject) =>
+    hideReceipts(
+      settleValues(value, ids, started, jobs) as JsonObject,
+      seen.map(({ task }) => task.id)
+    );
+  return {
+    ...base,
+    envelope: settled(envelope),
+    ...(kept ? { short: settled(kept.short) } : {}),
+    images,
+  };
 }
 
 /** Leaves out the looks at a running job, for cases where their number is luck. */
@@ -360,7 +312,6 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
   for (const [name, { applies, settle }] of Object.entries(KNOWN)) {
     const wanted = c.known?.includes(name) ?? false;
     if (!wanted && !(ts.envelope && applies?.(ts, blood))) continue;
-    if (name === "largeResultInline") continue;
     settle(ts, blood);
     note(name);
   }
@@ -369,6 +320,7 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
     return assert.deepEqual([ts.tasks, blood.tasks], [[], []], "a task ran");
   assert.deepEqual(blood.tasks, ts.tasks, "tasks");
   assert.deepEqual(blood.envelope, ts.envelope, "result");
+  assert.deepEqual(blood.short, ts.short, "short result");
   assert.equal(blood.images.length, ts.images.length, "pictures");
   for (const [i, image] of blood.images.entries()) {
     const [a, b] = [ts.images[i]!, image].map((data) =>
@@ -1428,11 +1380,6 @@ const unsupportedCases: Case[] = [
   step("minecraft_wiki", { action: "search", query: "a" }),
   step("player", { action: "get_info", agent: "a" }),
   step("player", { action: "get_info", agent_id: "a" }),
-  step("scan", {
-    action: "inspect",
-    bounds: { min: at, max: at },
-    render: { format: "plans" },
-  }),
   step("entities", { op: "spawn", entityType: "pig", count: 1, ...at }),
 ].map((bad) => ({
   tool: "sequence",
