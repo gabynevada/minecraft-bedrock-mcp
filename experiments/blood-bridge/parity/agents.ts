@@ -2800,7 +2800,8 @@ const oddValues: Json[] = [
   1,
   -1,
   1.5,
-  90,
+  // Also a wait, so not close to the 100 ms that most actions take.
+  45,
   200,
   1e21,
   [],
@@ -3364,6 +3365,7 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
         if (part === "random")
           for (const { pack } of [pair.ts, pair.blood]) {
             // Only a call may change who owns a player, not the time.
+            pack.world.finishesJobs = true;
             pack.world.renewsAll = true;
             pack.world.leaseMs = Infinity;
           }

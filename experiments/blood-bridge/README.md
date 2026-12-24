@@ -151,12 +151,12 @@ and `--seed=N` changes the random calls. `parity/jobs-real.ts` runs 53 such call
 Run one copy of `tools.ts` at a time: each leaves thousands of closed connections behind, and several
 copies can use up the outgoing ports of a Mac. Calls then fail with `EADDRNOTAVAIL`.
 
-`bun parity/agents.ts` compares managed players for every role: about 1,900 calls and 2,400 tasks in 20
+`bun parity/agents.ts` compares managed players for every role: about 2,000 calls and 1,700 tasks in 25
 seconds, from several controllers at once, on a simulated world that follows the pack's rules for
 owners and queues (`agent-world.ts`). It covers every token at every endpoint, wrong settings,
 conflicts, releases, renewals, idle controllers, retries, hangups, lost answers, dropped connections,
 old packs, and restarts of the bridge and the world. It compares the text of each action, the schemas
-and the pictures, and asks both restriction policies about 107,000 actions.
+and the pictures, and asks both restriction policies about 106,000 actions.
 `--part=access|actions|control|views|jobs|lost|lists|policies|random` runs one part, and `--seed=N`
 changes the random calls. `policies` needs `blood` in the `PATH`.
 

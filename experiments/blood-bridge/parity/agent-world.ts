@@ -4,6 +4,7 @@
  * but its actions only take time. Everything in it is the same on every run, so that two of them can
  * be compared.
  */
+import assert from "node:assert/strict";
 import {
   gameplayPolicyError,
   playerPolicyError,
@@ -102,6 +103,8 @@ export class AgentWorld extends ScriptedWorld {
   leaseMs = 15_000;
   /** Renews every lease, even a lost one. When a bridge notices a loss depends on its timer. */
   renewsAll = false;
+  /** Whether the pack settles only once no job has work left. */
+  finishesJobs = false;
   /** Which player had its lease renewed, and when. */
   readonly renewals: Array<{ agent: string; at: number }> = [];
   private made = 0;
@@ -746,6 +749,15 @@ export class AgentPack extends Pack {
   }
 
   override async settle(): Promise<void> {
+    // A job that ends sooner on one side would free its player during the next call there.
+    for (
+      let i = 0;
+      this.world.finishesJobs && this.world.jobs.workload().bufferedOperations;
+      i++
+    ) {
+      assert(i < 2000, "a job did not finish");
+      await Bun.sleep(5);
+    }
     await Bun.sleep(12);
     await this.reports;
     await super.settle();
