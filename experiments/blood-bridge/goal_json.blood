@@ -143,12 +143,8 @@ pub fn distance(a: bridge.render.Vec3, b: bridge.render.Vec3) -> f64 {
     (x * x + y * y + z * z).sqrt()
 }
 
-/// `Math.hypot` of two numbers, which Bun takes from the system. This is what Apple's library
-/// computes. The last bit matters: a search ends within exactly three blocks.
-fn across(x: f64, y: f64) -> f64 {
-    let (a, b) = (x.abs(), y.abs())
-    if a < b { std.f64.fma(a, a, b * b).sqrt() } else { std.f64.fma(b, b, a * a).sqrt() }
-}
+/// `Math.hypot` of two numbers.
+fn across(x: f64, y: f64) -> f64 { bridge.render.hypot2(x, y) }
 
 /// The horizontal distance.
 fn flat(a: bridge.render.Vec3, b: bridge.render.Vec3) -> f64 { across(a.x - b.x, a.z - b.z) }

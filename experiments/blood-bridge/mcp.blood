@@ -27,18 +27,18 @@ fn refusal_json(status: u16, body: str) -> http.Response { reply_json(status, bo
 fn tool_entry(name: str, description: str, schema: str, read_only: bool) -> str {
     let about: str = std.json.encode(description)
     // As in the TypeScript bridge, of the tools that both have.
-    let open_world = is_among(["sequence", "minecraft_wiki", "agent_goal"], name)
+    let open_world = is_among(["sequence", "minecraft_wiki", "agent_goal", "chat"], name)
     "{\"name\":\"$name\",\"title\":\"$name\",\"description\":$about,\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"idempotentHint\":$read_only,\"openWorldHint\":$open_world},\"outputSchema\":$OUTPUT_SCHEMA}"
 }
 
 /// The tools of a caller.
 fn tool_list(caller: Caller) -> str {
+    if caller.role == .Player { return player_tool_list() }
     let restricted = caller.role != .Admin
     let own: Vec<str> = [
         tool_entry("agent", if restricted { GAMEPLAY_DESCRIPTION } else { AGENT_DESCRIPTION }, agent_schema(restricted), false)
         tool_entry("jobs", if restricted { GAMEPLAY_JOBS_DESCRIPTION } else { JOBS_DESCRIPTION }, jobs_schema(restricted), false)
     ]
-    if caller.role == .Player { return "[]" }
     let goals = tool_entry("agent_goal", bridge.goal.GOAL_DESCRIPTION, bridge.goal.GOAL_SCHEMA, false)
     if restricted { return json_list([own[0].clone(), goals, tool_entry("observe", OBSERVE_DESCRIPTION, observe_schema(), true), own[1].clone()]) }
     let tools: Vec<str> = [

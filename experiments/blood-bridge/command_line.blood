@@ -1,0 +1,227 @@
+/// `bridge call [tool '{"argument":"value"}']`: asks a running bridge from a shell. Ported from
+/// `src/cli.ts`, `src/client/call.ts` and `src/client/minecraft-client.ts`.
+///
+/// Without a tool it lists them. The result goes to stdout as JSON, even when it says that the tool
+/// failed, and the status is then 0. Everything that gives no result goes to stderr with status 1.
+/// `MCP_URL` names the bridge, `MCP_BRIDGE_TOKEN` or for `/mcp/player` `MCP_PLAYER_TOKEN` is the
+/// token, and `MCP_CONTROLLER_ID` keeps one controller over several calls.
+namespace bridge
+
+const BASE64_START: str = "=?base64?"
+const BASE64_END: str = "?="
+const USUAL_URL: str = "http://localhost:8060/mcp"
+const PLAYER_PATH: str = "/mcp/player"
+/// What every message of a client says about itself.
+const CLIENT_META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"minecraft-bedrock-client","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}"#
+/// How long the bridge may take for one answer, as in the MCP library of TypeScript.
+const CALL_LIMIT_MS: u64 = 60_000
+const MAX_CALL_ANSWER: u64 = 268_435_456
+
+/// Why there is no result, for whoever sits at the shell. Never holds the token.
+struct CallFailed { why: str }
+
+/// One bridge as a client sees it.
+struct Remote { url: str, token: str, controller: str, is_player: bool }
+
+/// Reads the settings of the client.
+fn Remote.from_env() -> Remote needs { std.sys.Env, std.sys.Random } fails { CallFailed } {
+    let url = std.sys.Env.var("MCP_URL") ?? USUAL_URL
+    let to = http.parse_url(url) catch { http.BadUrl { .. } => fail CallFailed { why: "MCP_URL is not a valid address" } }
+    let path: str = to.target.split("?")[0].clone()
+    let is_player = path == PLAYER_PATH
+    let name = if is_player { "MCP_PLAYER_TOKEN" } else { "MCP_BRIDGE_TOKEN" }
+    let token = std.sys.Env.var(name) ?? ""
+    if token.len() == 0 { fail CallFailed { why: "Set $name in the client environment" } }
+    let controller = std.sys.Env.var("MCP_CONTROLLER_ID") ?? ""
+    if controller.len() == 0 { controller = (std.Uuid.v4() catch { std.os.Errno { .. } => fail CallFailed { why: "the system gave no random bytes" } }).text() }
+    Remote { url, token, controller, is_player }
+}
+
+/// One message to a bridge.
+struct Question {
+    /// JSON text.
+    id: str
+    method: str
+    /// The name of the tool to call, if any.
+    tool: str = ""
+    /// The members before [[CLIENT_META]], each with a comma after it.
+    params: str = ""
+}
+
+/// Sends one message and returns the `result` of its answer as JSON text.
+fn Remote.ask(r: Remote, q: Question) -> str needs { http.Client } fails { CallFailed } {
+    let (id, method, tool, params) = (q.id.clone(), q.method.clone(), q.tool.clone(), q.params.clone())
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":{$params$CLIENT_META}}"
+    let answer = try {
+        let limit = http.ClientTimeout { connect_ms: CALL_LIMIT_MS, headers_ms: CALL_LIMIT_MS, total_ms: CALL_LIMIT_MS, idle_ms: CALL_LIMIT_MS }
+        let plain = http.ClientRequest.post(r.url).with_bearer(r.token)?
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", "application/json, text/event-stream")?
+            .with_header("MCP-Protocol-Version", PROTOCOL)?
+            .with_header("Mcp-Method", method)?
+            .with_header("X-MCP-Controller-Id", r.controller)?
+        let named = if tool.len() > 0 { plain.with_header("Mcp-Name", header_text(tool))? } else { plain }
+        http.Client.execute(named.with_text_body(body).with_timeout(limit).with_max_response_bytes(MAX_CALL_ANSWER))?
+    } catch {
+        // The error itself names the request with everything in it.
+        http.ClientError.Request { kind, .. } => fail CallFailed { why: "$method: ${no_answer(kind)}" },
+        http.ClientError.Response { .. } => fail CallFailed { why: "$method: the answer is broken or too large" },
+        _ => fail CallFailed { why: "a header cannot hold the token, the controller ID or the name of the tool" },
+    }
+    let text: str = std.text.from_utf8_lossy(answer.body)
+    let reply = find_reply(text, id) ?? fail CallFailed { why: "$method: the bridge answered with status ${answer.status}${refusal_in(text)}" }
+    try {
+        let doc = std.json.Doc.parse(reply)?
+        if doc.root().get("result") is .Some(result) { return bridge.goal.tidy_part(result) }
+        let told = part_of(doc.root(), "error") ?? fail CallFailed { why: "$method: the answer holds no result" }
+        fail CallFailed { why: "ProtocolError: ${text_from(told, "message")}" }
+    } catch { std.json.Bad { .. } => fail CallFailed { why: "$method: the answer is no JSON" }, _ => ? }
+}
+
+/// The message that answers `id`: the whole text, or one event of a stream.
+fn find_reply(text: str, id: str) -> Option<str> {
+    if answers(text, id) { return .Some(text.clone()) }
+    for line in text.split("\n") {
+        if line.starts_with("data:") && answers(line[5..], id) { return .Some(line[5..].clone()) }
+    }
+    .None
+}
+
+fn answers(text: str, id: str) -> bool {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    let given = root.get("id") ?? return false
+    bridge.goal.tidy_part(given) == id && (root.get("result") is .Some(_) || root.get("error") is .Some(_))
+}
+
+/// The bridge's own reason in an answer that is no message, such as `{"error":"Unauthorized"}`.
+fn refusal_in(text: str) -> str {
+    let why = text_member(std.json.Cursor.new(text), "error") ?? ""
+    if why.len() > 0 { ": $why" } else { "" }
+}
+
+/// A header that holds any text, as `decode_header` reads it back.
+fn header_text(text: str) -> str {
+    let plain = text.len() > 0 && !text.starts_with(" ") && !text.ends_with(" ") && !(text.starts_with(BASE64_START) && text.ends_with(BASE64_END))
+    for i in 0..text.len() { if text.byte(i) < 0x20 || text.byte(i) > 0x7e { plain = false } }
+    if plain { text.clone() } else { "$BASE64_START${bridge.render.to_base64(std.bytes.of_str(text))}$BASE64_END" }
+}
+
+fn no_answer(kind: http.RequestError) -> str {
+    match kind {
+        .Dns { .. } => "the host has no address",
+        .Connect { .. } => "Unable to connect. Is the bridge running, and does MCP_URL name it?",
+        .Timeout { .. } => "Request timed out",
+        .Tls { .. } => "the secure connection failed",
+        _ => "the connection broke",
+    }
+}
+
+/// `JSON.stringify(value, null, 2)`.
+fn put_spread(mut out: str, n: std.json.DocNode, inset: str) {
+    let deeper = "$inset  "
+    let first = true
+    if n.is_object() {
+        out.push("{")
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            out.push(if first { "\n$deeper" } else { ",\n$deeper" })
+            first = false
+            out.push("${quoted(std.text.from_utf8_lossy(f.key()))}: ")
+            put_spread(mut out, f.value, deeper)
+        }
+        out.push(if first { "}" } else { "\n$inset}" })
+    } else if n.is_array() {
+        out.push("[")
+        for item in items_of(n) {
+            out.push(if first { "\n$deeper" } else { ",\n$deeper" })
+            first = false
+            put_spread(mut out, item, deeper)
+        }
+        out.push(if first { "]" } else { "\n$inset]" })
+    } else { out.push(bridge.goal.tidy_part(n)) }
+}
+
+/// An object with some of its members first, as the MCP library puts those that it knows.
+fn led_by(raw: str, first: [str]) -> Fields fails { std.json.Bad } {
+    let given = Fields {}
+    given.merge(raw)?
+    let out = Fields {}
+    for name in first { if given.raw(name) is .Some(value) { out.set(name, value) } }
+    for i in 0..given.names.len() { if out.raw(given.names[i]) is .None { out.set(given.names[i], given.values[i]) } }
+    out
+}
+
+/// A tool, or a part of the content of a result, with its members in the library's order.
+fn led_item(raw: str) -> str fails { std.json.Bad } {
+    let given = Fields {}
+    given.merge(raw)?
+    if given.text_is("type", "resource_link") { return led_by(raw, ["name", "title", "uri", "description", "mimeType"])?.json() }
+    if given.raw("inputSchema") is .None { return led_by(raw, ["type", "text", "data", "mimeType"])?.json() }
+    let one = led_by(raw, ["name", "title", "description", "inputSchema", "outputSchema", "annotations"])?
+    for name in ["inputSchema", "outputSchema"] { if one.raw(name) is .Some(schema) { one.set(name, led_by(schema, ["$$schema", "type"])?.json()) } }
+    one.json()
+}
+
+/// A result as the shell gets it.
+fn shown_result(result: str) -> str fails { std.json.Bad } {
+    let given = Fields {}
+    given.merge(result)?
+    let out = Fields {}
+    for i in 0..given.names.len() { if given.names[i] != "resultType" { out.set(given.names[i], given.values[i]) } }
+    let whole = led_by(out.json(), ["_meta", "ttlMs", "cacheScope", "tools", "content", "structuredContent", "isError"])?
+    for name in ["tools", "content"] {
+        let list = std.json.Cursor.new(whole.raw(name) ?? continue)
+        let shown: Vec<str> = []
+        while list.next_elem()? is .Some(item) { shown.push(led_item(std.text.from_utf8_lossy(item.raw()?))?) }
+        whole.set(name, json_list(shown))
+    }
+    let doc = std.json.Doc.parse(whole.json())?
+    let text: str = ""
+    put_spread(mut text, doc.root(), "")
+    text
+}
+
+/// Makes sure that the bridge speaks this version of MCP and takes the token.
+fn Remote.greet(r: Remote) needs { http.Client } fails { CallFailed } {
+    let about = r.ask(Question { id: "\"server-discover-probe-1\"", method: "server/discover" })?
+    let versions = Fields {}
+    versions.merge(about) catch { std.json.Bad { .. } => fail CallFailed { why: "server/discover: the answer is no object" } }
+    if !(versions.raw("supportedVersions") ?? "").contains("\"$PROTOCOL\"") { fail CallFailed { why: "ProtocolError: Unsupported protocol version: $PROTOCOL" } }
+}
+
+/// Lists the tools, or calls the one that is named, and prints what came of it.
+fn Remote.show(r: Remote, tool: str, args: str) needs { http.Client, std.sys.Stdio } fails { CallFailed } {
+    let result = if tool.len() == 0 { r.ask(Question { id: "0", method: "tools/list" })? } else { r.call(0, tool, args)? }
+    let text = shown_result(result) catch { std.json.Bad { .. } => fail CallFailed { why: "the result is no object" } }
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) catch { std.sys.IoError { .. } => fail CallFailed { why: "stdout is closed" } }
+}
+
+/// Calls a tool. `args` is JSON text.
+fn Remote.call(r: Remote, id: u64, tool: str, args: str) -> str needs { http.Client } fails { CallFailed } {
+    r.ask(Question { id: "$id", method: "tools/call", tool: tool.clone(), params: "\"name\":${quoted(tool)},\"arguments\":$args," })?
+}
+
+/// Runs `call` with what follows it, and returns the exit status. The caller provides a client that
+/// can reach the bridge.
+fn run_call(tool: str, args: str) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    try {
+        let r = Remote.from_env()?
+        r.greet()?
+        let given: Option<str> = try { Option.Some(bridge.goal.tidy(std.bytes.of_str(args))?) } catch { std.json.Bad { .. } => .None }
+        let asks = tool.len() == 0 || given is .Some(_)
+        let shown = try {
+            if asks { r.show(tool, given ?? "")? } else { fail CallFailed { why: "the arguments are no JSON" } }
+            ""
+        } catch { CallFailed { why } => why }
+        // A controller of its own ends with the call, and gives back what it has.
+        let _ = r.call(if asks { 1 } else { 0 }, if r.is_player { "release" } else { "agent" }, if r.is_player { "{}" } else { "{\"action\":\"release\"}" })?
+        if shown.len() > 0 { fail CallFailed { why: shown } }
+        0
+    } catch {
+        CallFailed { why } => {
+            std.sys.Stdio.eprintln("bridge call: $why")
+            1
+        },
+    }
+}

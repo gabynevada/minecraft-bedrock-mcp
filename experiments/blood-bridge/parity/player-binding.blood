@@ -1,0 +1,104 @@
+/// Plays one player inside the bridge as a script says, for `player-binding.ts`. Not part of the
+/// bridge.
+///
+/// The script comes on stdin: `{"port":..,"agent":"..","main":[..],"side":[..]}`. Both lists run at
+/// the same time once a pack is connected and the player is bound. A step is `{"op":"claim"}` with
+/// an optional `"role"`, `{"op":"call","tool":..,"args":{..}}` with an optional `"look":true`,
+/// `{"op":"sleep","ms":..}`, `{"op":"cancel"}`, which ends every such look, or `{"op":"close"}`.
+/// Writes one line of JSON for each list.
+namespace bridge.parity.player_binding
+
+/// Runs the steps and tells what came of each, and when.
+fn play(hub: Shared<Mutex<bridge.State>>, bound: bridge.BoundPlayer, admin: bridge.Caller, look: u64, steps: Vec<str>) -> str needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    let mine = bound.clone()
+    let began = std.sys.Clock.now()
+    for raw in steps {
+        let told = try { step(hub, mut mine, admin, look, bridge.read_args(raw, "step")?)? } catch { bridge.BadArgs { why } => "\"bad step: $why\"" }
+        out.push("[$told,${(std.sys.Clock.now() - began) / 1_000_000}]")
+    }
+    bridge.json_list(out)
+}
+
+fn step(hub: Shared<Mutex<bridge.State>>, mut bound: bridge.BoundPlayer, admin: bridge.Caller, look: u64, given: bridge.Fields) -> str needs { std.sys.Clock } fails { bridge.BadArgs } {
+    match given.text("op")? ?? "" {
+        "claim" => {
+            let by = admin.clone()
+            if given.text("role")? is .Some(_) { by.role = .Agent }
+            let o = bound.claim(hub, by)
+            "{\"result\":${o.envelope()}}"
+        },
+        "call" => {
+            let args = bridge.read_args(given.raw("args") ?? "{}", "args")?
+            let watched = given.flag("look")? ?? false
+            let tool = given.text("tool")? ?? ""
+            let o = bound.call(hub, tool, args, if watched { look } else { 0 }) catch { bridge.NotBound {} => return "\"PLAYER_OPERATION_FAILED\"" }
+            "{\"result\":${o.envelope()},\"images\":${bridge.json_list([bridge.quoted(i) for i in o.images])}}"
+        },
+        "sleep" => {
+            std.sys.Clock.sleep(std.time.millis(given.whole("ms", 0, 60_000)? ?? 0))
+            "null"
+        },
+        "cancel" => {
+            Shared.with_mutex(hub, { mut s => bridge.cancel_ticket(mut s, look) })
+            "null"
+        },
+        "close" => {
+            bound.close(hub)
+            "null"
+        },
+        _ => "\"unknown step\"",
+    }
+}
+
+fn steps_of(given: bridge.Fields, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let list = std.json.Cursor.new(given.raw(name) ?? "[]")
+    while list.next_elem()? is .Some(one) { out.push(std.text.from_utf8_lossy(one.raw()?)) }
+    out
+}
+
+/// Binds the player once a pack is there, and plays both lists.
+fn play_both(hub: Shared<Mutex<bridge.State>>, agent: str, first: Vec<str>, second: Vec<str>) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    while !Shared.with_mutex(hub, { s => s.connected && s.job_world.len() > 0 }) { std.sys.Clock.sleep(std.time.millis(5)) }
+    let admin = bridge.Caller { controller: "administrator" }
+    Shared.with_mutex(hub, { mut s => s.open_controller(admin) })
+    let bound = bridge.bind_player(hub, admin, agent) catch { bridge.NotBound {} => return "\"PLAYER_BINDING_REQUIRED\"" }
+    let look = bound.open_look(hub, std.u64.MAX)
+    scope {
+        let side = fork { play(hub, bound, admin, look, second) }
+        let told = play(hub, bound, admin, look, first)
+        "$told\n${side.join_ok()}\n"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    try {
+        let text: str = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1_000_000)?)
+        let given = bridge.read_args(text, "script")?
+        let port = (given.whole("port", 1, 65_535)? ?? 0).to_u16()
+        let agent = given.text("agent")? ?? ""
+        let (first, second) = (steps_of(given, "main")?, steps_of(given, "side")?)
+        let hub = Shared.new_mutex<bridge.State>(bridge.State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
+        defer Shared.release_mutex(move hub)
+        Shared.with_mutex(hub, { mut s => s.settings.usual.mode = "manual" })
+        let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 16 }, workers: 4 })?
+        defer pool.release()
+        let listener = http.listen_on(bridge.bind_address()?, port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let stop: Atomic<bool> = Atomic.new<bool>(false)
+        scope {
+            let pack = fork { bridge.serve_pack(hub, listener, pool, stop) }
+            let told = play_both(hub, agent, first, second)
+            stop.store(true, .Release)
+            let _ = pack.join_ok()
+            std.sys.Stdio.write_out(std.bytes.of_str(told))?
+        }
+        0
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("the script failed")
+            1
+        },
+    }
+}

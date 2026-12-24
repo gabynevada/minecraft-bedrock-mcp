@@ -73,11 +73,6 @@ const KNOWN: Record<string, { parts: readonly Part[]; reason: string }> = {
     parts: ["lists"],
     reason: "Blood lacks embodied_agent. Nobody can see or call it.",
   },
-  playerTools: {
-    parts: ["lists"],
-    reason:
-      "Blood lacks the 21 tools of player-mode.ts, so a player token can connect and read its kept results, but do nothing.",
-  },
   stepWording: {
     parts: ["views", "random"],
     reason:
@@ -2532,18 +2527,16 @@ async function compareLists(pair: Pair): Promise<void> {
     const [theirs, ours] = [a, b].map(
       ({ body }) => (body["result"] as { tools: JsonObject[] }).tools
     );
-    let wanted = theirs!.filter((t) => !MISSING.includes(t["name"] as string));
+    const wanted = theirs!.filter(
+      (t) => !MISSING.includes(t["name"] as string)
+    );
     if (wanted.length < theirs!.length) note("missingTools");
-    if (who === PLAYER) {
-      assert.equal(wanted.length, 21);
-      note("playerTools");
-      wanted = [];
-    }
+    if (who === PLAYER) assert.equal(wanted.length, 21);
     const names = (list: JsonObject[]) =>
       list.map((t) => t["name"] as string).sort((a, b) => (a < b ? -1 : 1));
     same(`tools of ${who.path}`, names(wanted), names(ours!));
     // A restricted caller reads its few tools in the same order.
-    if (who === TEAM)
+    if (who !== ADMIN)
       same(
         "order of tools",
         wanted.map((t) => t["name"]),
@@ -2561,7 +2554,7 @@ async function compareLists(pair: Pair): Promise<void> {
         "player",
         "sequence",
       ];
-      if (!about.includes(other["name"] as string)) continue;
+      if (who !== PLAYER && !about.includes(other["name"] as string)) continue;
       const { inputSchema: x, ...plainA } = other;
       const { inputSchema: y, ...plainB } = mine;
       same(

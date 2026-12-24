@@ -1,0 +1,87 @@
+/// Tests of the tools of `/mcp/player`, of players that the bridge plays itself and of `bridge call`.
+/// `parity/player-mode.ts`, `player-binding.ts` and `command-line.ts` compare all three with TypeScript.
+namespace bridge
+
+priv fn sent(tool: str, args: str) -> str {
+    let given = read_args(args, "test") catch { BadArgs { why } => return why }
+    let read = PlayerArgs.read(tool, given) catch { BadArgs { .. } => return "refused" }
+    read.input.json()
+}
+
+test "a player's arguments become an action, defaults first and its request last" {
+    assert sent("move", "{}") == r#"{"forward":0,"strafe":0,"gait":"walk","duration_ms":300,"action":"move"}"#
+    assert sent("look", r#"{"request_id":"r","pitch":-5.50,"observe_after":true}"#) == r#"{"yaw":0,"pitch":-5.5,"request_id":"r","action":"turn"}"#
+    // The request comes first here, as in the schema.
+    assert sent("interact", r#"{"if_block":"minecraft:dirt","request_id":"r"}"#) == r#"{"request_id":"r","if_block":"minecraft:dirt","action":"interact"}"#
+    assert sent("act", r#"{"steps":[{"yaw":5,"action":"look"},{"action":"jump"}]}"#) == r#"{"action":"batch","steps":[{"yaw":5,"pitch":0,"action":"turn"},{"action":"jump"}]}"#
+    assert sent("chat", "{\"message\":\" \u{feff}hi \\n\"}") == r#"{"message":"hi","action":"chat"}"#
+}
+
+test "a player cannot name a player, a place or a creature" {
+    for tool in PLAYER_TOOLS {
+        for more in [r#"{"agent":"Quin"}"#, r#"{"agent_id":"agent_a_b"}"#, r#"{"position":{"x":1,"y":2,"z":3}}"#, r#"{"entity_id":"-1"}"#, r#"{"guard":{}}"#, r#"{"wait_ms":5}"#] {
+            assert sent(tool.0, more) == "refused"
+        }
+    }
+    for bad in [r#"{"if_entity":"player"}"#, r#"{"if_open":true}"#, r#"{"if_entity":"cow","if_block":"minecraft:dirt"}"#] { assert sent("interact", bad) == "refused" }
+    for bad in ["[]", r#"[{"action":"wait"}]"#, r#"[{"action":"chat","message":"a"}]"#, r#"[{"action":"jump","request_id":"a"}]"#] { assert sent("act", "{\"steps\":$bad}") == "refused" }
+}
+
+const OPEN_FIELD: str = r##"{"generation":"g","tick":4,"self":{"agent_id":"agent_a_b","generation":"g","name":"Pip","lifecycle":"alive","health":20,"entity_id":"-77","position":{"x":0.5,"y":64,"z":0.5},"rotation":{"x":45,"y":0},"dimension":"minecraft:overworld","selected_slot":2,"action":{"action_id":"secret","action":"move","state":"completed","elapsed_ticks":6,"evidence":{"initial_position":{"x":0,"y":0,"z":0},"final_position":{"x":3,"y":9,"z":4}}}},"camera":{"eye":{"x":0.5,"y":65.62,"z":0.5},"yaw":0,"pitch":45},"on_ground":true,"hunger":20,"inventory":{"selected_slot":2,"slots":[{"slot":0,"type":"minecraft:bow","count":1,"fingerprint":"secret"}]},"visible":[{"entity_id":"-78","type":"cow","position":{"x":1,"y":2,"z":3},"distance":4.449,"bearing":-10.06}],"senses":[{"id":7,"kind":"chat","from":"Quin","message":"hi"}],"crosshair":{"position":{"x":0,"y":63,"z":2},"block":"minecraft:dirt","face":"Up","distance":2.6,"support":{"height":1,"solid":true},"states":{}},"blocks":[FLOOR]}"##
+
+priv fn floor(rows: i64) -> str {
+    let out: Vec<str> = []
+    for z in 0..rows { for x in [-1i64, 0, 1] { out.push("{\"position\":{\"x\":$x,\"y\":63,\"z\":$z},\"block\":\"minecraft:dirt\",\"face\":\"Up\",\"distance\":2,\"support\":{\"height\":1,\"solid\":true},\"states\":{}}") } }
+    let list = json_list(out)
+    list[1..list.len() - 1].clone()
+}
+
+test "a view has angles and distances, and nothing that places the player" {
+    let seen = player_view(std.json.Doc.parse(OPEN_FIELD.replace("FLOOR", floor(4)))?.root())?
+    let text = seen.json()
+    for secret in ["position", "agent_", "entity_id", "secret", "generation", "tick\"", "overworld", "eye", "support", "bearing", "-78"] { assert !text.contains(secret) }
+    assert seen.raw("action") == .Some(r#"{"state":"completed","elapsed_ticks":6,"moved":5}"#)
+    assert seen.raw("visible") == .Some(r#"[{"type":"cow","distance":4.4,"yaw":-10.1}]"#)
+    assert seen.raw("crosshair") == .Some(r#"{"block":"minecraft:dirt","face":"Up","step_height":0,"distance":2.6,"yaw":0,"pitch":1.7,"in_range":true}"#)
+    assert seen.raw("visible_floor_ahead") == .Some(r#"["minecraft:dirt"]"#) && seen.raw("level_walk_ahead") == .Some("true")
+    assert seen.raw("cursor") == .Some("7")
+    // One row less, and the way ahead is unknown.
+    let short = player_view(std.json.Doc.parse(OPEN_FIELD.replace("FLOOR", floor(3)))?.root())?
+    assert short.raw("visible_floor_ahead") is .None && short.raw("level_walk_ahead") == .Some("true")
+}
+
+test "a player learns the code of a failure and no more" {
+    let told = [("AGENT_BUSY: agent_a_b at 1 2 3", "AGENT_BUSY"), ("NO_TARGET", "NO_TARGET"), ("Error: at 1 2 3", "ACTION_UNAVAILABLE"), ("agent_a_b", "ACTION_UNAVAILABLE"), ("A", "ACTION_UNAVAILABLE"), ("CODE_7", "ACTION_UNAVAILABLE"), ("", "ACTION_UNAVAILABLE")]
+    for (message, code) in told { assert player_failure(Outcome { success: false, message: message.clone(), data: "{\"action_id\":\"secret\"}" }).envelope() == "{\"success\":false,\"message\":\"$code\",\"code\":\"TOOL_ERROR\"}" }
+    let lost = player_failure(Outcome { success: false, message: "RESULT_UNKNOWN: why", outcome: "unknown", code: "WORLD_CHANGED" })
+    assert lost.envelope() == r#"{"success":false,"message":"RESULT_UNKNOWN","outcome":"unknown","retryable":false,"code":"TOOL_ERROR"}"#
+}
+
+test "the bridge's own player needs an administrator, a claim and a world" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = Shared.new_mutex<State>(State.new("a", "b"))
+        defer Shared.release_mutex(move hub)
+        assert (try { let _ = bind_player(hub, Caller {}, "")?; false } catch { NotBound {} => true })
+        let bound = bind_player(hub, Caller {}, "agent_a_b")?
+        assert bound.me.owner() == "[\"agent\",\"player:agent_a_b\"]"
+        assert bound.claim(hub, Caller { role: Role.Agent }).message == "ADMIN_REQUIRED"
+        // Before the claim it may only look, and there is no pack to look with.
+        assert (try { let _ = bound.call(hub, "jump", Fields {}, 0)?; false } catch { NotBound {} => true })
+        assert !bound.call(hub, "observe", read_args("{\"image\":false}", "test")?, 0)?.success
+        assert bound.call(hub, "observe", read_args("{\"agent\":\"Quin\"}", "test")?, 0)?.message == "INVALID_INPUT"
+        let look = bound.open_look(hub, std.u64.MAX)
+        bound.close(hub)
+        bound.close(hub)
+        assert Shared.with_mutex(hub, { s => s.is_over(look) && s.controllers.len() == 0 && s.calls.len() == 0 })
+        assert bound.claim(hub, Caller {}).message == "SESSION_CLOSED"
+        assert (try { let _ = bound.call(hub, "observe", Fields {}, 0)?; false } catch { NotBound {} => true })
+    }
+}
+
+test "the shell gets a result as the library prints it" {
+    let shown = shown_result(r#"{"tools":[{"annotations":{},"inputSchema":{"type":"object","$schema":"s"},"name":"a"}],"resultType":"complete","_meta":[]}"#)?
+    assert shown == "{\n  \"_meta\": [],\n  \"tools\": [\n    {\n      \"name\": \"a\",\n      \"inputSchema\": {\n        \"$$schema\": \"s\",\n        \"type\": \"object\"\n      },\n      \"annotations\": {}\n    }\n  ]\n}"
+    let stream = "event: message\ndata: {\"method\":\"x\"}\n\nevent: message\ndata: {\"id\":0,\"result\":{}}\n\n"
+    assert find_reply(stream, "0") is .Some(_) && find_reply(stream, "1") is .None && find_reply("<html>", "0") is .None
+    assert header_text("world") == "world" && header_text("né") == "=?base64?bsOp?=" && header_text("=?base64?x?=").starts_with("=?base64?PT9")
+}

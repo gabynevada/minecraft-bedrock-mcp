@@ -9,6 +9,7 @@ its APIs change without backward compatibility.
 blood test
 blood build -o bridge
 MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
+MCP_BRIDGE_TOKEN=... ./bridge call world '{"action":"get_time"}'
 ```
 
 `package.blood` pins Blood 0.0.20. The build needs Clang 16 or newer.
@@ -43,8 +44,8 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 
 It also has bearer authentication, Host and Origin checks, held polls, `subscriptions/listen`, and a
 clean shutdown on SIGINT and SIGTERM. A call stops when its client hangs up, and controllers take
-turns. The TypeScript bridge also has `embodied_agent` and 21 small tools for the holder of a player's
-token. They are missing here.
+turns. The holder of a player's token gets 21 small tools of its own. The TypeScript bridge also has
+`embodied_agent`, which is missing here.
 
 ## Access
 
@@ -52,7 +53,7 @@ token. They are missing here.
 | ------------- | ------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `/mcp`        | `MCP_BRIDGE_TOKEN`              | Every tool but `observe`, and every resource                                                       |
 | `/mcp/agent`  | One in `MCP_AGENT_CREDENTIALS`  | `agent`, `agent_goal`, `observe` and `jobs`, for its own players, and its own results and receipts |
-| `/mcp/player` | One in `MCP_PLAYER_CREDENTIALS` | Nothing yet but its own kept results, because its tools are missing                                |
+| `/mcp/player` | One in `MCP_PLAYER_CREDENTIALS` | The 21 tools of one player, and its own kept results                                               |
 
 A token works at its own endpoint only. The settings are those of the TypeScript bridge:
 
@@ -72,6 +73,23 @@ A bridge with wrong settings does not start, and says which one is wrong but not
 A client names its controller with `X-MCP-Controller-Id`. Only one controller at a time can move a
 player. The bridge renews its lease every 3 seconds, and gives the player back when the controller
 releases it, sends nothing for a minute, or the bridge stops.
+
+A player sees through its own eyes: blocks and creatures as angles and distances, its inventory, and
+what it hears and feels. Its answers never hold a coordinate, the ID of anything, the name of the world
+or the reason behind an error, only a code such as `NO_TARGET`.
+
+## Calling a bridge from a shell
+
+`bridge call [tool '{"argument":"value"}']` lists the tools of a running bridge, or calls one, and prints
+the result as JSON. The status is 0 whenever there is a result, even one that says that the tool failed,
+1 when there is none, and 2 for an unknown command. It reads:
+
+- `MCP_URL`: the bridge, `http://localhost:8060/mcp` if not set.
+- `MCP_BRIDGE_TOKEN`: the token, or `MCP_PLAYER_TOKEN` if the address ends in `/mcp/player`.
+- `MCP_CONTROLLER_ID`: a name for the controller. Without it, each call has a random one. Either way the
+  controller gives its players back when the call ends.
+
+## Resources
 
 These resources match the TypeScript bridge:
 
@@ -100,7 +118,11 @@ A sequence checks every step before it runs the first.
 - `agents.blood`: the service behind managed players, and the `agent` tool.
 - `agent_args.blood`: the schemas and checks of players' actions, which `jobs` shares.
 - `agent_policy.blood`: what restricted callers may do, checked again before anything is sent.
-- `observe.blood`: the `observe` tool.
+- `observe.blood`: the `observe` tool of agents.
+- `player_mode.blood`, `player_tools.blood`: the tools of `/mcp/player`, and their list.
+- `player_binding.blood`: the same tools for a player that the bridge itself plays, as `embodied_agent`
+  needs them. Nothing uses it yet.
+- `command_line.blood`: `bridge call`.
 - `wiki.blood`: the `minecraft_wiki` tool.
 - `wiki_http.blood`: asks the wiki, on threads of its own.
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
@@ -194,6 +216,20 @@ changes the random calls. `policies` needs `blood` in the `PATH`.
 
 `parity/agents-real.ts` makes 81 such calls on a real server: players walk, dig, build a blueprint, look
 and change hands. Its first lines show the settings that it needs.
+
+`bun parity/player-mode.ts` compares the tools of three players' tokens: about 1,700 calls in a minute,
+with every action, wrong and changed arguments, random and malformed views, chats and hits during a
+wait, administrators who take the same players, hang-ups, lost answers, restarts and old packs. It
+searches every answer to a player for things that a player must not learn: the simulated world
+(`player-world.ts`) gives each of them a value that appears nowhere else.
+`--part=calls|scenes|control|lost|packs|crowd|random` runs one part, and `--seed=N` changes the scenes,
+the crowd and the random calls. `parity/player-mode-real.ts` compares 41 results of two players on a real
+server. Its first lines show how to start it.
+
+`bun parity/player-binding.ts` plays 13 scripts through `bindPlayer` and through `player_binding.blood`:
+claims, cancelled looks, closing at bad moments and lost worlds. It needs `blood` in the `PATH`.
+`bun parity/command-line.ts` runs both clients against both bridges and against servers that answer
+badly, 77 calls in 6 seconds, and compares what they send, print and return.
 
 `bun parity/goals.ts` runs the same goals on both bridges, some 300 in a minute, and compares every task,
 every question to the decision service, every result and the last state, in order and character by
@@ -408,7 +444,7 @@ bridge with a real key.
 
 ## Known limits
 
-- Without its 21 tools, the holder of a player's token can do nothing. The policy for it is there.
+- `bridge call` does not follow redirects, because they could take the token elsewhere.
 - Every call has a thread. On a small machine that allows fewer than `MCP_MAX_IN_FLIGHT`, further calls
   wait for one.
 - When one answer lets several calls go on, the order of their next tasks is open.
@@ -418,6 +454,10 @@ bridge with a real key.
 - A reply without a body names a media type, because the HTTP library always writes one.
 - The decision service must speak TLS 1.3 and answer with at most 8 MiB. A name lookup cannot be
   interrupted, and neither can the reading of the certificates in the first second.
-- `src/controller/cli.ts`, a client that pursues one goal from a terminal, has no counterpart.
+- `src/controller/cli.ts` and `src/controller/embodied/cli.ts`, clients that pursue one goal or plan
+  from a terminal, have no counterpart. Both need a client that keeps one controller open over many
+  calls and can cancel a look, which `command_line.blood` could grow into, and signals that stop them.
+  The first also needs the loops of `goal_fights.blood` to act through that client, and the second the
+  controller of `embodied_agent` with its memory on disk.
 - When the bridge stops, actions of goals end at once. The TypeScript bridge lets them finish first.
 - State names that are not ASCII may come in another order. Minecraft has none.

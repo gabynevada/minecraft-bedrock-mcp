@@ -216,12 +216,26 @@ fn refuse_start(why: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
+/// Runs the bridge, or asks a running one. See `command_line.blood`.
 pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "--" }
+    if command != "call" && !command.starts_with("--") {
+        std.sys.Stdio.eprintln("Unknown command: $command. Use \"call\" or server flags.")
+        return 2
+    }
     let token = std.sys.Env.var("MCP_BRIDGE_TOKEN") ?? ""
-    if token.trim().len() == 0 { return refuse_start("MCP_BRIDGE_TOKEN is not set.") }
+    if command != "call" && token.trim().len() == 0 { return refuse_start("MCP_BRIDGE_TOKEN is not set.") }
     let more = match read_more_roots() {
         .Ok(more) => more,
         .Err(why) => return refuse_start(why),
+    }
+    if command == "call" {
+        // The bridge may be on this machine or in the same network.
+        let near = http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)
+        return provide { std.tasks.PoolTasks, KnownRoots(more), http.DnsLookup } {
+            provide { http.tls.Live, http.Client.Reactor(near) } { run_call(if args.len() > 1 { args[1].clone() } else { "" }, if args.len() > 2 { args[2].clone() } else { "{}" }) }
+        }
     }
     let service = bridge.goal.Jev.configured(std.sys.Env.var("TYPESAFE_API_KEY"), std.sys.Env.var("TYPESAFE_MODEL"))
     provide { std.tasks.PoolTasks, KnownRoots(more), http.DnsLookup } {
