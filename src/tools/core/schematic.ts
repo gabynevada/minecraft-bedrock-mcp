@@ -2,7 +2,7 @@ import { readExportVolume } from "../../scan/shared-export.js";
 import { BaseTool } from "../base/tool.js";
 import { agentContext } from "../../agent/context.js";
 import { ToolCallResult, InputSchema } from "../../types.js";
-import { schematicSchema } from "./schematic-schema.js";
+import { schematicSchema, isWithinWorld } from "./schematic-schema.js";
 import type { Bounds3 } from "../../scan/types.js";
 import type { World } from "../../types/minecraft.js";
 import {
@@ -569,14 +569,8 @@ export class SchematicTool extends BaseTool {
             sourceBounds,
             args.transform!
           );
-          if (
-            ![transformed.x, transformed.y, transformed.z].every(
-              Number.isSafeInteger
-            )
-          )
-            throw new Error(
-              "Transformed coordinates exceed safe integer bounds"
-            );
+          if (!isWithinWorld(transformed.x, transformed.z))
+            throw new Error("Transformed coordinates reach beyond the world");
           return transformed;
         };
         if (slots) slots[group.slot] = target.slot;
@@ -598,8 +592,8 @@ export class SchematicTool extends BaseTool {
       const groups = [...byBlock.values()];
       consumeGrid(dense.grid, dense.size, (slot, x, y, z, x2, y2, z2) => {
         const to = { x: ox + x2, y: oy + y2, z: oz + z2 };
-        if (!Number.isSafeInteger(to.x) || !Number.isSafeInteger(to.z))
-          throw new Error("Transformed coordinates exceed safe integer bounds");
+        if (!isWithinWorld(to.x, to.z))
+          throw new Error("Transformed coordinates reach beyond the world");
         groups[slot - 1]!.boxes.push({
           from: { x: ox + x, y: oy + y, z: oz + z },
           to,

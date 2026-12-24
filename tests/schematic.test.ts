@@ -349,11 +349,11 @@ describe("stateful schematic capture and placement", () => {
     }
   });
 
-  test("fragmented placement rejects unsafe rotated coordinates before writing", async () => {
+  test("fragmented placement rejects rotated coordinates beyond the world before writing", async () => {
     const f = fixture(true);
     const result = await f.schematic.execute({
       size: [1, 1, 2],
-      origin: { x: Number.MAX_SAFE_INTEGER },
+      origin: { x: 30_000_000 },
       voxels: [
         [1, 0],
         [1, 1],
@@ -362,7 +362,7 @@ describe("stateful schematic capture and placement", () => {
       transform: { rotation: 90 },
     });
     expect(result.success).toBe(false);
-    expect(result.message).toContain("safe integer");
+    expect(result.message).toContain("beyond the world");
     expect(f.batches).toHaveLength(0);
   });
 
@@ -622,6 +622,104 @@ describe("stateful schematic capture and placement", () => {
         "minecraft:cardinal_direction": cardinal,
         door_hinge_bit: true,
       });
+    }
+  );
+  // As the game itself pairs them.
+  const slab = { top_slot_bit: false, "minecraft:vertical_half": "bottom" };
+  const chest = {
+    facing_direction: 2,
+    "minecraft:cardinal_direction": "north",
+  };
+  const observer = {
+    facing_direction: 0,
+    "minecraft:facing_direction": "down",
+  };
+  const gate = {
+    direction: 0,
+    "minecraft:cardinal_direction": "south",
+    in_wall_bit: false,
+    open_bit: false,
+  };
+  test.each([
+    ["oak_slab", slab, { "minecraft:vertical_half": "top" }, [true, "top"]],
+    ["oak_slab", slab, { top_slot_bit: true }, [true, "top"]],
+    ["oak_slab", slab, {}, [false, "bottom"]],
+    ["chest", chest, {}, [5, "east"]],
+    ["chest", chest, { facing_direction: 4 }, [2, "north"]],
+    ["chest", chest, { "minecraft:cardinal_direction": "west" }, [2, "north"]],
+    ["observer", observer, { facing_direction: 1 }, [1, "up"]],
+    [
+      "observer",
+      observer,
+      { "minecraft:facing_direction": "south" },
+      [4, "west"],
+    ],
+    ["fence_gate", gate, {}, [1, "west"]],
+    ["fence_gate", gate, { direction: 3 }, [0, "south"]],
+    [
+      "fence_gate",
+      gate,
+      { "minecraft:cardinal_direction": "north" },
+      [3, "east"],
+    ],
+  ] as const)(
+    "both names of a state on %s agree after a quarter turn",
+    async (block, defaults, states, [legacy, modern]) => {
+      const f = fixture();
+      f.defaults[`minecraft:${block}`] = defaults;
+      const [legacyName, modernName] = Object.keys(defaults);
+      const result = await f.schematic.execute({
+        transform: { rotation: 90 },
+        regions: [{ x: 0, y: 64, z: 0, block, states }],
+      });
+      expect(result.message).toContain("1/1 blocks");
+      expect(f.blocks.get("0,64,0")?.states).toEqual({
+        ...defaults,
+        [legacyName!]: legacy,
+        [modernName!]: modern,
+      });
+    }
+  );
+
+  test.each([
+    ["chest", chest, { "minecraft:cardinal_direction": "constructor" }],
+    ["chest", chest, { "minecraft:cardinal_direction": "up" }],
+    ["chest", chest, { facing_direction: 0 }],
+    [
+      "chest",
+      { "minecraft:cardinal_direction": "north" },
+      { "minecraft:cardinal_direction": "constructor" },
+    ],
+    [
+      "oak_stairs",
+      { "minecraft:corner": "none" },
+      { "minecraft:corner": "constructor" },
+    ],
+    [
+      "oak_slab",
+      slab,
+      { top_slot_bit: true, "minecraft:vertical_half": "bottom" },
+    ],
+  ])(
+    "a state value without a meaning on %s stops the placement: %j",
+    async (block, defaults, states) => {
+      const f = fixture();
+      f.defaults[`minecraft:${block}`] = defaults as unknown as States;
+      const result = await f.schematic.execute({
+        transform: { rotation: 90 },
+        regions: [
+          {
+            x: 0,
+            y: 64,
+            z: 0,
+            block,
+            states: states as unknown as States,
+          },
+        ],
+      });
+      expect(result.success).toBe(false);
+      expect(result.message).toMatch(/Unsupported|Conflicting/);
+      expect(f.writes).toHaveLength(0);
     }
   );
   test("conflicting explicit door aliases reject the whole plan before earlier material writes", async () => {
@@ -1102,6 +1200,15 @@ describe("stateful schematic capture and placement", () => {
     [
       "out of bounds after origin",
       { origin: { y: 319 }, regions: [{ x: 0, y: 1, z: 0, block: "stone" }] },
+    ],
+    [
+      "an edge beyond the world",
+      {
+        origin: { x: 30_000_000 },
+        size: [2, 1, 1],
+        voxels: [[2, 0]],
+        palette: ["stone"],
+      },
     ],
     [
       "unsafe sum",
