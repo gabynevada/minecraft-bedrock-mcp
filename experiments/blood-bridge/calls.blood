@@ -44,7 +44,7 @@ fn State.begin_call(mut s: State, request: u64, who: Caller, name: str, profile:
             fail why
         },
     }
-    caller.link = .Some(Link { epoch: s.epoch, connected: s.connected, ticket: s.open_ticket() })
+    caller.link = .Some(Link { epoch: s.epoch, connected: s.connected, ticket: s.open_ticket(request) })
     s.calls.push(ActiveCall { thread: std.perf.thread_id(), request, caller: caller.clone() })
     caller
 }
@@ -76,7 +76,7 @@ fn State.close_request(mut s: State, request: u64, refused: bool, now: u64) {
         let _ = s.answered.swap_remove(i) ?? 0
     } else if s.calls.find_index({ c => c.request == request }) is .Some(i) {
         s.calls[i].gone = true
-        cancel_ticket(mut s, s.calls[i].link().ticket)
+        s.hang_up(request)
         s.touch(s.calls[i].caller.controller.clone(), now)
         if s.calls[i].reading > 0 { s.quit_read(s.calls[i].reading) }
     } else if !refused {

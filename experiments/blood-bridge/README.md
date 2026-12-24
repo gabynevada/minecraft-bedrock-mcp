@@ -84,7 +84,9 @@ These resources match the TypeScript bridge:
 A sequence checks every step before it runs the first. It refuses `agent_goal`.
 
 - `hub.blood`: the queue between tool calls and the pack.
-- `calls.blood`: which call a thread works for, and whether its client is still there.
+- `calls.blood`: the requests under way: whose they are, which thread works for them, and whether the
+  client is still there.
+- `crew.blood`: the threads that answer requests, which start when they are needed.
 - `queue.blood`: what a poll gets next, and how much of it.
 - `capacity.blood`: room for scans and reads, and reads that equal calls share.
 - `pack.blood`: the HTTP API that the pack polls.
@@ -171,7 +173,8 @@ copies can use up the outgoing ports of a Mac. Calls then fail with `EADDRNOTAVA
 
 `bun parity/transport.ts` compares what surrounds a call: headers and odd messages, streams, clients
 that hang up at every task of a call, turns between controllers, limits, and calls whose world changes.
-That is about 1,700 checks in half a minute. `bun parity/wiki.ts` compares `minecraft_wiki` against a
+It also checks for every role how many controllers there may be, when they go, and that nobody can read
+what others leave behind. That is about 1,700 checks in 40 seconds. `bun parity/wiki.ts` compares `minecraft_wiki` against a
 wiki on this machine, with 1,480 checks in half a minute: odd, broken, slow, large and redirected
 answers, bad certificates, and clients that hang up. It needs `openssl` 3.4. Both scripts take
 `--part=NAME` and `--seed=N`.
@@ -198,6 +201,15 @@ report. `agent_assign` gives the pack a standing order to protect or hunt. A `Li
 lost connection, and `cancel_ticket` ends its waits. `close_controller` returns once the player is free.
 The timer renews its leases like all others.
 
+A goal needs a thread of its own. What a request's thread sends counts as part of that request: it stops
+when the client hangs up, and its receipts belong to the caller. On other threads, only the `Caller` and
+its `Link` decide, as described above: `State.open_ticket` makes the ticket for the link, and
+`State.close_ticket` ends it. A shutdown sets `State.stopping` and ends every wait.
+
+The certificates of the system are read once, on the main thread, when something first asks
+`std.sys.TlsRoots` for them inside `run`. This holds for every TLS client there, so the decision client
+gets them, too, and needs nothing else.
+
 ## The wiki
 
 `minecraft_wiki` asks `https://minecraft.wiki` with Blood's own TLS library. It checks the chain up to
@@ -211,7 +223,6 @@ revoked. Here a request holds only the question, and a caller must not trust the
 It differs from the TypeScript bridge in these points:
 
 - It speaks TLS 1.3 only.
-- It does not follow a redirect from https to http.
 - It refuses an answer of more than 64 MiB, and asks 32 questions at once. More have to wait.
 - It opens a connection for each question. TypeScript keeps one open for the next.
 - Some texts for answers that are not JSON or have an odd form are its own.
@@ -224,7 +235,7 @@ comparison of the languages.
 
 |                                   | Blood  | TypeScript |
 | --------------------------------- | ------ | ---------- |
-| Executable                        | 4.5 MB | 75 MB      |
+| Executable                        | SIZE   | 75 MB      |
 | Startup                           | 3 ms   | 30 ms      |
 | Memory after the run below        | 35 MB  | 59 MB      |
 | One block read, Bedrock 1.26.71.1 | 101 ms | 101 ms     |
@@ -234,8 +245,8 @@ comparison of the languages.
 | Scan of 32x32x32, the most        | 2.2 s  | 2.3 s      |
 | Scan of 32x32x32 blocks of air    | 300 ms | 301 ms     |
 
-Most of Blood's memory goes to 136 threads, one for each call that may run at once and eight more. It
-was 13 MB with room for 32 calls, and `MCP_MAX_IN_FLIGHT` sets the number. The first question for the
+The bridge starts with 11 threads and 5 MB. Each call that finds all threads busy starts another, which
+holds some 200 KB and stays: after 120 calls at once it has 33 MB. The first question for the
 wiki adds some 15 MB, and holds up other new requests for a quarter of a second, because macOS reads its
 certificates on the main thread. Later ones take 5.6 ms on this machine, against 2.8 ms for TypeScript,
 plus the time of the wiki.
@@ -381,8 +392,8 @@ bridge with a real key.
 ## Known limits
 
 - Without its 21 tools, the holder of a player's token can do nothing. The policy for it is there.
-- Every call has a thread. There are eight more than `MCP_MAX_IN_FLIGHT`, or as many as the machine
-  allows. On a small one, further calls wait for a thread.
+- Every call has a thread. On a small machine that allows fewer than `MCP_MAX_IN_FLIGHT`, further calls
+  wait for one.
 - When one answer lets several calls go on, the order of their next tasks is open.
 - The TypeScript bridge refuses the eleventh large picture that waits to be drawn. This one draws it.
 - `/api/status` leaves out `performance`, which only measurements of the TypeScript bridge use.

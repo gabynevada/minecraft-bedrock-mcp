@@ -184,7 +184,7 @@ test "a goal takes a player over, gives orders and waits" {
         // Nobody answers, and the clock stands still, so a cancelled ticket ends each call.
         let ticket = Shared.with_mutex(hub, { mut s =>
             s.open_controller(goal)
-            let id = s.open_ticket()
+            let id = s.open_ticket(0)
             cancel_ticket(mut s, id)
             id
         })

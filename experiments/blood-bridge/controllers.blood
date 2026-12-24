@@ -45,14 +45,14 @@ struct Errand { task: str, sent: bool = false, until_ns: u64, bytes: u64 = 0 }
 
 /// A call whose client may hang up, or whose maker may cancel it.
 @derive(Copy)
-struct Ticket { id: u64, over: bool = false }
+struct Ticket { id: u64, http: u64 = 0, over: bool = false }
 
 // ── Tickets ────────────────────────────────────────────────────────────────
 
-/// Makes a ticket, which [[State.close_ticket]] must close.
-fn State.open_ticket(mut s: State) -> u64 {
+/// Makes a ticket, which [[State.close_ticket]] must close. `http` is the client's request, or 0.
+fn State.open_ticket(mut s: State, http: u64) -> u64 {
     s.next_id += 1
-    s.tickets.push(Ticket { id: s.next_id })
+    s.tickets.push(Ticket { id: s.next_id, http })
     s.next_id
 }
 
@@ -60,6 +60,9 @@ fn State.close_ticket(mut s: State, id: u64) { s.tickets.retain({ t => t.id != i
 
 /// Ends every wait of a call.
 priv fn cancel_ticket(mut s: State, id: u64) { for t in mut s.tickets { if t.id == id { t.over = true } } }
+
+/// Ends the waits of the call that answers a client's request.
+fn State.hang_up(mut s: State, http: u64) { for t in mut s.tickets { if t.http == http { t.over = true } } }
 
 /// Whether the call with a ticket must stop. It goes on under a shield. See [[raise_shield]].
 fn State.is_over(s: State, ticket: u64) -> bool {
