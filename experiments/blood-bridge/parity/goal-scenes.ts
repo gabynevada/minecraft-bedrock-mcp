@@ -16,6 +16,7 @@ import {
   type Stage,
   threat,
 } from "./goal-world.js";
+import type { Answered } from "./jev-service.js";
 import { type Json, type JsonObject, random } from "./two-bridges.js";
 
 /** What the fake service gets to see of a request. */
@@ -24,12 +25,6 @@ export interface Asked {
   state: JsonObject;
   questions: Record<string, { criteria: Record<string, string> }>;
 }
-/** An answer: choices by question, or a broken one. */
-export type Answered =
-  | { pick: Record<string, string>; tokens?: number; late?: number }
-  | { status: number }
-  | { body: string }
-  | { silent: true };
 export type Service = (asked: Asked) => Answered;
 
 /** What a scene can do on one side. Every result it gets is compared. */
@@ -1816,6 +1811,47 @@ export const lost: Scene[] = [
     },
     says: "GOAL_NOT_FOUND",
   },
+];
+
+/** For a pack that stays away for a while after it was lost. */
+export const absent: Scene[] = [
+  {
+    name: "a persistent guardian waits for its world",
+    goal: lasting,
+    more: long,
+    play: () => ({
+      setup: (s) => armed(s),
+      look: both((_s, n) => (n === 4 ? { drop: true } : undefined), holdAt(9)),
+    }),
+    drive: cancelOnce((s) => s.looks >= 9),
+    says: '"last_reason":"WORLD_UNAVAILABLE"',
+  },
+  ...(["pause", "cancel"] as const).flatMap((action) =>
+    [protect, follow].map((goal): Scene => ({
+      name: `${action}s a ${goal.type} goal without a world`,
+      // Nobody can free a player of a world that is gone, and it counts for the quota.
+      who: ADMIN,
+      goal,
+      play: () => ({
+        setup: (s) => {
+          armed(s);
+          s.visible.push(guideAt(400));
+        },
+        look: holdAt(3),
+      }),
+      drive: async (a) => {
+        const id = await a.start();
+        await a.until((s) => s.looks >= 3);
+        await a.drop();
+        // The look has failed by then, and the goal waits before it tries again.
+        await Bun.sleep(30);
+        await a.goal(about(action, id));
+        await a.goal(about("status", id));
+        await Bun.sleep(1200);
+      },
+      says: goal === follow ? "CONTROLLER_UNAVAILABLE" : "Pack not connected",
+    }))
+  ),
 ];
 
 // ── Random fights ──────────────────────────────────────────────────────────

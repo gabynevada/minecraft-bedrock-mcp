@@ -34,8 +34,8 @@ import {
 } from "./agent-bridges.js";
 import { difference, hideReceipts, keptResult } from "./delivery.js";
 import {
+  absent,
   type Actor,
-  type Answered,
   control,
   guarding,
   hunting,
@@ -51,7 +51,14 @@ import {
 } from "./goal-scenes.js";
 import { FOREVER, GoalWorld, LONG_AGO, type Stage } from "./goal-world.js";
 import { option, withExecutable } from "./harness.js";
-import { certificates, FakeJev, type Heard, http } from "./jev-service.js";
+import {
+  certificates,
+  FakeJev,
+  type Heard,
+  http,
+  type Question,
+  reply,
+} from "./jev-service.js";
 import type { Json, JsonObject } from "./two-bridges.js";
 
 const PARTS = [
@@ -119,50 +126,6 @@ globalThis.fetch = Object.assign(
 /** Whether a question belongs to one of several scenes. */
 const isAbout = (body: string, scene: Scene, all: Scene[]) =>
   all.length === 1 || (!!scene.mark && body.includes(scene.mark));
-
-interface Question {
-  type: string;
-  instructions: string;
-  criteria: Record<string, string>;
-}
-
-function reply(
-  answer: Answered,
-  questions: Record<string, Question>
-): string | undefined {
-  if ("silent" in answer) return undefined;
-  if ("status" in answer)
-    return http(answer.status, '{"error":"SECRET-IN-BODY"}');
-  if ("body" in answer && answer.body !== "unsure")
-    return http(200, answer.body);
-  const answers = Object.fromEntries(
-    Object.entries(questions).map(([id, { criteria }]) => {
-      const names = Object.keys(criteria);
-      const choice = ("pick" in answer && answer.pick[id]) || names[0]!;
-      const unsure = "body" in answer;
-      const rest = names.length > 1 ? 0.25 / (names.length - 1) : 0;
-      return [
-        id,
-        {
-          type: "choice",
-          choice,
-          confidence: unsure ? 0.5 : 0.75,
-          probabilities: Object.fromEntries(
-            names.map((n) => [
-              n,
-              names.length === 1 ? 1 : n === choice ? 0.75 : rest,
-            ])
-          ),
-        },
-      ];
-    })
-  );
-  const input_tokens = ("pick" in answer && answer.tokens) || 100;
-  return http(
-    200,
-    JSON.stringify({ model: "jev-parity", answers, usage: { input_tokens } })
-  );
-}
 
 /** Lets a service answer the questions of scenes that run at once. */
 function serve(jev: FakeJev, scenes: Scene[]): void {
@@ -656,12 +619,18 @@ interface Lane {
   jevs: [FakeJev, FakeJev];
 }
 
+interface LaneOptions {
+  /** What the fake service of Blood shows of itself, for a secure connection. */
+  tls?: TlsOptions;
+  hasKey?: boolean;
+  /** How long the packs stay away after a lost connection. */
+  away?: number;
+}
 let lanesMade = 0;
 /** Starts both bridges with a fake service each. */
 async function openLane(
   executable: string,
-  tls?: TlsOptions,
-  hasKey = true
+  { tls, hasKey = true, away }: LaneOptions = {}
 ): Promise<Lane> {
   const jevs = [await FakeJev.start(), await FakeJev.start(tls)] as [
     FakeJev,
@@ -678,6 +647,7 @@ async function openLane(
       TYPESAFE_API_KEY: hasKey ? `${key}-blood` : "",
       PARITY_JEV_URL: `${where}:${jevs[1].port}/v1/systemone`,
     },
+    ...(away ? { away } : {}),
     world: (generation) => new GoalWorld(generation),
   });
   return { pair, jevs };
@@ -799,6 +769,11 @@ async function compareMany(executable: string): Promise<void> {
     );
     await closeLane(lane);
   });
+  await check("a long absence", async () => {
+    const lane = await openLane(executable, { away: 1000 });
+    for (const scene of absent) await compareScenes(lane, [scene]);
+    await closeLane(lane);
+  });
   await check("no key", () => compareKeyless(executable));
   await check("as many goals as there may be", () => compareFull(executable));
   await check("stop during actions", () => compareStops(executable));
@@ -807,7 +782,7 @@ async function compareMany(executable: string): Promise<void> {
 
 /** Without a key, only goals that rules can decide begin. */
 async function compareKeyless(executable: string): Promise<void> {
-  const lane = await openLane(executable, undefined, false);
+  const lane = await openLane(executable, { hasKey: false });
   const { goal, play } = simple[0]!;
   const start = (more: JsonObject): JsonObject => ({
     action: "start",
@@ -941,10 +916,9 @@ async function compareStops(executable: string): Promise<void> {
 async function checkRoots(executable: string): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "goals-tls-"));
   try {
-    const lane = await openLane(
-      executable,
-      certificates(dir).leaves.get("none")!
-    );
+    const lane = await openLane(executable, {
+      tls: certificates(dir).leaves.get("none")!,
+    });
     const { blood } = lane.pair;
     await Bun.sleep(1500);
     await call(blood, ADMIN, "agent", { action: "create", name: "Ann" });

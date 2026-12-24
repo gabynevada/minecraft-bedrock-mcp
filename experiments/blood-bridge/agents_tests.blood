@@ -59,7 +59,9 @@ test "each role has its own tools and resources" {
     assert team.may_use("observe") && !Caller {}.may_use("observe") && !team.may_use("execute_command") && !team.may_use("sequence")
     assert team.may_read("minecraft://operations/a") && !team.may_read("minecraft://blocks/a") && !team.may_read("minecraft://diagnostics/tools")
     assert player.may_read("minecraft://results/a/b") && !player.may_read("minecraft://operations/a")
-    assert resource_templates(player).contains("tool-result") && !resource_templates(player).contains("operations") && resource_list(team) == "[]"
+    assert resource_templates(player).contains("tool-result") && !resource_templates(player).contains("operations")
+    // Only those who can start a goal can read how.
+    assert resource_list(team) == "[$GOAL_HELP_RESOURCE]" && team.may_read(GOAL_HELP_URI) && resource_list(player) == "[]" && !player.may_read(GOAL_HELP_URI)
 }
 
 test "receipts and kept results are for their owner" {

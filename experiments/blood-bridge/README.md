@@ -18,6 +18,7 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | Tool              | Supported                                      | Missing               |
 | ----------------- | ---------------------------------------------- | --------------------- |
 | `agent`           | Every action, for each role                    |                       |
+| `agent_goal`      | Every goal and action, for each role           |                       |
 | `observe`         | Every quality, for restricted callers          |                       |
 | `execute_command` | All commands                                   |                       |
 | `world`           | Every action                                   |                       |
@@ -40,15 +41,15 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 | `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools |
 
 It also has bearer authentication, Host and Origin checks, held polls, and a clean
-shutdown on SIGINT and SIGTERM. The TypeScript bridge also has `agent_goal`, `embodied_agent`,
-`minecraft_wiki` and 21 small tools for the holder of a player's token. They are missing here.
+shutdown on SIGINT and SIGTERM. The TypeScript bridge also has `embodied_agent`, `minecraft_wiki` and
+21 small tools for the holder of a player's token. They are missing here.
 
 ## Access
 
 | Endpoint      | Token                           | Can use                                                                              |
 | ------------- | ------------------------------- | ------------------------------------------------------------------------------------ |
 | `/mcp`        | `MCP_BRIDGE_TOKEN`              | Every tool but `observe`, and every resource                                         |
-| `/mcp/agent`  | One in `MCP_AGENT_CREDENTIALS`  | `agent`, `observe` and `jobs`, for its own players, and its own results and receipts |
+| `/mcp/agent`  | One in `MCP_AGENT_CREDENTIALS`  | `agent`, `agent_goal`, `observe` and `jobs`, for its own players, and its own results and receipts |
 | `/mcp/player` | One in `MCP_PLAYER_CREDENTIALS` | Nothing yet but its own kept results, because its tools are missing                  |
 
 A token works at its own endpoint only. The settings are those of the TypeScript bridge:
@@ -61,6 +62,7 @@ A token works at its own endpoint only. The settings are those of the TypeScript
 - `MCP_PLAYER_CREDENTIALS`: `{"PLAYER_ID":{"token":".."}}`.
 - `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS`: lists with commas. A host may be `10.0.0.*`.
 - `MCP_CONTROLLER_IDLE_MS`, `MCP_MAX_CONTROLLERS` and `MCP_MAX_IN_FLIGHT`.
+- `TYPESAFE_API_KEY` and `TYPESAFE_MODEL`: the decision service that `protect` and `hunt` need.
 
 A bridge with wrong settings does not start, and says which one is wrong but not what it holds.
 
@@ -75,11 +77,9 @@ These resources match the TypeScript bridge:
 - `minecraft://operations/{id}`: what became of a task. Messages about lost answers name it.
 - `minecraft://blocks/{block}` and `minecraft://block-catalog/{prefix}/{offset}`: the game's blocks.
 - `minecraft://diagnostics/tools`: how often each action ran, and how long it took.
+- `minecraft://help/agent-goal`: what each goal does, for administrators and agents.
 
-`minecraft://help/agent-goal` is missing, because it explains a tool that is missing.
-
-A sequence checks every step before it runs the first. It refuses `agent_goal` and
-`minecraft_wiki`.
+A sequence checks every step before it runs the first. It refuses `minecraft_wiki`.
 
 - `hub.blood`: the queue between tool calls and the pack.
 - `pack.blood`: the HTTP API that the pack polls.
@@ -118,8 +118,11 @@ A sequence checks every step before it runs the first. It refuses `agent_goal` a
 - `checkpoint.blood`: copies of regions that `schematic` can put back.
 - `export.blood`: structures read from the world, for `capture` and `block_query` `read`.
 - `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
-- `protect_policy.blood`, `hunt_policy.blood`, `reactive_policy.blood`: what a goal of `agent_goal` may
-  do now, and what the decision service gets to know. No tool uses the `goal` files yet; see below.
+- `goals.blood`: the `agent_goal` tool: goals, who owns them, and calls that start, stop and await them.
+- `goal_runs.blood`: the threads that pursue goals, the simple goals, and recovery of persistent ones.
+- `goal_fights.blood`: the loops of `protect` and `hunt`.
+- `protect_policy.blood`, `hunt_policy.blood`, `reactive_policy.blood`: what a goal may do now, and what
+  the decision service gets to know. These and the files below decide; the three above act.
 - `combat_facts.blood`, `combat_prompts.blood`, `shield_followup.blood`: what these policies share.
 - `tactics.blood`, `goal_progress.blood`, `goal_feedback.blood`: the steps of a fight with their limits,
   retries and records, and the rest of the goals that needs no managed player.
@@ -172,15 +175,17 @@ changes the random calls. `policies` needs `blood` in the `PATH`.
 `parity/agents-real.ts` makes 81 such calls on a real server: players walk, dig, build a blueprint, look
 and change hands. Its first lines show the settings that it needs.
 
-### For goals
+`bun parity/goals.ts` runs the same goals on both bridges, some 300 in a minute, and compares every task,
+every question to the decision service, every result and the last state, in order and character by
+character. It needs `blood` in the `PATH`, because it builds a bridge (`parity/goals.blood`) that asks a
+fake service on this machine. The worlds follow a script (`goal-scenes.ts`): what a player sees depends
+on how often it looked and acted, not on the clock (`goal-world.ts`). The script checks each time for
+being plausible, and then leaves it out. `--part=simple|guarding|persistent|hunting|control|lost|many|random`
+runs one part, `--only=TEXT` one scene, and `--seed=N` changes the 180 random fights. `--bridge=PATH`
+takes a bridge that `bun parity/goals-real.ts build PATH` made.
 
-A goal inside the bridge is one more caller of `agents.blood`. It makes a `Caller` with the rights of
-whoever started it and a new secret `controller`, and opens it with `State.open_controller`.
-`agent_delegate` takes the player over in one step, `agent_execute` runs an action and waits for its
-end, and `agent_observe` looks. `last_change` read before a look, and `wait_for_change` after it, miss no
-report. `agent_assign` gives the pack a standing order to protect or hunt. A `Link` with `roams` survives a
-lost connection, and `cancel_ticket` ends its waits. `close_controller` returns once the player is free.
-The timer renews its leases like all others.
+`parity/goals-real.ts` runs 12 goals on a real server: follow, farm and retreat, and protect and hunt
+against the fake service. Its first lines show the settings that it needs.
 
 ## Measurements
 
@@ -314,8 +319,17 @@ have 4 MiB on both bridges, so a structure without repetition ends at about 650,
 
 ## Goals
 
-The deciding part of `agent_goal` is here, in the namespace `bridge.goal`. The managed players and the
-service that runs goals are not, so the tool does not exist yet.
+Each goal that runs has a thread, and owns its player through a controller of the bridge, as in
+`agents.blood`. The thread shows how it stands before every wait: for the pack, for the service or for
+time. None of these waits holds a lock, so a goal that is stuck holds up nobody. All goals share the four
+turns of one decision scheduler. A thread beside them starts goals and halts those whose time is over.
+
+Goals survive the client that started them, and lost connections as far as their kind allows. After the
+world starts again, a persistent `protect` goal brings its player back and goes on. When the bridge itself
+stops, it forgets its goals, as the TypeScript bridge does. Every player is free by then.
+
+With a key, the bridge reads the system's certificates as soon as it starts. The first secure question
+then takes 5 ms on this machine, not counting the network, and nobody waits for the 0.2 to 0.8 s of reading.
 
 `bun parity/policies.ts` gives both languages the same observations, answers, arguments and times, and
 compares every character of the plans, prompts, requests and records. It asks some 62,000 times in
@@ -355,6 +369,7 @@ bridge with a real key.
   never change.
 - The `Mcp-Name` header is not compared with the body of the request.
 - Equal reads of a structure at the same time each go to the pack. TypeScript shares one.
-- The decision service must speak TLS 1.3 and answer with at most 8 MiB. Reading the system's roots
-  takes the first request 0.2 s. A name lookup cannot be interrupted.
+- The decision service must speak TLS 1.3 and answer with at most 8 MiB. A name lookup cannot be
+  interrupted, and neither can the reading of the certificates in the first second.
+- When the bridge stops, actions of goals end at once. The TypeScript bridge lets them finish first.
 - State names that are not ASCII may come in another order. Minecraft has none.
