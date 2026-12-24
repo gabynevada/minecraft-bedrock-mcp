@@ -548,6 +548,32 @@ describe("camera ownership", () => {
     ]);
     expect(commands.some((command) => command.includes("pos 3"))).toBe(false);
   });
+  test("hanging up during a command with an unknown outcome clears every camera", async () => {
+    const { tool, commands } = cameraFixture();
+    const controller = new AbortController();
+    tool.setCommandExecutor(async (command) => {
+      commands.push(command);
+      await sleep(5);
+      if (command.endsWith(" clear")) return { success: true };
+      controller.abort();
+      await sleep(1);
+      return { success: false, outcome: "unknown", retryable: false };
+    });
+    const result = await agentContext.run(context(controller.signal), () =>
+      tool.execute({
+        action: "smooth_move",
+        players: ["Alice", "Bob"],
+        x: 1,
+        y: 64,
+        z: 1,
+      })
+    );
+    expect(result.outcome).toBe("unknown");
+    expect(commands.filter((command) => command.endsWith(" clear"))).toEqual([
+      'camera "Alice" clear',
+      'camera "Bob" clear',
+    ]);
+  });
   test("zero camera waits and fades stay zero and are not waited twice", async () => {
     class FastCamera extends CameraTool {
       delays: number[] = [];

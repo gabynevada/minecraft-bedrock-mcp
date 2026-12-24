@@ -335,7 +335,11 @@ export class CameraTool extends BaseTool {
         );
       }
       if (result.outcome !== "unknown") throwIfAborted(signal);
-      if (
+      if (owner.cleanup) {
+        // Releasing now would keep the cleanup from the targets it has not
+        // reached yet.
+        await owner.cleanup;
+      } else if (
         result.success &&
         (args.action === "smooth_move" || args.action === "track_entity") &&
         args.auto_clear !== false
