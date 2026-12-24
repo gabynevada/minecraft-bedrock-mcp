@@ -175,6 +175,18 @@ export class BuildBezierTool extends BaseTool {
         z: Math.floor(p.z),
       }));
 
+      // The curve stays among its points. Those may lie above or below the world.
+      if (
+        ![start, end, ...roundedControlPoints].every(
+          (p) =>
+            this.validateCoordinates(p.x, 0, p.z) && Math.abs(p.y) <= 30_000_000
+        )
+      ) {
+        return this.createErrorResponse(
+          "Bezier curve extends beyond valid coordinates"
+        );
+      }
+
       // Normalize the block ID
       let blockId = material;
       if (!blockId.includes(":")) {

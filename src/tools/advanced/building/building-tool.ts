@@ -39,6 +39,32 @@ export abstract class BuildingTool extends BaseTool {
   }
 
   /**
+   * Whether a box that stands on an axis lies within the valid coordinates.
+   *
+   * @param center - Center of the first layer
+   * @param axis - The axis along which the layers follow
+   * @param from - Offset of the first layer along the axis
+   * @param to - Offset of the last layer along the axis
+   * @param reach - Largest distance from the axis
+   */
+  protected fitsAlongAxis(
+    center: Position,
+    axis: "x" | "y" | "z",
+    from: number,
+    to: number,
+    reach: number
+  ): boolean {
+    return [
+      [from, -reach],
+      [to, reach],
+    ].every(([along, across]) => {
+      const at = (name: "x" | "y" | "z") =>
+        center[name] + (name === axis ? along! : across!);
+      return this.validateCoordinates(at("x"), at("y"), at("z"));
+    });
+  }
+
+  /**
    * Runs the shared optimized-build pipeline: block-count limit check,
    * optimized placement (with optional rotation), and error wrapping.
    *

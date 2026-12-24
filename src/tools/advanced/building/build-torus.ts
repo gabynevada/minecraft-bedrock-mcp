@@ -199,16 +199,14 @@ export class BuildTorusTool extends BuildingTool {
 
       // Validate the coordinate range
       const totalRadius = majorRadiusInt + minorRadiusInt;
-      const minX = center.x - totalRadius;
-      const maxX = center.x + totalRadius;
-      const minY = center.y - minorRadiusInt;
-      const maxY = center.y + minorRadiusInt;
-      const minZ = center.z - totalRadius;
-      const maxZ = center.z + totalRadius;
-
       if (
-        !this.validateCoordinates(minX, minY, minZ) ||
-        !this.validateCoordinates(maxX, maxY, maxZ)
+        !this.fitsAlongAxis(
+          center,
+          axis,
+          -minorRadiusInt,
+          minorRadiusInt,
+          totalRadius
+        )
       ) {
         return this.createErrorResponse(
           "Torus extends beyond valid coordinates"
@@ -223,7 +221,8 @@ export class BuildTorusTool extends BuildingTool {
         center,
         majorRadiusInt,
         minorRadiusInt,
-        hollow
+        hollow,
+        axis
       );
 
       // Execute the optimized build (limit check + optimized placement)

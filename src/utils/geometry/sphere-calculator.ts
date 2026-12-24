@@ -18,15 +18,13 @@ export function calculateSpherePositions(
   hollow: boolean = false
 ): Position[] {
   const positions: Position[] = [];
+  // Whole steps from the center keep the blocks whole for a fractional radius.
+  const reach = Math.floor(radius);
 
-  for (let x = center.x - radius; x <= center.x + radius; x++) {
-    for (let y = center.y - radius; y <= center.y + radius; y++) {
-      for (let z = center.z - radius; z <= center.z + radius; z++) {
-        const distance = Math.sqrt(
-          Math.pow(x - center.x, 2) +
-            Math.pow(y - center.y, 2) +
-            Math.pow(z - center.z, 2)
-        );
+  for (let dx = -reach; dx <= reach; dx++) {
+    for (let dy = -reach; dy <= reach; dy++) {
+      for (let dz = -reach; dz <= reach; dz++) {
+        const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
 
         let shouldPlace: boolean;
 
@@ -39,7 +37,11 @@ export function calculateSpherePositions(
         }
 
         if (shouldPlace) {
-          positions.push({ x, y, z });
+          positions.push({
+            x: center.x + dx,
+            y: center.y + dy,
+            z: center.z + dz,
+          });
         }
       }
     }

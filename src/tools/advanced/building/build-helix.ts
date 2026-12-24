@@ -40,7 +40,7 @@ const inputFields = {
   clockwise: z
     .boolean()
     .describe(
-      "Rotation direction: true=clockwise (right-hand spiral), false=counter-clockwise (left-hand spiral)"
+      "Turning direction: true=clockwise seen from above for an upright helix (default), false=its mirror image. Same as chirality right/left, which wins when both are given"
     )
     .optional(),
   axis: z
@@ -51,12 +51,14 @@ const inputFields = {
     .optional(),
   direction: z
     .enum(["positive", "negative"])
-    .describe("Growth direction along axis: positive or negative")
+    .describe(
+      "Growth direction along axis: positive (default) or negative, which grows from the center toward -axis"
+    )
     .optional(),
   chirality: z
     .enum(["right", "left"])
     .describe(
-      "Helix handedness: right (clockwise from growth direction), left (counter-clockwise)"
+      "Helix handedness: right (default) or left, its mirror image. Growing in the negative direction keeps the handedness"
     )
     .optional(),
 };
@@ -178,10 +180,11 @@ export class BuildHelixTool extends BuildingTool {
         height,
         turns,
         material = "minecraft:stone",
-        clockwise = true,
+        clockwise,
         axis = "y",
         direction = "positive",
-        chirality = "right",
+        // Both name the handedness; the more exact one decides.
+        chirality = clockwise === false ? "left" : "right",
       } = args;
 
       // Support the action parameter (currently only 'build')
@@ -214,41 +217,9 @@ export class BuildHelixTool extends BuildingTool {
         return this.createErrorResponse("Turns must be between 0.5 and 20");
       }
 
-      // Validate the coordinate range (per-axis handling)
-      let minX, maxX, minY, maxY, minZ, maxZ;
-
-      switch (axis) {
-        case "x":
-          minX = center.x;
-          maxX = center.x + heightInt - 1;
-          minY = center.y - radiusInt;
-          maxY = center.y + radiusInt;
-          minZ = center.z - radiusInt;
-          maxZ = center.z + radiusInt;
-          break;
-        case "z":
-          minX = center.x - radiusInt;
-          maxX = center.x + radiusInt;
-          minY = center.y - radiusInt;
-          maxY = center.y + radiusInt;
-          minZ = center.z;
-          maxZ = center.z + heightInt - 1;
-          break;
-        case "y":
-        default:
-          minX = center.x - radiusInt;
-          maxX = center.x + radiusInt;
-          minY = center.y;
-          maxY = center.y + heightInt - 1;
-          minZ = center.z - radiusInt;
-          maxZ = center.z + radiusInt;
-          break;
-      }
-
-      if (
-        !this.validateCoordinates(minX, minY, minZ) ||
-        !this.validateCoordinates(maxX, maxY, maxZ)
-      ) {
+      // Validate the coordinate range
+      const grown = direction === "positive" ? heightInt : -heightInt;
+      if (!this.fitsAlongAxis(center, axis, 0, grown, radiusInt)) {
         return this.createErrorResponse(
           "Helix extends beyond valid coordinates"
         );
@@ -263,7 +234,9 @@ export class BuildHelixTool extends BuildingTool {
         heightInt,
         radiusInt,
         turns,
-        axis as "x" | "y" | "z"
+        axis,
+        direction,
+        chirality === "left"
       );
 
       // Execute optimized build (limit check + optimized placement)
@@ -278,7 +251,7 @@ export class BuildHelixTool extends BuildingTool {
           height: heightInt,
           turns: turns,
           material: blockId,
-          clockwise: clockwise,
+          clockwise: chirality === "right",
           axis: axis,
           direction: direction,
           chirality: chirality,

@@ -157,6 +157,15 @@ export class BuildLineTool extends BaseTool {
         };
       }
 
+      if (
+        !this.validateCoordinates(start.x, start.y, start.z) ||
+        !this.validateCoordinates(end.x, end.y, end.z)
+      ) {
+        return this.createErrorResponse(
+          "Line extends beyond valid coordinates"
+        );
+      }
+
       // Normalize the block ID
       let blockId = material;
       if (!blockId.includes(":")) {
@@ -197,7 +206,7 @@ export class BuildLineTool extends BaseTool {
 
       try {
         // Execute the optimized build
-        const result = await executeBuildWithOptimization(
+        return await executeBuildWithOptimization(
           this.world,
           positions,
           blockId,
@@ -209,19 +218,6 @@ export class BuildLineTool extends BaseTool {
             apiUsed: "Socket-BE",
           }
         );
-
-        if (!result.success) {
-          return {
-            success: false,
-            message: result.message,
-          };
-        }
-
-        return {
-          success: true,
-          message: result.message,
-          data: result.data,
-        };
       } catch (error) {
         return this.createErrorResponse(
           `Building error: ${error instanceof Error ? error.message : String(error)}`,
