@@ -1,8 +1,8 @@
 /**
  * A simulated world in which the bridge itself plays characters, for embodied-service.ts. Each
  * character has a play: what it sees at its n-th view, what becomes of its n-th action, and what the
- * pack does with a task. Everything goes by such numbers and not by the clock, so that two bridges
- * can be compared.
+ * pack does with a task. All of that goes by such numbers and not by the clock, so that two bridges
+ * can be compared. Only how long an action lasts goes by the clock.
  */
 import type { AgentInput, AgentTask } from "../../../src/agent/protocol.js";
 import type { FakeAgent, Planned } from "./agent-world.js";
@@ -125,6 +125,8 @@ export class EmbodiedWorld extends PlayerWorld {
 
   constructor(generation: string) {
     super(generation);
+    // Runs have limits of time, and stops and lost connections come while an action lasts.
+    this.pace = "clock";
     this.begin((task) => {
       if (task.type !== "agentOp" || task.op === "release") return undefined;
       const m = this.agents.get(task.identity);
