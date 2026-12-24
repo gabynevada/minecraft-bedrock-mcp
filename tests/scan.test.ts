@@ -205,6 +205,35 @@ describe("scan task contract", () => {
     expect((data(inspected).bounds as typeof bounds).min.y).toBeLessThan(64);
     expect(inspected.message).toContain("inferred");
   });
+  test("a cut outside the volume is refused before anything is read", async () => {
+    const f = fixture();
+    const survey = await f.tool.execute({
+      action: "survey",
+      target: { x: 1, z: 1 },
+      radius: 5,
+    });
+    const candidates = data(survey).candidates as Array<{
+      id: string;
+      kind: string;
+    }>;
+    const before = f.calls.length;
+    for (const volume of [
+      { bounds },
+      {
+        snapshot_id: data(survey).snapshot_id,
+        candidate_id: candidates.find((c) => c.kind === "construction")!.id,
+      },
+    ]) {
+      const refused = await f.tool.execute({
+        action: "inspect",
+        ...volume,
+        render: { cut_y: 300 },
+      });
+      expect(refused.success).toBe(false);
+      expect(refused.message).toContain("cut_y must be within");
+    }
+    expect(f.calls).toHaveLength(before);
+  });
   test("a distant low column cannot push a local inspection over the volume cap", async () => {
     const f = fixture(16);
     f.terrain.set("-2,0", { y: -60 });

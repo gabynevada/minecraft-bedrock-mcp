@@ -295,6 +295,8 @@ export class MinecraftPackMCPServer {
             () => this.bridge.blockQueryOp({ op: "describe", blockType: block })
           );
           if (result.statusCode < 0) throw new Error(result.statusMessage);
+          if (result.data === undefined)
+            throw new Error("The pack returned no block data");
           return {
             contents: [
               {
@@ -338,6 +340,8 @@ export class MinecraftPackMCPServer {
               })
           );
           if (result.statusCode < 0) throw new Error(result.statusMessage);
+          if (result.data === undefined)
+            throw new Error("The pack returned no block data");
           return {
             contents: [
               {
