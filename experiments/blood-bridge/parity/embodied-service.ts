@@ -43,7 +43,12 @@ import {
   usual,
 } from "./embodied-plays.js";
 import { EmbodiedWorld, type Stage } from "./embodied-stage.js";
-import { decodePng, option, withExecutable } from "./harness.js";
+import {
+  bridgeWithFakeService,
+  decodePng,
+  option,
+  withExecutable,
+} from "./harness.js";
 import { type FakeJev, type Question, reply } from "./jev-service.js";
 import {
   call,
@@ -1002,7 +1007,7 @@ async function main(executable: string): Promise<boolean> {
 const built = process.argv.find((a) => a.startsWith("--bridge="))?.slice(9);
 const fine = await (
   built
-    ? main(built)
+    ? main(bridgeWithFakeService(built))
     : withExecutable("bridge.parity.goals.main", ["goals"], main, true)
 ).finally(() => rmSync(temp, { recursive: true, force: true }));
 process.exit(fine ? 0 : 1);

@@ -1,0 +1,59 @@
+/// Tests of how addresses are read, and of what `bridge embodied` tells the shell. The comparison with
+/// JavaScript is in `parity/addresses.ts`.
+namespace bridge
+
+/// The address as `URL` writes it, or why there is none.
+priv fn href_of(text: str) -> str {
+    try { WebAddress.read(text)?.href() } catch {
+        BadAddress.Invalid => "invalid",
+        BadAddress.Other => "other",
+    }
+}
+
+/// Which code the shell learns for an address and a token.
+priv fn address_refusal(address: str, token: str) -> str {
+    try {
+        let _ = read_player_address(address, token)?
+        "none"
+    } catch { CallFailed { why } => why }
+}
+
+test "one address has one spelling" {
+    for text in ["http://localhost:8060/mcp/player", " HTTP:\\\\LocalHost:08060/mcp/./x/%2e%2E/player\n", "http:localhost:8060/mcp/player"] {
+        assert href_of(text) == "http://localhost:8060/mcp/player"
+    }
+    assert href_of("https://a.example:443") == "https://a.example/"
+    assert href_of("http://a.example:443/ü?a b#c d") == "http://a.example:443/%C3%BC?a%20b#c%20d"
+}
+
+test "hosts that are numbers become addresses" {
+    for text in ["127.1", "0x7f.1", "0177.0.0.01", "2130706433", "127.0.0.1."] { assert href_of("http://$text/") == "http://127.0.0.1/" }
+    for text in ["4294967296", "1.2.3.4.5", "256.1.1.1", "08"] { assert href_of("http://$text/") == "invalid" }
+    assert href_of("http://[0:0:1:0:0:0:0:A]/") == "http://[0:0:1::a]/"
+    assert href_of("http://[::ffff:127.0.0.1]/") == "http://[::ffff:7f00:1]/"
+    assert href_of("http://[1::2::3]/") == "invalid"
+    // As Bun has it, and not the standard.
+    assert href_of("http://[1:2:3::4:1.2.3.4]/") == "invalid" && href_of("http://[1:2:3:4::5:1.2.3.4]/") == "http://[1:2:3:4:0:5:102:304]/"
+    assert href_of("http://[1::8:]/") == "http://[1::8]/" && href_of("http://[1::2:3:4:5:6:7:]/") == "invalid" && href_of("http://[1:2:]/") == "invalid"
+}
+
+test "what is no address of the web is refused" {
+    for text in ["", "localhost", "/mcp/player", "http://", "http://a:65536/", "http://a b/", "http://ä/"] { assert href_of(text) == "invalid" }
+    for text in ["ftp://a/", "file:///a", "data:x", "localhost:8060/mcp/player"] { assert href_of(text) == "other" }
+}
+
+test "a player needs the player's endpoint and a token" {
+    let refused = "PLAYER_ENDPOINT_AND_TOKEN_REQUIRED"
+    assert address_refusal("http://a/mcp/player", "t") == "none"
+    assert address_refusal("http://a/mcp/player", " ") == refused
+    for text in ["http://a/mcp", "http://a/mcp/player/", "http://a/mcp/player?x", "http://a/mcp/player#x", "http://u:p@a/mcp/player", "ftp://a/mcp/player"] {
+        assert address_refusal(text, "t") == refused
+    }
+    // Only a hint follows from an address that cannot be read.
+    assert address_refusal("nowhere", "t") == ""
+}
+
+test "the shell sees codes and nothing else" {
+    assert is_plain_code("TYPESAFE_API_KEY_REQUIRED")
+    for text in ["", "Refused", "CODE 7", "HTTP_401"] { assert !is_plain_code(text) }
+}

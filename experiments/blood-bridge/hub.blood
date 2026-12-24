@@ -32,6 +32,8 @@ struct Task {
     /// The controller that waits for it, or empty.
     owner: str = ""
     queued_ns: u64 = 0
+    /// The request whose client alone wants it, or 0. See [[State.drop_unwanted]].
+    request: u64 = 0
 }
 
 struct Pending {
@@ -384,6 +386,7 @@ fn State.enqueue_as(mut s: State, owner: str, fields: str, cost: u64, now: u64) 
     if s.is_abandoned() { return s.refuse_task(CALLER_GONE, CALLER_GONE) }
     let id = s.push_task(if owner.len() > 0 { owner.clone() } else { s.this_owner() }, fields, cost, now)
     s.pending.push(Pending { id: id.clone(), kind: task_kind(fields), bytes })
+    if s.this_call() is .Some(i) && s.calls[i].shields == 0 { s.queue[s.queue.len() - 1].request = s.calls[i].request }
     id
 }
 
@@ -436,6 +439,7 @@ fn State.send_out(mut s: State, tasks: Vec<Task>) {
 
 /// Takes the next tasks for the pack.
 fn State.take(mut s: State, now: u64) -> Vec<Task> {
+    s.drop_unwanted()
     let queue = std.mem.replace(mut s.queue, [])
     let tasks = s.pick(mut queue, now)
     s.queue = move queue
@@ -467,6 +471,7 @@ fn State.offer_tasks(mut s: State, parent: str, move tasks: Vec<Task>) -> Option
 /// Offers the block queries at the front of the queue, if there are any. Any other task is a barrier.
 pub fn State.make_offer(mut s: State, parent: str, now: u64) -> Option<str> {
     if s.generation is .None { return .None }
+    s.drop_unwanted()
     let front: Vec<Task> = []
     let rest: Vec<Task> = []
     let bytes: u64 = 0

@@ -17,7 +17,12 @@ struct ActiveCall {
     shields: u64 = 0
     /// The read that it does for others too, or 0. See [[SharedRead]].
     reading: u64 = 0
+    /// The action of a player that it waits for.
+    acting: Option<Acting> = .None
 }
+
+/// An action that must stop when its client hangs up. `caller` asked for it with `request`.
+struct Acting { caller: Caller, request: Fields }
 
 /// Why no worker begins with a request.
 @derive(Copy)
@@ -79,6 +84,8 @@ fn State.close_request(mut s: State, request: u64, refused: bool, now: u64) {
         s.hang_up(request)
         s.touch(s.calls[i].caller.controller.clone(), now)
         if s.calls[i].reading > 0 { s.quit_read(s.calls[i].reading) }
+        // Now, and not when the thread of the call wakes up: what the client asks next comes after this.
+        if s.calls[i].shields == 0 { s.cancel_acting(i, now) }
     } else if !refused {
         // No worker has taken it yet.
         s.early_hang_ups.push(request)
@@ -108,6 +115,20 @@ fn State.is_abandoned(s: State) -> bool {
     let i = s.this_call() ?? return false
     let c = s.calls[i]
     c.shields == 0 && if c.reading > 0 { s.is_read_abandoned(c.reading) } else { c.gone }
+}
+
+/// Asks the pack to stop the action that a call waits for, if there is one. Others in the queue go on.
+fn State.cancel_acting(mut s: State, i: u64, now: u64) {
+    let a = std.mem.replace(mut s.calls[i].acting, .None) ?? return
+    s.cancel_action(a.caller, a.request, now)
+}
+
+/// Takes the tasks of clients that have hung up out of the queue. The thread of such a call does so too,
+/// but the pack may ask before that wakes up.
+fn State.drop_unwanted(mut s: State) {
+    let gone: Vec<u64> = []
+    for c in s.calls { if c.gone && (c.reading == 0 || s.is_read_abandoned(c.reading)) { gone.push(c.request) } }
+    if gone.len() > 0 { s.queue.retain({ t => t.request == 0 || !gone.contains(t.request) }) }
 }
 
 /// Whether the connection is another one than the call of this thread began with.

@@ -202,6 +202,12 @@ export class PlayerWorld extends AgentWorld {
     this.numbers = 0;
   }
 
+  /** Empties every inbox, so that events are numbered from the start again. */
+  forget(): void {
+    this.inboxes.clear();
+    this.numbers = 0;
+  }
+
   /** Something that a player hears or feels. It ends the player's wait. */
   tell(agent: string, news: News): void {
     const list = this.inbox(agent);

@@ -4,6 +4,9 @@
 /// The thread of a run looks, acts and writes its memory itself. A question or a glance has another
 /// thread, because the player looks around meanwhile. What comes back goes through the desk of the run,
 /// with the moment at which it came. No wait holds the hub.
+///
+/// [[Seat]] is all that a run knows about where it is played. [[HubSeat]] is a player inside the bridge.
+/// `embodied_command.blood` has another seat, for a program that plays through a token.
 namespace bridge
 
 /// How often a run that waits looks for news.
@@ -26,14 +29,56 @@ struct Desk {
     ended: Vec<u64> = []
 }
 
-// ── Looking and acting ─────────────────────────────────────────────────────
+// ── The seat ───────────────────────────────────────────────────────────────
+
+/// Where a run is played. A look is ended by a ticket: 0 stands for the run itself, whose end ends it.
+shareable service Seat default NoSeat {
+    /// What others want from the run.
+    fn signs() -> bridge.embodied.Outside;
+    /// Tells others how the run stands, as JSON.
+    fn show(progress: str);
+    /// Calls a player tool with arguments in JSON. Only `observe` ends with `look`: everything else may
+    /// have changed the world, so its end is waited for.
+    fn invoke(tool: str, args: str, look: u64) -> bridge.embodied.Reply fails { bridge.goal.Fault };
+    fn open_look() -> u64;
+    /// Ends a look early, and forgets it.
+    fn drop_look(look: u64);
+    fn close_look(look: u64);
+    /// Waits until the run may go on after a pause. Stopping it or the end of its time ends the wait too.
+    fn park();
+    /// A name that nobody can guess.
+    fn new_id() -> str;
+}
+
+/// Nobody plays.
+layer NoSeat: Seat {
+    fn signs() -> bridge.embodied.Outside { bridge.embodied.Outside { is_stopped: true } }
+    fn show(_progress: str) {}
+    fn invoke(_tool: str, _args: str, _look: u64) -> bridge.embodied.Reply fails { bridge.goal.Fault } { fail goal_fault(PLAYER_GONE) }
+    fn open_look() -> u64 { 0 }
+    fn drop_look(_look: u64) {}
+    fn close_look(_look: u64) {}
+    fn park() {}
+    fn new_id() -> str { "" }
+}
+
+layer HubSeat(hub: Shared<Mutex<State>>, e: EmbodiedEntry): Seat needs { std.sys.Clock } {
+    fn signs() -> bridge.embodied.Outside { Shared.with_mutex(hub, { s => s.run_signs(e.serial) }) }
+    fn show(progress: str) { Shared.with_mutex(hub, { mut s => if s.embodied_run(e.serial) is .Some(i) { s.embodied.entries[i].progress = progress.clone() } }) }
+    fn invoke(tool: str, args: str, look: u64) -> bridge.embodied.Reply fails { bridge.goal.Fault } { e.player.invoke(hub, tool, args, if tool != "observe" { 0 } else if look > 0 { look } else { e.window })? }
+    // The run says when a glance has taken too long.
+    fn open_look() -> u64 { Shared.with_mutex(hub, { mut s => s.open_timed_ticket(e.window, 0) }) }
+    fn drop_look(look: u64) { Shared.with_mutex(hub, { mut s => cancel_ticket(mut s, look) }) }
+    fn close_look(look: u64) { Shared.with_mutex(hub, { mut s => s.close_ticket(look) }) }
+    fn park() { e.park(hub) }
+    fn new_id() -> str { uuid_from(fresh_bytes(hub)) }
+}
 
 /// What a player tool answered, in the words of the run.
 fn embodied_reply(o: Outcome) -> bridge.embodied.Reply {
     bridge.embodied.Reply { success: o.success, message: o.message.clone(), is_unknown: o.outcome == "unknown", data: o.data.clone(), picture: if o.images.len() > 0 { o.images[0].clone() } else { "" } }
 }
 
-/// Calls a player tool with arguments in JSON.
 fn BoundPlayer.invoke(p: BoundPlayer, hub: Shared<Mutex<State>>, tool: str, args: str, look: u64) -> bridge.embodied.Reply needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let given = Fields {}
     given.merge(args) ?? fail goal_fault(PLAYER_GONE)
@@ -54,38 +99,31 @@ fn State.run_signs(s: State, serial: u64) -> bridge.embodied.Outside {
     bridge.embodied.Outside { is_stopped, is_paused: s.embodied.entries[i].pause.is_requested() }
 }
 
-fn run_signs(hub: Shared<Mutex<State>>, serial: u64) -> bridge.embodied.Outside { Shared.with_mutex(hub, { s => s.run_signs(serial) }) }
-
-fn post(hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, serial: u64, event: bridge.embodied.Event) needs { std.sys.Clock } {
-    let mail = Mail { event: event.clone(), at: bridge.goal.now(), out: run_signs(hub, serial) }
+fn post(desk: Shared<Mutex<Desk>>, event: bridge.embodied.Event) needs { Seat, std.sys.Clock } {
+    let mail = Mail { event: event.clone(), at: bridge.goal.now(), out: Seat.signs() }
     Shared.with_mutex(desk, { mut d => d.mail.push(mail.clone()) })
 }
 
-/// Shows how the run stands. The desk stays closed meanwhile, so that no older state comes last.
-fn Desk.show(d: Desk, hub: Shared<Mutex<State>>, serial: u64) {
-    let progress = d.run.progress_json()
-    Shared.with_mutex(hub, { mut s => if s.embodied_run(serial) is .Some(i) { s.embodied.entries[i].progress = progress } })
-}
-
 /// Tells the run the first thing that has happened, and returns what it wants.
-fn next_wish(hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, serial: u64) -> (bridge.embodied.Wish, bridge.embodied.Outside) {
+fn next_wish(desk: Shared<Mutex<Desk>>) -> (bridge.embodied.Wish, bridge.embodied.Outside) needs { Seat } {
     Shared.with_mutex(desk, { mut d =>
         let mail = d.mail[0].clone()
         d.mail.drop_front(1)
         let wish = d.run.next(mail.event, mail.at, mail.out)
-        d.show(hub, serial)
+        // The desk stays closed meanwhile, so that no older state comes last.
+        Seat.show(d.run.progress_json())
         (wish, mail.out)
     })
 }
 
 /// Waits for mail. The run also hears when its time has come, or when others want something new.
-fn wait_for_mail(hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, serial: u64, known: bridge.embodied.Outside, wake_at: Option<f64>) needs { std.sys.Clock } {
+fn wait_for_mail(desk: Shared<Mutex<Desk>>, known: bridge.embodied.Outside, wake_at: Option<f64>) needs { Seat, std.sys.Clock } {
     loop {
         if Shared.with_mutex(desk, { d => d.mail.len() > 0 }) { return }
-        let out = run_signs(hub, serial)
+        let out = Seat.signs()
         let left = (wake_at ?? std.f64.INFINITY) - bridge.goal.now().mono
         if left <= 0.0 || out.is_stopped != known.is_stopped || out.is_paused != known.is_paused {
-            post(hub, desk, serial, .Woke)
+            post(desk, .Woke)
             return
         }
         std.sys.Clock.sleep(std.time.nanos(if left < 1.0 { (left * 1.0e6).to_u64() + 1 } else { PLAY_LOOK_NS }))
@@ -95,46 +133,42 @@ fn wait_for_mail(hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, serial: u
 // ── Questions and glances ──────────────────────────────────────────────────
 
 /// Whether nobody wants the answer to a question any more. The run then says so itself.
-fn is_unwanted(hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, serial: u64, ticket: u64) -> bool {
-    let out = run_signs(hub, serial)
+fn is_unwanted(desk: Shared<Mutex<Desk>>, ticket: u64) -> bool needs { Seat } {
+    let out = Seat.signs()
     out.is_stopped || out.is_paused || Shared.with_mutex(desk, { d => ticket <= d.dropped })
 }
 
 /// Counts a question right before it is sent, and says whether the run may send it.
-fn count_question(hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, serial: u64) -> bool {
+fn count_question(desk: Shared<Mutex<Desk>>) -> bool needs { Seat } {
     Shared.with_mutex(desk, { mut d =>
         let is_fine = d.run.dispatched()
-        d.show(hub, serial)
+        Seat.show(d.run.progress_json())
         is_fine
     })
 }
 
 /// The thread of a question or a glance.
-fn run_inquiry(hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, serial: u64, ticket: u64, player: BoundPlayer, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>)
-    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
-{
-    inquire(hub, desk, serial, player, service, turns)
+fn run_inquiry(desk: Shared<Mutex<Desk>>, ticket: u64, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) needs { Seat, http.Client, std.sys.Clock, std.tasks.Tasks } {
+    inquire(desk, service, turns)
     Shared.with_mutex(desk, { mut d => d.ended.push(ticket) })
 }
 
 /// Asks the service or glances, and posts what came of it.
-fn inquire(hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, serial: u64, player: BoundPlayer, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>)
-    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
-{
+fn inquire(desk: Shared<Mutex<Desk>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) needs { Seat, http.Client, std.sys.Clock, std.tasks.Tasks } {
     let e = Shared.with_mutex(desk, { mut d => std.mem.replace(mut d.inquiry, .None) }) ?? return
     let ticket = e.ticket
     if e.look > 0 {
-        let glance = try { player.invoke(hub, "observe", bridge.embodied.GLANCE_CALL, e.look)?.glance() } catch { bridge.goal.Fault { .. } => .None }
-        Shared.with_mutex(hub, { mut s => s.close_ticket(e.look) })
-        post(hub, desk, serial, .Pictured { ticket, glance })
+        let glance = try { Seat.invoke("observe", bridge.embodied.GLANCE_CALL, e.look)?.glance() } catch { bridge.goal.Fault { .. } => .None }
+        Seat.close_look(e.look)
+        post(desk, .Pictured { ticket, glance })
         return
     }
     let answer: bridge.embodied.Event = try {
         let .Some(jev) = service else { fail goal_fault("TYPESAFE_API_KEY_REQUIRED") }
-        let decision = jev.choose(turns, e.state, e.choices, e.context, uuid_from(fresh_bytes(hub)), { => is_unwanted(hub, desk, serial, ticket) }, { => count_question(hub, desk, serial) })?
+        let decision = jev.choose(turns, e.state, e.choices, e.context, Seat.new_id(), { => is_unwanted(desk, ticket) }, { => count_question(desk) })?
         .Answered { ticket, decision }
     } catch { bridge.goal.Fault { reason } => .Unanswered { ticket, reason } }
-    post(hub, desk, serial, answer)
+    post(desk, answer)
 }
 
 // ── One run ────────────────────────────────────────────────────────────────
@@ -154,7 +188,7 @@ fn EmbodiedEntry.play(e: EmbodiedEntry, hub: Shared<Mutex<State>>, dir: str, ser
     let serial = e.serial
     let desk = Shared.new_mutex<Desk>(Desk { run: bridge.embodied.Run.new(e.plan, bridge.embodied.Gear { has_store: e.has_memory }, e.begun) })
     defer Shared.release_mutex(move desk)
-    let report = e.carry_out(hub, desk, bridge.embodied.MemoryFile.hosted(dir, e.agent), service, turns)
+    let report = provide { HubSeat(hub, e) } { carry_out(desk, bridge.embodied.MemoryFile.hosted(dir, e.agent), service, turns) }
     Shared.with_mutex(hub, { mut s =>
         let i = s.embodied_run(serial) ?? return
         s.embodied.entries[i].progress = ""
@@ -173,22 +207,21 @@ fn EmbodiedEntry.play(e: EmbodiedEntry, hub: Shared<Mutex<State>>, dir: str, ser
 }
 
 /// Does what the run orders, one thing after the other, and returns its report.
-fn EmbodiedEntry.carry_out(e: EmbodiedEntry, hub: Shared<Mutex<State>>, desk: Shared<Mutex<Desk>>, file: bridge.embodied.MemoryFile, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) -> str
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+fn carry_out(desk: Shared<Mutex<Desk>>, file: bridge.embodied.MemoryFile, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) -> str
+    needs { Seat, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
 {
-    let serial = e.serial
     let report = ""
     scope {
         let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let names: Vec<u64> = []
         // The question or glance under way, and the ticket that ends a glance.
         let (open, glance) = (0u64, 0u64)
-        post(hub, desk, serial, .Start)
+        post(desk, .Start)
         loop {
-            let (wish, known) = next_wish(hub, desk, serial)
+            let (wish, known) = next_wish(desk)
             if wish.drops {
                 Shared.with_mutex(desk, { mut d => d.dropped = open })
-                Shared.with_mutex(hub, { mut s => cancel_ticket(mut s, glance) })
+                Seat.drop_look(glance)
             }
             // A long run asks often, so threads that have ended must not wait for its end.
             let ended = Shared.with_mutex(desk, { mut d => std.mem.replace(mut d.ended, []) })
@@ -207,49 +240,48 @@ fn EmbodiedEntry.carry_out(e: EmbodiedEntry, hub: Shared<Mutex<State>>, desk: Sh
                 names = move left
             }
             match wish.order {
-                .Nothing => wait_for_mail(hub, desk, serial, known, wish.wake_at),
+                .Nothing => wait_for_mail(desk, known, wish.wake_at),
                 .Glance { ticket } => {
                     open = ticket
-                    // The run says when it has taken too long.
-                    glance = Shared.with_mutex(hub, { mut s => s.open_timed_ticket(e.window, 0) })
+                    glance = Seat.open_look()
                     Shared.with_mutex(desk, { mut d => d.inquiry = .Some(Inquiry { ticket, look: glance }) })
                     names.push(ticket)
-                    threads.push_linear(fork { run_inquiry(hub, desk, serial, ticket, e.player, service, turns) })
-                    wait_for_mail(hub, desk, serial, known, wish.wake_at)
+                    threads.push_linear(fork { run_inquiry(desk, ticket, service, turns) })
+                    wait_for_mail(desk, known, wish.wake_at)
                 },
                 .Ask { ticket, state, choices, context } => {
                     open = ticket
                     Shared.with_mutex(desk, { mut d => d.inquiry = .Some(Inquiry { ticket, state: state.clone(), choices: choices.clone(), context: .Some(context.clone()) }) })
                     names.push(ticket)
-                    threads.push_linear(fork { run_inquiry(hub, desk, serial, ticket, e.player, service, turns) })
-                    wait_for_mail(hub, desk, serial, known, wish.wake_at)
+                    threads.push_linear(fork { run_inquiry(desk, ticket, service, turns) })
+                    wait_for_mail(desk, known, wish.wake_at)
                 },
                 .End(said) => {
                     report = said.clone()
                     break
                 },
-                other => post(hub, desk, serial, e.obey(hub, other, file)),
+                other => post(desk, obey(other, file)),
             }
         }
         Shared.with_mutex(desk, { mut d => d.dropped = std.u64.MAX })
-        Shared.with_mutex(hub, { mut s => cancel_ticket(mut s, glance) })
+        Seat.drop_look(glance)
         for t in move threads { std.tasks.Task.join_ok<()>(move t) }
     }
     report
 }
 
 /// Carries out an order that the run waits for, and says what came of it.
-fn EmbodiedEntry.obey(e: EmbodiedEntry, hub: Shared<Mutex<State>>, order: bridge.embodied.Order, file: bridge.embodied.MemoryFile) -> bridge.embodied.Event needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+fn obey(order: bridge.embodied.Order, file: bridge.embodied.MemoryFile) -> bridge.embodied.Event needs { Seat, std.sys.Fs, std.sys.Random } {
     match order {
         .Load => try { bridge.embodied.Event.Loaded(file.load()?) } catch { bridge.goal.Fault { reason } => .Unloadable(reason) },
-        .Look => try { bridge.embodied.Event.Seen(e.player.look(hub, e.window)?) } catch { bridge.goal.Fault { reason } => .Unseen(reason) },
-        .Act(command) => try { bridge.embodied.Event.Acted(e.player.invoke(hub, command.tool(), command.call(uuid_from(fresh_bytes(hub))), 0)?.receipt(command)?) } catch { bridge.goal.Fault { reason } => .Unacted(reason) },
+        .Look => try { bridge.embodied.Event.Seen(Seat.invoke("observe", bridge.embodied.LOOK_CALL, 0)?.look()?) } catch { bridge.goal.Fault { reason } => .Unseen(reason) },
+        .Act(command) => try { bridge.embodied.Event.Acted(Seat.invoke(command.tool(), command.call(Seat.new_id()), 0)?.receipt(command)?) } catch { bridge.goal.Fault { reason } => .Unacted(reason) },
         .Save(text) => try {
             file.save(text)?
             bridge.embodied.Event.Saved
         } catch { bridge.goal.Fault { reason } => .Unsaved(reason) },
         .Park => {
-            e.park(hub)
+            Seat.park()
             .Resumed
         },
         _ => .Woke,

@@ -51,7 +51,7 @@ import {
   timeOver,
 } from "./goal-scenes.js";
 import { FOREVER, GoalWorld, LONG_AGO, type Stage } from "./goal-world.js";
-import { option, withExecutable } from "./harness.js";
+import { bridgeWithFakeService, option, withExecutable } from "./harness.js";
 import {
   certificates,
   FakeJev,
@@ -1024,6 +1024,6 @@ async function main(executable: string): Promise<boolean> {
 
 const built = process.argv.find((a) => a.startsWith("--bridge="))?.slice(9);
 const fine = built
-  ? await main(built)
+  ? await main(bridgeWithFakeService(built))
   : await withExecutable("bridge.parity.goals.main", ["goals"], main, true);
 process.exit(fine ? 0 : 1);

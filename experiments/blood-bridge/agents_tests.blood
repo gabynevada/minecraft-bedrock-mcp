@@ -242,3 +242,17 @@ test "a restricted caller is offered its own tools only" {
     let schema = agent_schema(true)
     assert !schema.contains("\"spawn\"") && !schema.contains("\"leave\"") && !schema.contains("\"remove\"") && !jobs_schema(true).contains("\"commands\"")
 }
+
+test "an action stops as soon as its client hangs up, and only once" {
+    let s = owned_world()
+    let me = Caller { controller: "me", link: .Some(Link { epoch: s.epoch, connected: true }) }
+    let request = Fields {}
+    request.set_str("agent_id", "a1")
+    request.set_str("request_id", "r1")
+    s.calls.push(ActiveCall { thread: std.perf.thread_id(), request: 1, caller: me.clone(), acting: .Some(Acting { caller: me.clone(), request: request.clone() }) })
+    s.close_request(1, false, 0)
+    assert s.queue.len() == 1 && s.queue[0].json.contains("\"op\":\"cancel\"") && s.queue[0].json.contains("\"action_id\":\"r1\"")
+    // The thread of the call finds nothing left to do.
+    s.cancel_acting(0, 0)
+    assert s.queue.len() == 1
+}

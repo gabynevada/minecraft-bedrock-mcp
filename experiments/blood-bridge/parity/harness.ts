@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -281,6 +282,20 @@ export function bridgeExecutable(given: string | undefined): string {
       isPartOfBridge(file) && statSync(join(PROJECT, file)).mtimeMs > built
   );
   return newer ? stop(`is older than ${newer}.`) : path;
+}
+
+/**
+ * A bridge that a script was given and that asks the fake decision service. The usual one would send
+ * the questions of a script to the real service, so the script ends here instead.
+ */
+export function bridgeWithFakeService(path: string): string {
+  // The name of the setting that says where the fake service is. See goals.blood.
+  if (existsSync(path) && readFileSync(path).includes("PARITY_JEV_URL"))
+    return path;
+  process.stderr.write(
+    `${path} does not ask the fake decision service. Leave --bridge out, or make a bridge that does:\n    bun parity/goals-real.ts build PATH\n`
+  );
+  process.exit(1);
 }
 
 async function run(command: string[], cwd: string, input?: Uint8Array) {

@@ -80,7 +80,7 @@ const programs = {
     resolve(import.meta.dir, "controller-fetch.ts"),
     resolve(import.meta.dir, "../../../src/controller/cli.ts"),
   ],
-  Blood: [driver],
+  Blood: [driver, "controller"],
 };
 type Program = keyof typeof programs;
 

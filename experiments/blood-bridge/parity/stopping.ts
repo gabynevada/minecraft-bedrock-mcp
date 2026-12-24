@@ -32,7 +32,7 @@ import {
   stuck,
 } from "./goal-scenes.js";
 import { GoalWorld, type Play, type Stage } from "./goal-world.js";
-import { withExecutable } from "./harness.js";
+import { bridgeWithFakeService, withExecutable } from "./harness.js";
 import { type FakeJev, type Question, reply } from "./jev-service.js";
 import { call, type Lane, openLane, SECRETS, sideOf } from "./service-lanes.js";
 import type { JsonObject, Reply } from "./two-bridges.js";
@@ -717,7 +717,7 @@ async function main(executable: string): Promise<boolean> {
 const built = process.argv.find((a) => a.startsWith("--bridge="))?.slice(9);
 const fine = await (
   built
-    ? main(built)
+    ? main(bridgeWithFakeService(built))
     : withExecutable("bridge.parity.goals.main", ["goals"], main, true)
 ).finally(() => rmSync(temp, { recursive: true, force: true }));
 process.exit(fine ? 0 : 1);

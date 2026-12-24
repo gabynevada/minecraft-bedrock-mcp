@@ -14,13 +14,6 @@
  * Every accepted difference is in KNOWN with its reason. The script fails when one no longer occurs.
  */
 import assert from "node:assert/strict";
-import {
-  createServer,
-  type IncomingMessage,
-  type ServerResponse,
-} from "node:http";
-import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   ADMIN,
@@ -30,19 +23,24 @@ import {
   type Side,
   startPair,
   TEAM,
-  UUID,
 } from "./agent-bridges.js";
 import { difference } from "./delivery.js";
 import { choose, type Scene, type Service, simple } from "./goal-scenes.js";
 import { GoalWorld, item, type Play, point, seen } from "./goal-world.js";
 import { bridgeExecutable, withExecutable } from "./harness.js";
-import { FakeJev, type Heard, type Question, reply } from "./jev-service.js";
-import { servers } from "./ports.js";
+import { FakeJev, type Question, reply } from "./jev-service.js";
+import {
+  assertDiscreet,
+  type Ended,
+  type Program,
+  programs,
+  runTerminal,
+  steady,
+  tasksOf,
+  type Trouble,
+} from "./terminal.js";
 import type { JsonObject } from "./two-bridges.js";
 
-const CLI = resolve(import.meta.dir, "../../../src/controller/cli.ts");
-const GUARD = resolve(import.meta.dir, "controller-fetch.ts");
-const KEY = "parity-key";
 const only = process.argv.find((a) => a.startsWith("--only="))?.slice(7);
 
 const KNOWN: Record<string, string> = {
@@ -56,7 +54,7 @@ const note = (name: keyof typeof KNOWN) =>
   void seenKnown.set(name as string, (seenKnown.get(name as string) ?? 0) + 1);
 
 let failures = 0;
-const totals = { runs: 0, messages: 0, tasks: 0, questions: 0 };
+const totals = { runs: 0, messages: 0, tasks: 0, questions: 0, again: 0 };
 const { log } = console;
 function fail(text: string): void {
   failures++;
@@ -65,21 +63,6 @@ function fail(text: string): void {
 
 // ── Cases ──────────────────────────────────────────────────────────────────
 
-/** What the proxy does with a message, before or instead of asking the bridge. */
-interface Trouble {
-  /** Signals for the program, one after the other, before anything else. */
-  signals?: NodeJS.Signals[];
-  /** Asks the bridge only after so many milliseconds. */
-  wait?: number;
-  /** Never answers, but lets the bridge work. */
-  silent?: true;
-  /** Closes the connection instead of answering. */
-  drop?: true;
-  /** Answers this instead: a status, a type and a text. */
-  reply?: [number, string, string];
-  /** Changes the text of the answer. */
-  edit?: (text: string) => string;
-}
 interface Case {
   name: string;
   goal?: JsonObject | string;
@@ -98,8 +81,16 @@ interface Case {
   status: number;
   /** A part of what TypeScript prints. */
   says: string;
-  /** Takes about a minute, so it has a bridge of its own. */
-  long?: true;
+  /** Takes a minute, so it has bridges of its own. The scene decides where the minute ends. */
+  minute?: () => Minute;
+}
+
+/** What a run of a minute does until its time is over. */
+interface Minute {
+  play: Play;
+  service: Service;
+  /** Whether the minute ended where it should, by the clock of the scene. */
+  isCertain: () => boolean;
 }
 
 const follow = { type: "follow", entity_id: "guide" };
@@ -114,6 +105,49 @@ const near = (more: Play = {}): Play => ({
   setup: (s) => void (s.visible = [guideAt(5.5)]),
   ...more,
 });
+/** The time of a run, and how many actions it does before the last thing that happens. */
+const RUN_MS = 60_000;
+const ACTIONS = 21;
+/**
+ * A run whose time ends during its 22nd look, question or action. The 21 actions before end by a
+ * timetable, each less than three seconds after the last, so that delays do not add up. After the last
+ * one, there is a second or more for what leads to the end. A look and its question may take 1.5 seconds
+ * together, so a question at the end must not be asked too early.
+ */
+function minute(end: "look" | "question" | "action"): Minute {
+  const last = { look: 57_500, question: 58_900, action: 58_200 }[end];
+  let began = 0;
+  let acts = 0;
+  let asked = 0;
+  let reached = Infinity;
+  const usual = choose();
+  const reach = () => void (reached = Date.now() - began);
+  return {
+    play: far({
+      look: (_s, n) => {
+        if (n === 1) began = Date.now();
+        if (end !== "look" || n !== ACTIONS + 1) return undefined;
+        reach();
+        return { silent: true };
+      },
+      act: (_s, { action }) => {
+        if (action === "join" || action === "stop") return undefined;
+        if (++acts > ACTIONS) {
+          reach();
+          return { ms: RUN_MS };
+        }
+        const due = began + (last * acts) / ACTIONS;
+        return { ms: Math.max(1, due - Date.now()) };
+      },
+    }),
+    service: (question) => {
+      if (++asked <= ACTIONS || end !== "question") return usual(question);
+      reach();
+      return { ...usual(question), late: 5000 } as never;
+    },
+    isCertain: () => reached < RUN_MS - 100,
+  };
+}
 const nth =
   (n: number, trouble: Trouble) =>
   (at: number): Trouble | undefined =>
@@ -142,19 +176,14 @@ const more: Case[] = [
     says: '"reason":"CONTROL_LIMIT","actions":64',
     status: 1,
   },
-  {
-    name: "ends after a minute",
+  ...(["look", "question", "action"] as const).map((end): Case => ({
+    name: `the minute ends during a${end === "action" ? "n" : ""} ${end}`,
     goal: follow,
-    play: () =>
-      far({
-        act: (_s, { action }) => (action === "move" ? { ms: 60 } : undefined),
-      }),
-    // Each question takes a second, so that the time is over before the actions are.
-    service: () => (asked) => ({ ...choose()(asked), late: 1050 }) as never,
-    says: '"reason":"CONTROL_LIMIT"',
+    minute: () => minute(end),
+    // Nobody knows what becomes of an action whose end the program did not see.
+    says: `"reason":"${end === "action" ? "RESULT_UNKNOWN" : "CONTROL_LIMIT"}","actions":${ACTIONS + (end === "action" ? 1 : 0)}`,
     status: 1,
-    long: true,
-  },
+  })),
   {
     name: "the service answers too late three times",
     goal: follow,
@@ -658,49 +687,14 @@ signals.push({
 
 // ── Running ────────────────────────────────────────────────────────────────
 
-interface Sent {
-  path: string;
-  headers: Record<string, string>;
-  body: JsonObject;
-  /** Whether the program hung up before the answer. */
-  left?: true;
-}
-interface Done {
-  status: number;
-  out: string;
-  err: string;
-  sent: Sent[];
+interface Done extends Ended {
   tasks: JsonObject[];
-  questions: Array<{ headers: string[]; body: JsonObject }>;
   owner: string;
-  took: number;
-}
-
-const OWN_HEADERS = [
-  "user-agent",
-  "accept-encoding",
-  "connection",
-  "host",
-  "content-length",
-];
-
-/** Random IDs by their first appearance, and times as such. */
-function steady<T>(value: T): T {
-  const ids = new Map<string, string>();
-  const text = JSON.stringify(value)
-    .replace(UUID, (id) => {
-      if (!ids.has(id)) ids.set(id, `ID${ids.size}`);
-      return ids.get(id)!;
-    })
-    .replace(
-      /(\\*"(?:expires|captured_at|server_time|elapsedMs|expiresAt)\\*":)\d+/g,
-      "$10"
-    );
-  return JSON.parse(text) as T;
+  isCertain: boolean;
 }
 
 async function run(
-  program: "TypeScript" | "Blood",
+  program: Program,
   driver: string,
   side: Side,
   jev: FakeJev,
@@ -710,159 +704,57 @@ async function run(
   await side.pack.settle();
   world.agents.clear();
   world.add("agent_fake1_a", "Ann", "team");
-  world.begins("Ann", c.play?.() ?? {});
+  const long = c.minute?.();
+  world.begins("Ann", long?.play ?? c.play?.() ?? {});
+  world.pace = long ? "clock" : "waits";
   await c.before?.(side);
   await side.pack.settle();
   side.pack.seen.length = 0;
-  jev.heard.length = 0;
-  const service = (c.service ?? (() => choose()))();
-  let asked = 0;
-  let kill: ((signal: NodeJS.Signals) => void) | undefined;
-  const signal = async (list: NodeJS.Signals[]) => {
-    for (const one of list) {
-      kill!(one);
-      // Two signals at once would be one.
-      await Bun.sleep(150);
-    }
-  };
-  jev.answer = async ({ body }: Heard) => {
-    const { state, questions } = JSON.parse(body) as {
-      state: JsonObject;
-      questions: Record<string, Question>;
-    };
-    const n = ++asked;
-    if (c.askSignals?.[0] === n) await signal(c.askSignals[1]);
-    const answer = service({ n, state, questions });
-    if ("late" in answer && answer.late) await Bun.sleep(answer.late);
-    return reply(answer, questions) ?? undefined;
-  };
-  const sent: Sent[] = [];
-  const release = new AbortController();
-  const proxy = createServer((request, response) => {
-    void serve(request, response);
-  });
-  const serve = async (request: IncomingMessage, response: ServerResponse) => {
-    let text = "";
-    for await (const part of request.setEncoding("utf8"))
-      text += part as string;
-    const headers = { ...request.headers } as Record<string, string>;
-    const forward = new Headers(headers);
-    for (const name of OWN_HEADERS) delete headers[name];
-    const body = JSON.parse(text) as JsonObject;
-    const message: Sent = { path: request.url!, headers, body };
-    const n = sent.push(message) - 1;
-    const left = new AbortController();
-    response.on("close", () => {
-      if (response.writableEnded || request.socket.errored) return;
-      message.left = true;
-      left.abort();
-    });
-    const t = c.trouble?.(n, body);
-    if (t?.signals) await signal(t.signals);
-    if (t?.wait) await Bun.sleep(t.wait);
-    const finish = (status: number, type: string, said: string) =>
-      response.writeHead(status, { "Content-Type": type }).end(said);
-    if (t?.drop) {
-      response.removeAllListeners("close");
-      return void request.socket.destroy();
-    }
-    if (t?.reply) return finish(...t.reply);
-    forward.set("host", `127.0.0.1:${side.port}`);
-    forward.delete("accept-encoding");
-    const answer = await fetch(`http://127.0.0.1:${side.port}${request.url!}`, {
-      method: "POST",
-      headers: forward,
-      body: text,
-      signal: AbortSignal.any([left.signal, release.signal]),
-    }).then(
-      async (a) => ({ a, said: await a.text() }),
-      () => undefined
-    );
-    // The program is gone, or it stays without an answer.
-    if (!answer || t?.silent) return;
-    const { a, said } = answer;
-    return finish(
-      a.status,
-      a.headers.get("content-type") ?? "",
-      t?.edit ? t.edit(said) : said
-    );
-  };
-  await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
-  const { port } = proxy.address() as AddressInfo;
+  const service = long?.service ?? (c.service ?? (() => choose()))();
   const args = c.args ?? [
     "Ann",
     typeof c.goal === "string" ? c.goal : JSON.stringify(c.goal),
   ];
-  const started = Date.now();
-  try {
-    const child = Bun.spawn(
-      [
-        ...(program === "TypeScript"
-          ? [process.execPath, "--preload", GUARD, CLI]
-          : [driver]),
-        ...args,
-      ],
-      {
-        env: {
-          PATH: process.env["PATH"]!,
-          HOME: process.env["HOME"]!,
-          MCP_CONTROLLER_URL: `http://127.0.0.1:${port}${c.path ?? "/mcp/agent"}`,
-          MCP_AGENT_TOKEN: TEAM.token,
-          TYPESAFE_API_KEY: KEY,
-          PARITY_JEV_URL: `http://127.0.0.1:${jev.port}/v1/systemone`,
-          ...Object.fromEntries(
-            Object.entries(c.env ?? {}).map(([key, value]) => [
-              key,
-              value.replace("PORT", String(port)),
-            ])
-          ),
-        },
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: 90_000,
-      }
-    );
-    servers.add(child);
-    kill = (one) => child.kill(one);
-    const [out, err] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-    const code = await child.exited;
-    servers.delete(child);
-    const took = Date.now() - started;
-    release.abort();
-    await Bun.sleep(30);
-    await side.pack.settle();
-    const secret = [KEY, TEAM.token, "SECRET-IN-BODY"].find(
-      (s) => out.includes(s) || (program === "Blood" && err.includes(s))
-    );
-    assert(!secret, `${secret} got out: ${out}${err}`);
-    const questions = jev.heard.map(({ headers, body }) => ({
-      headers: [headers["authorization"]!, headers["content-type"]!],
-      body: JSON.parse(body) as JsonObject,
-    }));
-    const tasks = side.pack.seen
-      .filter(({ task }) => task.type === "agentOp" && task.op !== "lease")
-      .map(({ task }) => {
-        const { id: _id, ...plain } = task as unknown as JsonObject;
-        return { ...plain, text: JSON.stringify(plain["input"]) };
-      });
-    const status = child.signalCode
-      ? 128 + (child.signalCode === "SIGINT" ? 2 : 15)
-      : code;
-    const { owner } = world.agents.get("agent_fake1_a")!;
-    return { status, out, err, sent, tasks, questions, owner, took };
-  } finally {
-    proxy.closeAllConnections();
-    proxy.close();
-  }
+  const ended = await runTerminal({
+    command: [...programs(driver, "controller")[program], ...args],
+    port: side.port,
+    jev,
+    trouble: c.trouble,
+    env: {
+      MCP_CONTROLLER_URL: `http://127.0.0.1:PORT${c.path ?? "/mcp/agent"}`,
+      MCP_AGENT_TOKEN: TEAM.token,
+      ...c.env,
+    },
+    answer: async (n, { body }, signal) => {
+      const { state, questions } = JSON.parse(body) as {
+        state: JsonObject;
+        questions: Record<string, Question>;
+      };
+      if (c.askSignals?.[0] === n) await signal(c.askSignals[1]);
+      const answer = service({ n, state, questions });
+      if ("late" in answer && answer.late) await Bun.sleep(answer.late);
+      return reply(answer, questions);
+    },
+  });
+  await side.pack.settle();
+  assertDiscreet(
+    [ended.out, program === "Blood" ? ended.err : ""],
+    [TEAM.token]
+  );
+  const { owner } = world.agents.get("agent_fake1_a")!;
+  const isCertain = long?.isCertain() ?? true;
+  return { ...ended, tasks: tasksOf(side), owner, isCertain };
 }
+
+/** How often a case is played at most, when the machine was too busy to tell anything about time. */
+const TRIES = 5;
 
 /**
  * Runs both programs and compares them. `twin` is another bridge of the same kind, on which the second
  * program can run at the same time.
+ *
+ * Both have to take about the same time. On a busy machine either can be late, so a case is played again
+ * when they differ, and the best time of each counts. Everything else has to match every time.
  */
 async function compare(
   side: Side,
@@ -872,59 +764,66 @@ async function compare(
   twin?: Side
 ): Promise<void> {
   const label = `${side.name} bridge: ${c.name}`;
+  const best = [Infinity, Infinity];
   try {
-    const first = run("TypeScript", driver, side, jev, c);
-    if (!twin) await first;
-    const other = twin ? await FakeJev.start() : jev;
-    const second = run("Blood", driver, twin ?? side, other, c);
-    const [ts, blood] = await Promise.all([first, second]);
-    if (twin) other.stop();
-    totals.runs++;
-    totals.messages += ts.sent.length;
-    totals.tasks += ts.tasks.length;
-    totals.questions += ts.questions.length;
-    assert.equal(
-      ts.status,
-      c.status,
-      `TypeScript: ${ts.status} ${ts.out} ${ts.err.slice(0, 900)}`
-    );
-    assert(
-      `${ts.out}${ts.err}`.includes(c.says),
-      `TypeScript says ${ts.out} ${ts.err}`
-    );
-    assert.equal(blood.status, ts.status, `status: ${blood.out} ${blood.err}`);
-    for (const part of [
-      "out",
-      "sent",
-      "questions",
-      "tasks",
-      "owner",
-    ] as const) {
-      const [a, b] = [ts, blood].map((done) => steady({ v: done[part] }).v);
-      assert(isDeepStrictEqual(a, b), `${part}${difference(a, b)}`);
-    }
-    const spans = [ts, blood].map(({ out }) =>
-      Number(/"elapsedMs":(\d+)/.exec(out)?.[1] ?? 0)
-    );
-    assert(
-      Math.abs(spans[0]! - spans[1]!) < 700,
-      `ran for ${spans[1]} ms, not ${spans[0]} ms`
-    );
-    if (ts.err || blood.err) {
-      if (ts.status === 2) {
-        assert.equal(
-          blood.err,
-          ts.err.replace("bun run controller", "bridge controller")
-        );
-        note("usage");
-      } else {
-        assert.equal(!!blood.err, !!ts.err, `stderr: ${blood.err} ${ts.err}`);
-        assert.match(blood.err, /^bridge controller: [^\n]+\n$/);
-        note("stackTraces");
+    for (let tries = 1; ; tries++) {
+      const first = run("TypeScript", driver, side, jev, c);
+      if (!twin) await first;
+      const other = twin ? await FakeJev.start() : jev;
+      const second = run("Blood", driver, twin ?? side, other, c);
+      const [ts, blood] = await Promise.all([first, second]);
+      if (twin) other.stop();
+      if (!(ts.isCertain && blood.isCertain)) {
+        assert(tries < TRIES, "the machine is too busy for this scene");
+        totals.again++;
+        continue;
       }
+      check(c, ts, blood);
+      for (const [i, { out }] of [ts, blood].entries())
+        best[i] = Math.min(
+          best[i]!,
+          Number(/"elapsedMs":(\d+)/.exec(out)?.[1] ?? 0)
+        );
+      if (Math.abs(best[0]! - best[1]!) < 700) break;
+      assert(tries < TRIES, `ran for ${best[1]} ms, not ${best[0]} ms`);
+      totals.again++;
     }
+    totals.runs++;
   } catch (error) {
     fail(`${label}\n${String((error as Error).message).slice(0, 2500)}`);
+  }
+}
+
+/** Fails when the programs did not do the same, or not what the case says. */
+function check(c: Case, ts: Done, blood: Done): void {
+  totals.messages += ts.sent.length;
+  totals.tasks += ts.tasks.length;
+  totals.questions += ts.questions.length;
+  assert.equal(
+    ts.status,
+    c.status,
+    `TypeScript: ${ts.status} ${ts.out} ${ts.err.slice(0, 900)}`
+  );
+  assert(
+    `${ts.out}${ts.err}`.includes(c.says),
+    `TypeScript says ${ts.out} ${ts.err}`
+  );
+  assert.equal(blood.status, ts.status, `status: ${blood.out} ${blood.err}`);
+  for (const part of ["out", "sent", "questions", "tasks", "owner"] as const) {
+    const [a, b] = [ts, blood].map((done) => steady(done[part]));
+    assert(isDeepStrictEqual(a, b), `${part}${difference(a, b)}`);
+  }
+  if (!ts.err && !blood.err) return;
+  if (ts.status === 2) {
+    assert.equal(
+      blood.err,
+      ts.err.replace("bun run controller", "bridge controller")
+    );
+    note("usage");
+  } else {
+    assert.equal(!!blood.err, !!ts.err, `stderr: ${blood.err} ${ts.err}`);
+    assert.match(blood.err, /^bridge controller: [^\n]+\n$/);
+    note("stackTraces");
   }
 }
 
@@ -936,16 +835,22 @@ async function main(driver: string): Promise<void> {
     process.argv.slice(2).find((a) => !a.startsWith("--"))
   );
   console.log = console.error = () => {};
-  // Two pairs of bridges share the work, and one more is for what takes a minute.
-  const brief = all.filter((c) => !c.long);
+  // Two pairs of bridges share the work, and each case of a minute has two pairs of its own.
+  const brief = all.filter((c) => !c.minute);
   const lanes = [0, 1].map((half) => brief.filter((_, i) => i % 2 === half));
-  const long = all.filter((c) => c.long);
+  const long = all.filter((c) => c.minute);
   const start = () =>
     startPair(executable, {
-      world: (generation) => new GoalWorld(generation),
+      world: (generation) => {
+        const world = new GoalWorld(generation);
+        // A bridge learns from a renewal, which comes every three seconds, that a character is lost.
+        // It then has nothing to give back. Here it learns that from what the program does.
+        world.renewsAll = true;
+        return world;
+      },
     });
   const pairs: Pair[] = [];
-  for (const _ of [...lanes, long, long]) pairs.push(await start());
+  for (const _ of [...lanes, ...long, ...long]) pairs.push(await start());
   const kinds = ["ts", "blood"] as const;
   const work = async (cases: Case[], side: Side, twin?: Side) => {
     const jev = await FakeJev.start();
@@ -955,7 +860,9 @@ async function main(driver: string): Promise<void> {
   await Promise.all(
     kinds.flatMap((kind) => [
       ...lanes.map((cases, i) => work(cases, pairs[i]![kind])),
-      work(long, pairs[2]![kind], pairs[3]![kind]),
+      ...long.map((c, i) =>
+        work([c], pairs[2 + i]![kind], pairs[2 + long.length + i]![kind])
+      ),
     ])
   );
   for (const pair of pairs) await pair.stop();
@@ -980,6 +887,7 @@ for (const [name, reason] of Object.entries(KNOWN)) {
   if (count) log(`known difference ${name} (${count}): ${reason}`);
   else if (!only) fail(`known difference ${name} no longer occurs`);
 }
+if (totals.again) log(`played again for the time: ${totals.again}`);
 log(
   `${totals.runs} runs of both programs with ${totals.messages} messages, ${totals.tasks} tasks and ${totals.questions} questions, ${failures} mismatches`
 );
