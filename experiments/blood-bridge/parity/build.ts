@@ -1053,6 +1053,7 @@ async function geometryParts(): Promise<boolean> {
         [
           process.execPath,
           import.meta.path,
+          executable,
           `--part=${next}`,
           `--cases=${cases}`,
           `--seed=${seed}`,

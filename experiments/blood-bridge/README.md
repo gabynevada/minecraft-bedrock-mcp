@@ -307,7 +307,8 @@ fake service on this machine. The worlds follow a script (`goal-scenes.ts`): wha
 on how often it looked and acted, not on the clock (`goal-world.ts`). The script checks each time for
 being plausible, and then leaves it out. `--part=simple|guarding|persistent|hunting|control|lost|many|random`
 runs one part, `--only=TEXT` one scene, and `--seed=N` changes the 150 random fights. `--bridge=PATH`
-takes a bridge that `bun parity/goals-real.ts build PATH` made.
+takes a bridge that `bun parity/goals-real.ts build PATH` made. Any other bridge would send the questions to the real service, so
+this script, `embodied-service.ts` and `stopping.ts` refuse it.
 
 `parity/goals-real.ts` runs 12 goals on a real server: follow, farm and retreat, and protect and hunt
 against the fake service. Its first lines show the settings that it needs.
