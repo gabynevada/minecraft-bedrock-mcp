@@ -569,7 +569,7 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
   for (const part of ["tasks", "envelope", "short"] as const)
     assert(
       isDeepStrictEqual(ts[part], blood[part]),
-      `${part}${difference(stable((ts[part] ?? null) as Json), stable((blood[part] ?? null) as Json))}`
+      `${part}${difference(stable((ts[part] ?? null) as Json), stable((blood[part] ?? null) as Json))}${leaves(ts[part], blood[part])}`
     );
   assert.deepEqual([blood.status, blood.error], [ts.status, ts.error]);
   assert.equal(blood.images.length, ts.images.length, "pictures");
@@ -589,6 +589,21 @@ function assertSame(ts: Result, blood: Result, c: Case): void {
       LEEWAY + ts.tasks.length * TASK_LEEWAY,
     `took ${blood.elapsed} ms, not ${ts.elapsed} ms`
   );
+}
+
+/** Every value that differs, because the first one seldom says why. */
+function leaves(ts: unknown, blood: unknown, path = ""): string {
+  if (isDeepStrictEqual(ts, blood)) return "";
+  if (ts && blood && typeof ts === "object" && typeof blood === "object") {
+    const [a, b] = [ts as JsonObject, blood as JsonObject];
+    return [...new Set([...Object.keys(a), ...Object.keys(b)])]
+      .map((key) => leaves(a[key], b[key], `${path}/${key}`))
+      .join("");
+  }
+  const [a, b] = [ts, blood].map((v) =>
+    (JSON.stringify(v) ?? "-").slice(0, 200)
+  );
+  return `\n    ${path}: ${a} became ${b}`;
 }
 
 /** Compares cases one after the other. Later ones depend on what earlier ones did. */
