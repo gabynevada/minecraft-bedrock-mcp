@@ -1,0 +1,156 @@
+/// Unit tests of the policies of `agent_goal` and of the decision service's client. `parity/policies.ts`
+/// compares all of it with the TypeScript bridge.
+namespace bridge.goal
+
+const TEST_NOW: f64 = 1000000.0
+
+/// A guardian with a sword, a bow and a potion, its ward, and a wolf that just bit the ward.
+priv fn test_view(health: str, wolf_z: str) -> Observation fails { std.json.Bad } {
+    Observation.read("""
+    {"generation":"g","tick":100,"captured_at":999990,"self":{"agent_id":"a","entity_id":"me","lifecycle":"alive","position":{"x":0,"y":64,"z":0},"health":$health,"action":null},
+     "camera":{"eye":{"x":0,"y":65.6,"z":0},"yaw":0,"pitch":0},"blocks":[],
+     "visible":[{"entity_id":"ward","type":"player","position":{"x":0,"y":64,"z":3},"distance":3,"bearing":0},
+                {"entity_id":"wolf","type":"wolf","position":{"x":1,"y":64,"z":$wolf_z},"distance":2,"bearing":-20}],
+     "inventory":{"selected_slot":0,"slots":[{"slot":0,"type":"minecraft:iron_sword","count":1,"capability":"melee","fingerprint":"s"},
+       {"slot":1,"type":"minecraft:bow","count":1,"capability":"bow","fingerprint":"b"},{"slot":2,"type":"minecraft:arrow","count":9,"fingerprint":"r"},
+       {"slot":3,"type":"minecraft:potion","count":1,"capability":"healing","fingerprint":"p","potion":{"effect":"minecraft:healing"}}]},
+     "movement":{"forward":true,"backward":true,"left":true,"right":true},"sampling":{"rays":1},
+     "protection":{"registration":"r","player_entity_id":"ward","player_name":"Ann","observed_damage":2,"incomplete":false,
+       "events":[{"event_id":"e","tick":99,"expires_at":1000500,"victim_id":"ward","attacker_id":"wolf","cause":"entityAttack","damage":2}]}}
+    """)?
+}
+
+priv fn test_answer(activity: str, action: str) -> Batch {
+    Batch { answers: [("activity", Decision { choice: activity.clone(), confidence: 0.5 }), (activity.clone(), Decision { choice: action.clone(), confidence: 0.9 })], input_tokens: 5.0 }
+}
+
+priv fn test_names(p: Plan) -> str { std.text.join([b.name.clone() for b in p.branches], " ") }
+
+priv fn test_refusal(p: Plan, batch: Batch) -> str {
+    try { p.resolve(batch)?.key } catch { Fault { reason } => reason }
+}
+
+test "a hit on the ward permits to strike back, and only at who did it" {
+    let p = protect_plan(ProtectGoal { player: "Ann" }, test_view("20", "2")?, .None, TEST_NOW)
+    assert test_names(p) == "attacker_0 escape escort"
+    let choice = p.resolve(test_answer("attacker_0", "melee_0"))?
+    assert (choice.input ?? Order {}).json() == r#"{"action":"behavior","entity_id":"wolf","position":{"x":1,"y":65.4,"z":2},"behavior":{"kind":"engage","style":"melee","registration":"r"}}"#
+    let later = protect_plan(ProtectGoal { player: "Ann" }, test_view("20", "2")?, .None, TEST_NOW + 500.0)
+    assert test_names(later) == "escort" && later.refresh(choice) is .None
+}
+
+test "critical health offers recovery, a fight and a way out" {
+    let p = protect_plan(ProtectGoal { player: "Ann" }, test_view("5", "2")?, .None, TEST_NOW)
+    assert std.text.join([o.0.clone() for o in p.questions[0].options], " ") == "recover attacker_0 escape"
+    assert p.state.contains(r#""critical_health":true"#)
+}
+
+test "an answer must pick something offered" {
+    let p = protect_plan(ProtectGoal { player: "Ann" }, test_view("20", "2")?, .None, TEST_NOW)
+    assert test_refusal(p, test_answer("attacker_0", "bow_1")) == "bow_1"
+    assert test_refusal(p, test_answer("attacker_0", "reassess")) == "REASSESS_REQUESTED"
+    assert test_refusal(p, test_answer("attacker_0", "invented")) == "INVALID_DECISION"
+    // The escort was not among the options while someone attacks.
+    assert test_refusal(p, test_answer("escort", "watch")) == "INVALID_DECISION"
+    assert test_refusal(p, Batch {}) == "INVALID_DECISION"
+}
+
+test "a hunter waits out the head start, then searches" {
+    let v = test_view("20", "2")?
+    v.hunt = .Some(Hunt { hunting_from: TEST_NOW + 1.0, quarry: [Quarry { name: "Bob", state: "hunting" }] })
+    let memory = SearchMemory {}
+    assert hunt_plan(HuntGoal { players: ["Bob"] }, v, mut memory, TEST_NOW).waiting == "head_start"
+    let .Take(choice) = hunt_plan(HuntGoal { players: ["Bob"] }, v, mut memory, TEST_NOW + 1.0).routine else { fail absent("routine") }
+    assert choice.phase == "search" && (choice.input ?? Order {}).position is .Some(p) && p.z == 16.0
+}
+
+test "JSON is written as JavaScript writes it" {
+    assert tidy(r#" { "b" : 1.0, "2":-0, "1":1e21, "b":"\u00e9\/" } "#)? == r#"{"1":1e+21,"2":0,"b":"é/"}"#
+    assert (tidy("{} {}") ?? "refused") == "refused" && (tidy("[1,]") ?? "refused") == "refused"
+}
+
+test "a long request names repeated clauses once and refuses what does not fit" {
+    let clause = "This clause is long enough to be worth a reference in a request; "
+    let options: Vec<(str, str)> = [("o$i", clause.repeat(30)) for i in 0..20u64]
+    let questions: Vec<Question> = [Question { id: "q", instructions: "Pick.", options }]
+    let text = decision_payload("m", "{}", questions)?
+    assert text.len() < 7000 && text.contains(r#""shared_clauses":{"c1":"This clause"#) && text.contains("{{c1}}{{c1}}")
+    assert (decision_payload("m", quote("x".repeat(48000)), questions) ?? "refused") == "refused"
+}
+
+test "a fight goes first, but every fourth turn is for the rest" {
+    let s = DecisionScheduler.new(1, 9, 1000.0)?
+    let ask = [s.ask(.Some(DecisionContext { agent_id: "a$i", combat: i != 1 }), 0.0) for i in 0..6u64]
+    let order: str = ""
+    for _ in 0..6u64 {
+        for i in 0..6u64 {
+            if s.turn(ask[i], 0.0) is .Granted {
+                order.push("$i")
+                s.release(ask[i], 0.0)
+                break
+            }
+        }
+    }
+    assert order == "023145"
+}
+
+test "a newer question replaces the waiting one of the same character" {
+    let s = DecisionScheduler.new(1, 9, 1000.0)?
+    let context = DecisionContext { agent_id: "a" }
+    let first = s.ask(.Some(context.clone()), 0.0)
+    let second = s.ask(.Some(context.clone()), 0.0)
+    let third = s.ask(.Some(context), 1.0)
+    assert s.turn(first, 1.0) is .Granted && s.turn(second, 1.0) is .Refused(why) && why == "JEV_SUPERSEDED"
+    assert s.turn(third, 1001.0) is .Refused(late) && late == "JEV_STALE"
+}
+
+test "an action without a receipt ends the goal" {
+    let v = test_view("20", "2")?
+    let at = Moment { wall: TEST_NOW, mono: 0.0 }
+    let t = Tactics.new(.Protect, 1, TEST_NOW + 1000.0, Progress.new(.Protect), Ids.new([1; 32]), at)
+    t.observed(v)
+    let sent = t.send(Order { action: "stop" }, v, false, at)? ?? fail absent("sent")
+    assert sent.order.json().contains(r#""guard":{"generation":"g","agent_id":"a","tick":100,"max_age_ticks":40}"#)
+    t.lost(sent, v, at)
+    let end = t.failed("anything", false, at)
+    assert end.state == "needs_plan" && end.reason == "RESULT_UNKNOWN"
+    assert t.progress.json().contains(r#""escalation":{"reason":"RESULT_UNKNOWN""#)
+    let more = try { "${t.send(Order { action: "stop" }, v, false, at)? is .Some(_)}" } catch { Fault { reason } => reason }
+    assert more == "ACTION_LIMIT"
+}
+
+test "arguments get their defaults, and refusals say why" {
+    let .Start(s) = read_goal_request(r#"{"action":"start","agent":"Ann","request_id":"r","goal":{"type":"hunt","players":["Bob"]}}"#)? else { fail absent("start") }
+    assert s.goal.json() == r#"{"type":"hunt","players":["Bob"],"tracking":"sight","head_start_ms":10000,"until":"all_killed","respawn_grace_ms":30000,"allow_retaliation":"mobs","aggression_ttl_ms":30000,"announce":true}"#
+    assert s.decision == "jev" && s.limits.duration_ms == 60000.0
+    let farm = r#"{"action":"start","agent":"Ann","request_id":"r","goal":{"type":"farm","position":{"x":1,"y":2,"z":3}}}"#
+    let why = try { "${read_goal_request(farm)? is .List}" } catch { bridge.BadArgs { why } => why }
+    assert why.starts_with("behavior.allow_block_breaking")
+}
+
+// ── The client, without a network ──────────────────────────────────────────
+
+const TEST_QUESTION: str = r#"{"model":"m","answers":{"action":{"type":"choice","choice":"go","confidence":1,"probabilities":{"go":1}}},"usage":{"input_tokens":3}}"#
+
+/// What the client makes of an answer of the service.
+priv fn test_asked(status: u16, body: str) -> str needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.tasks.Tasks } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/v1/systemone", status, body)
+    let turns = Shared.new_mutex<DecisionScheduler>(DecisionScheduler {})
+    defer Shared.release_mutex(move turns)
+    let jev = Jev { key: "test-key" }
+    let choices: Vec<Choice> = [Choice { key: "go", description: "Go" }]
+    try { jev.choose(turns, "{}", choices, .None, "", { => false }, { => true })?.json() } catch { Fault { reason } => reason }
+}
+
+test "the client sends one request with the key and reduces every failure to a code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert test_asked(200, TEST_QUESTION) == r#"{"choice":"go","confidence":1,"probabilities":{"go":1},"model":"m","inputTokens":3}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == JEV_URL && sent[0].headers.get("Authorization") == .Some("Bearer test-key")
+        assert test_asked(401, "test-key") == "JEV_AUTH_ERROR" && test_asked(429, "") == "JEV_RATE_LIMITED" && test_asked(503, "") == "JEV_OVERLOADED"
+        assert test_asked(302, "") == "JEV_TRANSPORT_ERROR" && test_asked(400, "") == "JEV_REQUEST_REJECTED"
+        assert test_asked(200, "test-key") == "JEV_INVALID_RESPONSE" && test_asked(200, TEST_QUESTION.replace("\"go\":1", "\"go\":0.9")) == "JEV_INVALID_DECISION"
+        assert http.ClientStubCtrl.request_count() == 8
+    }
+}

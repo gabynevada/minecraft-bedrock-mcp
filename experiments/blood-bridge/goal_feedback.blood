@@ -1,0 +1,137 @@
+/// The rest of the goals that needs no managed player: the feedback that goes with every question,
+/// the guards of a strike, the registrations with the pack, and small rules. From
+/// `hunt-controller.ts`, `protect-controller.ts`, `hunt-goal.ts`, `protect-goal.ts`,
+/// `observation-policy.ts` and `persistent.ts` in `src/controller/`.
+namespace bridge.goal
+
+/// A decision made this soon after its observation needs no second look.
+pub const QUICK_DECISION_MS: f64 = 350.0
+const RESUPPLY_PAUSE_MS: f64 = 180000.0
+const PROTECT_NOTE: str = "Recent measured intervals within this goal only. Damage is not causally attributed to a maneuver; commanded steps are not successful dodges. No persistent training."
+const HUNT_NOTE: str = "Recent measured intervals within this goal only. Damage is not causally attributed to a maneuver. No persistent training."
+
+/// How things stood at the last question.
+@derive(Copy) pub struct Before { pub at: f64, pub health: Option<f64>, pub damage: f64 }
+
+/// How things stand now, for the next question.
+pub fn Before.of(fight: Fight, v: Observation, wall: f64) -> Before { Before { at: wall, health: v.me.health, damage: fight.measure(v).1 } }
+
+/// The state that goes with the questions of a plan, as JSON: what the plan says, and how the last
+/// actions went.
+pub fn Tactics.question_state(t: Tactics, plan: Plan, v: Observation, before: Option<Before>, wall: f64) -> str {
+    let protects = t.fight == .Protect
+    let p = t.progress
+    let out: str = "{"
+    p.pass(mut out, "last_action")
+    p.pass(mut out, "last_behavior")
+    p.pass(mut out, "recent_combat")
+    add_text(mut out, "combat_outcome_note", if protects { PROTECT_NOTE } else { HUNT_NOTE })
+    p.pass(mut out, "reassessment")
+    p.pass(mut out, "combat_recovery")
+    p.pass(mut out, "landing_waits")
+    if before is .Some(b) {
+        let now = Before.of(t.fight, v, wall)
+        let change: str = "{"
+        add_number(mut change, "elapsed_ms", wall - b.at)
+        if now.health is .Some(x) { if b.health is .Some(y) { add_number(mut change, if protects { "protector_health_delta" } else { "hunter_health_delta" }, x - y) } }
+        add_number(mut change, if protects { "protected_player_damage_delta" } else { "quarry_damage_delta" }, now.damage - b.damage)
+        add(mut out, "observed_changes", "$change}")
+    }
+    p.pass(mut out, "selected_item")
+    p.pass(mut out, "decision_error")
+    "{\"observation\":${plan.state},\"feedback\":$out}}"
+}
+
+/// [[Tactics.order_for]] with what permits the action: the hit by the target, or that it is a quarry.
+pub fn Tactics.permitted_order(mut t: Tactics, choice: Choice, v: Observation, registration: str) -> Order {
+    let order = t.order_for(choice, v)
+    if choice.quarry.len() == 0 && choice.evidence is .None { return order }
+    let guard = order.guard.clone() ?? Guard.on(v)
+    if choice.quarry.len() > 0 {
+        guard.hunt = .Some((registration.clone(), choice.quarry.clone()))
+    } else if choice.evidence is .Some(e) {
+        guard.defense = .Some((registration.clone(), e.event_id.clone(), e.attacker_id.clone()))
+    }
+    order.guard = .Some(move guard)
+    order
+}
+
+/// Whether the kills so far complete the hunt.
+pub fn HuntGoal.is_complete(g: HuntGoal, kills: u64, killed: Vec<str>) -> bool {
+    match g.until {
+        "first_kill" => kills > 0,
+        "all_killed" => !g.players.any({ name => !killed.contains(name) }),
+        _ => false,
+    }
+}
+
+/// What the pack gets to know about a hunt, as JSON. A quarry killed before a pause stays out of it.
+pub fn HuntGoal.registration(g: HuntGoal, id: str, killed: Vec<str>, created_at: f64, expires_at: f64) -> str {
+    let out: str = "{"
+    add_text(mut out, "registration", id)
+    add(mut out, "players", texts_json(g.players.filter({ name => !killed.contains(name) })))
+    add(mut out, "tracking", "\"sight\"")
+    add_number(mut out, "hunting_from", created_at + g.head_start_ms)
+    add_number(mut out, "respawn_grace_ms", g.respawn_grace_ms)
+    add_text(mut out, "until", g.until)
+    if g.arena is .Some(a) { add(mut out, "arena", a.json()) }
+    add_text(mut out, "allow_retaliation", g.allow_retaliation)
+    add_number(mut out, "aggression_ttl_ms", g.aggression_ttl_ms)
+    add_number(mut out, "expires_at", expires_at)
+    add_flag(mut out, "announce", g.announce)
+    "$out}"
+}
+
+/// What the pack gets to know about a protection, as JSON. `known_id` is the ward's entity ID from
+/// an earlier session, or empty. A persistent goal finds its ward by name, because the ID changes.
+pub fn ProtectGoal.registration(g: ProtectGoal, id: str, known_id: str, expires_at: f64) -> str {
+    let out: str = "{"
+    add_text(mut out, "registration", id)
+    let ward = if known_id.len() > 0 { known_id } else { g.player_entity_id }
+    if (g.persistent && g.player.len() > 0) || ward.len() == 0 { add_text(mut out, "player", g.player) } else { add_text(mut out, "player_entity_id", ward) }
+    add_number(mut out, "max_chase_distance", g.max_chase_distance)
+    add_number(mut out, "aggression_ttl_ms", g.aggression_ttl_ms)
+    add_flag(mut out, "allow_player_retaliation", g.allow_player_retaliation)
+    add_number(mut out, "expires_at", expires_at)
+    if g.engage_hostiles {
+        add(mut out, "engage_hostiles", "true")
+        add_number(mut out, "hostile_radius", g.hostile_radius)
+    }
+    if g.persistent { add(mut out, "rejoin", "true") }
+    let recovery: str = if g.recovery.len() > 0 { g.recovery } else if g.persistent { "walk_then_teleport" } else { "never" }
+    add_text(mut out, "navigation_recovery", recovery)
+    "$out}"
+}
+
+/// Whether nothing happens, so that a running escort may simply go on. A cheap observation decides
+/// this and nothing else, because it leaves out items, ground and visibility.
+pub fn is_quiet_escort(v: Observation, registration: str) -> bool {
+    let .Some(w) = v.ward else { return false }
+    let .Some(n) = v.me.navigation else { return false }
+    let tracked = if w.tracking is .Some(t) { t.state == "tracking" } else { false }
+    let peace = !w.watch.events.any({ e => v.tick - e.tick <= CALM_AFTER_TICKS }) && !w.watch.threats.any({ t => t.expires_tick >= v.tick })
+    v.profile == "escort" && v.me.lifecycle == "alive" && (v.me.health ?? 0.0) > 10.0
+        && w.watch.registration == registration && w.watch.reason.len() == 0 && !w.watch.incomplete && w.watch.forecast_tick == .Some(v.tick)
+        && tracked && peace && n.registration == registration && (n.expires_tick ?? 0.0) > v.tick
+        && is_among(n.state, ["holding", "walking", "routing", "airborne"])
+}
+
+/// Whether the character has a weapon and something to heal with.
+pub fn is_kitted(v: Observation) -> bool {
+    v.items.any({ i => i.capability == "melee" }) && v.items.any({ i => i.capability == "healing" || i.capability == "regeneration" })
+}
+
+/// Whether to visit the chest: not too soon after the last time, which was at `next_at` less three
+/// minutes, and only without a kit.
+pub fn wants_restock(next_at: f64, v: Observation, wall: f64) -> bool { wall >= next_at && !is_kitted(v) }
+
+/// When the chest may be visited again.
+pub fn next_restock(wall: f64) -> f64 { wall + RESUPPLY_PAUSE_MS }
+
+/// How many milliseconds a persistent goal waits before its next session. `idle` counts the
+/// sessions in a row that did nothing.
+pub fn session_pause(reason: str, idle: u64) -> f64 {
+    if reason == "REJOIN_PENDING" { return 300.0 }
+    let waits: [f64; 6] = [250.0, 500.0, 1000.0, 2000.0, 4000.0, 5000.0]
+    waits[std.num.min(idle, 5)]
+}

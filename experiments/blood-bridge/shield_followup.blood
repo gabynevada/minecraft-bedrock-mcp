@@ -1,0 +1,119 @@
+/// The short chance that a shield hold opens: the attacker is some way off, so the guardian may heal
+/// or shoot. It permits no attack and queues nothing. As in `src/controller/shield-followup.ts`.
+namespace bridge.goal
+
+const SHIELD_WINDOW_MS: f64 = 1500.0
+
+/// A measured gap that the next decision may use.
+pub struct ShieldGap {
+    action_id: str
+    threat_id: str
+    generation: str
+    registration: str
+    after_tick: f64
+    expires: Moment
+}
+
+/// What the service gets to know about the gap.
+pub struct ShieldFacts { pub source_action_id: str, threat_id: str, current_distance: f64, remaining_window_ms: f64, observed_tick: f64 }
+
+/// The gap that is open, if any, and why the last one was given up.
+pub struct ShieldFollowup { gap: Option<ShieldGap> = .None, discarded: str = "" }
+
+fn ShieldFacts.json(f: ShieldFacts) -> str {
+    let out: str = "{"
+    add_text(mut out, "source_action_id", f.source_action_id)
+    add_text(mut out, "threat_id", f.threat_id)
+    add_number(mut out, "current_distance", f.current_distance)
+    add_number(mut out, "remaining_window_ms", f.remaining_window_ms)
+    add_number(mut out, "observed_tick", f.observed_tick)
+    "$out}"
+}
+
+/// Gives the gap up. [[ShieldFollowup.take_discard]] then tells why, if there was one.
+fn ShieldFollowup.give_up(mut s: ShieldFollowup, why: str) {
+    if s.gap is .Some(_) { s.discarded = why.clone() }
+    s.gap = .None
+}
+
+/// Why a gap was given up since the last call, or empty.
+fn ShieldFollowup.take_discard(mut s: ShieldFollowup) -> str { std.mem.replace(mut s.discarded, "") }
+
+/// Looks for a gap in the receipt of an action, and says whether there is one.
+fn ShieldFollowup.capture(mut s: ShieldFollowup, input: Order, v: Observation, receipt: Receipt, at: Moment) -> bool {
+    let b = input.behavior.clone() ?? return false
+    let target = input.entity_id.clone() ?? ""
+    if v.ward is .None || input.action != "behavior" || target.len() == 0 || b.registration.len() == 0 || receipt.state != "completed" { return false }
+    let outcome = receipt.outcome()
+    // The pack may have measured the gap itself, while the guardian fought with its shield up.
+    let measured: Option<(str, f64)> = if b.kind == "engage" && b.style == "melee" && outcome == "shield_gap_reconsider" { native_gap(receipt, v.tick) } else { .None }
+    let braced = b.kind == "brace" && outcome == "shield_spacing_observed" && (receipt.finite("observed_separation_gain") ?? 0.0) >= 1.0
+    if !braced && measured is .None { return false }
+    let (threat, seen_at): (str, f64) = measured ?? (target, v.tick + most(1.0, receipt.elapsed_ticks))
+    s.gap = .Some(ShieldGap {
+        action_id: receipt.action_id.clone()
+        threat_id: threat
+        generation: v.generation.clone()
+        registration: b.registration.clone()
+        after_tick: most(seen_at, receipt.finite("completed_tick") ?? 0.0)
+        expires: Moment { wall: at.wall + SHIELD_WINDOW_MS, mono: at.mono + SHIELD_WINDOW_MS }
+    })
+    true
+}
+
+/// The attacker and the tick of a gap in the receipt, if it is wide enough.
+fn native_gap(receipt: Receipt, tick: f64) -> Option<(str, f64)> {
+    let gap = bridge.Fields {}
+    gap.merge(receipt.evidence.view("shield_gap") ?? return .None) ?? return .None
+    let source = text_in(gap, "source_id") ?? return .None
+    let seen_at = finite_in(gap, "observed_tick") ?? return .None
+    let gain = finite_in(gap, "separation_gain") ?? return .None
+    let apart = finite_in(gap, "distance") ?? return .None
+    let raised = finite_in(gap, "shield_raised_ticks") ?? 0.0
+    if seen_at >= tick && gain >= 1.0 && apart > 3.0 && raised > 0.0 { .Some((source, seen_at)) } else { .None }
+}
+
+/// The open gap in this observation. A gap that closed is given up.
+fn ShieldFollowup.facts(mut s: ShieldFollowup, v: Observation, at: Moment) -> Option<ShieldFacts> {
+    let g = s.gap.clone() ?? return .None
+    let same_assignment = if v.watch() is .Some(w) { w.registration == g.registration } else { false }
+    let over: str = if at.wall >= g.expires.wall || at.mono >= g.expires.mono { "expired" }
+        else if v.generation != g.generation { "generation_changed" }
+        else if !same_assignment { "assignment_changed" }
+        else if v.me.lifecycle != "alive" { "not_alive" }
+        else { "" }
+    if over.len() > 0 {
+        s.give_up(over)
+        return .None
+    }
+    // The observation that the hold began with says nothing about its end.
+    if v.tick < g.after_tick { return .None }
+    let threat = v.find(g.threat_id)
+    let another = if v.me.position is .Some(me) { v.visible.any({ e => e.id != g.threat_id && distance(e.position, me) <= 3.0 && is_attacking(v, e.id, at.wall) }) } else { false }
+    let away: f64 = 0.0
+    if v.me.position is .Some(me) { if threat is .Some(i) { away = distance(v.visible[i].position, me) } }
+    if !std.f64.is_finite(away) || away <= 3.0 || another {
+        s.give_up(if threat is .None { "threat_not_visible" } else if another { "new_close_threat" } else { "gap_closed" })
+        return .None
+    }
+    .Some(ShieldFacts {
+        source_action_id: g.action_id.clone()
+        threat_id: g.threat_id.clone()
+        current_distance: away
+        remaining_window_ms: most(0.0, least(g.expires.wall - at.wall, g.expires.mono - at.mono))
+        observed_tick: v.tick
+    })
+}
+
+/// Whether this entity hit someone or is about to hit the character.
+fn is_attacking(v: Observation, id: str, now: f64) -> bool {
+    let w = v.watch() ?? return false
+    w.events.any({ e => e.attacker_id == id && e.expires_at > now }) || w.threats.any({ t => t.source_id == id && t.presses(v.tick) })
+}
+
+/// [[ShieldFollowup.facts]] for an action about to be sent. Any action uses the gap up.
+fn ShieldFollowup.consume(mut s: ShieldFollowup, v: Observation, at: Moment) -> Option<ShieldFacts> {
+    let facts = s.facts(v, at)
+    s.gap = .None
+    facts
+}

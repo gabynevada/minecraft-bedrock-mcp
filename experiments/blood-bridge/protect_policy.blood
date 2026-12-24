@@ -1,0 +1,443 @@
+/// The `protect` goal: what a guardian may do now, and what the decision service gets to know, as in
+/// `src/controller/protect-policy.ts`.
+namespace bridge.goal
+
+/// A checked `protect` goal. [[read_goal]] makes it.
+pub struct ProtectGoal {
+    /// Exactly one of these two is set.
+    pub player: str = ""
+    pub player_entity_id: str = ""
+    pub follow_distance: f64 = 3.0
+    pub max_chase_distance: f64 = 20.0
+    pub aggression_ttl_ms: f64 = 30000.0
+    pub lost_contact_timeout_ms: f64 = 5000.0
+    pub defensive_movement: bool = false
+    pub allow_player_retaliation: bool = true
+    pub engage_hostiles: bool = false
+    pub hostile_radius: f64 = 8.0
+    pub calm_check_ms: f64 = 15000.0
+    pub persistent: bool = false
+    /// `walk_then_teleport`, `never` or empty.
+    pub recovery: str = ""
+    pub resupply: Option<bridge.render.Vec3> = .None
+}
+
+/// The cause of evidence that a hostile mob comes near the ward.
+const HOSTILE_APPROACH: str = "hostile_approach"
+/// An attacker this far above the guardian counts as flying.
+const FLYING_HEIGHT: f64 = 2.0
+/// Calm returns this long after the last hit or sighting, however long attackers stay confirmed.
+const CALM_AFTER_TICKS: f64 = 200.0
+/// Attackers this close may be fought anywhere, because a strike reaches them.
+const STRIKE_REACH: f64 = 4.0
+/// A ward seen this recently counts as seen: a guardian that faces an attacker often looks away.
+const WARD_MEMORY_TICKS: f64 = 100.0
+
+const PROTECT_REASSESS: str = "Briefly reobserve and reconsider because essential context is missing or current options seem ineffective. Do not use just because two useful actions are competitive. Repeated reassessment without an action exhausts the retry budget and escalates to the controlling agent."
+
+fn no_plan(move branches: Vec<Branch>, reason: str) -> Plan { Plan { branches, reason: reason.clone() } }
+
+/// What the steps of the guardian are measured against. Steps that it chooses stay within the leash,
+/// or at least never lead further out.
+@derive(Copy) struct Leash { me: bridge.render.Vec3, ward: bridge.render.Vec3, separation: f64, most: f64 }
+
+fn Leash.holds(l: Leash, v: Observation, side: str) -> bool {
+    let next = distance(next_step(v, l.me, side), l.ward)
+    next <= l.most || next < l.separation - 0.01
+}
+
+fn bearing_to(v: Observation, p: bridge.render.Vec3) -> f64 {
+    let degrees = arctangent(-(p.x - v.eye.x), p.z - v.eye.z) * 180.0 / std.f64.PI - v.yaw
+    ((degrees + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
+}
+
+/// The ward as the prompt describes it.
+fn ward_json(v: Observation, w: Ward, seen: Option<u64>) -> str {
+    let out = bridge.Fields {}
+    if seen is .Some(i) {
+        out.merge(v.visible[i].json) ?? ()
+        out.set("visible", "true")
+        return out.json()
+    }
+    let t = w.tracking.clone() ?? Tracking {}
+    out.set_str("entity_id", w.entity_id)
+    out.set_str("type", "player")
+    out.set_str("name", w.name)
+    out.set("position", bridge.point_json(t.last_seen))
+    out.set("distance", bridge.json_number(distance(v.eye, t.last_seen)))
+    out.set("bearing", bridge.json_number(bearing_to(v, t.last_seen)))
+    out.set("visible", "false")
+    out.set("last_seen_age_ticks", bridge.json_number(v.tick - t.last_seen_tick))
+    out.json()
+}
+
+/// What the plan knows about the fight.
+struct Fray {
+    /// Hits on the ward or the guardian that still count, and whose attacker is known.
+    events: Vec<Evidence>
+    /// Their attackers in view, from the nearest to the ward, as places in `visible`.
+    attackers: Vec<u64>
+    /// Those that may be fought.
+    enemies: Vec<u64>
+}
+
+fn Fray.of(goal: ProtectGoal, v: Observation, w: Ward, leash: Leash, now: f64) -> Fray {
+    let events = w.watch.events.filter({ e => e.attacker_id.len() > 0 && (e.victim_id == w.entity_id || v.is_me(e.victim_id)) && e.expires_at > now })
+    let attackers: Vec<u64> = []
+    for i in 0..v.visible.len() {
+        let e = v.visible[i]
+        if e.id == w.entity_id || v.is_me(e.id) || (!goal.allow_player_retaliation && e.kind == "player") { continue }
+        if events.any({ hit => hit.attacker_id == e.id }) { attackers.push(i) }
+    }
+    attackers.sort_by({ a, b => by_number(distance(v.visible[a].position, leash.ward), distance(v.visible[b].position, leash.ward)) })
+    let enemies: Vec<u64> = []
+    for i in attackers {
+        // The leash limits pursuit, not self-defense.
+        if enemies.len() < 3 && (leash.separation <= leash.most || distance(leash.me, v.visible[i].position) <= STRIKE_REACH) { enemies.push(i) }
+    }
+    Fray { events: move events, attackers: move attackers, enemies: move enemies }
+}
+
+/// Every way to fight one attacker.
+fn attack_choices(goal: ProtectGoal, v: Observation, items: Vec<Item>, leash: Leash, target: Seen, hit: Evidence, registration: str, pressed: bool) -> Vec<Choice> {
+    let d = distance(leash.me, target.position)
+    let flying = target.position.y > leash.me.y + FLYING_HEIGHT
+    let how: str = if flying { "hold position facing the flying attacker with any shield raised and strike as it swoops into reach" } else { "approach on checked ground, sprinting when safe, then track and strike the confirmed attacker" }
+    let out: Vec<Choice> = []
+    for item in weapons(items, "melee", 6) {
+        put_choice(mut out, Choice {
+            key: "melee_${bridge.show_number(item.slot)}"
+            description: "Equip ${item.kind}, $how for at most 3.5 seconds; approach_required=${flag_text(d > ARM_LENGTH)}; approach_distance=${fixed(most(0.0, d - ARM_LENGTH))} blocks. A far attacker requires travel before the first hit; compare an available clear bow shot when the ward is being hit. durability=${shown(item.durability)}; enchantments=${item.enchantments.clone() ?? "[]"}"
+            phase: "engage"
+            item: .Some(item.clone())
+            evidence: .Some(hit.clone())
+            input: .Some(engage_order(target, "melee", registration))
+        })
+    }
+    if out.len() == 0 {
+        out.push(Choice {
+            key: "unarmed"
+            description: "Select an empty hand, safely approach and strike the confirmed attacker"
+            phase: "engage"
+            evidence: .Some(hit.clone())
+            input: .Some(engage_order(target, "melee", registration))
+        })
+    }
+    if goal.defensive_movement && d <= 6.0 { add_evasions(mut out, v, leash) }
+    if !pressed && d <= BOW_RANGE && v.has_arrows() {
+        for item in weapons(items, "bow", 4) {
+            put_choice(mut out, Choice {
+                key: "bow_${bridge.show_number(item.slot)}"
+                description: "Equip ${item.kind}, track, aim, charge and release one guarded shot; impact is not guaranteed; distance=${fixed(d)}; clear firing lane now=${flag_text(clear_shot(v, target))}; if obstructed, first sidestep on safe ground and never release through another entity; durability=${shown(item.durability)}"
+                phase: "engage"
+                item: .Some(item.clone())
+                evidence: .Some(hit.clone())
+                input: .Some(engage_order(target, "bow", registration))
+            })
+        }
+    }
+    sort_by_range(mut out, d > 4.0)
+    out
+}
+
+fn maneuver_to(side: str) -> str { if side == "backward" { "backstep" } else { "sidestep_$side" } }
+
+/// Adds each way to strike with each way to step aside. The pack checks the ground again.
+fn add_evasions(mut out: Vec<Choice>, v: Observation, leash: Leash) {
+    for i in 0..out.len() {
+        for side in ["left", "right", "backward"] {
+            if !leash.holds(v, side) || (v.on_ground != .Some(false) && !v.steps.allow(side)) { continue }
+            let more = out[i].clone()
+            more.key = "${out[i].key}_${maneuver_to(side)}"
+            more.description = "${out[i].description}. Pre-arm $side movement relative to the current view ONLY if a fresh high-urgency threat is predicted toward the guardian. At most four ticks per burst and one burst per second, then resume guarded combat. Airborne knockback waits for landing before movement. Every step rechecks floor and ward leash. Threat estimates are not guaranteed hits; commanded movement is not a confirmed dodge."
+            let order = more.input.clone() ?? Order {}
+            let behavior = order.behavior.clone() ?? Behavior {}
+            behavior.maneuver = maneuver_to(side)
+            order.behavior = .Some(move behavior)
+            more.input = .Some(move order)
+            put_choice(mut out, move more)
+        }
+    }
+}
+
+fn protect_escapes(v: Observation, leash: Leash, recovery: Vec<Choice>, registration: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for side in ["backward", "left", "right"] {
+        if !v.steps.allow(side) || !leash.holds(v, side) { continue }
+        add_escapes(mut out, side, recovery, registration, " within the protection leash", " Movement stops if the route becomes unsafe.")
+    }
+    out
+}
+
+/// Adds the way out to one side: alone, and with each of the first two items to consume.
+fn add_escapes(mut out: Vec<Choice>, side: str, recovery: Vec<Choice>, registration: str, limit: str, hint: str) {
+    let order = Order { action: "behavior", behavior: .Some(Behavior { kind: "escape", registration: registration.clone(), escape_direction: side.clone() }) }
+    let moving = "Move $side relative to the observed camera for at most one second on checked dry ground$limit"
+    put_choice(mut out, Choice { key: side.clone(), description: "$moving; no item used. No attack.$hint", phase: "escape", input: .Some(order.clone()) })
+    for i in 0..std.num.min(recovery.len(), 2) {
+        let item = recovery[i].item.clone() ?? continue
+        let slot = bridge.show_number(item.slot)
+        put_choice(mut out, Choice {
+            key: "${side}_slot_$slot"
+            description: "$moving, then consume ${item.kind} from slot $slot; capability=${item.capability}. No attack.$hint"
+            phase: "escape"
+            item: .Some(item.clone())
+            input: .Some(order.clone())
+        })
+    }
+}
+
+fn follow_order(kind: str, registration: str, follow_distance: f64) -> Order {
+    Order { action: "behavior", behavior: .Some(Behavior { kind: kind.clone(), registration: registration.clone(), follow_distance: .Some(follow_distance) }) }
+}
+
+/// The ways to wait for an attack with a step prepared.
+fn guard_choices(v: Observation, leash: Leash, registration: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for side in ["left", "right", "backward"] {
+        if !v.steps.allow(side) || !leash.holds(v, side) { continue }
+        out.push(Choice {
+            key: side.clone()
+            phase: "watch"
+            description: "Remain stationary and watch the ward for up to 3.5 seconds. Pre-arm a $side response for a FUTURE threat; a current threat is NOT required to choose this watch action. Move only when a fresh high-urgency threat targets the guardian, for at most four ticks; no attack or item use. Check ground and ward leash at every step."
+            input: .Some(Order { action: "behavior", behavior: .Some(Behavior { kind: "guard", registration: registration.clone(), maneuver: maneuver_to(side) }) })
+        })
+    }
+    out
+}
+
+/// What a guardian may do now. `followup` says that a shield hold has just made space.
+pub fn protect_plan(goal: ProtectGoal, v: Observation, followup: Option<ShieldFacts>, now: f64) -> Plan {
+    let branches: Vec<Branch> = []
+    let .Some(w) = v.ward else { return no_plan([], "PROTECTION_UNAVAILABLE") }
+    let me = v.me.position ?? return no_plan([], "PROTECTION_UNAVAILABLE")
+    if w.watch.reason.len() > 0 { return no_plan([], w.watch.reason) }
+    let registration = w.watch.registration.clone()
+    let seen = v.find(w.entity_id)
+    let ward = if seen is .Some(i) { v.visible[i].position } else {
+        let t = w.tracking.clone() ?? return no_plan([], "TARGET_NOT_VISIBLE")
+        if !(v.tick - t.last_seen_tick <= WARD_MEMORY_TICKS) { return no_plan([], "TARGET_NOT_VISIBLE") }
+        t.last_seen
+    }
+    let separation = distance(me, ward)
+    let leash = Leash { me, ward, separation, most: goal.max_chase_distance }
+    let pressed = w.watch.threats.any({ t => t.kind == "melee_approach" && t.presses(v.tick) })
+    let items = item_choices(v)
+    let recovery = recovery_choices(v, items, registration, "protector", " A successful previous consumption does not prevent using another available item when recovery is still needed.")
+    if recovery.len() > 0 { put_branch(mut branches, "recover", recovery.clone()) }
+    let low = v.health_or_full() <= LOW_HEALTH
+    let fray = Fray.of(goal, v, w, leash, now)
+    for i in 0..fray.enemies.len() {
+        let target = v.visible[fray.enemies[i]]
+        let hit = last_hit(fray.events, target.id)
+        put_branch(mut branches, "attacker_$i", attack_choices(goal, v, items, leash, target, hit, registration, pressed))
+    }
+    let escape: Vec<Choice> = if low || fray.attackers.len() > 0 { protect_escapes(v, leash, recovery, registration) } else { [] }
+    if escape.len() > 0 { put_branch(mut branches, "escape", escape.clone()) }
+    let apart = separation > goal.follow_distance
+    let follow = Choice {
+        key: "follow"
+        description: "Track the visible protected player and approach on verified dry ground for at most one second"
+        phase: "escort"
+        input: .Some(follow_order("escort", registration, goal.follow_distance))
+    }
+    let far = separation > goal.max_chase_distance
+    if apart && (fray.events.len() > 0 || far) {
+        let sides: [str; 4] = ["forward", "backward", "left", "right"]
+        if sides.any({ side => v.steps.allow(side) && distance(next_step(v, me, side), ward) < separation - 0.01 && (leash.holds(v, side) || far) }) {
+            put_branch(mut branches, "regroup", [Choice {
+                key: "approach"
+                description: "Return toward the currently visible protected player for at most one second on checked ground. Every step must reduce separation; this may re-enter an exceeded leash but never authorizes attacking outside it. Choose this when restoring position helps more than an available counterattack; a weakened close attacker may be faster to eliminate first."
+                phase: "regroup"
+                input: .Some(follow_order("regroup", registration, goal.follow_distance))
+            }])
+        }
+    } else if apart {
+        put_branch(mut branches, "escort", [follow.clone()])
+    } else {
+        put_branch(mut branches, "escort", [Choice { key: "watch", description: "Remain close and watch the protected player", phase: "watch" }])
+    }
+    let armed = false
+    if goal.defensive_movement && w.watch.forecast_tick is .Some(_) {
+        let guarding = guard_choices(v, leash, registration)
+        if guarding.len() > 0 {
+            // A quiet watch becomes one with a step prepared.
+            if branches.any({ b => b.name == "escort" }) && !apart {
+                put_branch(mut branches, "escort", guarding.clone())
+                armed = true
+            }
+            if w.watch.threats.any({ t => t.actor == "guardian" && t.expires_tick >= v.tick }) { put_branch(mut branches, "defend", move guarding) }
+        }
+    }
+    if shield_threat(v, now) is .Some(i) {
+        let shield = shield_choice("shield", v.visible[i], registration)
+        if branches.find_index({ b => b.name == "defend" }) is .Some(at) { put_choice(mut branches[at].choices, move shield) } else { put_branch(mut branches, "defend", [move shield]) }
+    }
+    // Nothing happens: no recent damage or sighting, whoever did it, and no threat. Then rules choose.
+    let calm = !w.watch.events.any({ e => e.expires_at > now && v.tick - e.tick <= CALM_AFTER_TICKS }) && !w.watch.threats.any({ t => t.expires_tick >= v.tick })
+    let routine: Routine = .Absent
+    if calm && followup is .None {
+        let back: Option<Choice> = if branches.find_index({ b => b.name == "regroup" }) is .Some(at) { .Some(branches[at].choices[0].clone()) } else { .None }
+        let heal: Option<Choice> = if v.health_or_full() <= CALM_HEAL_AT { calm_recovery(recovery) } else { .None }
+        let near: Option<Choice> = if apart { .Some(follow.clone()) } else { .None }
+        let first = if back is .Some(_) { back } else if heal is .Some(_) { heal } else { near }
+        routine = if first is .Some(c) { .Take(c.clone()) } else { .Watch }
+    }
+    let acts = branches.any({ b => b.name == "regroup" || b.name == "defend" || b.name.starts_with("attacker") })
+    if low && !calm && recovery.len() == 0 && escape.len() == 0 && !acts { return no_plan(move branches, "PROTECTOR_HEALTH_LOW") }
+    if branches.len() == 0 { return no_plan([], "NO_SAFE_STEP") }
+    let mood = Mood { low, pressed, armed }
+    let questions = protect_questions(v, branches, fray, mood, followup is .Some(_))
+    let state = protect_state(goal, v, w, leash, fray, followup, mood, branches)
+    Plan { questions, branches, state, routine }
+}
+
+/// The last hit by this attacker.
+fn last_hit(events: Vec<Evidence>, id: str) -> Evidence {
+    let found = Evidence {}
+    for e in events { if e.attacker_id == id { found = e.clone() } }
+    found
+}
+
+fn urgency_rank(name: str) -> u8 { if name.starts_with("attacker") { 0 } else if name == "recover" { 1 } else { 2 } }
+
+/// How the guardian fares.
+@derive(Copy) struct Mood {
+    /// Its health is critical.
+    low: bool
+    /// Someone is about to hit it.
+    pressed: bool
+    /// It may watch with a step prepared.
+    armed: bool = false
+}
+
+/// The questions about the branches that matter now, the most urgent first.
+fn protect_questions(v: Observation, branches: Vec<Branch>, fray: Fray, mood: Mood, followup: bool) -> Vec<Question> {
+    let names: Vec<str> = [b.name.clone() for b in branches]
+    if !mood.low { names.sort_by({ a, b => urgency_rank(a).cmp(urgency_rank(b)) }) }
+    if mood.low || fray.enemies.len() > 0 { names.retain({ n => n != "escort" }) }
+    let activity = Question { id: "activity", instructions: "${activity_prompt(.Protect)}${if followup { SHIELD_FOLLOWUP } else { "" }}" }
+    let out: Vec<Question> = []
+    let fought: u64 = 0
+    for b in names {
+        let about: str = match b {
+            "regroup" => "Restore proximity to the protected player; compare this with finishing a confirmed attacker first when combat is permitted",
+            "recover" => "Use a supported inventory item to recover the protector's health or hunger",
+            "defend" => "Defend yourself using a listed shield hold or evasive movement; this never authorizes an attack and does not shield the ward",
+            "escape" => "Create space on checked ground, optionally then heal; keep the protected player within the leash",
+            "escort" => "Stay near and watch the protected player",
+            _ => {
+                let target = v.visible[fray.enemies[fought]]
+                fought += 1
+                about_attacker(target, fray.events)
+            },
+        }
+        activity.options.push((b.clone(), about))
+        let at = branches.find_index({ x => x.name == b }) ?? continue
+        out.push(Question {
+            id: b.clone()
+            instructions: branch_prompt(b, .Protect, b == "escort" && mood.armed)
+            options: option_list(branches[at].choices, PROTECT_REASSESS)
+        })
+    }
+    let all: Vec<Question> = [move activity]
+    all.append_move(move out)
+    all
+}
+
+fn about_attacker(target: Seen, events: Vec<Evidence>) -> str {
+    if events.any({ e => e.attacker_id == target.id && e.cause != HOSTILE_APPROACH }) {
+        return "Defend against confirmed attacker ${target.id}; it recently damaged the protected player or protector"
+    }
+    "Defend against hostile ${target.kind} ${target.id}; it is approaching the protected player and has not attacked yet (engage_hostiles). Creepers are safer at range."
+}
+
+/// What the service gets to know, as JSON.
+fn protect_state(goal: ProtectGoal, v: Observation, w: Ward, leash: Leash, fray: Fray, followup: Option<ShieldFacts>, mood: Mood, branches: Vec<Branch>) -> str {
+    let out: str = "{"
+    if followup is .Some(f) { add(mut out, "shield_followup", f.json()) }
+    add_json(mut out, "incoming_threats", w.watch.incoming_json)
+    add_number(mut out, "observed_tick", v.tick)
+    add_number(mut out, "camera_yaw", v.yaw)
+    add_flag(mut out, "incoming_melee_pressure", mood.pressed)
+    add_flag(mut out, "shield_equipped", v.shield_equipped)
+    let far = leash.separation > leash.most
+    let place: str = "{"
+    add_number(mut place, "separation", leash.separation)
+    add_number(mut place, "follow_distance", goal.follow_distance)
+    add_number(mut place, "chase_limit", goal.max_chase_distance)
+    add_flag(mut place, "outside_chase_limit", far)
+    add_flag(mut place, "regroup_available", branches.any({ b => b.name == "regroup" }))
+    add_flag(mut place, "combat_permitted", !far || fray.enemies.len() > 0)
+    add_number(mut place, "strike_reach", STRIKE_REACH)
+    add(mut out, "positioning", "$place}")
+    add_flag(mut out, "critical_health", mood.low)
+    add_flag(mut out, "recovery_needed", branches.any({ b => b.name == "recover" }))
+    add_flag(mut out, "confirmed_attack_requires_response", fray.attackers.len() > 0)
+    let beyond: Vec<str> = []
+    for i in fray.attackers {
+        if fray.enemies.contains(i) { continue }
+        let e = v.visible[i]
+        beyond.push("{\"entity_id\":${quote(e.id)},\"type\":${quote(e.kind)},\"distance_from_protector\":${bridge.json_number(distance(leash.me, e.position))}}")
+    }
+    add_list(mut out, "attackers_beyond_chase_limit", beyond)
+    v.add_self(mut out, "protector_position", leash.me)
+    add(mut out, "protected_player", ward_json(v, w, v.find(w.entity_id)))
+    add_number(mut out, "observed_damage", w.damage)
+    add_number(mut out, "observed_self_damage", w.watch.self_damage ?? 0.0)
+    let enemies: Vec<str> = []
+    for i in 0..fray.enemies.len() { enemies.push(enemy_json(v, w, leash, fray.events, v.visible[fray.enemies[i]], i)) }
+    add_list(mut out, "confirmed_attackers", enemies)
+    let unseen: Vec<str> = []
+    for r in w.remembered {
+        let one = bridge.Fields {}
+        one.merge(r.json) ?? ()
+        one.set("distance_from_protector", bridge.json_number(distance(leash.me, r.position)))
+        unseen.push(one.json())
+    }
+    add_list(mut out, "unseen_confirmed_attackers", unseen)
+    add(mut out, "inventory", v.items_json)
+    add(mut out, "possible_steps", v.steps_json)
+    "$out}"
+}
+
+fn add_list(mut out: str, name: str, items: Vec<str>) { add(mut out, name, "[${std.text.join(items, ",")}]") }
+
+/// The members about the character itself that `protect` has in this order.
+fn Observation.add_self(v: Observation, mut out: str, name: str, me: bridge.render.Vec3) {
+    add(mut out, name, bridge.point_json(me))
+    add_number(mut out, "selected_slot", v.selected_slot)
+    add_maybe(mut out, "health", v.me.health)
+    if v.on_ground is .Some(on) { add_flag(mut out, "on_ground", on) }
+    add_maybe(mut out, "hunger", v.hunger)
+    add_json(mut out, "effects", v.effects_json)
+}
+
+/// One attacker that may be fought, as the prompt describes it.
+fn enemy_json(v: Observation, w: Ward, leash: Leash, events: Vec<Evidence>, target: Seen, i: u64) -> str {
+    let own = events.filter({ e => e.attacker_id == target.id })
+    let dealt: f64 = 0.0
+    let attacked: Vec<str> = []
+    let recent: Vec<str> = []
+    for k in 0..own.len() {
+        let e = own[k]
+        if e.victim_id == w.entity_id && e.damage > 0.0 && v.tick >= e.tick && v.tick - e.tick <= FRESH_HIT_TICKS { dealt += e.damage }
+        let (whom, victim): (str, str) = if e.cause == HOSTILE_APPROACH { ("\"approaching_protected_player\"", "none_yet") } else if v.is_me(e.victim_id) { ("\"protector\"", "protector") } else { ("\"protected_player\"", "protected_player") }
+        if !attacked.contains(whom) { attacked.push(whom) }
+        if k + 8 >= own.len() { recent.push("{\"victim\":\"$victim\",\"damage\":${bridge.json_number(e.damage)},\"cause\":${quote(e.cause)},\"age_ticks\":${bridge.json_number(most(0.0, v.tick - e.tick))}}") }
+    }
+    let out = bridge.Fields {}
+    out.merge(target.json) ?? ()
+    out.set("branch_id", "\"attacker_$i\"")
+    out.set("tactics", tactics_json(v, leash.me, target))
+    out.set("recent_ward_damage", bridge.json_number(dealt))
+    out.set("attacked", "[${std.text.join(attacked, ",")}]")
+    out.set("distance_from_protector", bridge.json_number(distance(leash.me, target.position)))
+    out.set("flying", flag_text(target.position.y > leash.me.y + FLYING_HEIGHT))
+    out.set("distance_from_protected_player", bridge.json_number(distance(leash.ward, target.position)))
+    out.set("remaining_health", if target.health is .Some(h) { bridge.json_number(h) } else { "null" })
+    out.set("health_known", flag_text(target.health is .Some(_)))
+    out.set("recent_damage", "[${std.text.join(recent, ",")}]")
+    out.set("clear_firing_lane", flag_text(clear_shot(v, target)))
+    out.json()
+}

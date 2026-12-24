@@ -1,0 +1,201 @@
+/// What `protect` and `hunt` share: which items help, who threatens, and what the service gets to
+/// know about a target, as in `src/controller/combat-facts.ts`.
+namespace bridge.goal
+
+/// How far the pack lets a bow shoot.
+const BOW_RANGE: f64 = 24.0
+/// How far a strike reaches without a step.
+const ARM_LENGTH: f64 = 2.6
+/// A hit counts as recent for this long.
+const FRESH_HIT_TICKS: f64 = 40.0
+/// At or below this health the character is in danger.
+const LOW_HEALTH: f64 = 6.0
+/// Without a fight, drink a healing potion only at or below this health.
+const CALM_HEAL_AT: f64 = 10.0
+/// The most items that a plan offers for recovery.
+const MAX_RECOVERY: u64 = 8
+
+/// Whether the item helps now. A golden apple heals slowly, and not twice at once.
+fn Item.helps(i: Item, v: Observation) -> bool {
+    match i.capability {
+        "healing" => v.health_or_full() < 16.0,
+        "food" => (v.hunger ?? 20.0) < 16.0,
+        "regeneration" => v.health_or_full() < 16.0 && !v.effects.any({ e => bare_effect(e.id) == "regeneration" && e.duration > 0.0 }),
+        _ => false,
+    }
+}
+
+/// The name without the first `minecraft:`.
+fn bare_effect(id: str) -> str {
+    let at = id.find("minecraft:") ?? return id.clone()
+    "${id[..at]}${id[at + 10..]}"
+}
+
+fn Item.timing(i: Item) -> str {
+    match i.capability {
+        "regeneration" => "Golden apple: consume first, then gain absorption and gradual regeneration; not an instant health potion. Avoid eating another while regeneration is active.",
+        "food" => "Ordinary food restores hunger, not immediate combat health.",
+        _ => "Healing takes effect after verified consumption.",
+    }
+}
+
+fn Item.is_like(a: Item, b: Item) -> bool {
+    a.kind == b.kind && a.capability == b.capability && a.durability == b.durability && a.enchantments == b.enchantments && a.potion == b.potion
+}
+
+/// The items without those that equal another one, the held one first and then by slot.
+fn item_choices(v: Observation) -> Vec<Item> {
+    let sorted: Vec<u64> = [i for i in 0..v.items.len()]
+    sorted.sort_by({ a, b =>
+        let (x, y) = (v.items[a].slot, v.items[b].slot)
+        let (held_x, held_y) = (x == v.selected_slot, y == v.selected_slot)
+        if held_x != held_y { if held_x { .Less } else { .Greater } } else { by_number(x, y) }
+    })
+    let out: Vec<Item> = []
+    for i in sorted { if !out.any({ kept => kept.is_like(v.items[i]) }) { out.push(v.items[i].clone()) } }
+    out
+}
+
+/// The first `count` items of a kind that the pack can check.
+fn weapons(items: Vec<Item>, capability: str, count: u64) -> Vec<Item> {
+    let out = items.filter({ i => i.capability == capability && i.fingerprint.len() > 0 })
+    out.truncate(count)
+    out
+}
+
+fn Observation.has_arrows(v: Observation) -> bool {
+    v.items.any({ i => i.kind == "minecraft:arrow" && (i.potion ?? "null") == "null" && i.count > 0.0 })
+}
+
+/// The choices to consume an item that helps now. `who` names the character in them.
+fn recovery_choices(v: Observation, items: Vec<Item>, registration: str, who: str, hint: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for item in items {
+        if out.len() >= MAX_RECOVERY { break }
+        if item.fingerprint.len() == 0 || !item.helps(v) { continue }
+        let facts = "capability=${item.capability}; $who health=${shown(v.me.health)}/20; hunger=${bridge.show_number(v.hunger ?? 20.0)}/20; potion=${item.potion.clone() ?? "null"}; count=${bridge.show_number(item.count)}"
+        put_choice(mut out, Choice {
+            key: "slot_${bridge.show_number(item.slot)}"
+            description: "Consume ${item.kind} now; $facts. ${item.timing()}$hint"
+            phase: "recover"
+            item: .Some(item.clone())
+            input: .Some(Order { action: "behavior", behavior: .Some(Behavior { kind: "recover", registration: registration.clone() }) })
+        })
+    }
+    out
+}
+
+/// The item to consume when nobody fights: a potion, or else a golden apple.
+fn calm_recovery(recovery: Vec<Choice>) -> Option<Choice> {
+    for want in ["healing", "regeneration"] {
+        for c in recovery { if c.item is .Some(i) { if i.capability == want { return .Some(c.clone()) } } }
+    }
+    .None
+}
+
+/// An order to strike or shoot at a target, at the height of its head.
+fn engage_order(target: Seen, style: str, registration: str) -> Order {
+    Order {
+        action: "behavior"
+        entity_id: .Some(target.id.clone())
+        position: .Some(raised(target.position))
+        behavior: .Some(Behavior { kind: "engage", style: style.clone(), registration: registration.clone() })
+    }
+}
+
+fn raised(p: bridge.render.Vec3) -> bridge.render.Vec3 { bridge.render.Vec3 { x: p.x, y: p.y + 1.4, z: p.z } }
+
+/// The choice to hold a shield towards `target`.
+fn shield_choice(key: str, target: Seen, registration: str) -> Choice {
+    Choice {
+        key: key.clone()
+        phase: "defend"
+        description: SHIELD_HOLD
+        input: .Some(Order { action: "behavior", entity_id: .Some(target.id.clone()), behavior: .Some(Behavior { kind: "brace", registration: registration.clone() }) })
+    }
+}
+
+/// Puts the bows first when `far`, else last.
+fn sort_by_range(mut list: Vec<Choice>, far: bool) {
+    list.sort_by({ a, b =>
+        let (x, y) = (a.key.starts_with("bow") == far, b.key.starts_with("bow") == far)
+        if x == y { .Equal } else if x { .Less } else { .Greater }
+    })
+}
+
+/// Whether no other visible entity stands between the character and the target.
+pub fn clear_shot(v: Observation, target: Seen) -> bool {
+    let end = raised(target.position)
+    let d = bridge.render.Vec3 { x: end.x - v.eye.x, y: end.y - v.eye.y, z: end.z - v.eye.z }
+    let length = d.x * d.x + d.y * d.y + d.z * d.z
+    !v.visible.any({ e =>
+        let to = bridge.render.Vec3 { x: e.position.x - v.eye.x, y: e.position.y + 1.2 - v.eye.y, z: e.position.z - v.eye.z }
+        let t = (to.x * d.x + to.y * d.y + to.z * d.z) / length
+        e.id != target.id && t > 0.0 && t < 1.0 && distance(to, bridge.render.Vec3 { x: t * d.x, y: t * d.y, z: t * d.z }) < 0.8
+    })
+}
+
+/// What the service gets to know about a target, as JSON. None of it permits a strike.
+fn tactics_json(v: Observation, me: bridge.render.Vec3, target: Seen) -> str {
+    let away = distance(target.position, me)
+    let (dx, dz) = (target.position.x - me.x, target.position.z - me.z)
+    let level = across(dx, dz)
+    let motion: str = match target.velocity {
+        .None => "unknown",
+        .Some(speed) => if level < 0.01 { "at_same_horizontal_position" } else {
+            let outward = (speed.x * dx + speed.z * dz) / level
+            if outward < -0.03 { "closing" } else if outward > 0.03 { "moving_away" } else { "little_radial_motion" }
+        },
+    }
+    let out: str = "{"
+    add_flag(mut out, "melee_requires_approach", away > ARM_LENGTH)
+    add_number(mut out, "approach_distance", most(0.0, away - ARM_LENGTH))
+    add_text(mut out, "approach_band", if away <= ARM_LENGTH { "in_reach" } else if away <= 6.0 { "near" } else { "far" })
+    add_text(mut out, "target_motion", motion)
+    add(mut out, "bow_charge_ticks", "20")
+    add_flag(mut out, "clear_firing_lane_estimate", clear_shot(v, target))
+    add_flag(mut out, "target_health_known", target.health is .Some(_))
+    "$out}"
+}
+
+/// The nearest visible entity that is about to hit the character or just did, if it has a shield up
+/// its sleeve.
+fn shield_threat(v: Observation, now: f64) -> Option<u64> {
+    if !v.shield_equipped { return .None }
+    let w = v.watch() ?? return .None
+    let best: Option<u64> = .None
+    for i in 0..v.visible.len() {
+        let id = v.visible[i].id
+        let threatens = w.threats.any({ t => t.source_id == id && t.presses(v.tick) })
+            || w.events.any({ e => e.attacker_id == id && v.is_me(e.victim_id) && e.damage > 0.0 && e.expires_at > now && v.tick >= e.tick && v.tick - e.tick <= FRESH_HIT_TICKS })
+        if threatens && (if best is .Some(b) { v.visible[i].distance < v.visible[b].distance } else { true }) { best = .Some(i) }
+    }
+    best
+}
+
+/// Where a short step leads that the pack would take, to `side` of where the character looks.
+fn next_step(v: Observation, me: bridge.render.Vec3, side: str) -> bridge.render.Vec3 {
+    let (sin, cos) = bridge.render.sin_cos(v.yaw * std.f64.PI / 180.0)
+    let forward: f64 = if side == "forward" { 1.0 } else if side == "backward" { -1.0 } else { 0.0 }
+    let strafe: f64 = if side == "left" { -1.0 } else if side == "right" { 1.0 } else { 0.0 }
+    bridge.render.Vec3 { x: me.x + (-sin * forward + cos * strafe) * 0.8, y: me.y, z: me.z + (cos * forward + sin * strafe) * 0.8 }
+}
+
+fn Steps.allow(s: Steps, side: str) -> bool {
+    match side {
+        "forward" => s.forward,
+        "backward" => s.backward,
+        "left" => s.left,
+        _ => s.right,
+    }
+}
+
+/// `text` for each choice, and the way out that every question has.
+fn option_list(choices: Vec<Choice>, reassess: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(c.key.clone(), c.description.clone()) for c in choices]
+    out.push(("reassess", reassess.clone()))
+    out
+}
+
+/// `x.toFixed(1)` of JavaScript, for a distance.
+fn fixed(x: f64) -> str { if x < 1.0e21 { std.text.fmt_f64_fixed(x, 1) } else { bridge.show_number(x) } }
