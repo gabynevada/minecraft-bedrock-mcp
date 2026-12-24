@@ -347,7 +347,7 @@ const checks = async () => {
   good(await act(admin, { action: "status", agent: "Ann" }));
   bad(
     await use(admin, "look", { agent: "Ann", quality: "low" }),
-    "Error: Agent state"
+    "Error: NOT_JOINED"
   );
   good(await act(admin, { action: "join", agent: "Ann" }));
   good(await act(admin, { action: "inventory", agent: "Ann" }));

@@ -170,9 +170,10 @@ fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action:
     let seen = Shared.with_mutex(hub, { s => s.changes.last(first) })
     let result = agent_send(hub, caller, "command", request, "")?
     let view = AgentView.of(result.data)
-    // A refused action of a player token can still have taken the lease.
-    if changes && view.agent.len() > 0 && (result.success || caller.player == view.agent) {
-        Shared.with_mutex(hub, { mut s => if action == "remove" { s.drop_lease(controller, view.agent) } else { s.track_lease(controller, view.agent, generation) } })
+    // The pack answers with a snapshot only once the caller has control. An action that then fails
+    // keeps it, so the lease must be tracked too.
+    if changes && view.agent.len() > 0 && (result.success || action != "create") {
+        Shared.with_mutex(hub, { mut s => if result.success && action == "remove" { s.drop_lease(controller, view.agent) } else { s.track_lease(controller, view.agent, generation) } })
     }
     if !is_open(hub, caller) {
         if view.agent.len() > 0 { let _ = agent_send(hub, caller, "release", status_input(selector_of("agent_id", view.agent)), "")? }
@@ -315,8 +316,8 @@ fn agent_state(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields) -> A
     let result = agent_execute(hub, caller, status_input(selector))
     let c = std.json.Cursor.new(result.data)
     let player = text_member(c, "player_name") ?? ""
-    // As in TypeScript, a player that is not in the world gives the message of the good answer.
-    if !result.success || player.len() == 0 { fail agent_refused(js_error(result.message)) }
+    if !result.success { fail agent_refused(js_error(result.message)) }
+    if player.len() == 0 { fail agent_refused(js_error("NOT_JOINED")) }
     AgentState {
         agent: text_member(c, "agent_id") ?? ""
         player

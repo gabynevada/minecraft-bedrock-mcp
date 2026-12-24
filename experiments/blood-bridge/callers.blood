@@ -96,7 +96,8 @@ fn setting_fields(name: str, text: str) -> Fields fails { BadSetting } {
 fn read_agent_credential(principal: str, raw: str) -> Credential fails { BadArgs } {
     let given = read_args(raw, "credential")?
     given.only(["token", "max_agents", "spawn"])?
-    if !is_plain_name(principal, 64) { fail BadArgs { why: "name" } }
+    // JavaScript cannot hold a member called __proto__, so neither bridge takes that name.
+    if !is_plain_name(principal, 64) || principal == "__proto__" { fail BadArgs { why: "name" } }
     let most = given.whole("max_agents", 1, 64)? ?? 4
     let spawn: str = if given.raw("spawn") is .Some(place) { read_place_of(place, "spawn", false)? } else { "" }
     Credential {
@@ -137,15 +138,12 @@ fn Access.read(token: str, port: u16, settings: AccessSettings) -> Access fails 
     let access = Access { admin: token.clone() }
     let given = setting_fields(AGENT_TOKENS, settings.agents)?
     for name in given.names {
-        // JavaScript cannot hold a member of this name, so the TypeScript bridge drops it too.
-        if name == "__proto__" { continue }
         access.agents.push(read_agent_credential(name, given.raw(name) ?? "null") catch {
             BadArgs { .. } => fail BadSetting { name: AGENT_TOKENS, why: "has an invalid entry" },
         })
     }
     let own = setting_fields(PLAYER_TOKENS, settings.players)?
     for id in own.names {
-        if id == "__proto__" { continue }
         access.players.push(read_player_credential(id, own.raw(id) ?? "null") catch {
             BadArgs { .. } => fail BadSetting { name: PLAYER_TOKENS, why: "has an invalid entry" },
         })

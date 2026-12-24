@@ -78,11 +78,6 @@ const KNOWN: Record<string, { parts: readonly Part[]; reason: string }> = {
     reason:
       "Of the reads that wait, TypeScript sends the smallest first, so the last rows of a picture come before the others. Blood keeps their order. The same rays are cast.",
   },
-  profileNames: {
-    parts: ["access"],
-    reason:
-      "TypeScript looks the profile up among the members that every JavaScript object has, so an administrator with X-MCP-Agent-Id: constructor gets past MCP_AGENT_MODE=off with a broken profile. Blood uses the usual profile.",
-  },
 };
 const seenKnown = new Map<string, number>();
 const note = (name: keyof typeof KNOWN) =>
@@ -1663,9 +1658,9 @@ const viewCases: Case[] = [
   agent(ADMIN, { action: "leave", agent: "Ann" }, "success", {
     before: ({ pack }) => pack.world.expireLeases(),
   }),
-  // An absent player has no name, so the message is the one of the good answer.
+  // An absent player has no name.
   tool("look", ADMIN, { agent: "Ann" }, "failure", {
-    says: "Error: Agent state",
+    says: "Error: NOT_JOINED",
   }),
   tool("player", ADMIN, { action: "get_info", agent: "Ann" }, "failure"),
 ];
@@ -2387,6 +2382,9 @@ async function compareSettings(executable: string): Promise<void> {
     [false, agents({ a: { token: "s3cret", max_agents: 1.5 } })],
     [false, agents({ a: { token: "s3cret", spawn: { x: 1, y: 2 } } })],
     [false, agents({ a: { token: "s3cret", spawn: { ...spawn, w: 4 } } })],
+    [false, { MCP_AGENT_CREDENTIALS: '{"__proto__":{"token":"s3cret"}}' }],
+    [false, { MCP_PLAYER_CREDENTIALS: '{"__proto__":{"token":"s3cret"}}' }],
+    [false, { MCP_AGENT_CREDENTIALS: '{"a":{"token":s3cret}}' }],
     [true, players({ agent_ab1_c2: { token: "t1" } })],
     ...[
       "Pip",
@@ -2483,23 +2481,21 @@ async function compareSettings(executable: string): Promise<void> {
   for (const key of Object.keys(none)) delete process.env[key];
 }
 
-/** The one place where a header changes what the object of all objects gives. */
+/** Every JavaScript object has members of these names. No profile may come of them. */
 async function compareProfileNames(executable: string): Promise<void> {
   const pair = await startPair(executable, { env: { MCP_AGENT_MODE: "off" } });
-  for (const profile of ["constructor", "__proto__", "toString"]) {
-    const who = { ...ADMIN, controller: `c${profile.length}`, profile };
-    const [a, b] = await both(pair, (side) =>
-      call(side, agent(who, { action: "list" }))
-    );
-    assert(a.tasks.length === 1, "TypeScript sends it");
-    assert.deepEqual(
-      [b.tasks.length, b.envelope!["message"]],
-      [0, "AGENT_DISABLED: configure MCP_AGENT_MODE=manual"]
-    );
-    note("profileNames");
-  }
-  // Only TypeScript named the callers above to its pack.
-  for (const side of [pair.ts, pair.blood]) side.ids.clear();
+  await compare(
+    pair,
+    "profiles named like object members",
+    ["constructor", "__proto__", "toString"].map((profile) =>
+      no(
+        { ...ADMIN, controller: `c${profile.length}`, profile },
+        { action: "list" },
+        "AGENT_DISABLED",
+        { sends: 0 }
+      )
+    )
+  );
   await compare(pair, "managed players are off", [
     ...[ADMIN, TEAM].flatMap((who) => [
       no(who, { action: "list" }, "AGENT_DISABLED", { sends: 0 }),
