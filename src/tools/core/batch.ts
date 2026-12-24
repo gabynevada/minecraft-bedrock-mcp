@@ -183,9 +183,12 @@ export class BatchTool extends BaseTool {
       const run = () =>
         this.batchExecutor!(commands, args.stop_on_error === true);
       if (!bounds) return run();
+      const connection = this.world.connectionSignal;
+      let started = false;
       let finished: ToolCallResult | undefined;
       try {
         return await withLoadedRegion(this.world, bounds, async (context) => {
+          started = true;
           const result = await run();
           finished = {
             ...result,
@@ -200,7 +203,14 @@ export class BatchTool extends BaseTool {
         // Losing the connection also ends the wait for the region. It must not
         // hide what is known about the commands.
         if (finished) return finished;
-        throw error;
+        if (started || !connection?.aborted) throw error;
+        return {
+          success: false,
+          message: "Batch error: World connection changed",
+          code: "WORLD_CHANGED",
+          outcome: "not_started",
+          retryable: false,
+        };
       }
     }
     const stopOnError = args.stop_on_error === true;
