@@ -210,6 +210,7 @@ pub struct State {
     permits: ReadPool = ReadPool { capacity: PERMITS, free: PERMITS }
     permit_reads: Vec<PermitRead> = []
     goals: GoalBook = GoalBook {}
+    embodied: EmbodiedBook = EmbodiedBook {}
 }
 
 pub fn State.new(move token: str, move run: str) -> State { State { token, run } }
@@ -630,6 +631,8 @@ pub struct Link {
     ticket: u64 = 0
     /// Whether the call may go on in another connection, like a goal that outlives several.
     roams: bool = false
+    /// Whether the call goes on while the bridge stops, because its end must be known.
+    drains: bool = false
 }
 
 /// Whether the connection is still the same.
@@ -653,7 +656,7 @@ pub fn Link.is_lost(l: Link, hub: Shared<Mutex<State>>) -> bool needs { std.sys.
     let now = std.sys.Clock.now()
     Shared.with_mutex(hub, { mut s =>
         s.expire(now)
-        !l.is_same(s) || s.stopping
+        !l.is_same(s) || (s.stopping && !l.drains)
     })
 }
 

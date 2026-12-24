@@ -210,6 +210,8 @@ const OTHER_DIFFERENCES = [
 const COMPARED_TOOLS = [
   "agent",
   "agent_goal",
+  // embodied-service.ts compares its calls.
+  "embodied_agent",
   "execute_command",
   "world",
   "effects",

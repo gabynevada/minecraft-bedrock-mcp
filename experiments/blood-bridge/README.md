@@ -40,12 +40,12 @@ MCP_BRIDGE_TOKEN=... ./bridge call world '{"action":"get_time"}'
 | `camera`          | Every action                                   |                       |
 | `batch`           | Up to 1,000 commands                           |                       |
 | `jobs`            | Every action, for each role                    |                       |
+| `embodied_agent`  | Every action                                   |                       |
 | `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools |
 
 It also has bearer authentication, Host and Origin checks, held polls, `subscriptions/listen`, and a
 clean shutdown on SIGINT and SIGTERM. A call stops when its client hangs up, and controllers take
-turns. The holder of a player's token gets 21 small tools of its own. The TypeScript bridge also has
-`embodied_agent`, which is missing here.
+turns. The holder of a player's token gets 21 small tools of its own.
 
 ## Access
 
@@ -121,7 +121,7 @@ A sequence checks every step before it runs the first.
 - `observe.blood`: the `observe` tool of agents.
 - `player_mode.blood`, `player_tools.blood`: the tools of `/mcp/player`, and their list.
 - `player_binding.blood`: the same tools for a player that the bridge itself plays, as `embodied_agent`
-  needs them. Nothing uses it yet.
+  needs them.
 - `command_line.blood`: `bridge call`.
 - `wiki.blood`: the `minecraft_wiki` tool.
 - `wiki_http.blood`: asks the wiki, on threads of its own.
@@ -164,6 +164,9 @@ A sequence checks every step before it runs the first.
   observations, actions and answers, the tool's arguments and help, and JSON as JavaScript writes it.
 - `jev.blood`, `decision_payload.blood`, `decision_scheduler.blood`: the client of the decision service,
   its size limits, and whose turn it is.
+- `embodied_service.blood`: the `embodied_agent` tool: which players the bridge plays, and calls that
+  start, pause, stop and remove them.
+- `embodied_play.blood`: the threads that play, and what they do with the orders of a run.
 - `embodied_run.blood`: one run of an embodied agent, step by step. The `embodied_*` files decide, and
   nothing but `embodied_memory.blood` touches the system.
 - `embodied_skills.blood`, `embodied_moves.blood`, `embodied_social.blood`: what the player may choose
@@ -411,8 +414,6 @@ Each goal that runs has a thread, and owns its player through a controller of th
 `agents.blood`. The thread shows how it stands before every wait: for the pack, for the service or for
 time. None of these waits holds a lock, so a goal that is stuck holds up nobody. All goals share the four
 turns of one decision scheduler, which `run` in `main.blood` makes for whoever asks the service. A thread beside them starts goals and halts those whose time is over.
-`embodied_agent` can work the same way: `run_goals` shows how to own threads, `GoalRun` how to look, act and
-ask, and `State.open_timed_ticket` how to end a wait.
 
 What the thread of a request sends counts as part of that request: it stops when the client hangs up. So
 nothing that outlives its request may run there. On other threads, only the `Caller` and its `Link` decide:
@@ -457,7 +458,22 @@ bridge with a real key.
 to do next: look, look with a picture, ask, act, save, park or end. It never waits, so its driver can stop
 it at any point. A question and a look can be under way at once. `Run.dispatched` counts a question right
 before it is sent, and `Run.progress_json` says how the run stands. The comments on `Order`, `Event` and
-`Wish` in `embodied_run.blood` are the contract, and `Driver` in `parity/embodied.blood` is a small example.
+`Wish` in `embodied_run.blood` are the contract.
+
+`run_goals` gives each run a thread, as it does with goals. That thread looks, acts and writes the memory
+file itself. A question or a glance has another thread, and leaves its answer on the desk of the run with
+the moment at which it came. So an answer that comes during a look is still weighed as of then. Runs and
+goals share the four turns of the decision scheduler. Stopping a run ends its look and its question at
+once, but an action goes on until its end is known, even while the bridge stops (`Link.drains`).
+Otherwise the memory file would say `unknown`, and nobody could start the player again. A lost connection
+ends every run in that world, as in TypeScript. Files go to `JEV_MEMORY_DIR` or `~/.bedrock-mcp/players`.
+
+`bun parity/embodied-service.ts` plays the same scenes on both bridges, each with a simulated pack and a
+fake decision service: whole runs, wrong arguments, retries, calls that exclude each other, stops and
+pauses at bad moments, clients that hang up, lost connections and worlds, a service that is slow, wrong
+or gone, 62 runs at once, goals beside runs, and a shutdown in the middle. Every result, task, question,
+picture and file must match. It takes 80 seconds. `--part=NAME` runs one part, and `--seed=N` changes the
+random runs. On a real server, `parity/embodied-real.ts` does the same with a few of them.
 
 `bun parity/embodied.ts` compares views, choices, prompts, reflexes, roles, arguments, memory files and
 pictures, some 55,000 times, and 9,000 whole runs, all in 13 seconds. A run has a clock of its own, a small

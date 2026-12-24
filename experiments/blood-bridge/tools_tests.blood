@@ -9,7 +9,7 @@ priv fn reply(data: str) -> Answer { Answer { failed: false, message: "", data: 
 /// Why a tool refuses these arguments, or "" when it gets past them. No pack is connected, so
 /// valid calls stop right after their checks.
 priv fn refusal(tool: str, text: str) -> str {
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
         try { let _ = call_tool(hub, tool, std.json.Cursor.new(text), Caller {})?; "" } catch { BadArgs { why } => why }

@@ -75,7 +75,7 @@ test "registration reads the world and its players" {
 }
 
 test "MCP answers discovery, lists tools and refuses what it does not know" {
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Fs.Empty } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
         let found = answer(hub, rpc("server/discover", ""), Caller {})
@@ -84,7 +84,7 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
         let tools = listed.field("result")?.field("tools")?
         let names: Vec<str> = []
         while tools.next_elem()? is .Some(tool) { names.push(tool.field("name")?.as_str()?) }
-        assert names == ["agent", "agent_goal", "execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "minecraft_wiki", "scan", "entities", "biome", "player", "persistent_data", "build_shape", "schematic", "system", "camera", "batch", "jobs", "sequence"]
+        assert names == ["agent", "agent_goal", "execute_command", "world", "effects", "sounds", "blocks", "block_query", "look", "minecraft_wiki", "scan", "entities", "biome", "player", "persistent_data", "build_shape", "schematic", "system", "camera", "batch", "jobs", "sequence", "embodied_agent"]
         assert answer(hub, rpc("nope", ""), Caller {}).status == 404
         assert answer(hub, "{", Caller {}).status == 400
         assert answer(hub, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#, Caller {}).status == 400
@@ -93,7 +93,7 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
 }
 
 test "tools check their arguments and report a missing pack" {
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Fs.Empty } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
         let wrong = answer(hub, rpc("tools/call", r#""name":"execute_command","arguments":{"command":5},"#), Caller {})

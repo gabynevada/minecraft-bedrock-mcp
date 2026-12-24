@@ -27,7 +27,7 @@ fn refusal_json(status: u16, body: str) -> http.Response { reply_json(status, bo
 fn tool_entry(name: str, description: str, schema: str, read_only: bool) -> str {
     let about: str = std.json.encode(description)
     // As in the TypeScript bridge, of the tools that both have.
-    let open_world = is_among(["sequence", "minecraft_wiki", "agent_goal", "chat"], name)
+    let open_world = is_among(["sequence", "minecraft_wiki", "agent_goal", "embodied_agent", "chat"], name)
     "{\"name\":\"$name\",\"title\":\"$name\",\"description\":$about,\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"idempotentHint\":$read_only,\"openWorldHint\":$open_world},\"outputSchema\":$OUTPUT_SCHEMA}"
 }
 
@@ -64,6 +64,7 @@ fn tool_list(caller: Caller) -> str {
         tool_entry("batch", BATCH_DESCRIPTION, BATCH_SCHEMA, false),
         own[1].clone(),
         tool_entry("sequence", SEQUENCE_DESCRIPTION, SEQUENCE_SCHEMA, false),
+        tool_entry("embodied_agent", bridge.embodied.EMBODIED_DESCRIPTION, bridge.embodied.EMBODIED_SCHEMA, false),
     ]
     json_list(tools)
 }
@@ -92,7 +93,7 @@ fn tool_reply(d: Delivery, failing: bool) -> str {
 }
 
 fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: Caller) -> Reply
-    needs { std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad }
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad }
 {
     let started = std.sys.Clock.now()
     let name = params.field("name")?.as_str()?
@@ -131,7 +132,7 @@ fn read_answer_for(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, 
 }
 
 /// Answers one JSON-RPC request body. `caller` sent it.
-pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: Caller, head: RpcHead = RpcHead {}) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
+pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: Caller, head: RpcHead = RpcHead {}) -> Reply needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let asked = match read_message(head, body) {
         .Refused(reply) => return reply.clone(),
         .Call(asked) => asked.clone(),
@@ -203,7 +204,7 @@ fn wrong_method(access: Access, req: http.Request) -> http.Response {
     access.refusal(req) ?? refusal_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
 }
 
-layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock, std.tasks.Tasks } {
+layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let who = access.check(req) catch { refused => return end_early(hub, meta.request_id, refused) }
         let name = req.header("x-mcp-controller-id") ?? "default"

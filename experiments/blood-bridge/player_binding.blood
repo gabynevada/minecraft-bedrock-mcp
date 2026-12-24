@@ -70,7 +70,7 @@ fn BoundPlayer.call(p: BoundPlayer, hub: Shared<Mutex<State>>, tool: str, args: 
     let caller = p.me.clone()
     let own: u64 = if tool == "observe" && look == 0 { p.open_look(hub, std.u64.MAX) } else { 0 }
     defer if own > 0 { Shared.with_mutex(hub, { mut s => s.close_ticket(own) }) }
-    caller.link = .Some(Link { ticket: if tool == "observe" { look + own } else { 0 }, ..p.link })
+    caller.link = .Some(if tool == "observe" { Link { ticket: look + own, ..p.link } } else { Link { ticket: 0, drains: true, ..p.link } })
     enter_call(hub, caller)
     defer leave_call(hub)
     player_mode(hub, tool, args, caller) catch { BadArgs { .. } => agent_refused("INVALID_INPUT") }

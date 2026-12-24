@@ -23,7 +23,7 @@ const LAST_HALT_MS: f64 = 1000.0
 
 /// A thread to start for a goal.
 @derive(Copy)
-struct GoalThread { serial: u64, job: u64 }
+struct GoalThread { serial: u64, job: u64, is_goal: bool = true }
 
 /// Halts goals whose time is over, or all of them once the bridge stops. Returns the goals that want a
 /// thread.
@@ -75,10 +75,10 @@ fn State.serve_halt(mut s: State, i: u64, now: u64, wall: f64) {
 /// Whether some goal may go on, so that its limits must be watched closely.
 fn State.has_goals(s: State) -> bool { s.goals.records.any({ r => r.runs || r.halts.len() > 0 || !has_goal_ended(r.state) }) }
 
-/// Pursues goals until `closing` is set, which must not happen before every call has ended. All goals
-/// have stopped then. `turns` says who may ask the service next, whatever it is asked for.
+/// Pursues goals and plays embodied runs until `closing` is set, which must not happen before every
+/// call has ended. All of them have stopped then. `turns` says who may ask the service next, whatever it is asked for.
 fn run_goals(hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, closing: Atomic<bool>)
-    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
 {
     scope {
         let jobs: Vec<u64> = []
@@ -90,14 +90,15 @@ fn run_goals(hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns:
             let busy = false
             let due = Shared.with_mutex(hub, { mut s =>
                 let due = s.tend_goals(now, wall)
+                due.append_copy(s.due_runs())
                 done = std.mem.replace(mut s.goals.done, [])
-                busy = s.has_goals()
+                busy = s.has_goals() || s.has_runs()
                 due
             })
             for t in due {
-                let (serial, job) = (t.serial, t.job)
+                let (serial, job, is_goal) = (t.serial, t.job, t.is_goal)
                 jobs.push(job)
-                threads.push_linear(fork { run_goal(hub, serial, job, service, turns) })
+                threads.push_linear(fork { if is_goal { run_goal(hub, serial, job, service, turns) } else { play_run(hub, serial, job, service, turns) } })
             }
             if done.len() > 0 {
                 let kept = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
