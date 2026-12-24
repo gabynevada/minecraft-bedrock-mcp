@@ -179,3 +179,23 @@ test("closing during delegation waits for its receipt and rejects a late claim",
     );
   });
 });
+
+test("a player bound before a short drop is released on the new connection to the same world", async () => {
+  const accepted: string[] = [];
+  const { service, admin, world } = setup(async (task) => {
+    // As the pack bridge does for a caller of an ended connection.
+    if (agentContext.getStore()?.worldSignal?.aborted)
+      throw new Error("World connection changed");
+    accepted.push(task.op);
+  });
+  await agentContext.run(admin, async () => {
+    const binding = bindPlayer(service, id);
+    expect(await binding.claim()).toEqual({ success: true });
+    world.abort();
+    await expect(binding.client.act(turn)).rejects.toThrow(
+      "PLAYER_OPERATION_FAILED"
+    );
+    await binding.close();
+    expect(accepted).toEqual(["delegate", "release"]);
+  });
+});

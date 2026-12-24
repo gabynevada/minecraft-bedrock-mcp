@@ -109,7 +109,13 @@ const schemas = {
   use: z.strictObject({ ...use, ...request }),
   craft: z.strictObject({ ...craft, ...request }),
   chat: z.strictObject({
-    message: z.string().trim().min(1).max(160),
+    message: z
+      .string()
+      .trim()
+      .min(1)
+      .max(160)
+      // `max` counts an emoji once, but the pack counts it twice.
+      .refine((text) => text.length <= 160, "Message exceeds 160 characters"),
     ...request,
   }),
   wait: z.strictObject({
