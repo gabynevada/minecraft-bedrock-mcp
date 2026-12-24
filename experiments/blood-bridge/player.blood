@@ -1,8 +1,8 @@
 /// The `player` tool: details, movement, items and messages for one player. It has every action
-/// of `src/tools/core/player.ts` except `sequence`, and no selectors for managed players.
+/// of `src/tools/core/player.ts`, but no selectors for managed players.
 namespace bridge
 
-const PLAYER_DESCRIPTION: str = "PLAYER management: info/location/movement/inventory/abilities/gamemode. Actions: get_info/location (player details), teleport (move to x,y,z), face (change look direction), get_inventory (list held items), send_message, give_item, set_gamemode, add_levels, get/set_ability, get/check_tag, get_ping, list_all_players."
+const PLAYER_DESCRIPTION: str = "PLAYER management: info/location/movement/inventory/abilities/gamemode. Actions: get_info/location (player details), teleport (move to x,y,z), face (change look direction), get_inventory (list held items), send_message, give_item, set_gamemode, add_levels, get/set_ability, get/check_tag, get_ping, list_all_players. Supports sequences."
 const PLAYER_SCHEMA: str = r##"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"action":{"type":"string","const":"get_info"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_location"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_inventory"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_abilities"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_tags"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_ping"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"list_all_players"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"teleport"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"y_rot":{"type":"number","description":"Minecraft yaw rotation for teleport or face: 0=south, -90=east, 90=west, ±180=north"},"x_rot":{"type":"number","description":"Minecraft pitch rotation for teleport or face: -90=look up, 0=level, 90=look down"},"x":{"type":"number","description":"X coordinate (for teleport)"},"y":{"type":"number","description":"Y coordinate (for teleport)"},"z":{"type":"number","description":"Z coordinate (for teleport)"}},"required":["action","x","y","z"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"face"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"x_rot":{"type":"number","description":"Minecraft pitch rotation for teleport or face: -90=look up, 0=level, 90=look down"},"face_direction":{"type":"string","enum":["north","south","east","west"],"description":"Cardinal direction to face (for face action). y_rot/x_rot take precedence if also provided."},"y_rot":{"type":"number","description":"Minecraft yaw rotation for teleport or face: 0=south, -90=east, 90=west, ±180=north"}},"required":["action","y_rot"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"face"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"x_rot":{"type":"number","description":"Minecraft pitch rotation for teleport or face: -90=look up, 0=level, 90=look down"},"y_rot":{"type":"number","description":"Minecraft yaw rotation for teleport or face: 0=south, -90=east, 90=west, ±180=north"},"face_direction":{"type":"string","enum":["north","south","east","west"],"description":"Cardinal direction to face (for face action). y_rot/x_rot take precedence if also provided."}},"required":["action","face_direction"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"send_message"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"message":{"type":"string","minLength":1,"description":"Message to send to player"}},"required":["action","message"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"give_item"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"amount":{"type":"number","minimum":1,"maximum":64,"description":"Item amount (1-64)"},"keep_on_death":{"type":"boolean","description":"Keep item on death (optional)"},"item_id":{"type":"string","minLength":1,"description":"Item ID to give (e.g., minecraft:diamond, minecraft:iron_sword)"},"can_destroy":{"type":"array","items":{"type":"string"}},"can_place_on":{"type":"array","items":{"type":"string"}}},"required":["action","item_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"set_gamemode"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"gamemode":{"type":"string","enum":["survival","creative","adventure","spectator"],"description":"Game mode to set"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"add_levels"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"levels":{"type":"number","minimum":1,"description":"Experience levels to add"}},"required":["action","levels"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"set_ability"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"ability":{"type":"string","enum":["mayfly","mute","worldbuilder"],"description":"Player ability to modify"},"ability_value":{"type":"boolean","description":"Enable or disable the ability"}},"required":["action","ability","ability_value"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"check_tag"},"player_name":{"type":"string","description":"Target player name (optional, defaults to local player)"},"tag":{"type":"string","minLength":1,"description":"Tag to check for"}},"required":["action","tag"],"additionalProperties":false}]}"##
 
 const PLAYER_ERROR: str = "Player operation error: "
@@ -229,17 +229,38 @@ fn player_ping(data: str) -> Option<str> {
     .Some(js_number(ms))
 }
 
+/// Runs a sequence whose steps are for `player_name`, unless they name another player.
+fn player_sequence(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
+{
+    let steps = own_steps("player", args, ["player_name"])?
+    let wanted = args.text("player_name")? ?? ""
+    need_player_world(hub)?
+    let _ = player_find(hub, wanted)?
+    if wanted.len() > 0 {
+        for step in mut steps {
+            if step.args.raw("player_name") is .None { step.args.set_str("player_name", wanted) }
+        }
+    }
+    run_steps(hub, steps)
+}
+
+fn need_player_world(hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { Outcome } {
+    if !is_online(hub) { fail Outcome { success: false, message: "World not available for player operations.", code: "TOOL_ERROR" } }
+}
+
 fn player(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
-    needs { std.sys.Clock } fails { BadArgs, Outcome }
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
     let actions = [
         "get_info", "get_location", "teleport", "face", "get_inventory", "send_message", "give_item", "set_gamemode"
-        "add_levels", "get_abilities", "set_ability", "get_tags", "check_tag", "get_ping", "list_all_players"
+        "add_levels", "get_abilities", "set_ability", "get_tags", "check_tag", "get_ping", "list_all_players", "sequence"
     ]
     let action = need(args.word("action", actions)?, "action")?
+    if action == "sequence" { return player_sequence(hub, args)? }
     let work = player_work(action, args)?
     let wanted = args.text("player_name")? ?? ""
-    if !is_online(hub) { fail Outcome { success: false, message: "World not available for player operations.", code: "TOOL_ERROR" } }
+    need_player_world(hub)?
     if work is .List { return player_list(hub, wall_ms()) }
     let who = player_find(hub, wanted)?
     let name = who.name.clone()

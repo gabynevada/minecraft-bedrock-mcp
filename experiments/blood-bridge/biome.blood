@@ -370,7 +370,7 @@ fn search_all(hub: Shared<Mutex<State>>, tasks: Vec<str>) -> Vec<Answer> needs {
     } catch {
         NotConnected {} => .Some(.Offline),
         Busy {} => .Some(.Busy),
-        NoAnswer {} => .Some(.NoAnswer),
+        NoAnswer { .. } => .Some(.NoAnswer),
         std.json.Bad { .. } => .Some(.Garbled),
     }
     if lost is .Some(why) {

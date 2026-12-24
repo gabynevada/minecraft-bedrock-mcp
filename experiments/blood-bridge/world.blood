@@ -1,8 +1,7 @@
-/// The `world` tool: time, weather, chat and connection details. It has every action of
-/// `src/tools/core/world.ts` except `sequence`.
+/// The `world` tool: time, weather, chat and connection details, as in `src/tools/core/world.ts`.
 namespace bridge
 
-const WORLD_DESCRIPTION: str = "World time/weather, online players and connection information. Actions: set_time, get_time, get_day, set_weather, get_weather, get_players, get_world_info, get_connection_info, send_message (all players, or target). For raw commands use execute_command."
+const WORLD_DESCRIPTION: str = "World time/weather, online players and connection information. Actions: set_time, get_time, get_day, set_weather, get_weather, get_players, get_world_info, get_connection_info, send_message (all players, or target), sequence. For raw commands use execute_command."
 const WORLD_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"action":{"type":"string","const":"get_time"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_day"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_weather"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_players"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_world_info"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"get_connection_info"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"set_time"},"time":{"type":"number","minimum":0,"maximum":24000,"description":"Time in ticks (0-24000, where 0=dawn, 6000=noon, 12000=dusk, 18000=midnight)"}},"required":["action","time"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"set_weather"},"duration":{"type":"number","minimum":0,"description":"Weather duration in ticks (optional)"},"weather":{"type":"string","enum":["clear","rain","thunder"],"description":"Weather type to set"}},"required":["action","weather"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"send_message"},"target":{"type":"string","description":"Target player for message (optional, defaults to all players)"},"message":{"type":"string","minLength":1,"description":"Message to send to all players"}},"required":["action","message"],"additionalProperties":false}]}"#
 
 const WORLD_ERROR: str = "World management error: "
@@ -49,14 +48,19 @@ fn world_done(action: str, message: str, result: str, now: i64) -> Outcome {
 }
 
 fn world(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
-    needs { std.sys.Clock } fails { BadArgs, Outcome }
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
-    let actions = ["set_time", "get_time", "get_day", "set_weather", "get_weather", "get_players", "get_world_info", "send_message", "get_connection_info"]
+    let actions = ["set_time", "get_time", "get_day", "set_weather", "get_weather", "get_players", "get_world_info", "send_message", "get_connection_info", "sequence"]
     let action = need(args.word("action", actions)?, "action")?
     match action {
         "set_time" => set_time(hub, args)?,
         "set_weather" => set_weather(hub, args)?,
         "send_message" => send_message(hub, args)?,
+        "sequence" => {
+            let steps = own_steps("world", args, [])?
+            need_world(hub, .None)?
+            run_steps(hub, steps)
+        },
         _ => {
             args.only(["action"])?
             if action == "get_connection_info" && !is_online(hub) {

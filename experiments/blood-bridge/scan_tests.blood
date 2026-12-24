@@ -44,7 +44,7 @@ test "a lost connection fails its tasks, and the same world later removes its ti
     let task = s.enqueue("\"type\":\"cmd\"", 0)?
     let area = s.claim_area(5)
     s.disconnect()
-    assert s.check(task) is .Lost && s.epoch == 1 && s.queued() == 0
+    assert s.check(task) is .Lost(_) && s.epoch == 1 && s.queued() == 0
     s.register(world_named(.Some("g")), 1, std.time.Timestamp { ns: 0 })
     let sent = s.take_tasks()
     assert sent.contains("tickingarea remove $area") && s.cleaning()

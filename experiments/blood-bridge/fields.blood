@@ -70,12 +70,15 @@ pub fn read_args(text: [u8], at: str) -> Fields fails { BadArgs } {
     given
 }
 
+fn is_among(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
 /// Refuses members that the schema does not name.
 pub fn Fields.only(f: Fields, allowed: [str]) fails { BadArgs } {
     for name in f.names {
-        let known = false
-        for want in allowed { if want == name { known = true } }
-        if !known { fail BadArgs { why: "Unrecognized key: ${std.json.encode(name)}" } }
+        if !is_among(allowed, name) { fail BadArgs { why: "Unrecognized key: ${std.json.encode(name)}" } }
     }
 }
 
@@ -85,6 +88,14 @@ pub fn Fields.text(f: Fields, name: str) -> Option<str> fails { BadArgs } {
         std.json.Bad { .. } => fail BadArgs { why: "$name: Invalid input: expected string" },
     }
     .Some(value)
+}
+
+/// Whether a text has more than `most` characters. The schemas count code points.
+fn is_longer(text: str, most: u64) -> bool {
+    if text.len() <= most { return false }
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n > most
 }
 
 /// A string that must be there and must not be empty.

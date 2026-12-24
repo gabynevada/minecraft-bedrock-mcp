@@ -200,7 +200,7 @@ fn read_scene(hub: Shared<Mutex<State>>, b: Bounds) -> Scene needs { std.sys.Clo
         }
         scene
     } catch {
-        NotConnected {} | Busy {} | NoAnswer {} => Scene {},
+        NotConnected {} | Busy {} | NoAnswer { .. } => Scene {},
         std.json.Bad { .. } => Scene {},
     }
 }

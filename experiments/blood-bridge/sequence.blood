@@ -1,0 +1,410 @@
+/// The `sequence` tool, and the `sequence` actions of `world`, `blocks`, `player` and `system`:
+/// `src/tools/core/sequence.ts` and `src/utils/sequence-runner.ts`.
+///
+/// Every step passes the checks of its own tool before the first one runs.
+namespace bridge
+
+const SEQUENCE_DESCRIPTION: str = "Run 1-100 ordered calls as {tool,arguments,...controls}. A 31 MiB sequence detail budget applies. Overflow retains step outcomes and marks omitted details. All inputs are validated before execution. Example: [{tool:\"world\",arguments:{action:\"set_time\",time:6000}}]. Wait with {type:\"wait\",wait_time:2}; wait_time on calls delays afterward. Controls: on_error stop (default), continue (overall result still fails), or retry; retry_count is additional attempts. Cancellation stops all policies. Retry requires explicit replay safety or a failure before dispatch. Unknown or partial outcomes are never retried. Legacy {tool,type,...parameters} is supported. No nested sequences."
+
+const CONTROLS_SCHEMA: str = r#""wait_time":{"type":"number","minimum":0,"maximum":60},"on_error":{"type":"string","enum":["stop","continue","retry"]},"retry_count":{"type":"integer","minimum":1,"maximum":10}"#
+const WAIT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\",\"const\":\"wait\"},$CONTROLS_SCHEMA},\"required\":[\"type\"],\"additionalProperties\":false}"
+const SEQUENCE_SCHEMA: str = "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"properties\":{\"steps\":{\"minItems\":1,\"maxItems\":100,\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"minLength\":1},\"arguments\":{\"type\":\"object\",\"propertyNames\":{\"type\":\"string\"},\"additionalProperties\":{}},$CONTROLS_SCHEMA},\"required\":[\"tool\",\"arguments\"],\"additionalProperties\":false},$WAIT_SCHEMA,{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"minLength\":1},\"type\":{\"type\":\"string\",\"minLength\":1},$CONTROLS_SCHEMA},\"required\":[\"tool\",\"type\"],\"additionalProperties\":{}}]}},\"description\":{\"type\":\"string\"}},\"required\":[\"steps\"],\"additionalProperties\":false}"
+
+const MAX_STEPS: u64 = 100
+/// The most bytes of results that one sequence keeps, and the most pictures.
+const DETAIL_BYTES: u64 = 32_505_856
+const MAX_STEP_IMAGES: u64 = 1000
+/// The most JavaScript characters of step messages in the message of the whole.
+const SUMMARY_UNITS: u64 = 4096
+/// Seconds between two attempts at a step.
+const RETRY_WAIT: f64 = 0.5
+/// Tools of the TypeScript bridge that this one lacks.
+const MISSING_TOOLS: [str; 5] = ["agent", "agent_goal", "jobs", "schematic", "minecraft_wiki"]
+
+// ── Schemas ────────────────────────────────────────────────────────────────
+
+/// Adds the action `sequence` to a schema that is a list of branches, one or more for each action.
+/// A step is the same as a call, but with `type` for `action` and with the controls.
+fn with_sequence(schema: str) -> str {
+    let union = if schema.contains("\"oneOf\":[") { "\"oneOf\":[" } else { "\"anyOf\":[" }
+    let start = (schema.find(union) ?? 0) + union.len()
+    let branches = schema[start..schema.len() - 2].clone()
+    let steps = branches
+        .replace("\"properties\":{\"action\":", "\"properties\":{\"type\":")
+        .replace("},\"required\":[\"action\"", ",$CONTROLS_SCHEMA},\"required\":[\"type\"")
+    let common: str = if schema.contains("\"player_name\":") {
+        "\"player_name\":{\"type\":\"string\",\"description\":\"Target player name (optional, defaults to local player)\"},"
+    } else { "" }
+    let list = "{\"minItems\":1,\"maxItems\":$MAX_STEPS,\"type\":\"array\",\"items\":{$union$steps,$WAIT_SCHEMA]}}"
+    "${schema[..start]}$branches,{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"const\":\"sequence\"},$common\"steps\":$list},\"required\":[\"action\",\"steps\"],\"additionalProperties\":false}]}"
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────
+
+/// One checked step.
+struct Step {
+    /// What the result calls its type.
+    kind: str
+    /// The tool, if the step names one.
+    named: Option<str> = .None
+    /// The tool to run, or empty for a wait.
+    tool: str = ""
+    args: Fields = Fields {}
+    /// Seconds to wait: afterwards, or as the whole step.
+    pause: Option<f64> = .None
+    on_error: str = "stop"
+    /// How many more attempts `retry` makes.
+    retries: i64 = 3
+}
+
+const CONTROL_NAMES: [str; 3] = ["wait_time", "on_error", "retry_count"]
+
+/// A step with only its controls read.
+fn Step.timed(given: Fields, kind: str) -> Step fails { BadArgs } {
+    Step {
+        kind: kind.clone()
+        pause: given.number("wait_time", 0.0, 60.0)?
+        on_error: given.word("on_error", ["stop", "continue", "retry"])? ?? "stop"
+        retries: given.whole("retry_count", 1, 10)? ?? 3
+    }
+}
+
+/// Everything in a step except its controls and `names`.
+fn step_members(given: Fields, names: [str]) -> Fields {
+    let out = Fields {}
+    for name in given.names {
+        if !is_among(CONTROL_NAMES, name) && !is_among(names, name) { out.set(name, given.raw(name) ?? "null") }
+    }
+    out
+}
+
+fn read_wait(given: Fields) -> Step fails { BadArgs } {
+    given.only(["type", "wait_time", "on_error", "retry_count"])?
+    Step.timed(given, "wait")?
+}
+
+/// The members of each step in `args`.
+fn step_list(args: Fields) -> Vec<Fields> fails { BadArgs } {
+    let raw: str = need(args.raw("steps"), "steps")?
+    let out: Vec<Fields> = []
+    try {
+        let list = std.json.Cursor.new(raw)
+        if list.kind()? != .Array { fail BadArgs { why: "steps: Invalid input: expected array" } }
+        while list.next_elem()? is .Some(item) {
+            if out.len() == MAX_STEPS { fail BadArgs { why: "steps: Too big: expected array to have <=$MAX_STEPS items" } }
+            out.push(read_args(item.raw()?, "steps.${out.len()}")?)
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadArgs { why: "steps: Invalid JSON" },
+        BadArgs { why } => fail BadArgs { why },
+    }
+    if out.len() == 0 { fail BadArgs { why: "steps: Too small: expected array to have >=1 items" } }
+    out
+}
+
+/// Refuses arguments that the tool would refuse, without a pack that could run anything.
+fn check_call(blank: Shared<Mutex<State>>, tool: str, args: Fields) needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
+    let _ = run_tool(blank, tool, args)?
+}
+
+/// Reads the steps of a tool's own `sequence` action. `common` names the members that the call may
+/// have besides them.
+fn own_steps(tool: str, args: Fields, common: [str]) -> Vec<Step> needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
+    let own = Fields {}
+    for name in args.names { if !is_among(common, name) { own.set(name, args.raw(name) ?? "null") } }
+    let known: Vec<str> = ["action", "steps"]
+    if tool == "system" { known.push("category") }
+    own.only(known)?
+    let blank = Shared.new_mutex<State>(State.new("", ""))
+    defer Shared.release_mutex(move blank)
+    let out: Vec<Step> = []
+    for given in step_list(args)? {
+        let step = try { read_own_step(tool, given)? } catch { BadArgs { why } => fail BadArgs { why: "steps.${out.len()}.$why" } }
+        if step.tool.len() > 0 {
+            try { check_call(blank, tool, step.args)? } catch { BadArgs { why } => fail BadArgs { why: "steps.${out.len()}.$why" } }
+        }
+        out.push(move step)
+    }
+    out
+}
+
+fn read_own_step(tool: str, given: Fields) -> Step fails { BadArgs } {
+    let kind = given.filled("type")?
+    if kind == "wait" { return read_wait(given)? }
+    let step = Step.timed(given, kind)?
+    step.tool = tool.clone()
+    step.args = step_members(given, ["type"])
+    // The type of a `system` step is its category, unless it has one. Elsewhere it is the action.
+    let key = if tool == "system" { "category" } else { "action" }
+    if tool != "system" && given.raw(key) is .Some(_) { fail BadArgs { why: "Unrecognized key: \"action\"" } }
+    if step.args.raw(key) is .None { step.args.set_str(key, kind) }
+    if is_text_member(step.args, key, "sequence") { fail BadArgs { why: "type: Invalid input" } }
+    step
+}
+
+/// How an inline step, `{tool,type,...}`, passes its type on.
+enum TypeMember { Always(str), UnlessExecute(str), Unknown }
+
+fn type_member(tool: str) -> TypeMember {
+    match tool {
+        "effects" | "entities" | "block_query" | "biome" | "sounds" => .Always("op"),
+        "world" | "player" | "blocks" | "system" | "camera" | "scan" => .Always("action"),
+        "build_shape" => .UnlessExecute("action"),
+        _ => .Unknown,
+    }
+}
+
+/// A step of the `sequence` tool before its arguments are checked. `args` are what the caller gave.
+fn read_named_step(given: Fields) -> Step fails { BadArgs } {
+    let direct = given.raw("arguments") is .Some(_)
+    if !direct && given.text("type")? == .Some("wait") { return read_wait(given)? }
+    let tool = given.filled("tool")?
+    if direct { given.only(["tool", "arguments", "wait_time", "on_error", "retry_count"])? }
+    let step = Step.timed(given, if direct { "execute" } else { given.filled("type")? })?
+    step.args = if direct {
+        read_args(given.raw("arguments") ?? "null", "arguments")?
+    } else {
+        step_members(given, ["tool", "type"])
+    }
+    if !direct {
+        match type_member(tool) {
+            .Always(key) => step.args.set_str(key, step.kind),
+            .UnlessExecute(key) => if step.kind != "execute" { step.args.set_str(key, step.kind) },
+            .Unknown => {},
+        }
+    }
+    step.named = .Some(tool.clone())
+    step.tool = tool
+    step
+}
+
+/// Checks a named step against its tool. An inline step for a tool without a known type member may
+/// mean its type as `action` or as `op`.
+fn Step.check(mut s: Step, blank: Shared<Mutex<State>>) needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome } {
+    if !has_tool(blank, s.tool) {
+        fail failed("Tool '${s.tool}' ${if is_among(MISSING_TOOLS, s.tool) { "is not supported by this bridge" } else { "not found in registry" }}")
+    }
+    let is_nested = s.tool == "sequence" || ["action", "category"].any({ key => is_text_member(s.args, key, "sequence") })
+    if is_nested { fail failed("Nested sequences are not supported") }
+    try { check_call(blank, s.tool, s.args)? } catch {
+        BadArgs { why } => {
+            if !(type_member(s.tool) is .Unknown) || s.kind == "execute" { fail BadArgs { why } }
+            let given = s.args.clone()
+            s.args.set_str("action", s.kind)
+            try { check_call(blank, s.tool, s.args)? } catch {
+                BadArgs { .. } => {
+                    s.args = move given
+                    s.args.set_str("op", s.kind)
+                    check_call(blank, s.tool, s.args)?
+                },
+            }
+        },
+    }
+}
+
+fn is_text_member(args: Fields, name: str, value: str) -> bool {
+    let given = args.text(name) catch { BadArgs { .. } => return false }
+    if given is .Some(text) { text == value } else { false }
+}
+
+fn has_tool(blank: Shared<Mutex<State>>, tool: str) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    (run_tool(blank, tool, Fields {}) catch { BadArgs { .. } => return true }) is .Some(_)
+}
+
+fn sequence(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
+{
+    args.only(["steps", "description"])?
+    let _ = args.text("description")?
+    let steps: Vec<Step> = []
+    for given in step_list(args)? {
+        steps.push(read_named_step(given) catch { BadArgs { why } => fail BadArgs { why: "steps.${steps.len()}.$why" } })
+    }
+    let blank = Shared.new_mutex<State>(State.new("", ""))
+    defer Shared.release_mutex(move blank)
+    for step in mut steps {
+        if step.tool.len() == 0 { continue }
+        try { step.check(blank)? } catch {
+            BadArgs { why } => fail failed("Invalid ${step.tool} step: $why"),
+            refused => fail refused,
+        }
+    }
+    run_steps(hub, steps)
+}
+
+// ── Running ────────────────────────────────────────────────────────────────
+
+/// A call or step that the end of its connection stopped.
+fn cancelled(message: str) -> Outcome {
+    Outcome { success: false, message: message.clone(), code: "CANCELLED", outcome: "cancelled", retryable: .Some(false) }
+}
+
+fn sequence_cancelled() -> Outcome { cancelled("Sequence cancelled") }
+
+/// The JSON text of a member of a result's data, or empty.
+fn Outcome.detail(o: Outcome, name: str) -> str {
+    if o.data.len() == 0 { return "" }
+    let value = member(std.json.Cursor.new(o.data), name) ?? return ""
+    std.text.from_utf8_lossy(value.raw() catch { std.json.Bad { .. } => return "" })
+}
+
+fn Outcome.was_cancelled(o: Outcome) -> bool {
+    o.outcome == "cancelled" || o.code == "CANCELLED" || o.detail("status") == "\"cancelled\""
+}
+
+/// Whether a failed step may run again: only if it says so, or never started.
+fn Outcome.may_repeat(o: Outcome) -> bool {
+    let inner = o.detail("outcome")
+    !o.was_cancelled() && o.retryable != .Some(false) && o.detail("retryable") != "false"
+        && (o.outcome == "" || o.outcome == "not_started") && (inner == "" || inner == "\"not_started\"")
+        && (o.retryable == .Some(true) || o.outcome == "not_started")
+}
+
+fn Step.attempt(s: Step, hub: Shared<Mutex<State>>, link: Link) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
+    if s.tool.len() == 0 {
+        let seconds = s.pause ?? 1.0
+        if !link.sleep(hub, seconds) { return sequence_cancelled() }
+        return Outcome { success: true, message: "Waited ${js_number(seconds)}s" }
+    }
+    // The checks ran before the first step.
+    (run_tool(hub, s.tool, s.args) catch { BadArgs { why } => return failed(why) }) ?? failed("Invalid sequence step")
+}
+
+/// Runs a step, again if it may. Returns the last result and the number of attempts.
+fn Step.perform(s: Step, hub: Shared<Mutex<State>>, link: Link) -> (Outcome, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let result = s.attempt(hub, link)
+    let attempts: u64 = 1
+    if s.on_error == "retry" {
+        for _ in 0..s.retries {
+            if result.success || !result.may_repeat() || link.is_over(hub) { break }
+            if !link.sleep(hub, RETRY_WAIT) {
+                result = sequence_cancelled()
+                break
+            }
+            result = s.attempt(hub, link)
+            attempts += 1
+        }
+    }
+    if !result.success && result.detail("outcome") == "\"unknown\"" {
+        result.outcome = "unknown"
+        result.retryable = .Some(false)
+    }
+    (result, attempts)
+}
+
+/// The start of a text that has at most `most` JavaScript characters. A character that counts double
+/// is left out rather than split.
+fn utf16_start(text: str, most: u64) -> str {
+    let units: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        units += if c > 0xffff { 2 } else { 1 }
+        if units > most { return text[..at].clone() }
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    text.clone()
+}
+
+/// What the steps so far did.
+struct StepLog {
+    records: Vec<str> = []
+    images: Vec<str> = []
+    bytes: u64 = 0
+    omitted: u64 = 0
+    omitted_images: u64 = 0
+    summary: str = ""
+    summary_units: u64 = 0
+    unknown: bool = false
+}
+
+/// Adds a step. Once the results are too large together, only the outcome of a step is kept.
+fn StepLog.add(mut log: StepLog, s: Step, attempts: u64, result: Outcome) {
+    let index = log.records.len()
+    if result.outcome == "unknown" { log.unknown = true }
+    if log.summary_units < SUMMARY_UNITS {
+        let line = "\nStep ${index + 1}: ${utf16_start(result.message, SUMMARY_UNITS)}"
+        let room = SUMMARY_UNITS - log.summary_units
+        log.summary_units += std.num.min(room, utf16_len(line))
+        log.summary.push(utf16_start(line, room))
+    }
+    let count = result.images.len()
+    let first = log.images.len()
+    let head = Fields {}
+    head.set("index", "$index")
+    head.set_str("type", s.kind)
+    if s.named is .Some(tool) { head.set_str("tool", tool) }
+    head.set("attempts", "$attempts")
+    let start = head.json()
+    let body = result.nested()
+    let record = "${start[..start.len() - 1]},${body[1..body.len() - 1]},\"imageStart\":$first,\"imageCount\":$count}"
+    let bytes = record.len()
+    for image in result.images { bytes += image.len() }
+    if log.bytes + bytes <= DETAIL_BYTES && first + count <= MAX_STEP_IMAGES {
+        log.bytes += bytes
+        log.records.push(move record)
+        for image in result.images { log.images.push(image.clone()) }
+        return
+    }
+    log.omitted += 1
+    log.omitted_images += count
+    let short = result.clone()
+    short.message = utf16_start(result.message, 512)
+    short.data = ""
+    head.set_str("type", utf16_start(s.kind, 128))
+    let kept = head.json()
+    let outcome = short.nested()
+    log.records.push("${kept[..kept.len() - 1]},${outcome[1..outcome.len() - 1]},\"imageStart\":$first,\"imageCount\":0,\"omittedImages\":$count,\"detailsOmitted\":true}")
+}
+
+/// Runs checked steps in order, until one fails or the connection that the first one had is over.
+fn run_steps(hub: Shared<Mutex<State>>, steps: Vec<Step>) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
+    let link = current_link(hub)
+    let started = std.sys.Clock.now()
+    let log = StepLog {}
+    let failures: u64 = 0
+    let ended = false
+    for i in 0..steps.len() {
+        if link.is_over(hub) { ended = true }
+        if ended { break }
+        let step = steps[i]
+        let (result, attempts) = step.perform(hub, link)
+        log.add(step, attempts, result)
+        ended = link.is_over(hub) || result.was_cancelled()
+        if !result.success { failures += 1 }
+        if ended || (!result.success && step.on_error != "continue") { break }
+        let rest = step.pause ?? 0.0
+        if step.tool.len() > 0 && rest > 0.0 && i + 1 < steps.len() && !link.sleep(hub, rest) {
+            ended = true
+            break
+        }
+    }
+    log.finish(steps.len(), failures, ended, (std.sys.Clock.now() - started) / 1_000_000)
+}
+
+fn StepLog.finish(log: StepLog, wanted: u64, failures: u64, ended: bool, ms: u64) -> Outcome {
+    let ran = log.records.len()
+    let data = Fields {}
+    data.set("failed", "$failures")
+    data.set("skipped", "${wanted - ran}")
+    data.set("cancelled", "$ended")
+    data.set("durationMs", "$ms")
+    let state = if ended { "cancelled" } else if failures > 0 { "failed" } else { "completed" }
+    let message: str = "Sequence $state: $ran/$wanted steps executed, $failures failed.${log.summary}"
+    if log.omitted > 0 {
+        data.set("omittedSteps", "${log.omitted}")
+        data.set("omittedImages", "${log.omitted_images}")
+        message.push("\nSome step details could not be retained. Do not replay mutations to retrieve them.")
+    }
+    data.set("results", "[${std.text.join(log.records, ",")}]")
+    let success = !ended && failures == 0
+    let result = Outcome { success, message, data: data.json(), images: log.images.clone() }
+    if !success {
+        result.code = "TOOL_ERROR"
+        result.retryable = .Some(false)
+    }
+    if log.unknown { result.outcome = "unknown" } else if ended {
+        result.code = "CANCELLED"
+        result.outcome = "cancelled"
+    }
+    result
+}

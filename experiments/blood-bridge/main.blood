@@ -5,11 +5,19 @@ namespace bridge
 
 /// Threads that serve the pack. A held poll occupies one while results arrive on another.
 const PACK_THREADS: u64 = 4
+/// How many of the pack's requests may wait for them.
+const PACK_QUEUE: u64 = 64
+/// The largest reply to an MCP client. It holds every result twice, once as text in JSON text, and a
+/// sequence keeps up to 31 MiB of results.
+const MCP_REPLY_LIMIT: u64 = 134_217_728
+/// How often to look whether the MCP server was told to stop.
+const STOP_CHECK_MS: i64 = 20
+/// How often the pack's server looks whether it should stop.
+const TICK_MS: u64 = 200
 /// How many tool calls may wait for the pack at once.
 const MCP_WORKERS: u64 = 32
 /// How many more may queue before new ones get `503`.
 const MCP_QUEUE: u64 = 256
-const TICK_MS: u64 = 200
 /// How long a shutdown waits for the pack to remove ticking areas.
 const LEFTOVERS_NS: u64 = 2_000_000_000
 
@@ -23,13 +31,20 @@ fn port_arg(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
     fallback
 }
 
+/// Ends every wait in the tools once the MCP server stops, so that it need not wait for them.
+fn pass_stop_on(hub: Shared<Mutex<State>>, handle: http.ServerHandle) needs { std.sys.Clock } {
+    while !handle.is_stopping() && !handle.is_done() { std.sys.Clock.sleep(std.time.millis(STOP_CHECK_MS)) }
+    Shared.with_mutex(hub, { mut s => s.stopping = true })
+}
+
 /// Serves MCP until a signal arrives. Returns why it stopped early, or nothing.
-fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, pool: http.WorkerPool, signals: std.sys.SignalWatcher, access: Access) -> str
+fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http.ServerHandle, pool: http.WorkerPool, signals: std.sys.SignalWatcher, access: Access) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
 {
     provide { http.SseHub.None, McpWorker(hub, access) } {
         scope {
             let workers = fork { pool.run() }
+            let watcher = fork { pass_stop_on(hub, handle) }
             defer pool.close()
             let ended: str = provide { http.WorkerLane.FromPool(pool) } {
                 provide { McpRoutes, http.Ticker.None, http.PipeLane.None } {
@@ -43,24 +58,42 @@ fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, pool: http.W
                 }
             }
             pool.close()
+            watcher.join_ok()
             workers.join_ok()
             ended
         }
     }
 }
 
-fn serve_pack(hub: Shared<Mutex<State>>, listener: std.os.Fd, stop: Atomic<bool>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+/// Ends the pack's server once `stop` is set.
+layer PackStop(stop: Atomic<bool>): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if stop.load(.Acquire) { .Stop } else { .Continue } }
+}
+
+/// Serves the pack until `stop` is set. Returns why it stopped early, or nothing.
+fn serve_pack(hub: Shared<Mutex<State>>, listener: std.os.Fd, pool: http.WorkerPool, stop: Atomic<bool>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
 {
     let options = http.ServeOptions { config: http.Config { max_body: PACK_BODY_LIMIT }, tick_ms: .Some(TICK_MS) }
-    try {
-        provide { PackApi(hub) } {
-            http.serve_on(listener, options, { _ => if stop.load(.Acquire) { .Stop } else { .Continue } })?
+    provide { http.SseHub.None, PackWorker(hub) } {
+        scope {
+            let workers = fork { pool.run() }
+            defer pool.close()
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { PackRoutes, PackStop(stop), http.PipeLane.None } {
+                    try {
+                        http.serve_exchange_on(listener, options)?
+                        ""
+                    } catch {
+                        std.sys.IoError { path, kind } => "pack listener: $kind $path",
+                        conflict => "pack routes: $conflict",
+                    }
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            ended
         }
-        ""
-    } catch {
-        std.sys.IoError { path, kind } => "pack listener: $kind $path",
-        conflict => "pack routes: $conflict",
     }
 }
 
@@ -80,8 +113,14 @@ fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     let pool = http.WorkerPool.new(http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: MCP_WORKERS + MCP_QUEUE },
         workers: MCP_WORKERS,
+        max_response_bytes: MCP_REPLY_LIMIT,
     })?
     defer pool.release()
+    let pack_pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: PACK_THREADS + PACK_QUEUE },
+        workers: PACK_THREADS,
+    })?
+    defer pack_pool.release()
     let listener = http.listen_on(http.ANY_ADDR, pack_port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -91,16 +130,12 @@ fn run(token: str) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     let stop: Atomic<bool> = Atomic.new<bool>(false)
     std.sys.Stdio.eprintln("Blood bridge: pack API on $pack_port, MCP on $mcp_port (POST /mcp)")
     scope {
-        let packs = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
-        for _ in 0..PACK_THREADS { packs.push_linear(fork { serve_pack(hub, listener, stop) }) }
-        let fault = serve_mcp(hub, move srv, pool, signals, Access { token: token.clone(), port: mcp_port })
+        let pack = fork { serve_pack(hub, listener, pack_pool, stop) }
+        let fault = serve_mcp(hub, move srv, handle, pool, signals, Access { token: token.clone(), port: mcp_port })
         remove_leftovers(hub)
         stop.store(true, .Release)
-        packs.drain_with { move task =>
-            let said = std.tasks.Task.join_ok(move task)
-            if said.len() > 0 && fault.len() == 0 { fault = said.clone() }
-        }
-        fault
+        let said = pack.join_ok()
+        if fault.len() == 0 { said } else { fault }
     }
 }
 
