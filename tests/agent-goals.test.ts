@@ -6,6 +6,9 @@ import {
   goalToolSchema,
 } from "../src/controller/goals.js";
 import { planBehavior, behaviorSchema } from "../src/controller/behavior.js";
+import { PackTaskError } from "../src/transport/pack-errors.js";
+import type { GoalRun } from "../src/controller/goal-kind.js";
+import { revoke, runSessions } from "../src/controller/persistent.js";
 import { AgentService } from "../src/agent/service.js";
 import { agentContext, type AgentContext } from "../src/agent/context.js";
 import type {
@@ -95,11 +98,18 @@ function harness(provider?: DecisionProvider, nativeEvents = false) {
         }
       : {}),
     isConnected: true,
+    silent: false,
     get agentGeneration() {
       return generation;
     },
     enqueueTask: async (task: Task): Promise<TaskResult> => {
       if (task.type !== "agentOp") throw new Error("unexpected");
+      if (!bridge.isConnected)
+        throw new PackTaskError(
+          "Pack not connected",
+          "not_started",
+          "PACK_NOT_CONNECTED"
+        );
       tasks.push(task);
       const ok = (data: unknown): TaskResult => ({
         id: task.id,
@@ -164,6 +174,7 @@ function harness(provider?: DecisionProvider, nativeEvents = false) {
         return ok(structuredClone(observation.hunt));
       }
       if (task.op === "observe") {
+        if (bridge.silent) return new Promise<never>(() => {});
         await Bun.sleep(delay);
         observation.tick++;
         return ok(structuredClone(observation));
@@ -230,6 +241,7 @@ function harness(provider?: DecisionProvider, nativeEvents = false) {
     observation,
     actions,
     tasks,
+    bridge,
     owner: () => owner,
     notify: (kind: AgentChange["kind"]) =>
       changes.publish({ agent: "a", owner, kind }),
@@ -1209,3 +1221,86 @@ for (const reason of [
     }
   });
 }
+
+for (const goal of [
+  { type: "protect", player: "Guide" },
+  { type: "hunt", players: ["Guide"] },
+]) {
+  for (const [action, state] of [
+    ["pause", "paused"],
+    ["cancel", "cancelled"],
+  ] as const)
+    test(`a ${goal.type} goal is ${state} while the pack is away`, async () => {
+      const h = harness(reassessing());
+      try {
+        const { goal_id } = (await h.start({ goal })).data as GoalStatus;
+        await until(
+          async () => h.tasks,
+          (tasks) => tasks.some((task) => task.op === "observe")
+        );
+        h.bridge.isConnected = false;
+        await h.call({ action, goal_id });
+        expect(await h.status(goal_id)).toMatchObject({ state });
+      } finally {
+        await h.service.stop();
+        await h.agents.stop();
+      }
+    });
+
+  test(`a ${goal.type} goal whose time ends during a look has reached its limit`, async () => {
+    const h = harness(reassessing());
+    h.bridge.silent = true;
+    try {
+      for (let i = 0; i < 3; i++) {
+        const { goal_id } = (
+          await h.start({ goal, limits: { duration_ms: 1000 } })
+        ).data as GoalStatus;
+        const done = await until(
+          () => h.status(goal_id),
+          (s) => !["running", "pausing", "cancelling"].includes(s.state)
+        );
+        expect(done).toMatchObject({ state: "limit", reason: "CONTROL_LIMIT" });
+      }
+    } finally {
+      await h.service.stop();
+      await h.agents.stop();
+    }
+  });
+}
+
+test("a session that ends while the pack is away keeps its actions in the count", async () => {
+  const status = { actions: 0, limits: { max_actions: 3 } };
+  const run = {
+    signal: new AbortController().signal,
+    base: { actions: 0, decisions: 0, tokens: 0 },
+    status: {
+      ...status,
+      expires_at: Date.now() + 60_000,
+      reason: "RUNNING",
+    },
+  } as unknown as GoalRun;
+  const seen: number[] = [];
+  const result = await runSessions(run, {
+    persistent: true,
+    unavailable: "UNAVAILABLE",
+    recovering: () => {},
+    settling: "SETTLING",
+    session: async (total) => {
+      seen.push(total.actions);
+      try {
+        return {
+          state: "needs_plan",
+          reason: "SETTLING",
+          actions: 2,
+          decisions: 0,
+          inputTokens: 0,
+          elapsedMs: 0,
+        };
+      } finally {
+        await revoke(() => Promise.reject(new Error("Pack not connected")));
+      }
+    },
+  });
+  expect(seen).toEqual([0, 2]);
+  expect(result.actions).toBe(4);
+});
