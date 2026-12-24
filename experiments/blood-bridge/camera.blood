@@ -389,10 +389,17 @@ fn CameraRun.play(r: CameraRun, hub: Shared<Mutex<State>>, c: CameraCall) -> Opt
     .Some(result)
 }
 
-/// The result of a call whose connection ended. Its cameras can no longer be cleared.
-fn CameraRun.cut_short(r: CameraRun, hub: Shared<Mutex<State>>) -> Outcome {
-    let cleanup = r.held(hub).map({ _ => no_pack().nested() })
-    Shared.with_mutex(hub, { mut s => s.release_cameras(r.serial) })
+/// The result of a call whose connection ended or whose client hung up. It still tries to clear its
+/// cameras.
+fn CameraRun.cut_short(r: CameraRun, hub: Shared<Mutex<State>>) -> Outcome needs { std.sys.Clock } {
+    raise_shield(hub)
+    defer lower_shield(hub)
+    let cleanup: Vec<str> = []
+    for name in r.held(hub) {
+        if !r.held(hub).contains(name) { continue }
+        Shared.with_mutex(hub, { mut s => s.release_camera(r.serial, name) })
+        cleanup.push(run_command(hub, clear_command(name)).nested())
+    }
     let result = cancelled("Camera cancelled; cleanup attempted for still-owned targets")
     result.data = "{\"targets\":${names_json(r.targets)},\"cleanup\":[${std.text.join(cleanup, ",")}]}"
     result

@@ -10,13 +10,9 @@ struct Halted { why: str }
 
 // ── Usual states ───────────────────────────────────────────────────────────
 
-/// How many blocks one task may ask about, how many such tasks may wait at once, and how many
-/// answers are kept.
+/// How many blocks one task may ask about, and how many answers are kept.
 const DEFAULTS_BATCH: u64 = 64
-const DEFAULTS_WINDOW: u64 = 4
 const MAX_USUAL_STATES: u64 = 512
-/// How much of [[POLL_BUDGET]] such a task takes.
-const DEFAULTS_COST: u64 = 10
 
 /// The states that a block has unless told otherwise.
 struct UsualStates { block: str, states: Fields }
@@ -36,36 +32,31 @@ fn look_up_defaults(w: Work, hub: Shared<Mutex<State>>, blocks: Vec<str>) -> Map
         }
     })
     let size = if w.features.material_defaults { DEFAULTS_BATCH } else { 1 }
-    let found: Vec<UsualStates> = []
-    let at: u64 = 0
-    while at < missing.len() {
-        // A window at a time. All of it is awaited, even after a failure.
-        let ids: Vec<Result<str, Unconfirmed>> = []
-        let batches: Vec<Vec<str>> = []
-        while ids.len() < DEFAULTS_WINDOW && at < missing.len() {
-            let batch = missing.slice(at, std.num.min(at + size, missing.len()))
-            at += batch.len()
-            let task = defaults_task(batch, w.features.material_defaults)
-            ids.push(try { Result<str, Unconfirmed>.Ok(w.start(hub, task, DEFAULTS_COST)?) } catch { why => .Err(why) })
-            batches.push(move batch)
-        }
-        let problem = ""
-        for i in 0..ids.len() {
-            try {
-                let id = match ids[i] {
-                    .Ok(id) => id.clone(),
-                    .Err(why) => fail why.clone(),
-                }
-                let got = w.finish(hub, id)?
-                let states = read_defaults(got, batches[i], w.features.material_defaults) ?? fail Unconfirmed {
-                    why: "Runtime defaults unavailable for ${std.text.join(batches[i], ", ")}; transformation/checkpoint placement refused"
-                }
-                for k in 0..states.len() { found.push(UsualStates { block: batches[i][k].clone(), states: states[k].clone() }) }
-            } catch { Unconfirmed { why } => if problem.len() == 0 { problem = why.clone() } }
-        }
-        if w.world_changed(hub) { fail Halted { why: WORLD_CHANGED } }
-        if problem.len() > 0 { fail Halted { why: problem } }
+    let batches: Vec<Vec<str>> = []
+    let requests: Vec<Request> = []
+    while batches.len() * size < missing.len() {
+        let at = batches.len() * size
+        let batch = missing.slice(at, std.num.min(at + size, missing.len()))
+        requests.push(Request { task: defaults_task(batch, w.features.material_defaults), permits: 1 })
+        batches.push(move batch)
     }
+    let found: Vec<UsualStates> = []
+    // Of several failures in a window, the first counts.
+    let problem: Option<(u64, str)> = .None
+    let _ = send_reads(hub, w.hub_epoch, requests, false, { i, slot, end =>
+        let why = match end {
+            .Answer(text) => match w.keep_defaults(text, batches[i], mut found) {
+                .Some(why) => why,
+                .None => return Verdict.More,
+            },
+            .Failure(how) => how.why.clone(),
+        }
+        let first = if problem is .Some(known) { slot < known.0 } else { true }
+        if first { problem = .Some((slot, why)) }
+        Verdict.Stop
+    }) catch { WorldChanged {} => fail Halted { why: WORLD_CHANGED } }
+    if w.world_changed(hub) { fail Halted { why: WORLD_CHANGED } }
+    if problem is .Some(first) { fail Halted { why: first.1.clone() } }
     Shared.with_mutex(hub, { mut h =>
         for u in found {
             // Answers from a world that has gone since are used, but not kept.
@@ -77,6 +68,16 @@ fn look_up_defaults(w: Work, hub: Shared<Mutex<State>>, blocks: Vec<str>) -> Map
     })
     for u in move found { known.insert(u.block.clone(), u.states.clone()) }
     known
+}
+
+/// Adds the states in an answer about `batch` to `found`, or says why there are none.
+fn Work.keep_defaults(w: Work, text: str, batch: Vec<str>, mut found: Vec<UsualStates>) -> Option<str> {
+    let got = read_answer("", text) catch { Outcome { message, .. } => return .Some(message) }
+    let states = read_defaults(got, batch, w.features.material_defaults) ?? return .Some(
+        "Runtime defaults unavailable for ${std.text.join(batch, ", ")}; transformation/checkpoint placement refused"
+    )
+    for k in 0..states.len() { found.push(UsualStates { block: batch[k].clone(), states: states[k].clone() }) }
+    .None
 }
 
 fn defaults_task(batch: Vec<str>, together: bool) -> str {

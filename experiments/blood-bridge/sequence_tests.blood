@@ -120,11 +120,11 @@ test "a newer call takes cameras over, and the rest are cleared one by one" {
     assert s.queued() == 0
     s.clear_due_cameras(100)
     s.clear_due_cameras(101)
-    let first = s.take_tasks()
+    let first = task_array(s.take(0))
     assert first.contains(r#"camera \"Ada\" clear"#) && !first.contains("Cy")
     let _ = s.complete(std.json.Cursor.new(first).index(0)?.field("id")?.as_str()?, "{}")
     s.clear_due_cameras(102)
-    assert s.take_tasks().contains(r#"camera \"Cy\" clear"#) && s.held_cameras(old).len() == 0
+    assert task_array(s.take(0)).contains(r#"camera \"Cy\" clear"#) && s.held_cameras(old).len() == 0
     s.disconnect("test")
     assert s.held_cameras(new) == ["Bo"]
 }
@@ -133,8 +133,9 @@ test "an answer that arrived just before the connection ended still counts" {
     let s = State.new("secret", "run")
     s.connected = true
     let ids: Vec<str> = []
-    for _ in 0..3 { ids.push(s.enqueue("\"n\":1", 0)?) }
-    let _ = s.shift(2)
+    for _ in 0..2 { ids.push(s.enqueue("\"n\":1", 0)?) }
+    let _ = task_array(s.take(0))
+    ids.push(s.enqueue("\"n\":1", 0)?)
     let _ = s.complete(ids[0], "done")
     s.disconnect("test")
     let told: Vec<str> = []
@@ -142,7 +143,7 @@ test "an answer that arrived just before the connection ended still counts" {
         told.push(match s.check(id) {
             .Ready(text) => text.clone(),
             .Lost(sent) => "$sent",
-            .Waiting => "waiting",
+            .Waiting | .Refused(_, _) => "waiting",
         })
     }
     assert told == ["done", "true", "false"]

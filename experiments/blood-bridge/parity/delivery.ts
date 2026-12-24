@@ -31,6 +31,16 @@ export function hideReceipts<T extends Json>(value: T, ids: string[]): T {
   return JSON.parse(text) as T;
 }
 
+/** Replaces the port of the bridge's pack where a message names it. Another port stays. */
+export function hidePort<T extends Json>(value: T, packUrl: string): T {
+  const { port } = new URL(packUrl);
+  const text = JSON.stringify(value).replaceAll(
+    `can reach port ${port}.`,
+    "can reach port PACK."
+  );
+  return JSON.parse(text) as T;
+}
+
 /** Shows where two values begin to differ. */
 export function difference(ts: unknown, blood: unknown): string {
   const [a, b] = [ts, blood].map((value) =>

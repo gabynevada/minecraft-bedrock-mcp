@@ -34,7 +34,7 @@ test "one poll takes two full slices, and always at least one task" {
     for _ in 0..3 { let _ = s.enqueue_sized("\"type\":\"blockQueryOp\"", 40, 0)? }
     let _ = s.enqueue_sized("\"type\":\"cmd\"", 500, 0)?
     let taken: Vec<u64> = []
-    for _ in 0..4 { taken.push(std.json.Value.parse(s.take_tasks())?.len()) }
+    for _ in 0..4 { taken.push(std.json.Value.parse(task_array(s.take(0)))?.len()) }
     assert taken == [2, 1, 1, 0]
 }
 
@@ -46,7 +46,7 @@ test "a lost connection fails its tasks, and the same world later removes its ti
     s.disconnect("test")
     assert s.check(task) is .Lost(_) && s.epoch == 1 && s.queued() == 0
     s.register(world_named(.Some("g")), 1, std.time.Timestamp { ns: 0 })
-    let sent = s.take_tasks()
+    let sent = task_array(s.take(0))
     assert sent.contains("tickingarea remove $area") && s.cleaning()
     let id = std.json.Value.parse(sent)?.at(0)?.get("id")?.as_str() ?? ""
     assert !s.complete(id, r#"{"statusCode":0}"#) && !s.cleaning() && s.areas.len() == 0

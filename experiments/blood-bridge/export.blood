@@ -218,7 +218,7 @@ fn observe(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation needs { std
 
 /// The result of reading a structure. `verb` starts the message, and `op` names the operation.
 fn ReadOrder.run(o: ReadOrder, hub: Shared<Mutex<State>>, verb: str, op: str, label: str) -> Outcome needs { std.sys.Clock } {
-    let seen = observe(hub, o.bounds) catch { Halted { why } => return failed("$label$why") }
+    let seen = observe_shared(hub, o.bounds) catch { Halted { why } => return failed("$label$why") }
     let total = seen.volume.indices.len()
     let complete = seen.observed == total
     let rest = if complete { "." } else { "; ${total - seen.observed} unknown cells remain skip." }

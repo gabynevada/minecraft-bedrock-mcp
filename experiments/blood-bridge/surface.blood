@@ -225,13 +225,16 @@ struct Ground {
 
 /// Reads the surface within `bounds`, whose heights do not matter.
 fn read_ground(hub: Shared<Mutex<State>>, bounds: Bounds) -> Ground needs { std.sys.Clock } fails { NotConnected, WorldChanged } {
+    let epoch = connected_epoch(hub)?
+    let size = bounds.size()
+    let room = enter_scan(hub, epoch, (size.x * size.z).to_u64())?
+    defer room.leave(hub)
+    scan_ground(hub, epoch, bounds)?
+}
+
+fn scan_ground(hub: Shared<Mutex<State>>, epoch: u64, bounds: Bounds) -> Ground needs { std.sys.Clock } fails { WorldChanged } {
     let started_ms = wall_ms()
-    let now = std.sys.Clock.now()
-    let (features, epoch) = Shared.with_mutex(hub, { mut h =>
-        h.expire(now)
-        if !h.connected { fail NotConnected {} }
-        (h.features, h.epoch)
-    })
+    let features = Shared.with_mutex(hub, { h => h.features })
     let box = Bounds { min: render.Cell { y: MIN_Y, ..bounds.min }, max: render.Cell { y: MAX_Y, ..bounds.max } }
     let corners = "\"from\":${tall_corner(box.min, MIN_Y)},\"to\":${tall_corner(box.max, MAX_Y)}"
     let on = Reading { epoch, features, box, corners }
@@ -252,7 +255,7 @@ fn read_ground(hub: Shared<Mutex<State>>, bounds: Bounds) -> Ground needs { std.
             } catch { WorldChanged {} => .None }
         })?
     }
-    on.same_world(hub)?
+    on.go_on(hub)?
     let observed = s.grid.known()
     let read_calls = s.read_calls
     Ground { bounds, surface: move s.grid, observed, read_calls, started_ms, done_ms: wall_ms() }

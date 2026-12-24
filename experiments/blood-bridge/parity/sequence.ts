@@ -16,7 +16,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import type { Task } from "../../../src/transport/pack-bridge.js";
-import { hideReceipts, keptResult } from "./delivery.js";
+import { hidePort, hideReceipts, keptResult } from "./delivery.js";
 import { decodePng, option } from "./harness.js";
 import {
   random,
@@ -85,20 +85,6 @@ const KNOWN: Record<
     settle: (ts: Result, blood: Result) => void;
   }
 > = {
-  noPortInMessage: {
-    reason:
-      "Blood's tools do not know the pack port, so a command without a pack says 'this bridge' instead.",
-    parts: ["lost"],
-    applies: (ts) => /can reach port \d+/.test(JSON.stringify(ts.envelope)),
-    settle: (ts) => {
-      ts.envelope = JSON.parse(
-        JSON.stringify(ts.envelope).replace(
-          /can reach port \d+/g,
-          "can reach this bridge"
-        )
-      ) as JsonObject;
-    },
-  },
   stepWording: {
     reason:
       "TypeScript shows zod's list of problems with a step, Blood one sentence. Both must name the same tool, and nothing may have run.",
@@ -286,9 +272,12 @@ async function call(side: Side, c: Case): Promise<Result> {
     assert.deepEqual(images.slice(0, shown.length), shown);
   }
   const settled = (value: JsonObject) =>
-    hideReceipts(
-      settleValues(value, ids, started, jobs) as JsonObject,
-      seen.map(({ task }) => task.id)
+    hidePort(
+      hideReceipts(
+        settleValues(value, ids, started, jobs) as JsonObject,
+        seen.map(({ task }) => task.id)
+      ),
+      side.packUrl
     );
   return {
     ...base,
@@ -1626,7 +1615,7 @@ const offlineCases: Case[] = [
       step("world", { action: "get_time" }, { on_error: "retry" })
     )
   ),
-  fails("sequence", seq(run("say hi")), { known: ["noPortInMessage"] }),
+  fails("sequence", seq(run("say hi"))),
   ...invalid("sequence", { steps: [] }),
 ];
 

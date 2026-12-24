@@ -21,8 +21,8 @@ test "a task goes to the pack once and its answer comes back once" {
     let s = connected()
     let id = s.enqueue("\"type\":\"cmd\",\"cmd\":\"say hi\"", 0)?
     assert id == "run-1"
-    assert s.take_tasks() == r#"[{"id":"run-1","type":"cmd","cmd":"say hi"}]"#
-    assert s.take_tasks() == "[]"
+    assert task_array(s.take(0)) == r#"[{"id":"run-1","type":"cmd","cmd":"say hi"}]"#
+    assert task_array(s.take(0)) == "[]"
     assert s.collect(id) is .None
     assert s.complete(id, r#"{"statusCode":0}"#)
     assert s.collect(id) == .Some(r#"{"statusCode":0}"#)
@@ -32,9 +32,9 @@ test "a task goes to the pack once and its answer comes back once" {
 test "tasks stay in order when more are waiting than one poll takes" {
     let s = connected()
     for i in 0..MAX_TASKS_PER_POLL + 2 { let _ = s.enqueue("\"n\":$i", 0)? }
-    let first = s.take_tasks()
+    let first = task_array(s.take(0))
     assert first.starts_with(r#"[{"id":"run-1","n":0}"#) && first.ends_with(r#""n":19}]"#)
-    assert s.take_tasks() == r#"[{"id":"run-21","n":20},{"id":"run-22","n":21}]"#
+    assert task_array(s.take(0)) == r#"[{"id":"run-21","n":20},{"id":"run-22","n":21}]"#
 }
 
 test "a silent or missing pack refuses work" {
@@ -124,20 +124,21 @@ const READ: str = r#""type":"blockQueryOp","op":"get""#
 priv fn modern() -> State {
     let s = connected()
     s.generation = .Some("g")
+    s.features.first_offer = true
     s
 }
 
 test "an offer holds the leading reads, repeats until confirmed and then is gone" {
     let s = modern()
     for fields in [READ, READ, r#""type":"cmd""#, READ] { let _ = s.enqueue(fields, 0)? }
-    let offer = s.make_offer("run-0") ?? ""
+    let offer = s.make_offer("run-0", 0) ?? ""
     assert offer == "{\"generation\":\"g\",\"dispatchId\":\"run-offer-5\",\"tasks\":[{\"id\":\"run-1\",$READ},{\"id\":\"run-2\",$READ}]}"
     assert s.queued() == 2 && s.open_offer() == .Some(offer)
     s.forget("run-1")
     assert !(s.open_offer() ?? "").contains("run-1\"")
     assert !s.confirm_offer("other") && s.confirm_offer("run-offer-5") && s.open_offer() is .None
     // The command is next, and an offer must not overtake it.
-    assert s.make_offer("") is .None && s.queued() == 2
+    assert s.make_offer("", 0) is .None && s.queued() == 2
 }
 
 test "a result reply carries the next read only when the pack asks" {
@@ -165,9 +166,9 @@ test "revision 2 needs matching limits, and old player lists are ignored" {
     s.register(read_registration(hello)?, 0, std.time.Timestamp { ns: 0 })
     apply_event(mut s, r#"{"type":"playerJoin","playerName":"Ada","rosterRevision":5}"#)?
     apply_event(mut s, r#"{"type":"playerLeave","playerName":"Ada","rosterRevision":5}"#)?
-    apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#)?
+    apply_metrics(mut s, r#"{"players":[],"rosterRevision":4}"#, 0)?
     assert s.players.len() == 1
-    apply_metrics(mut s, r#"{"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#)?
+    apply_metrics(mut s, r#"{"players":[{"name":"Bo","uniqueId":"7"}],"rosterRevision":5}"#, 0)?
     assert s.players == [Player { name: "Bo", id: "7", is_valid: false, is_loaded: false }]
     assert !s.knows(.None) && s.knows(.Some("secret")) && !s.knows(.Some("other"))
 }

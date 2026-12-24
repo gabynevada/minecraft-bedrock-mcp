@@ -18,9 +18,6 @@ const SMALL_WRITE_TEXT: u64 = 512
 const WRITE_BATCH_CELLS: f64 = 32_768.0
 /// A task of small fills takes half of what one poll hands out.
 const SMALL_WRITE_COST: u64 = 40
-const MAX_TASK_BYTES: u64 = 2_097_152
-/// What the ID, which the queue adds, takes in the TypeScript bridge's count of a task's bytes.
-const TASK_ID_BYTES: u64 = 46
 /// How far from the origin most shapes may reach.
 const SHAPE_EDGE: f64 = 30_000_000.0
 const SHAPE_LOW: f64 = -64.0
@@ -95,7 +92,6 @@ fn Work.ask(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> Answe
 
 /// Sends a task, whose reply must be collected with [[Work.finish]].
 fn Work.start(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> str needs { std.sys.Clock } fails { Unconfirmed } {
-    if fields.len() + TASK_ID_BYTES > MAX_TASK_BYTES { fail Unconfirmed { why: "TASK_BYTES_LIMIT" } }
     let now = std.sys.Clock.now()
     try {
         Shared.with_mutex(hub, { mut h =>
@@ -105,7 +101,7 @@ fn Work.start(w: Work, hub: Shared<Mutex<State>>, fields: str, cost: u64) -> str
         })
     } catch {
         NotConnected {} => fail Unconfirmed { why: "Pack not connected" },
-        Busy {} => fail Unconfirmed { why: "BRIDGE_BACKPRESSURE" },
+        Busy {} => fail Unconfirmed { why: BACKPRESSURE },
         Unconfirmed { why } => fail Unconfirmed { why },
     }
 }
@@ -127,11 +123,12 @@ fn is_set(c: std.json.Cursor, key: str) -> bool {
     if member(c, key) is .Some(value) { value.as_bool() ?? false } else { false }
 }
 
+/// Whether the writing must stop, because the connection is over or the client has hung up.
 fn Work.world_changed(w: Work, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     Shared.with_mutex(hub, { mut h =>
         h.expire(now)
-        h.epoch != w.hub_epoch
+        h.epoch != w.hub_epoch || h.is_abandoned()
     })
 }
 
@@ -347,6 +344,9 @@ fn Work.write_batches(w: Work, hub: Shared<Mutex<State>>, guarded: bool, mut a: 
         let end = w.batch_end(start)
         let receipts: Vec<Receipt> = []
         try {
+            // A batch that has left is awaited even without the client.
+            raise_shield(hub)
+            defer lower_shield(hub)
             if w.features.bulk_writes {
                 receipts = w.send_together(hub, start, end, guarded)?
             } else {

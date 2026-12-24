@@ -7,6 +7,8 @@ const LOOK_SCHEMA: str = r#"{"type":"object","$schema":"https://json-schema.org/
 const LOOK_ERROR: str = "Look error: "
 /// How far a player's eyes are above their feet.
 const EYE_HEIGHT: f64 = 1.62
+/// The width of a view of low quality, whose rays leave in two tasks.
+const QUICK_WIDTH: i64 = 96
 /// How far around a free camera chunks are kept loaded.
 const LOAD_RADIUS: f64 = 48.0
 
@@ -91,18 +93,17 @@ fn player_pose(hub: Shared<Mutex<State>>, wanted: Option<str>) -> Pose needs { s
 }
 
 /// Casts the rays, and says plainly what went wrong if that fails.
-fn cast_or_fail(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.ViewFrame needs { std.sys.Clock } fails { Outcome } {
+fn cast_or_fail(hub: Shared<Mutex<State>>, camera: Camera) -> CastView needs { std.sys.Clock } fails { Outcome } {
     cast_view(hub, camera) catch {
         ViewFailed { why } => fail look_failed(why),
         NotConnected {} => fail look_failed("Pack not connected"),
-        Busy {} => fail look_failed("Too many tasks are waiting for the pack. Retry later."),
+        WorldChanged {} => fail look_failed(WORLD_CHANGED),
         NoAnswer { why, .. } => fail look_failed(why),
-        std.json.Bad { .. } => fail look_failed(BAD_RESULT),
     }
 }
 
 /// Casts from a free camera, loading the chunks around it for as long as that takes.
-fn cast_anywhere(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.ViewFrame needs { std.sys.Clock } fails { Outcome } {
+fn cast_anywhere(hub: Shared<Mutex<State>>, camera: Camera, quick: bool) -> CastView needs { std.sys.Clock } fails { Outcome } {
     let reach = std.f64.min(camera.max_distance, LOAD_RADIUS)
     let eye = camera.eye
     let low = Cell {
@@ -117,9 +118,18 @@ fn cast_anywhere(hub: Shared<Mutex<State>>, camera: Camera) -> bridge.render.Vie
     }
     let link = current_link(hub)
     let ground = AreaBox.between(low, high)
-    if ground.is_loaded(hub, link) { return cast_or_fail(hub, camera)? }
+    if quick {
+        // For a few rays, one question less is worth more than knowing first.
+        let guarded = camera.clone()
+        guarded.guard = "\"from\":${low.json()},\"to\":${high.json()}"
+        let view = cast_or_fail(hub, guarded)?
+        if view.ready { return view }
+    } else if ground.is_loaded(hub, link) {
+        return cast_or_fail(hub, camera)?
+    }
+    if link.is_over(hub) { fail look_failed(WORLD_CHANGED) }
     let area = ground.hold(hub, link) catch { WorldChanged {} => fail look_failed(WORLD_CHANGED) }
-    let cast = try { Result<bridge.render.ViewFrame, Outcome>.Ok(cast_or_fail(hub, camera)?) } catch { why => .Err(why) }
+    let cast = try { Result<CastView, Outcome>.Ok(cast_or_fail(hub, camera)?) } catch { why => .Err(why) }
     area.release(hub)
     match move cast {
         .Ok(frame) => frame,
@@ -135,6 +145,7 @@ fn short_id(id: str) -> str { if id.starts_with("minecraft:") { id[10..].clone()
 fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let asked = LookArgs.read(args)?
     need_world(hub, .None)?
+    let features = Shared.with_mutex(hub, { s => s.features })
     // A position wins over a player.
     let pose = if asked.eye is .Some(eye) { Pose { eye } } else { player_pose(hub, asked.player)? }
     let (yaw, tilt): (f64, f64) = if asked.target is .Some(at) { bridge.render.look_angles(pose.eye, at) } else {
@@ -151,8 +162,10 @@ fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Cloc
         width: asked.width
         height: asked.height
         max_distance: asked.distance
+        compact: features.compact
     }
-    let frame = if pose.player.len() > 0 { cast_or_fail(hub, camera)? } else { cast_anywhere(hub, camera)? }
+    let quick = features.guarded_views && asked.width == QUICK_WIDTH && asked.distance <= 16.0
+    let cast = if pose.player.len() > 0 { cast_or_fail(hub, camera)? } else { cast_anywhere(hub, camera, quick)? }
     let heading = bridge.render.facing_name(yaw)
     let lean = bridge.render.js_round(pitch)
     let title = "FIRST-PERSON  FACING $heading"
@@ -165,14 +178,14 @@ fn look(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Cloc
         tan_x
         tan_y: camera.tan_y
         max_distance: asked.distance
-        frame
+        frame: cast.frame
         entities: move crowd.entities
         title: title.clone()
     }
     let view = bridge.render.render_first_person(input)
     let text = look_message(asked, pose, input, view, heading)
     let data = Fields {}
-    data.set("camera", "{\"eye\":{\"x\":${tenth(pose.eye.x)},\"y\":${tenth(pose.eye.y)},\"z\":${tenth(pose.eye.z)}},\"yaw\":${tenth(yaw)},\"pitch\":${tenth(pitch)},\"fov\":${js_number(asked.fov)},\"maxDistance\":${js_number(asked.distance)},\"splitBatches\":0}")
+    data.set("camera", "{\"eye\":{\"x\":${tenth(pose.eye.x)},\"y\":${tenth(pose.eye.y)},\"z\":${tenth(pose.eye.z)}},\"yaw\":${tenth(yaw)},\"pitch\":${tenth(pitch)},\"fov\":${js_number(asked.fov)},\"maxDistance\":${js_number(asked.distance)},\"splitBatches\":${cast.splits}}")
     if view.center is .Some(c) {
         let block: str = std.json.encode(input.frame.palette[c.slot])
         data.set("crosshair", "{\"block\":$block,\"x\":${c.x},\"y\":${c.y},\"z\":${c.z},\"face\":\"${bridge.render.face_name(c.face)}\",\"distance\":${js_number(c.distance)}}")

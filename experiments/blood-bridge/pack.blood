@@ -54,6 +54,8 @@ fn read_features(hello: std.json.Cursor) -> Features {
         guarded_writes: bulk_writes && flag(c, "guardedWrites")
         write_modes: flag(c, "blockWriteModes")
         job_events: flag(c, "agentEvents") && flag(c, "jobEvents")
+        first_offer: flag(c, "initialReadDispatch")
+        guarded_views: flag(c, "guardedViews") && flag(c, "compactReads") && flag(c, "regionReadiness")
     }
 }
 
@@ -142,8 +144,9 @@ fn apply_event(mut s: State, body: [u8]) fails { std.json.Bad } {
 }
 
 /// On revision 2, metrics carry the full player list, which repairs any missed event.
-fn apply_metrics(mut s: State, body: [u8]) fails { std.json.Bad } {
+fn apply_metrics(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
     let metrics = std.json.Cursor.new(body)
+    s.pace.observe(read_ticks(metrics), now)
     if s.generation is .None { return }
     if member(metrics, "players") is .Some(list) { s.see_players(read_players(list)?, roster_of(metrics)) }
 }
@@ -181,13 +184,8 @@ fn poll(hub: Shared<Mutex<State>>, token: Option<str>, seen: str) -> str needs {
             if s.open_offer() is .Some(repeat) {
                 return Turn.Body("{\"tasks\":[],\"connected\":true,\"dispatch\":$repeat}")
             }
-            if s.only_reads() {
-                if s.make_offer("") is .Some(offer) {
-                    return Turn.Body("{\"tasks\":[],\"connected\":true,\"dispatch\":$offer}")
-                }
-            }
             if hold && s.queued() == 0 { return Turn.Wait }
-            Turn.Body("{\"tasks\":${s.take_tasks()},\"connected\":true}")
+            Turn.Body(s.answer_poll(now, token is .Some(_) && s.features.first_offer))
         })
         match turn {
             .Stale => return "{\"tasks\":[],\"connected\":false}",
@@ -224,7 +222,7 @@ fn take_results(hub: Shared<Mutex<State>>, body: [u8], seen: str, wants_more: bo
                 let mine = filed.contains(s.offer_parent())
                 return if mine { Option.Some(repeat.clone()) } else { Option<str>.Some("") }
             }
-            if s.queued() > 0 { return Option.Some(s.make_offer(parent) ?? "") }
+            if s.queued() > 0 { return Option.Some(s.make_offer(parent, started + waited) ?? "") }
             Option<str>.None
         })
         if offer is .Some(text) {
@@ -294,7 +292,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
             }
             let f = r.features
             let extra: str = if r.generation is .Some(_) {
-                ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":true,\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"compactReads\":${f.compact},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"agentEvents\":${f.job_events},\"jobEvents\":${f.job_events}}"
+                ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":${f.first_offer},\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"compactReads\":${f.compact},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"agentEvents\":${f.job_events},\"jobEvents\":${f.job_events}}"
             } else { "" }
             let wall = std.sys.Clock.wall()
             let token = Shared.with_mutex(hub, { mut s =>
@@ -330,7 +328,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
                     if route == 7 { s.last_poll_ns = now }
                     match route {
                         6 => apply_event(mut s, req.body_bytes())?,
-                        7 => apply_metrics(mut s, req.body_bytes())?,
+                        7 => apply_metrics(mut s, req.body_bytes(), now)?,
                         _ => apply_agent_events(mut s, req.body_bytes())?,
                     }
                 })

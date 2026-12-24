@@ -18,7 +18,7 @@ import {
 import { FakePack } from "../../../tests/helpers/fake-pack.js";
 import { FakeWorld, makePlayer } from "../../../tests/helpers/fake-world.js";
 import { startHarness } from "../../../tests/helpers/harness.js";
-import { hideReceipts, keptResult } from "./delivery.js";
+import { hidePort, hideReceipts, keptResult } from "./delivery.js";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type JsonObject = { [key: string]: Json };
@@ -73,17 +73,6 @@ const KNOWN_DIFFERENCES = {
       assert(Math.abs(times[0]! - times[1]!) < 60_000);
       delete a!["connectedAt"];
       delete b!["connectedAt"];
-    },
-  },
-  noPortInMessage: {
-    reason:
-      "Blood's tools do not know the pack port, so execute_command says 'this bridge' instead.",
-    settle: (ts, blood) => {
-      const a = words(ts.envelope?.["message"]);
-      const b = words(blood.envelope?.["message"]);
-      assert.match(a, /port \d+\.$/);
-      assert.equal(a.replace(/port \d+\.$/, "this bridge."), b);
-      blood.envelope!["message"] = a;
     },
   },
   malformedReply: {
@@ -546,7 +535,7 @@ async function call(side: Side, c: Case): Promise<Outcome> {
   assert.equal(result.isError, envelope["success"] !== true);
   const kept = keptResult(envelope);
   if (kept) envelope = await readRetained(side, kept.uri);
-  envelope = hideReceipts(envelope, ids as string[]);
+  envelope = hidePort(hideReceipts(envelope, ids as string[]), side.packUrl);
   hideTimestamp(side, envelope, started);
   // A spawn that was refused before the pack heard of it names a group too.
   const named = (envelope["data"] as JsonObject | undefined)?.["group_id"];
@@ -2853,7 +2842,7 @@ const offlineCases: Case[] = [
   fails("block_query", { op: "get", ...at }),
   fails("block_query", { op: "get_many", locations: [p0] }),
   fails("block_query", { op: "find", from: at, to: at, blockType: "stone" }),
-  fails("execute_command", { command: "say hi" }, { known: "noPortInMessage" }),
+  fails("execute_command", { command: "say hi" }),
   fails("player", { action: "list_all_players" }),
   fails("player", { action: "get_info", player_name: "Gaby" }),
   fails("player", { action: "send_message", message: "hi" }),

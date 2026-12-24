@@ -170,7 +170,7 @@ fn is_controller(name: str) -> bool {
 }
 
 /// Sends every MCP request to a worker, because a tool call waits for the game.
-layer McpRoutes: http.Exchange {
+layer McpRoutes(hub: Shared<Mutex<State>>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "/mcp", 1, http.BodyPlan.Worker {})?
     }
@@ -182,12 +182,19 @@ layer McpRoutes: http.Exchange {
             reply_json(404, "{\"error\":\"Not found\"}")
         })
     }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.body_plan is .Worker { .. } { Shared.with_mutex(hub, { mut s => s.close_request(meta.request_id, reason is .Overflow) }) }
+    }
 }
 
 layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock, std.tasks.Tasks } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if access.refusal(req) is .Some(refused) { return http.Outcome.Reply(refused.clone()) }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let caller = req.header("x-mcp-controller-id") ?? "default"
+        let now = std.sys.Clock.now()
+        if !Shared.with_mutex(hub, { mut s => s.begin_call(meta.request_id, caller, now) }) { return http.Outcome.Abort }
+        defer Shared.with_mutex(hub, { mut s => s.end_call(meta.request_id) })
+        if access.refusal(req) is .Some(refused) { return http.Outcome.Reply(refused.clone()) }
         if !is_controller(caller) { return http.Outcome.Reply(reply_json(400, "{\"error\":\"Invalid controller or profile identity\"}")) }
         let done = answer(hub, req.body_bytes(), caller)
         http.Outcome.Reply(reply_json(done.status, done.body.clone()))
