@@ -721,6 +721,15 @@ export class PackScreenDisplayAdapter implements ScreenDisplay {
 
 // ─── PackScoreboardAdapter ────────────────────────────────────────────────────
 
+/** A name as one word of a command, in quotes if it needs them. */
+const commandWord = (name: string): string =>
+  /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : JSON.stringify(name);
+/** `*` and `@a` stand for several score holders and must stay unquoted. */
+const isSelector = (player: string): boolean =>
+  player === "*" || player.startsWith("@");
+const scoreHolder = (player: string): string =>
+  isSelector(player) ? player : commandWord(player);
+
 export class PackScoreboardAdapter implements Scoreboard {
   constructor(private readonly bridge: PackBridge) {}
 
@@ -740,14 +749,17 @@ export class PackScoreboardAdapter implements Scoreboard {
     id: string,
     displayName?: string
   ): Promise<ScoreboardObjective | null> {
-    const displayArg = displayName !== undefined ? ` "${displayName}"` : "";
-    requireSuccess(await this.cmd(`objectives add ${id} dummy${displayArg}`));
+    const displayArg =
+      displayName !== undefined ? ` ${JSON.stringify(displayName)}` : "";
+    requireSuccess(
+      await this.cmd(`objectives add ${commandWord(id)} dummy${displayArg}`)
+    );
     const obj = { id, displayName: displayName ?? id };
     return { ...obj, toJSON: () => obj };
   }
 
   async removeObjective(id: string): Promise<boolean> {
-    requireSuccess(await this.cmd(`objectives remove ${id}`));
+    requireSuccess(await this.cmd(`objectives remove ${commandWord(id)}`));
     return true;
   }
 
@@ -766,7 +778,9 @@ export class PackScoreboardAdapter implements Scoreboard {
     score: number
   ): Promise<number> {
     requireSuccess(
-      await this.cmd(`players set ${player} ${objectiveId} ${score}`)
+      await this.cmd(
+        `players set ${scoreHolder(player)} ${commandWord(objectiveId)} ${score}`
+      )
     );
     return score;
   }
@@ -775,27 +789,48 @@ export class PackScoreboardAdapter implements Scoreboard {
     player: string,
     objectiveId: string,
     score: number
-  ): Promise<number> {
+  ): Promise<number | undefined> {
     requireSuccess(
-      await this.cmd(`players add ${player} ${objectiveId} ${score}`)
+      await this.cmd(
+        `players add ${scoreHolder(player)} ${commandWord(objectiveId)} ${score}`
+      )
     );
-    return score;
+    return this.scoreAfter(player, objectiveId);
   }
 
   async removeScore(
     player: string,
     objectiveId: string,
     score: number
-  ): Promise<number> {
+  ): Promise<number | undefined> {
     requireSuccess(
-      await this.cmd(`players remove ${player} ${objectiveId} ${score}`)
+      await this.cmd(
+        `players remove ${scoreHolder(player)} ${commandWord(objectiveId)} ${score}`
+      )
     );
-    return 0;
+    return this.scoreAfter(player, objectiveId);
+  }
+
+  /** The score that a change led to. The change stands even if this fails, and
+   * a selector has no single score. */
+  private async scoreAfter(
+    player: string,
+    objectiveId: string
+  ): Promise<number | undefined> {
+    if (isSelector(player)) return undefined;
+    try {
+      return await this.getScore(player, objectiveId);
+    } catch {
+      return undefined;
+    }
   }
 
   async resetScore(player: string, objectiveId?: string): Promise<void> {
-    const objArg = objectiveId !== undefined ? ` ${objectiveId}` : "";
-    requireSuccess(await this.cmd(`players reset ${player}${objArg}`));
+    const objArg =
+      objectiveId !== undefined ? ` ${commandWord(objectiveId)}` : "";
+    requireSuccess(
+      await this.cmd(`players reset ${scoreHolder(player)}${objArg}`)
+    );
   }
 
   async setDisplay(
@@ -804,7 +839,8 @@ export class PackScoreboardAdapter implements Scoreboard {
     sortOrder?: { toString(): string }
   ): Promise<void> {
     const slot = String(displaySlot);
-    const objArg = objectiveId !== undefined ? ` ${objectiveId}` : "";
+    const objArg =
+      objectiveId !== undefined ? ` ${commandWord(objectiveId)}` : "";
     const sortArg = sortOrder !== undefined ? ` ${String(sortOrder)}` : "";
     requireSuccess(
       await this.cmd(`objectives setdisplay ${slot}${objArg}${sortArg}`)
