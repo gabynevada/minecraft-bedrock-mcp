@@ -183,10 +183,13 @@ export class BuildSphereTool extends BuildingTool {
       };
 
       // Validate Y coordinates
-      if (center.y - radius < -64 || center.y + radius > 320) {
+      if (
+        center.y - Math.floor(radius) < -64 ||
+        center.y + Math.floor(radius) > 319
+      ) {
         return {
           success: false,
-          message: "Sphere extends beyond valid Y coordinates (-64 to 320)",
+          message: "Sphere extends beyond valid Y coordinates (-64 to 319)",
         };
       }
 

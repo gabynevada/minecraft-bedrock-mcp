@@ -13,7 +13,8 @@ import { Position } from "../block-optimizer.js";
  * @param turns Number of turns of the helix
  * @param axis Axis direction of the helix
  * @param direction Side of the axis to which the helix grows
- * @param mirrored Whether to turn the other way; growing the other way does not mirror it
+ * @param handedness Handedness of the screw. A right-handed one turns
+ *   counter-clockwise, seen from the end it grows towards.
  * @returns Array of coordinates that make up the helix
  */
 export function calculateHelixPositions(
@@ -23,7 +24,7 @@ export function calculateHelixPositions(
   turns: number,
   axis: "x" | "y" | "z" = "y",
   direction: "positive" | "negative" = "positive",
-  mirrored: boolean = false
+  handedness: "right" | "left" = "left"
 ): Position[] {
   const positionSet = new Set<string>();
   const positions: Position[] = [];
@@ -37,8 +38,10 @@ export function calculateHelixPositions(
   const steps = Math.max(height * 2, Math.round(helixLength)); // Density that preserves continuity
 
   const growth = direction === "positive" ? height : -height;
-  // Growing the other way mirrors the helix, so turn it the other way too.
-  const spin = mirrored === (direction === "positive") ? -1 : 1;
+  // Turning from cosine to sine is right-handed along +x and +z, and left-handed
+  // along +y. Growing the other way swaps the hands.
+  const turnsRight = (axis !== "y") === (direction === "positive");
+  const spin = turnsRight === (handedness === "right") ? 1 : -1;
 
   for (let i = 0; i <= steps; i++) {
     const progress = i / steps;

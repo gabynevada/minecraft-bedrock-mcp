@@ -11,7 +11,7 @@ export const WORLD_BOUNDS = {
   X_MIN: -30000000,
   X_MAX: 30000000,
   Y_MIN: -64,
-  Y_MAX: 320,
+  Y_MAX: 319,
   Z_MIN: -30000000,
   Z_MAX: 30000000,
 } as const;
