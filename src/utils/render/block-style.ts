@@ -422,7 +422,6 @@ function woodFamily(b: string): RGB | null {
   return null;
 }
 
-/** Look up a block's base material after stripping a shape suffix. */
 /** Own entries only: `constructor` and the like are not colors. */
 function exactColor(name: string): RGB | undefined {
   return Object.prototype.hasOwnProperty.call(EXACT, name)
@@ -430,6 +429,7 @@ function exactColor(name: string): RGB | undefined {
     : undefined;
 }
 
+/** Look up a block's base material after stripping a shape suffix. */
 function variantBase(b: string): RGB | null {
   if (!VARIANT_RE.test(b)) return null;
   const base = b.replace(VARIANT_RE, "");

@@ -114,6 +114,12 @@ function entitySummary(entities: SceneEntity[]): string {
   );
 }
 
+/** Checked before a volume is read, because its snapshot can push out an older one. */
+function checkCut({ min, max }: Bounds3, cut: number | undefined): void {
+  if (cut !== undefined && (cut < min.y || cut > max.y))
+    throw new Error("cut_y must be within the observed volume.");
+}
+
 /** Decision-oriented observations; exact readback/export belongs to other tools. */
 export class ScanTool extends BaseTool {
   readonly name = "scan";
@@ -224,10 +230,9 @@ export class ScanTool extends BaseTool {
       let historical = false;
       const warnings: string[] = [];
       if ("bounds" in args) {
-        const observation = await readPackedVolume(
-          world,
-          validateBounds3(args.bounds)
-        );
+        const bounds = validateBounds3(args.bounds);
+        checkCut(bounds, args.render?.cut_y);
+        const observation = await readPackedVolume(world, bounds);
         this.current(world, generation);
         snapshot = this.snapshots.put(owner(), observation);
         snapshot.scene = await this.scene(world, observation);
@@ -253,6 +258,7 @@ export class ScanTool extends BaseTool {
             warnings.push(
               "The candidate touched the survey boundary; its full horizontal extent is unknown."
             );
+          checkCut(bounds, args.render?.cut_y);
           const observation = await readPackedVolume(world, bounds);
           this.current(world, generation);
           snapshot = this.snapshots.put(owner(), observation);
@@ -460,8 +466,7 @@ export class ScanTool extends BaseTool {
       entities,
     };
     const cut = args.render?.cut_y;
-    if (cut !== undefined && (cut < min.y || cut > max.y))
-      throw new Error("cut_y must be within the observed volume.");
+    checkCut({ min, max }, cut);
     if (args.render?.format === "text" || args.render?.format === "plans") {
       const output = renderVolume({
         origin: min,
