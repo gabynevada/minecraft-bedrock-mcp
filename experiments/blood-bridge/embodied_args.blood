@@ -1,0 +1,235 @@
+/// The arguments of the `embodied_agent` tool, checked as in `src/tools/core/embodied-agent.ts`, and the
+/// plan that they describe, from `embodiedPlanOptions` in `src/controller/embodied/skills.ts`.
+namespace bridge.embodied
+
+pub const EMBODIED_DESCRIPTION: str = "Admin only. Run bounded autonomous survival players through first-person controls. Jev requests may incur charges. create takes name and launches a player. start attaches to an available character by agent_id. Pass intent for adaptive play (e.g. follow a group, find a named player, gather, craft or build). Use mode role with an intent for ongoing play until stopped or limited. Default task mode can finish early. Optional players lists exact names. permissions controls mining, building, chat and mob self-defense. For adaptive play, permissions.doors enables opening doors and gates. permissions.interact also enables controls, containers and passive entities. Optional vision: auto sends occasional first-person schematic images to Jev. Both interaction and images default off. An explicit objective selects a fixed plan. Actions intent and objective replace the plan and reset limits and permissions. Pass plan fields directly, use request_id for retries and check status for completion. Defaults are survive, 60s, 64 task actions (roles budget three actions per second of duration) and 64 model calls. Mining, building and cooperation require opt-in. Shelter requires allow_building. list shows supervised players. Use agent_id for status, observe (first-person), pause, resume, stop (keep character) and remove (delete character)."
+
+pub const EMBODIED_SCHEMA: str = r##"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","oneOf":[{"type":"object","properties":{"mode":{"$ref":"#/$defs/__schema0"},"objective":{"$ref":"#/$defs/__schema2"},"intent":{"$ref":"#/$defs/__schema4"},"vision":{"$ref":"#/$defs/__schema6"},"players":{"$ref":"#/$defs/__schema8"},"permissions":{"$ref":"#/$defs/__schema11"},"recipe":{"$ref":"#/$defs/__schema15"},"personality":{"$ref":"#/$defs/__schema16"},"self_defense":{"$ref":"#/$defs/__schema18"},"proactive_reposition":{"$ref":"#/$defs/__schema19"},"allow_doors":{"$ref":"#/$defs/__schema20"},"allow_interact":{"$ref":"#/$defs/__schema21"},"allow_mining":{"$ref":"#/$defs/__schema22"},"allow_building":{"$ref":"#/$defs/__schema23"},"cooperate":{"$ref":"#/$defs/__schema24"},"max_actions":{"$ref":"#/$defs/__schema25"},"max_model_calls":{"$ref":"#/$defs/__schema26"},"duration_ms":{"$ref":"#/$defs/__schema27"},"action":{"type":"string","const":"create"},"name":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"},"request_id":{"$ref":"#/$defs/__schema28"}},"required":["action","name"],"additionalProperties":false},{"type":"object","properties":{"mode":{"$ref":"#/$defs/__schema0"},"objective":{"$ref":"#/$defs/__schema2"},"intent":{"$ref":"#/$defs/__schema4"},"vision":{"$ref":"#/$defs/__schema6"},"players":{"$ref":"#/$defs/__schema8"},"permissions":{"$ref":"#/$defs/__schema11"},"recipe":{"$ref":"#/$defs/__schema15"},"personality":{"$ref":"#/$defs/__schema16"},"self_defense":{"$ref":"#/$defs/__schema18"},"proactive_reposition":{"$ref":"#/$defs/__schema19"},"allow_doors":{"$ref":"#/$defs/__schema20"},"allow_interact":{"$ref":"#/$defs/__schema21"},"allow_mining":{"$ref":"#/$defs/__schema22"},"allow_building":{"$ref":"#/$defs/__schema23"},"cooperate":{"$ref":"#/$defs/__schema24"},"max_actions":{"$ref":"#/$defs/__schema25"},"max_model_calls":{"$ref":"#/$defs/__schema26"},"duration_ms":{"$ref":"#/$defs/__schema27"},"action":{"type":"string","const":"start"},"agent_id":{"$ref":"#/$defs/__schema29"},"request_id":{"$ref":"#/$defs/__schema28"}},"required":["action","agent_id"],"additionalProperties":false},{"type":"object","properties":{"mode":{"$ref":"#/$defs/__schema0"},"objective":{"$ref":"#/$defs/__schema3"},"intent":{"$ref":"#/$defs/__schema4"},"vision":{"$ref":"#/$defs/__schema6"},"players":{"$ref":"#/$defs/__schema8"},"permissions":{"$ref":"#/$defs/__schema11"},"recipe":{"$ref":"#/$defs/__schema15"},"personality":{"$ref":"#/$defs/__schema16"},"self_defense":{"$ref":"#/$defs/__schema18"},"proactive_reposition":{"$ref":"#/$defs/__schema19"},"allow_doors":{"$ref":"#/$defs/__schema20"},"allow_interact":{"$ref":"#/$defs/__schema21"},"allow_mining":{"$ref":"#/$defs/__schema22"},"allow_building":{"$ref":"#/$defs/__schema23"},"cooperate":{"$ref":"#/$defs/__schema24"},"max_actions":{"$ref":"#/$defs/__schema25"},"max_model_calls":{"$ref":"#/$defs/__schema26"},"duration_ms":{"$ref":"#/$defs/__schema27"},"action":{"type":"string","const":"objective"},"agent_id":{"$ref":"#/$defs/__schema29"},"request_id":{"$ref":"#/$defs/__schema28"}},"required":["objective","action","agent_id"],"additionalProperties":false},{"type":"object","properties":{"mode":{"$ref":"#/$defs/__schema0"},"objective":{"not":{}},"intent":{"$ref":"#/$defs/__schema5"},"vision":{"$ref":"#/$defs/__schema6"},"players":{"$ref":"#/$defs/__schema8"},"permissions":{"$ref":"#/$defs/__schema11"},"recipe":{"$ref":"#/$defs/__schema15"},"personality":{"$ref":"#/$defs/__schema16"},"self_defense":{"$ref":"#/$defs/__schema18"},"proactive_reposition":{"$ref":"#/$defs/__schema19"},"allow_doors":{"$ref":"#/$defs/__schema20"},"allow_interact":{"$ref":"#/$defs/__schema21"},"allow_mining":{"$ref":"#/$defs/__schema22"},"allow_building":{"$ref":"#/$defs/__schema23"},"cooperate":{"$ref":"#/$defs/__schema24"},"max_actions":{"$ref":"#/$defs/__schema25"},"max_model_calls":{"$ref":"#/$defs/__schema26"},"duration_ms":{"$ref":"#/$defs/__schema27"},"action":{"type":"string","const":"intent"},"agent_id":{"$ref":"#/$defs/__schema29"},"request_id":{"$ref":"#/$defs/__schema28"}},"required":["intent","action","agent_id"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"list"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","enum":["status","observe","pause","resume","stop","remove"]},"agent_id":{"$ref":"#/$defs/__schema29"}},"required":["action","agent_id"],"additionalProperties":false}],"$defs":{"__schema0":{"default":"task","description":"Use role for an ongoing intent within this run's budgets. A task can finish early.","$ref":"#/$defs/__schema1"},"__schema1":{"type":"string","enum":["task","role"]},"__schema2":{"$ref":"#/$defs/__schema3"},"__schema3":{"type":"string","enum":["survive","explore","gather","craft","shelter","intent"]},"__schema4":{"$ref":"#/$defs/__schema5"},"__schema5":{"type":"string","minLength":1,"maxLength":300},"__schema6":{"default":"off","description":"Auto sends occasional first-person schematic images to Jev for ambiguous scenes.","$ref":"#/$defs/__schema7"},"__schema7":{"type":"string","enum":["off","auto"]},"__schema8":{"description":"Optional exact visible player names for group following or search, up to eight.","$ref":"#/$defs/__schema9"},"__schema9":{"minItems":1,"maxItems":8,"type":"array","items":{"$ref":"#/$defs/__schema10"}},"__schema10":{"type":"string","minLength":1,"maxLength":40,"pattern":"^[\\p{L}\\p{N} _-]{1,40}$"},"__schema11":{"type":"object","properties":{"doors":{"description":"Operate reachable doors and gates.","$ref":"#/$defs/__schema12"},"interact":{"description":"Also operate switches, containers and interact with supported passive entities.","$ref":"#/$defs/__schema13"},"mining":{"type":"boolean"},"building":{"type":"boolean"},"combat":{"description":"Self-defense against hostile mobs only.","$ref":"#/$defs/__schema14"},"chat":{"type":"boolean"}},"additionalProperties":false},"__schema12":{"type":"boolean"},"__schema13":{"type":"boolean"},"__schema14":{"type":"boolean"},"__schema15":{"default":"oak_planks","type":"string","enum":["oak_planks","stick","crafting_table","torch"]},"__schema16":{"default":{},"type":"object","properties":{"curiosity":{"$ref":"#/$defs/__schema17"},"sociability":{"$ref":"#/$defs/__schema17"},"caution":{"$ref":"#/$defs/__schema17"},"persistence":{"$ref":"#/$defs/__schema17"},"conservation":{"$ref":"#/$defs/__schema17"}},"additionalProperties":false},"__schema17":{"default":0.5,"type":"number","minimum":0,"maximum":1},"__schema18":{"type":"boolean"},"__schema19":{"default":false,"type":"boolean"},"__schema20":{"type":"boolean"},"__schema21":{"type":"boolean"},"__schema22":{"type":"boolean"},"__schema23":{"type":"boolean"},"__schema24":{"type":"boolean"},"__schema25":{"type":"integer","minimum":1,"maximum":10800},"__schema26":{"default":64,"type":"integer","minimum":0,"maximum":1000},"__schema27":{"default":60000,"type":"integer","minimum":100,"maximum":3600000},"__schema28":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,80}$"},"__schema29":{"type":"string","maxLength":80,"pattern":"^agent_[a-z0-9]+_[a-z0-9]+$"}}}"##
+
+/// How the player is inclined, each from 0 to 1.
+@derive(Copy) pub struct Personality { pub curiosity: f64 = 0.5, pub sociability: f64 = 0.5, pub caution: f64 = 0.5, pub persistence: f64 = 0.5, pub conservation: f64 = 0.5 }
+
+/// What a run is for, what it may do and how much it may spend.
+pub struct Plan {
+    /// Whether the intent goes on until the run is stopped or limited.
+    pub is_role: bool = false
+    /// `survive`, `explore`, `gather`, `craft`, `shelter` or `intent`.
+    pub objective: str = "survive"
+    /// Empty if there is none.
+    pub intent: str = ""
+    /// Whether to send pictures.
+    pub sees: bool = false
+    pub players: Option<Vec<str>> = .None
+    pub recipe: str = "oak_planks"
+    pub personality: Personality = Personality {}
+    pub self_defense: bool = true
+    pub proactive: bool = false
+    pub allow_doors: bool = false
+    pub allow_interact: bool = false
+    pub allow_mining: bool = false
+    pub allow_building: bool = false
+    pub cooperate: bool = false
+    pub max_actions: u64 = 64
+    pub max_model_calls: u64 = 64
+    pub duration_ms: f64 = 60000.0
+    /// The plan as JSON, for the status.
+    pub json: str = "{}"
+}
+
+/// A request to the tool. An empty `request_id` means none.
+pub enum EmbodiedRequest {
+    List,
+    Create { name: str, request_id: str, plan: Plan },
+    /// `start`, `objective` or `intent`.
+    Begin { action: str, agent_id: str, request_id: str, plan: Plan },
+    /// `status`, `observe`, `pause`, `resume`, `stop` or `remove`.
+    About { action: str, agent_id: str },
+}
+
+const PLAN_MEMBERS: [str; 18] = ["mode", "objective", "intent", "vision", "players", "permissions", "recipe", "personality", "self_defense", "proactive_reposition", "allow_doors", "allow_interact", "allow_mining", "allow_building", "cooperate", "max_actions", "max_model_calls", "duration_ms"]
+const OBJECTIVES: [str; 6] = ["survive", "explore", "gather", "craft", "shelter", "intent"]
+const MAX_TASK_ACTIONS: i64 = 1000
+const MAX_ROLE_ACTIONS: i64 = 10_800
+
+fn bad(why: str) -> bridge.BadArgs { bridge.BadArgs { why: why.clone() } }
+
+/// The text without the blanks around it. It must have 1 to `most` characters.
+fn trimmed_text(text: str, name: str, most: u64) -> str fails { bridge.BadArgs } {
+    let bare = trimmed(text)
+    if bare.len() == 0 { fail bad("$name: Too small: expected string to have >=1 characters") }
+    if bridge.is_longer(bare, most) { fail bad("$name: Too big: expected string to have <=$most characters") }
+    bare
+}
+
+fn read_names(raw: str) -> Vec<str> fails { bridge.BadArgs } {
+    let given = bridge.goal.read_texts(raw, "players")?
+    if given.len() == 0 || given.len() > 8 { fail bad("players: Invalid input: expected 1 to 8 items") }
+    let out: Vec<str> = []
+    for text in given {
+        let name = trimmed_text(text, "players", 40)?
+        if !is_player_name(name) { fail bad("players: Invalid string: only letters, numbers, spaces, _ and - are allowed") }
+        if out.any({ other => same_name(other, name) }) { fail bad("players: Duplicate player") }
+        out.push(name)
+    }
+    out
+}
+
+fn read_personality(raw: str) -> Personality fails { bridge.BadArgs } {
+    let f = bridge.read_args(raw, "personality")?
+    f.only(["curiosity", "sociability", "caution", "persistence", "conservation"])?
+    Personality {
+        curiosity: f.number("curiosity", 0.0, 1.0)? ?? 0.5
+        sociability: f.number("sociability", 0.0, 1.0)? ?? 0.5
+        caution: f.number("caution", 0.0, 1.0)? ?? 0.5
+        persistence: f.number("persistence", 0.0, 1.0)? ?? 0.5
+        conservation: f.number("conservation", 0.0, 1.0)? ?? 0.5
+    }
+}
+
+pub fn Personality.json(p: Personality) -> str {
+    "{\"curiosity\":${bridge.json_number(p.curiosity)},\"sociability\":${bridge.json_number(p.sociability)},\"caution\":${bridge.json_number(p.caution)},\"persistence\":${bridge.json_number(p.persistence)},\"conservation\":${bridge.json_number(p.conservation)}}"
+}
+
+/// Reads a plan from the members of a request. The caller refuses unknown ones.
+fn read_plan(f: bridge.Fields) -> Plan fails { bridge.BadArgs } {
+    // The members of the plan as TypeScript lists them: first those with a value or a default, and
+    // then what follows from others.
+    let shown = bridge.Fields {}
+    let is_role = f.word("mode", ["task", "role"])? == .Some("role")
+    shown.set("mode", if is_role { "\"role\"" } else { "\"task\"" })
+    let objective = f.word("objective", OBJECTIVES)?
+    if objective is .Some(o) { shown.set_str("objective", o) }
+    let intent: str = if f.text("intent")? is .Some(text) { trimmed_text(text, "intent", 300)? } else { "" }
+    if intent.len() > 0 { shown.set_str("intent", intent) }
+    let sees = f.word("vision", ["off", "auto"])? == .Some("auto")
+    shown.set("vision", if sees { "\"auto\"" } else { "\"off\"" })
+    let players: Option<Vec<str>> = if f.raw("players") is .Some(raw) { .Some(read_names(raw)?) } else { .None }
+    if players is .Some(names) { shown.set("players", bridge.goal.texts_json(names)) }
+    let may = bridge.Fields {}
+    let has_permissions = f.raw("permissions") is .Some(_)
+    if f.raw("permissions") is .Some(raw) {
+        may = bridge.read_args(raw, "permissions")?
+        may.only(["doors", "interact", "mining", "building", "combat", "chat"])?
+    }
+    let recipe = f.word("recipe", ["oak_planks", "stick", "crafting_table", "torch"])? ?? "oak_planks"
+    shown.set_str("recipe", recipe)
+    let personality = read_personality(f.raw("personality") ?? "{}")?
+    shown.set("personality", personality.json())
+    let flags: Vec<Option<bool>> = []
+    for name in ["self_defense", "allow_doors", "allow_interact", "allow_mining", "allow_building", "cooperate"] { flags.push(f.flag(name)?) }
+    let proactive = f.flag("proactive_reposition")? ?? false
+    if flags[0] is .Some(on) { shown.set("self_defense", "$on") }
+    shown.set("proactive_reposition", "$proactive")
+    for i in 1..6u64 { if flags[i] is .Some(on) { shown.set(["", "allow_doors", "allow_interact", "allow_mining", "allow_building", "cooperate"][i], "$on") } }
+    let most = f.whole("max_actions", 1, MAX_ROLE_ACTIONS)?
+    if most is .Some(n) { shown.set("max_actions", "$n") }
+    let calls = f.whole("max_model_calls", 0, 1000)? ?? 64
+    shown.set("max_model_calls", "$calls")
+    let ms = f.whole("duration_ms", 100, 3_600_000)? ?? 60_000
+    shown.set("duration_ms", "$ms")
+
+    let adaptive = objective is .None || objective == .Some("intent")
+    if is_role && (intent.len() == 0 || !adaptive) { fail bad("A role requires an intent and cannot use a fixed objective") }
+    if !is_role && (most ?? 64) > MAX_TASK_ACTIONS { fail bad("Tasks allow at most 1000 actions") }
+    if objective == .Some("intent") && intent.len() == 0 { fail bad("An intent is required") }
+    if players is .Some(_) && (intent.len() == 0 || !adaptive) { fail bad("players requires an intent-driven plan") }
+    if has_permissions && flags.any({ given => given is .Some(_) }) { fail bad("Use permissions or individual permission flags, not both") }
+    let (doors, interact) = (may.flag("doors")?, may.flag("interact")?)
+    let (mining, building) = (may.flag("mining")?, may.flag("building")?)
+    let (combat, chat) = (may.flag("combat")?, may.flag("chat")?)
+    if objective == .Some("shelter") && !(flags[4] ?? false) && !(building ?? false) { fail bad("Shelter requires allow_building") }
+
+    let purpose: str = objective ?? if intent.len() > 0 { "intent" } else { "survive" }
+    let actions = most ?? if is_role { (ms * 3 + 999) / 1000 } else { 64 }
+    let plan = Plan {
+        is_role
+        objective: purpose.clone()
+        intent
+        sees
+        players
+        recipe
+        personality
+        self_defense: combat ?? flags[0] ?? (purpose == "survive" || purpose == "intent")
+        proactive
+        allow_doors: doors ?? flags[1] ?? interact ?? flags[2] ?? false
+        allow_interact: interact ?? flags[2] ?? false
+        allow_mining: mining ?? flags[3] ?? false
+        allow_building: building ?? flags[4] ?? false
+        cooperate: chat ?? flags[5] ?? false
+        max_actions: actions.to_u64()
+        max_model_calls: calls.to_u64()
+        duration_ms: ms.to_f64()
+    }
+    shown.set("max_actions", "$actions")
+    shown.set_str("objective", purpose)
+    shown.set("self_defense", "${plan.self_defense}")
+    shown.set("allow_doors", "${plan.allow_doors}")
+    shown.set("allow_interact", "${plan.allow_interact}")
+    shown.set("allow_mining", "${plan.allow_mining}")
+    shown.set("allow_building", "${plan.allow_building}")
+    shown.set("cooperate", "${plan.cooperate}")
+    plan.json = shown.json()
+    plan
+}
+
+/// Reads a plan that stands alone.
+pub fn Plan.read(json: str) -> Plan fails { bridge.BadArgs } {
+    let f = bridge.read_args(json, "plan")?
+    f.only(PLAN_MEMBERS)?
+    read_plan(f)?
+}
+
+/// `^agent_[a-z0-9]+_[a-z0-9]+$`, up to 80 characters.
+fn read_agent_id(f: bridge.Fields) -> str fails { bridge.BadArgs } {
+    let id = bridge.need(f.text("agent_id")?, "agent_id")?
+    let parts = id.split("_")
+    let fits = id.len() <= 80 && parts.len() == 3 && parts[0] == "agent" && is_low_word(parts[1]) && is_low_word(parts[2])
+    if !fits { fail bad("agent_id: Invalid string: must match pattern /^agent_[a-z0-9]+_[a-z0-9]+$$/") }
+    id
+}
+
+fn is_low_word(text: str) -> bool {
+    for i in 0..text.len() { if !((text.byte(i) >= 'a' && text.byte(i) <= 'z') || bridge.goal.is_digit(text.byte(i))) { return false } }
+    text.len() > 0
+}
+
+fn read_request_id(f: bridge.Fields) -> str fails { bridge.BadArgs } {
+    let id = f.text("request_id")? ?? return ""
+    let fits = id.len() > 0 && id.len() <= 80
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(bridge.goal.is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-') { fits = false }
+    }
+    if !fits { fail bad("request_id: Invalid string: must match pattern /^[A-Za-z0-9_-]{1,80}$$/") }
+    id
+}
+
+/// Reads the arguments of a call.
+pub fn read_embodied_request(args: str) -> EmbodiedRequest fails { bridge.BadArgs } {
+    let f = bridge.read_args(args, "arguments")?
+    let action = bridge.need(f.word("action", ["create", "start", "objective", "intent", "list", "status", "observe", "pause", "resume", "stop", "remove"])?, "action")?
+    if action == "list" {
+        f.only(["action"])?
+        return .List
+    }
+    let begins = bridge.goal.is_among(action, ["start", "objective", "intent"])
+    if action != "create" && !begins {
+        f.only(["action", "agent_id"])?
+        return .About { action: action.clone(), agent_id: read_agent_id(f)? }
+    }
+    let known: Vec<str> = [name.clone() for name in PLAN_MEMBERS]
+    known.push("action")
+    known.push("request_id")
+    known.push(if begins { "agent_id" } else { "name" })
+    f.only(known)?
+    if action == "objective" { let _ = bridge.need(f.raw("objective"), "objective")? }
+    if action == "intent" {
+        let _ = bridge.need(f.raw("intent"), "intent")?
+        if f.raw("objective") is .Some(_) { fail bad("objective: Invalid input: expected never") }
+    }
+    let request_id = read_request_id(f)?
+    if begins { return .Begin { agent_id: read_agent_id(f)?, request_id, plan: read_plan(f)?, action: action.clone() } }
+    let name = bridge.need(f.text("name")?, "name")?
+    if !bridge.goal.is_agent_name(name) { fail bad("name: Invalid string: must match pattern /^[A-Za-z0-9_-]{1,32}$$/") }
+    .Create { name, request_id, plan: read_plan(f)? }
+}

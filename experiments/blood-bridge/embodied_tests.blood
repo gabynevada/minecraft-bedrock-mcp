@@ -1,0 +1,146 @@
+/// Unit tests of the embodied agent. `parity/embodied.ts` compares all of it with the TypeScript
+/// bridge.
+namespace bridge.embodied
+
+/// A player on a level field that looks down a little. `more` replaces what is empty here.
+priv fn test_frame(more: str) -> str {
+    let members = bridge.Fields {}
+    for (name, value) in [("name", "\"Me\""), ("lifecycle", "\"alive\""), ("health", "20"), ("hunger", "20"), ("pitch", "30"), ("on_ground", "true"), ("level_walk_ahead", "true"), ("visible_floor_ahead", "[\"minecraft:stone\"]"), ("action", "null"), ("crosshair", "null"), ("crosshair_entity", "null"), ("blocks", r#"[{"block":"minecraft:stone","face":"Up","step_height":0,"distance":2,"yaw":0,"pitch":8}]"#), ("visible", "[]"), ("events", "[]"), ("cursor", "0"), ("inventory", r#"{"selected_slot":0,"slots":[]}"#)] { members.set(name, value) }
+    members.merge(more) ?? ()
+    members.json()
+}
+
+priv fn test_look(more: str) -> Frame fails { bridge.goal.Fault } { Reply { success: true, data: test_frame(more) }.look()? }
+
+/// What an order asks for, in a few words.
+priv fn test_order(o: Order) -> str {
+    match o {
+        .Nothing => "nothing",
+        .Load => "load",
+        .Look => "look",
+        .Glance { .. } => "glance",
+        .Ask { .. } => "ask",
+        .Act(command) => "act ${command.json()}",
+        .Save(_) => "save",
+        .Park => "park",
+        .End(report) => "end ${report[..std.num.min(report.len(), 46)]}",
+    }
+}
+
+priv fn test_at(ms: f64) -> bridge.goal.Moment { bridge.goal.Moment { wall: 1000000.0 + ms, mono: ms } }
+
+const TEST_ZOMBIE: str = r#"{"visible":[{"type":"zombie","distance":2,"yaw":1,"pitch":0}],"crosshair_entity":{"type":"zombie","distance":2,"in_reach":true}}"#
+
+test "a run looks, asks, checks the scene again, writes the step down and takes it" {
+    let r = Run.new(Plan.read(r#"{"objective":"explore","self_defense":false,"max_actions":1}"#)?, Gear { can_glance: false }, test_at(0.0))
+    assert test_order(r.next(.Start, test_at(0.0), Outside {}).order) == "load"
+    assert test_order(r.next(.Loaded(Memory {}), test_at(1.0), Outside {}).order) == "look"
+    let asked = r.next(.Seen(test_look("{}")?), test_at(50.0), Outside {})
+    let .Ask { ticket, choices, context, .. } = asked.order else { fail fault("something else") }
+    assert [c.key.clone() for c in choices] == ["advance", "inspect", "scan_left", "scan_right", "listen", "request_plan"]
+    assert context.deadline == .Some(1001501.0) && asked.wake_at == .Some(1501.0)
+    assert r.dispatched()
+    let answer = bridge.goal.Decision { choice: "advance", confidence: 0.9, input_tokens: .Some(7.0) }
+    assert test_order(r.next(.Answered { ticket, decision: answer }, test_at(200.0), Outside {}).order) == "look"
+    assert test_order(r.next(.Seen(test_look("{}")?), test_at(250.0), Outside {}).order) == "save"
+    assert test_order(r.next(.Saved, test_at(251.0), Outside {}).order) == r#"act {"tool":"move","args":{"forward":1,"gait":"walk","duration_ms":350}}"#
+    assert test_order(r.next(.Acted(Receipt { result: "completed" }), test_at(700.0), Outside {}).order) == "look"
+    assert test_order(r.next(.Seen(test_look(r#"{"action":{"state":"completed","moved":1}}"#)?), test_at(750.0), Outside {}).order) == "save"
+    let over = r.next(.Saved, test_at(751.0), Outside {})
+    let .End(report) = over.order else { fail fault("something else") }
+    assert report.starts_with(r#"{"state":"limit","reason":"CONTROL_LIMIT","objective":"explore","mode":"task","actions":1,"decisions":1,"model_calls":1"#)
+    assert report.contains(r#""input_tokens":7,"model_calls_without_usage":0"#)
+}
+
+test "a mob in reach is struck without a question, and the next strike waits for its time" {
+    let r = Run.new(Plan.read("{}")?, Gear { has_store: false, can_glance: false }, test_at(0.0))
+    assert test_order(r.next(.Start, test_at(0.0), Outside {}).order) == "look"
+    let strike = r#"act {"tool":"attack","args":{"if_mob":"zombie"}}"#
+    assert test_order(r.next(.Seen(test_look(TEST_ZOMBIE)?), test_at(50.0), Outside {}).order) == strike
+    assert test_order(r.next(.Acted(Receipt { result: "completed" }), test_at(80.0), Outside {}).order) == "look"
+    let waiting = r.next(.Seen(test_look(TEST_ZOMBIE)?), test_at(120.5), Outside {})
+    assert test_order(waiting.order) == "nothing" && waiting.wake_at == .Some(650.5)
+    assert test_order(r.next(.Woke, test_at(650.5), Outside {}).order) == "look"
+    assert test_order(r.next(.Seen(test_look(TEST_ZOMBIE)?), test_at(700.0), Outside {}).order) == strike
+}
+
+test "a question is dropped when the run is paused, and the run then parks and looks afresh" {
+    let r = Run.new(Plan.read("{}")?, Gear { has_store: false, can_glance: false }, test_at(0.0))
+    let _ = r.next(.Start, test_at(0.0), Outside {})
+    assert test_order(r.next(.Seen(test_look("{}")?), test_at(50.0), Outside {}).order) == "ask"
+    let paused = r.next(.Woke, test_at(90.0), Outside { is_paused: true })
+    assert test_order(paused.order) == "park" && paused.drops && paused.wake_at == .Some(60000.0)
+    assert test_order(r.next(.Resumed, test_at(5000.0), Outside {}).order) == "look"
+    assert test_order(r.next(.Unseen("ABORTED"), test_at(5010.0), Outside { is_stopped: true }).order) == r#"end {"state":"cancelled","reason":"CANCELLED","obj"#
+}
+
+test "an action without a receipt ends the run, and the file goes on saying so" {
+    let r = Run.new(Plan.read(r#"{"objective":"explore"}"#)?, Gear { can_glance: false }, test_at(0.0))
+    let old = Memory {}
+    old.record("listen", "unknown", 5.0)
+    let _ = r.next(.Start, test_at(0.0), Outside {})
+    assert test_order(r.next(.Loaded(Memory.read(old.file_text()?)?), test_at(1.0), Outside {}).order) == r#"end {"state":"needs_plan","reason":"RESULT_UNKNOWN"#
+}
+
+test "a pause waits for a safe point, and a run that is over keeps nobody waiting" {
+    let gate = RunPause {}
+    let first = gate.pause()
+    assert !gate.has_parked(first) && gate.pause() == first
+    let parked = gate.park()
+    assert gate.has_parked(first) && !gate.may_leave(parked, false)
+    gate.resume()
+    assert gate.may_leave(parked, false) && !gate.is_requested()
+    let second = gate.pause()
+    gate.finish()
+    assert gate.has_parked(second) && gate.has_parked(gate.pause())
+}
+
+test "a weak player turns away, looks for a way and gives up when it was used up" {
+    let d = Defense.new(false)
+    let weak = test_look(r#"{"health":4,"visible":[{"type":"zombie","distance":3,"yaw":-20}]}"#)?
+    d.observe(weak)
+    let .Some(first) = d.next(weak, Footing {})? else { fail fault("something else") }
+    assert first.skill == "turn_away" && first.command.json() == r#"{"tool":"look","args":{"yaw":160,"pitch":20}}"#
+    d.completed(first.skill, first.command)
+    let free = test_look(r#"{"health":4,"pitch":50}"#)?
+    d.observe(free)
+    let .Some(second) = d.next(free, Footing { is_clear: true })? else { fail fault("something else") }
+    assert second.skill == "retreat"
+    d.failed("look_back")
+    let reason = try { d.next(free, Footing {})? is .None } catch { bridge.goal.Fault { reason } => reason == "RETREAT_BLOCKED" }
+    assert reason
+}
+
+test "names are told apart as JavaScript does it" {
+    assert same_name("ΑΣ", "ας") && same_name("İ", "i̇") && !same_name("ß", "SS")
+    assert mentions("Follow ANN, please", "Ann") && !mentions("Follow Annabel", "Ann") && mentions("ſam", "Sam")
+    assert is_player_name("Bo b_-9") && is_player_name("Ünï") && !is_player_name("a.b") && !is_player_name("")
+}
+
+test "of two players with one name neither is followed" {
+    let f = test_look(r#"{"visible":[{"type":"player","name":"Ann","distance":3,"yaw":0},{"type":"player","name":"ANN","distance":5,"yaw":9},{"type":"player","name":"Bo","distance":5,"yaw":9},{"type":"player","name":"me","distance":5,"yaw":9}]}"#)?
+    assert [p.name.clone() for p in f.players()] == ["Bo"]
+}
+
+test "a damaged memory file is refused, and one from before people were noted is not" {
+    let text = Memory {}.file_text()?
+    assert (Memory.read(text)?).file_text()? == text
+    assert (Memory.read(r#"{"version":1,"episodes":[],"sightings":[],"conversations":[],"experience":[]}"#)?).file_text()? == text
+    for wrong in ["", "{}", "[]", "${text}x", text.replace("1", "2"), text.replace("[]}", "[],\"more\":1}")] { assert (try { Memory.read(wrong)? }) is .Err(_) }
+}
+
+test "the arguments of the tool" {
+    assert read_embodied_request(r#"{"action":"list"}"#)? is .List
+    let .Create { name, plan, .. } = read_embodied_request(r#"{"action":"create","name":"Pip","mode":"role","intent":" follow Ann ","duration_ms":1001}"#)? else { fail fault("something else") }
+    assert name == "Pip" && plan.intent == "follow Ann" && plan.is_role && plan.max_actions == 4 && plan.self_defense
+    for wrong in [r#"{"action":"create"}"#, r#"{"action":"start","agent_id":"x"}"#, r#"{"action":"start","agent_id":"agent_a_b","mode":"role"}"#, r#"{"action":"start","agent_id":"agent_a_b","objective":"shelter"}"#, r#"{"action":"list","name":"Pip"}"#, r#"{"action":"intent","agent_id":"agent_a_b"}"#] { assert (try { read_embodied_request(wrong)? is .List }) is .Err(_) }
+}
+
+test "only a whole PNG of a fitting size is sent" {
+    let bytes: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 1, 0x40, 0, 0, 1, 0x40]
+    for _ in 0..30u64 { bytes.push(7) }
+    for b in [0u8, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82] { bytes.push(b) }
+    assert is_usable_picture(std.enc.base64_str(bytes, .Standard))
+    bytes[18] = 9
+    assert !is_usable_picture(std.enc.base64_str(bytes, .Standard)) && !is_usable_picture("") && !is_usable_picture("AAAA")
+}

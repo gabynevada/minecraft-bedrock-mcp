@@ -1,0 +1,223 @@
+/// Staying with other players and finding them again: `src/controller/embodied/social.ts`.
+namespace bridge.embodied
+
+/// A player in sight whose name is clear.
+pub struct Person { pub name: str = "", pub distance: f64 = 0.0, pub yaw: f64 = 0.0, pub pitch: Option<f64> = .None }
+
+/// The other players in sight. Of two with the same name neither counts.
+pub fn Frame.players(f: Frame) -> Vec<Person> {
+    let all: Vec<Person> = []
+    let keys: Vec<Vec<u32>> = []
+    let own = small_letters(f.name)
+    for e in f.visible {
+        if e.kind != "player" && e.kind != "minecraft:player" { continue }
+        let .Some(name) = e.name else { continue }
+        if !is_player_name(name) { continue }
+        let key = small_letters(name)
+        if key == own { continue }
+        keys.push(move key)
+        all.push(Person { name: name.clone(), distance: e.distance, yaw: e.yaw, pitch: e.pitch })
+    }
+    let out: Vec<Person> = []
+    for i in 0..all.len() {
+        let p = all[i]
+        let same = 0u64
+        for key in keys { if key == keys[i] { same += 1 } }
+        if same == 1 { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn Frame.sees_hazard(f: Frame) -> bool { f.blocks.any({ b => b.distance < 5.0 && bridge.goal.is_among(b.kind, ["minecraft:lava", "minecraft:fire", "minecraft:soul_fire", "minecraft:magma", "minecraft:powder_snow"]) }) }
+
+/// Where a companion was last seen. A hint for a turn, never a reason to move.
+pub struct Bearing { pub name: str, pub yaw: f64, pub at: f64 }
+
+/// Standing next to companions, and the side to glance at next.
+@derive(Copy) pub struct Idle { pub since: f64, pub side: f64 }
+
+pub struct Social {
+    pub group: Option<Vec<str>> = .None
+    pub bearing: Option<Bearing> = .None
+    pub scans: u64 = 0
+    pub idle: Option<Idle> = .None
+    pub has_inspected: bool = false
+    pub is_stalled: bool = false
+    /// The side of a way around, -1 or 1, or 0 for none.
+    pub detour: f64 = 0.0
+    pub return_yaw: Option<f64> = .None
+}
+
+const IDLE_MS: f64 = 5000.0
+const CALL_OUT: str = "Can someone in my group call out?"
+const HERE: str = "I'm here. Look for me nearby."
+
+fn names_have(names: Vec<str>, name: str) -> bool { names.any({ n => same_name(n, name) }) }
+
+/// The pitch for following. Only what is seen now allows a step. If a glance down shows a safe one, it
+/// is taken before the view goes up again, because the player would otherwise look up and down forever.
+fn follow_pitch(f: Frame, group: Vec<Person>, far: bool, state: Social, unsure: Unsure) -> f64 {
+    let faces = [if e.pitch is .Some(p) { f.pitch + p } else { 0.0 } for e in group]
+    if !far {
+        let sum = 0.0
+        for p in faces { sum += p }
+        return sum / faces.len().to_f64()
+    }
+    if state.has_inspected && !unsure.is_so { return f.pitch }
+    if f.blocks.any({ b => b.kind.ends_with("_door") && b.distance < 2.5 && b.yaw.abs() < 25.0 }) { return if f.passage_turn() is .Some(_) { f.pitch } else { bridge.goal.most(28.0, f.pitch) } }
+    if f.is_level { return 0.0 }
+    if f.blocks.any({ b => b.face == "Up" && (b.step_height ?? 0.0) < -0.6 && b.distance < 3.5 && b.yaw.abs() < 25.0 }) {
+        let lowest = std.f64.INFINITY
+        for p in faces { lowest = bridge.goal.least(lowest, p) }
+        return bridge.goal.most(0.0, bridge.goal.least(38.0, lowest + 23.5))
+    }
+    if unsure.is_so && !f.sees_hazard() { return bridge.goal.most(f.pitch, 21.0) }
+    f.pitch
+}
+
+/// Whether the way ahead has to be looked at before a step.
+@derive(Copy) struct Unsure { is_so: bool }
+
+/// A glance to the side while standing with the group, or 0.
+fn idle_glance(state: Social, f: Frame, group: Vec<Person>, now: f64) -> f64 {
+    let .Some(idle) = state.idle else { return 0.0 }
+    if now - idle.since < IDLE_MS || f.sees_hazard() || f.visible.any({ e => e.distance <= 8.0 && e.kind != "player" && e.kind != "item" }) { return 0.0 }
+    let yaw = idle.side * 16.0
+    if group.all({ e => (e.yaw - yaw).abs() < 34.0 }) { yaw } else { 0.0 }
+}
+
+/// What the choices about companions rest on, apart from the plan and the frame.
+@derive(Copy) struct Company { answered: f64 = 0.0, now: f64 = 0.0, can_chat: bool = false, is_clear: bool = false }
+
+/// The names from the intent that the player sees or remembers, in small letters and at most 8.
+fn names_in_intent(plan: Plan, people: Vec<Person>, memory: Memory) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let known = [e.name.clone() for e in people]
+    for e in memory.people { known.push(e.name.clone()) }
+    for name in known {
+        if out.len() == 8 { break }
+        let key = small_letters(name)
+        if !out.contains(key) && mentions(plan.intent, name) { out.push(move key) }
+    }
+    out
+}
+
+/// The offers about companions. `step` is one careful step forward.
+fn social_choices(plan: Plan, f: Frame, state: Social, memory: Memory, c: Company, step: Command) -> Offers {
+    let out = Offers {}
+    let people = f.players()
+    // The members in small letters. Without any the group is whoever is in sight.
+    let named: Vec<Vec<u32>> = if plan.players is .Some(names) { [small_letters(n) for n in names] } else { names_in_intent(plan, people, memory) }
+    let roster: Option<Vec<Vec<u32>>> = if named.len() > 0 { .Some(named.clone()) } else if state.group is .Some(names) { .Some([small_letters(n) for n in names]) } else { .None }
+    let group: Vec<Person> = []
+    for e in people { if if roster is .Some(keys) { keys.contains(small_letters(e.name)) } else { people.len() >= 2 } { group.push(e.clone()) } }
+    group.sort_by({ a, b => bridge.goal.by_number(a.distance, b.distance) })
+    group.truncate(8)
+    let targets = [e.name.clone() for e in group]
+    targets.sort_by({ a, b => by_units(a, b) })
+    if group.len() > 0 {
+        follow_group(mut out, plan, f, state, group, targets, c, step)
+        if plan.is_role && c.can_chat && roster is .Some(_) && f.sees_hazard() && !memory.episodes.any({ e => e.skill == "warn_group" && c.now - e.at < 60000.0 }) {
+            out.put(Skill { id: "warn_group", targets: .Some(targets.clone()), description: "Warn visible companions about the hazard you can see nearby.", command: .Chat("Watch your step. I see dangerous terrain near me.") })
+        }
+        if !plan.is_role && named.len() == 1 && group.len() == 1 {
+            out.put(Skill { id: "confirm_found", targets: .Some(targets.clone()), description: "Finish a one-time search for the named player in sight. Do not use for ongoing travel.", command: turn_by(group[0].yaw, 5.0 - f.pitch) })
+            if c.can_chat { out.put(Skill { id: "announce_found", targets: .Some(targets.clone()), description: "Announce finding the named player in sight and finish a one-time search.", command: .Chat("I found ${group[0].name}!") }) }
+        }
+    }
+    let is_short = if roster is .Some(keys) { group.len() < keys.len() } else { true }
+    if is_short {
+        if state.scans < 6 {
+            let yaw = 60.0
+            if state.bearing is .Some(hint) && roster is .Some(keys) {
+                let key = small_letters(hint.name)
+                if c.now - hint.at < 5000.0 && hint.yaw.abs() >= 12.0 && keys.contains(key) && !group.any({ e => small_letters(e.name) == key }) { yaw = hint.yaw }
+            }
+            out.put(Skill { id: "search_players", description: "Search for a missing person. Check the last observed direction or sweep the next sector at eye level.", command: turn_by(yaw, 8.0 - f.pitch) })
+        } else if (f.pitch - 45.0).abs() > 2.0 {
+            out.put(Skill { id: "check_route", description: "Finished a local sweep. Inspect the ground before searching farther.", command: turn_by(0.0, 45.0 - f.pitch) })
+        }
+        if c.can_chat { out.put(Skill { id: "ask_group", description: "Ask nearby companions to call out while searching.", command: .Chat(CALL_OUT.clone()) }) }
+    }
+    if c.can_chat {
+        let own = small_letters(f.name)
+        for e in f.events {
+            if e.kind != "chat" || e.id <= c.answered || e.message != CALL_OUT { continue }
+            let key = small_letters(e.from)
+            if key == own || (roster is .Some(keys) && !keys.contains(key)) { continue }
+            out.put(Skill { id: "signal_group", description: "Reply to a companion calling for the group.", command: .Chat(HERE.clone()) })
+            break
+        }
+    }
+    out
+}
+
+fn follow_group(mut out: Offers, plan: Plan, f: Frame, state: Social, group: Vec<Person>, targets: Vec<str>, c: Company, step: Command) {
+    let sum = 0.0
+    for e in group { sum += e.yaw }
+    let yaw = sum / group.len().to_f64()
+    let far = group.all({ e => e.distance > 4.0 })
+    let is_blocked = f.visible.any({ e => e.distance < 2.5 && e.yaw.abs() < 25.0 && e.kind != "item" })
+    let align = f.passage_turn()
+    let pitch = follow_pitch(f, group, far, state, Unsure { is_so: !c.is_clear && !is_blocked })
+    let glance = if plan.is_role && !far && yaw.abs() <= 6.0 && (f.pitch - pitch).abs() <= 4.0 { idle_glance(state, f, group, c.now) } else { 0.0 }
+    // The turn past an open door, if it has to be made.
+    let straight: Option<f64> = if align is .Some(turn) && far && turn.abs() >= 1.0 && (yaw - turn).abs() < 20.0 { .Some(turn) } else { .None }
+    let slack = if !far { 6.0 } else if align is .Some(_) { 20.0 } else { 10.0 }
+    let is_aiming = straight is .Some(_) || glance != 0.0 || yaw.abs() > slack || (f.pitch - pitch).abs() > 4.0
+    let is_approaching = far && !is_aiming && c.is_clear && !is_blocked
+    // Next to a companion it helps to wait. After one wait at a blocked way the choices to inspect
+    // the way have their turn.
+    if state.is_stalled && far && !is_aiming && !is_approaching { return }
+    let hurries = group.all({ e => e.distance > 9.0 }) && f.can_sprint() && !f.blocks.any({ b => b.face != "Up" && b.distance < 3.5 && b.yaw.abs() < 30.0 }) && !f.visible.any({ e => e.distance < 4.0 && e.yaw.abs() < 30.0 })
+    let command: Command = if is_aiming {
+        turn_by(straight ?? if glance != 0.0 { glance } else { yaw }, pitch - f.pitch)
+    } else if !is_approaching {
+        .Wait { after: f.cursor, ms: 400.0 }
+    } else if hurries {
+        .Move { forward: 1.0, strafe: .None, gait: "sprint", ms: 350.0 }
+    } else { step.clone() }
+    let what = if is_aiming { "Face them and check footing." } else if is_approaching { "Approach one short safe step." } else { "Hold position and keep watch." }
+    out.put(Skill { id: "follow_group", targets: .Some(targets.clone()), description: "Stay with the visible group. $what", command })
+}
+
+/// Keeps track of the search after a skill worked. A direction only lasts over turns that were seen in
+/// this run. What the memory file says never counts as one.
+fn Social.update(mut s: Social, skill: str, command: Command, before: Frame, targets: Option<Vec<str>>, now: f64, plan: Plan) {
+    // A look to the side can find a dead end. The way back stays known even without a step.
+    let inspects = skill == "inspect_left" || skill == "inspect_right"
+    let is_left = skill == "inspect_left"
+    if plan.is_role && inspects { s.return_yaw = .Some(if is_left { 55.0 } else { -55.0 }) } else if skill != "detour" { s.return_yaw = .None }
+    s.detour = if !inspects { 0.0 } else if is_left { -1.0 } else { 1.0 }
+    let moves = command is .Move { .. }
+    if moves || skill == "open_door" { s.is_stalled = false }
+    let follows = skill == "follow_group"
+    let waits = command is .Wait { .. }
+    if follows && waits && targets is .Some(names) && names.len() > 0 { s.is_stalled = names.all({ name => before.visible.any({ e => e.distance > 4.0 && e.name == .Some(name.clone()) }) }) }
+    s.has_inspected = false
+    if command is .Look { pitch, .. } && follows { s.has_inspected = pitch > 0.0 && before.pitch + pitch >= 17.0 }
+    if plan.is_role && follows && waits && !s.is_stalled {
+        if s.idle is .None { s.idle = .Some(Idle { since: now, side: 1.0 }) }
+    } else if s.idle is .Some(idle) && follows && command is .Look { .. } {
+        s.idle = .Some(Idle { since: now, side: if now - idle.since >= IDLE_MS { -idle.side } else { idle.side } })
+    } else { s.idle = .None }
+    if follows && s.group is .None { s.group = targets.clone() }
+    if skill == "search_players" {
+        s.bearing = .None
+        s.scans += 1
+        return
+    }
+    if moves {
+        s.bearing = .None
+        s.scans = 0
+        return
+    }
+    for e in before.players() {
+        let is_ours = if plan.players is .Some(names) { names_have(names, e.name) } else { mentions(plan.intent, e.name) || (s.group is .Some(names) && names.contains(e.name)) }
+        if !is_ours { continue }
+        s.scans = 0
+        s.bearing = .Some(Bearing { name: e.name.clone(), yaw: e.yaw, at: now })
+        break
+    }
+    if command is .Look { yaw, .. } && s.bearing is .Some(b) { s.bearing = .Some(Bearing { name: b.name.clone(), yaw: bridge.goal.wrap(b.yaw - yaw), at: b.at }) }
+}

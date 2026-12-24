@@ -1,0 +1,181 @@
+/// Where the player may step, and what it may operate: `src/controller/embodied/footing.ts` and
+/// `interaction.ts`. Both rest on what is seen right now, never on a remembered place.
+namespace bridge.embodied
+
+/// Something that the player can do next.
+pub struct Skill {
+    pub id: str = ""
+    pub description: str = ""
+    pub command: Command = .Jump
+    /// The players that it is about.
+    pub targets: Option<Vec<str>> = .None
+    /// Whether it opens a way. Only said about interactions.
+    pub passage: Option<bool> = .None
+}
+
+/// What the player can do next, in the order in which it is offered.
+pub struct Offers { pub list: Vec<Skill> = [] }
+
+/// Adds a skill. One of the same name gives up its place to it.
+fn Offers.put(mut o: Offers, move skill: Skill) {
+    if o.list.find_index({ s => s.id == skill.id }) is .Some(i) { o.list[i] = move skill } else { o.list.push(move skill) }
+}
+
+pub fn Offers.get(o: Offers, id: str) -> Option<Skill> {
+    for s in o.list { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+fn Offers.has(o: Offers, id: str) -> bool { o.list.any({ s => s.id == id }) }
+
+fn turn_by(yaw: f64, pitch: f64) -> Command { .Look { yaw, pitch } }
+
+// ── Footing ────────────────────────────────────────────────────────────────
+
+/// A top can carry a player and still be dangerous to stand on.
+fn is_dangerous(block: str) -> bool { ["lava", "water", "fire", "magma", "cactus", "powder_snow", "sweet_berry_bush", "wither_rose"].any({ part => block.contains(part) }) }
+
+fn is_slippery(block: str) -> bool {
+    let is_ice = block == "ice" || block.ends_with(":ice") || block.ends_with("_ice")
+    is_ice || block.contains("slime") || block.contains("honey_block") || block.contains("soul_sand")
+}
+
+/// Whether the floor ahead is whole, seen and good to run on.
+fn Frame.can_sprint(f: Frame) -> bool { f.floor.len() > 0 && f.floor.all({ block => !is_dangerous(block) && !is_slippery(block) }) }
+
+/// How far to turn so that a door that stands open is passed. Its end and its broad side can both be
+/// hit by the view. The end only counts for nothing if there is room beside it and the middle of the
+/// view goes past it to the floor.
+fn Frame.passage_turn(f: Frame) -> Option<f64> {
+    let .Some(hit) = f.crosshair else { return .None }
+    if hit.face != "Up" || (hit.step_height ?? 1.0).abs() > 0.1 { return .None }
+    for b in f.blocks {
+        if b.kind.ends_with("_door") && b.distance < 2.5 && b.distance < hit.distance && b.yaw.abs() < 25.0 && (b.panel_clearance ?? 0.0) >= 0.3 && (b.panel_turn ?? 90.0).abs() <= 15.0 { return b.panel_turn }
+    }
+    .None
+}
+
+fn is_gate_or_door(block: str) -> bool { block.ends_with("_door") || block.ends_with("fence_gate") }
+
+/// Whether an entity is in the way. While following, a player who is far enough ahead is not.
+fn Aimed.is_in_way(e: Aimed, following: bool) -> bool { e.kind != "item" && !(following && e.kind == "player" && !e.in_reach && e.distance >= 3.0) }
+
+/// Whether one short step forward is safe.
+fn Frame.is_clear(f: Frame, following: bool) -> bool {
+    if f.on_ground != .Some(true) { return false }
+    if f.aimed is .Some(e) && e.is_in_way(following) { return false }
+    let reach = 0.0
+    if f.crosshair is .Some(hit) {
+        if hit.distance < 2.5 && is_gate_or_door(hit.kind) { return false }
+        reach = hit.distance
+    }
+    let passage = f.passage_turn()
+    let is_carried = false
+    for b in f.blocks {
+        if b.distance < 4.0 && is_dangerous(b.kind) { return false }
+        let yaw = b.yaw.abs()
+        if b.face != "Up" {
+            if b.distance >= 2.0 || yaw >= 20.0 { continue }
+            if passage is .Some(turn) && turn.abs() < 1.0 && b.kind.ends_with("_door") && (b.panel_turn ?? 90.0).abs() < 1.0 && (b.panel_clearance ?? 0.0) >= 0.3 && b.distance < reach { continue }
+            // Of the nearest block only the front may show. It takes a low top of the same kind, in
+            // line with it, to step closer.
+            if b.face == "Down" || f.pitch + b.pitch < 20.0 || !f.blocks.any({ top => top.is_low_top_of(b) }) { return false }
+            continue
+        }
+        let .Some(rise) = b.step_height else { continue }
+        if yaw >= 25.0 || rise > 0.6 || rise < -1.0 { continue }
+        // Look down at a lower landing before stepping onto it.
+        if rise < -0.6 && (f.pitch < 30.0 || yaw >= 15.0) { continue }
+        if b.distance < 3.5 { is_carried = true }
+    }
+    is_carried
+}
+
+fn Block.is_low_top_of(top: Block, front: Block) -> bool {
+    let rise = top.step_height ?? 0.0
+    top.face == "Up" && top.kind == front.kind && rise > 0.0 && rise <= 0.6 && (top.yaw - front.yaw).abs() < 10.0 && top.distance < 3.5
+}
+
+// ── Operating things ───────────────────────────────────────────────────────
+
+/// Whether the text is letters, digits and underscores, and not empty.
+fn is_word(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(bridge.goal.is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') { return false }
+    }
+    text.len() > 0
+}
+
+/// Whether the text is a word and then this ending.
+fn is_word_with(text: str, ending: str) -> bool { text.ends_with(ending) && is_word(text[..text.len() - ending.len()]) }
+
+/// The name without `minecraft:`, or empty if it has another one before it.
+fn plain_name(block: str) -> str { if block.starts_with("minecraft:") { block[10..].clone() } else { "" } }
+
+fn is_fence_gate(name: str) -> bool { name == "fence_gate" || is_word_with(name, "_fence_gate") }
+
+/// Whether a hand opens it. An iron door takes a switch.
+fn is_hand_door(block: str) -> bool {
+    let name = plain_name(block)
+    name != "iron_door" && (is_word_with(name, "_door") || is_fence_gate(name))
+}
+
+fn is_control(block: str) -> bool {
+    let name = plain_name(block)
+    bridge.goal.is_among(name, ["lever", "chest", "barrel", "crafting_table", "furnace"]) || is_word_with(name, "_button")
+}
+
+fn is_peaceful(kind: str) -> bool { bridge.goal.is_among(kind, ["villager", "villager_v2", "wandering_trader", "cow", "sheep", "pig", "horse", "donkey", "llama", "cat", "wolf"]) }
+
+fn Plan.may_operate(p: Plan, b: Block) -> bool {
+    (p.allow_doors && is_hand_door(b.kind) && b.open == .Some(false) && (b.panel_turn ?? 90.0).abs() > 15.0) || (p.allow_interact && is_control(b.kind))
+}
+
+/// Offers to empty the hand, if the hotbar has room. `passage` says whether that opens a way.
+fn Frame.free_hand(f: Frame, target: str, passage: bool) -> Offers {
+    let out = Offers {}
+    for n in 0..9u64 {
+        let slot = n.to_f64()
+        if f.slots.any({ s => s.slot == slot }) { continue }
+        out.put(Skill { id: "free_hand", passage: .Some(passage), description: "Select an empty hotbar slot now so you can $target on the next step.", command: .Equip { slot, hotbar: .Some(slot) } })
+        break
+    }
+    out
+}
+
+/// What the player can operate now.
+pub fn interaction_choices(plan: Plan, f: Frame) -> Offers {
+    if (!plan.allow_doors && !plan.allow_interact) || f.on_ground != .Some(true) { return Offers {} }
+    let is_empty = !f.slots.any({ s => s.slot == f.selected_slot })
+    let out = Offers {}
+    if f.aimed is .Some(e) {
+        if plan.allow_interact && e.in_reach && is_peaceful(e.kind) {
+            if !is_empty { return f.free_hand("interact with the ${e.kind}", false) }
+            out.put(Skill { id: "interact", description: "Interact once with the visible ${e.kind} using your empty hand if the intent calls for it.", command: .Meet(e.kind.clone()) })
+        }
+        return out
+    }
+    if f.crosshair is .Some(hit) && hit.in_range && plan.may_operate(hit) {
+        let is_way = is_hand_door(hit.kind)
+        if !is_empty { return f.free_hand(if is_way { "open the closed door or gate blocking the path" } else { "operate the ${hit.kind}" }, is_way) }
+        let description = if is_way { "Open the closed door or gate under the crosshair to continue through it." } else { "Operate the targeted ${hit.kind} once if required by the intent. This does not transfer items." }
+        out.put(Skill { id: if is_way { "open_door" } else { "interact" }, passage: .Some(is_way), description, command: .Operate { block: hit.kind.clone(), closed: is_way } })
+        return out
+    }
+    let nearest: Option<u64> = .None
+    for i in 0..f.blocks.len() {
+        let b = f.blocks[i]
+        if b.distance > 4.0 || !plan.may_operate(b) || b.yaw.abs() >= 40.0 { continue }
+        if nearest is .Some(n) && b.yaw.abs() >= f.blocks[n].yaw.abs() { continue }
+        nearest = .Some(i)
+    }
+    if nearest is .Some(n) && (f.blocks[n].yaw.abs() > 1.0 || f.blocks[n].pitch.abs() > 1.0) {
+        let (kind, yaw, pitch) = (f.blocks[n].kind.clone(), f.blocks[n].yaw, f.blocks[n].pitch)
+        out.put(Skill { id: "aim_interaction", passage: .Some(is_hand_door(kind)), description: "Look directly at the visible $kind before interacting. Skip if the passage is already clear.", command: turn_by(yaw, pitch) })
+    } else if f.crosshair is .Some(hit) && plan.allow_doors && hit.in_range && is_hand_door(hit.kind) && hit.open is .None && (hit.panel_turn ?? 90.0).abs() > 15.0 && f.pitch < 70.0 {
+        // From close by, the lower half can be below the view.
+        out.put(Skill { id: "aim_interaction", passage: .Some(true), description: "Look down to check the door state before opening it.", command: turn_by(0.0, bridge.goal.least(70.0 - f.pitch, 35.0)) })
+    }
+    out
+}

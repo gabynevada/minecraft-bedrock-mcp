@@ -1,0 +1,215 @@
+/// An ongoing role: `src/controller/embodied/role.ts`. It keeps what the player is after, never a
+/// command. A remembered player or landmark cannot lead to a step.
+namespace bridge.embodied
+
+/// What a role watches for.
+@derive(Eq) struct Signs {
+    people: str = ""
+    near: bool = false
+    hazard: bool = false
+    door: bool = false
+    health: f64 = 20.0
+    hungry: bool = false
+    danger: bool = false
+    chat: f64 = 0.0
+    oak: bool = false
+}
+
+struct Contact { name: str, distance: f64, change: f64 }
+
+pub struct Role {
+    players: Option<Vec<str>> = .None
+    wants_oak: bool = false
+    /// `accompany`, `watch`, `travel`, `passage`, `recover`, or empty to think again.
+    strategy: str = ""
+    review_at: f64 = 0.0
+    reason: str = "start"
+    recoveries: u64 = 0
+    requests: u64 = 0
+    local_actions: u64 = 0
+    inspected: u64 = 0
+    door_steps: u64 = 0
+    since: f64 = 0.0
+    baseline: Option<Signs> = .None
+    contacts: Vec<Contact> = []
+    lost: Vec<str> = []
+}
+
+pub fn Role.new(plan: Plan) -> Role { Role { players: plan.players.clone(), wants_oak: plan.allow_mining || plan.cooperate } }
+
+pub fn Role.json(r: Role) -> str {
+    let out: str = "{"
+    bridge.goal.add_text(mut out, "strategy", if r.strategy.len() > 0 { r.strategy } else { "reassess" })
+    bridge.goal.add_text(mut out, "review_reason", r.reason)
+    bridge.goal.add(mut out, "recoveries", "${r.recoveries}")
+    bridge.goal.add(mut out, "local_actions", "${r.local_actions}")
+    if r.strategy.len() > 0 { bridge.goal.add_number(mut out, "strategy_started_at", r.since) }
+    bridge.goal.add(mut out, "contacts", bridge.goal.list_json(["{\"name\":${bridge.goal.quote(c.name)},\"distance\":${bridge.json_number(c.distance)},\"change\":${bridge.json_number(c.change)}}" for c in r.contacts]))
+    bridge.goal.add(mut out, "lost_contact", bridge.goal.texts_json(r.lost))
+    "$out}"
+}
+
+fn Role.observe(mut r: Role, f: Frame) {
+    let current = f.players()
+    current.truncate(8)
+    let contacts: Vec<Contact> = []
+    for p in current {
+        let change = 0.0
+        if r.contacts.find_index({ c => c.name == p.name }) is .Some(i) { change = bridge.render.js_round(10.0 * (p.distance - r.contacts[i].distance)) / 10.0 }
+        contacts.push(Contact { name: p.name.clone(), distance: p.distance, change })
+    }
+    for c in r.contacts { r.lost.push(c.name.clone()) }
+    r.lost.retain({ name => !current.any({ p => p.name == name }) })
+    if r.lost.len() > 8 { r.lost.drop_front(r.lost.len() - 8) }
+    r.contacts = contacts
+}
+
+/// Drops what the player is after, so that the next look asks again.
+fn Role.invalidate(mut r: Role, reason: str) {
+    r.strategy = ""
+    r.reason = reason.clone()
+    r.inspected = 0
+    r.baseline = .None
+    if reason == "resume" {
+        r.contacts.clear()
+        r.lost.clear()
+    }
+}
+
+fn Role.is_relevant(r: Role, name: str) -> bool { if r.players is .Some(names) { names_have(names, name) } else { true } }
+
+fn Role.signs(r: Role, f: Frame) -> Signs {
+    let people = f.players().filter({ p => r.is_relevant(p.name) })
+    let names = [p.name.clone() for p in people]
+    names.sort_by({ a, b => by_units(a, b) })
+    let chat = 0.0
+    for e in f.events { if e.kind == "chat" && e.from != f.name && e.id > chat && r.is_relevant(e.from) { chat = e.id } }
+    let faces_door = if f.crosshair is .Some(hit) { hit.open == .Some(false) } else { false }
+    Signs {
+        people: std.text.join(names, "|")
+        near: people.any({ p => p.distance <= 4.0 })
+        hazard: f.sees_hazard()
+        door: faces_door || f.blocks.any({ b => b.open == .Some(false) && b.distance < 3.0 })
+        health: f.health ?? 20.0
+        hungry: (f.hunger ?? 20.0) < 18.0
+        danger: f.has_threat()
+        chat
+        oak: f.blocks.any({ b => b.kind == OAK_LOG })
+    }
+}
+
+/// Whether something happened that can make even a possible command the wrong one.
+fn Role.has_changed(r: Role, before: Frame, after: Frame) -> bool {
+    let (a, b) = (r.signs(before), r.signs(after))
+    a.people != b.people || b.health < a.health || a.hungry != b.hungry || b.chat > a.chat || a.danger != b.danger || (!a.hazard && b.hazard)
+}
+
+/// The decision service chose this skill.
+fn Role.select(mut r: Role, skill: str, f: Frame, now: f64, passage: bool) {
+    r.baseline = .Some(r.signs(f))
+    r.since = now
+    r.door_steps = 0
+    r.review_at = now + 10000.0
+    r.inspected = 0
+    if skill == "request_plan" {
+        r.strategy = "recover"
+        r.recoveries += 1
+        r.reason = "planner_requested"
+        // After two more tries it only waits for something to change. The same question would get the
+        // same answer until the end of the run.
+        r.requests += 1
+        r.review_at = if r.requests >= 3 { std.f64.INFINITY } else { now + 5000.0 * r.requests.to_f64() }
+        return
+    }
+    r.requests = 0
+    if bridge.goal.is_among(skill, ["follow_group", "search_players", "check_route"]) { r.strategy = "accompany" } else if passage { r.strategy = "passage" } else if skill == "advance" { r.strategy = "travel" } else {
+        r.strategy = "watch"
+        if skill != "listen" { r.review_at = now + 5000.0 }
+    }
+}
+
+/// A skill is over that was no reflex.
+fn Role.performed(mut r: Role, skill: str, success: bool) {
+    if skill == "open_door" { r.door_steps = 3 }
+    if success { return }
+    r.recoveries += 1
+    if r.strategy != "accompany" || skill != "follow_group" { r.invalidate("action_failed") }
+}
+
+/// The skill to go on with, if no question is needed. Every new view is weighed again.
+fn Role.next(mut r: Role, f: Frame, social: Social, offers: Offers, now: f64) -> Option<str> {
+    // Without it the player is in the middle of building or looking around something.
+    if !offers.has("listen") { return .None }
+    if !f.has_threat() { for id in ["eat", "prepare_food"] { if offers.has(id) { return .Some(id.clone()) } } }
+    if r.strategy.len() == 0 { return .None }
+    let .Some(base) = r.baseline else { return .None }
+    let seen = r.signs(f)
+    let reason = r.review_reason(base, seen, offers, now)
+    if reason.len() > 0 {
+        r.invalidate(reason)
+        return .None
+    }
+    if r.strategy == "recover" || r.strategy == "watch" { return .Some("listen") }
+    if seen.danger {
+        r.invalidate("danger")
+        return .None
+    }
+    if social.detour != 0.0 && offers.has("detour") { return .Some("detour") }
+    if offers.has("return_route") { return .Some("return_route") }
+    let has_follow = offers.has("follow_group")
+    if r.door_step(base, seen, social, offers) is .Some(id) { return .Some(id) }
+    if r.strategy == "travel" {
+        if offers.has("advance") && !social.is_stalled { return .Some("advance") }
+        r.invalidate("route_blocked")
+        return .None
+    }
+    if r.strategy == "passage" {
+        r.invalidate("passage_checked")
+        return .None
+    }
+    if social.is_stalled && social.detour == 0.0 && r.inspected < 2 {
+        let side = if r.inspected == 0 { "inspect_left" } else { "inspect_right" }
+        if offers.has(side) {
+            r.inspected += 1
+            return .Some(side)
+        }
+    }
+    if social.is_stalled && !has_follow {
+        r.invalidate("route_blocked")
+        return .None
+    }
+    for id in ["follow_group", "search_players", "check_route"] { if offers.has(id) { return .Some(id.clone()) } }
+    r.invalidate("search_exhausted")
+    .None
+}
+
+/// Why to ask again, or empty.
+fn Role.review_reason(r: Role, base: Signs, seen: Signs, offers: Offers, now: f64) -> str {
+    if seen.health < base.health || seen.danger != base.danger || seen.hungry != base.hungry { return "survival_changed" }
+    if (!base.hazard && seen.hazard && offers.has("warn_group")) || seen.chat > base.chat || (!base.oak && seen.oak && r.wants_oak) { return "opportunity" }
+    if (seen.people != base.people || seen.near != base.near) && r.strategy != "accompany" { return "contact_changed" }
+    if r.strategy == "recover" && seen.door != base.door { return "route_changed" }
+    if now >= r.review_at { "periodic" } else { "" }
+}
+
+/// The next step at a door. Only doors can go on without a question. An intent is never carried over to
+/// a switch, a chest or an entity.
+fn Role.door_step(mut r: Role, base: Signs, seen: Signs, social: Social, offers: Offers) -> Option<str> {
+    if r.door_steps >= 3 { return .None }
+    if r.strategy == "accompany" {
+        let follow = offers.get("follow_group")
+        let waits = if follow is .Some(offer) { offer.command is .Wait { .. } } else { false }
+        let is_blocked = social.is_stalled || (waits && !seen.near)
+        // After the first turn of a search a door in view no longer says where the companion went.
+        let is_lost = follow is .None && social.scans == 0 && base.people.len() > 0
+        if !is_blocked && !is_lost { return .None }
+    } else if r.strategy != "passage" { return .None }
+    for id in ["free_hand", "aim_interaction", "open_door"] {
+        let .Some(offer) = offers.get(id) else { continue }
+        if offer.passage != .Some(true) { continue }
+        if offer.command is .Look { yaw, .. } && yaw.abs() > 15.0 { continue }
+        r.door_steps += 1
+        return .Some(id.clone())
+    }
+    .None
+}

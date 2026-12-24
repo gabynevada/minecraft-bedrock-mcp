@@ -142,6 +142,15 @@ A sequence checks every step before it runs the first.
   observations, actions and answers, the tool's arguments and help, and JSON as JavaScript writes it.
 - `jev.blood`, `decision_payload.blood`, `decision_scheduler.blood`: the client of the decision service,
   its size limits, and whose turn it is.
+- `embodied_run.blood`: one run of an embodied agent, step by step. The `embodied_*` files decide, and
+  nothing but `embodied_memory.blood` touches the system.
+- `embodied_skills.blood`, `embodied_moves.blood`, `embodied_social.blood`: what the player may choose
+  from, where it may step, what it may operate, and how it stays with others.
+- `embodied_defense.blood`, `embodied_role.blood`: reflexes, and going on without a new question.
+- `embodied_frame.blood`, `embodied_args.blood`: the answers of the player tools and the commands for
+  them, and the arguments of `embodied_agent` with the plan they describe.
+- `embodied_memory.blood`, `embodied_vision.blood`, `embodied_pause.blood`, `embodied_letters.blood`: the
+  memory file, when a picture helps, pausing, and names as JavaScript compares them.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
 
@@ -406,8 +415,28 @@ nothing before that. It does not check whether a certificate was revoked. Blood'
 and its authors advise against using it in production. That is one more reason not to deploy this
 bridge with a real key.
 
+## Embodied agents
+
+`Run.next` takes what has happened, the time and whether the run is stopped or asked to pause. It says what
+to do next: look, look with a picture, ask, act, save, park or end. It never waits, so its driver can stop
+it at any point. A question and a look can be under way at once. `Run.dispatched` counts a question right
+before it is sent, and `Run.progress_json` says how the run stands. The comments on `Order`, `Event` and
+`Wish` in `embodied_run.blood` are the contract, and `Driver` in `parity/embodied.blood` is a small example.
+
+`bun parity/embodied.ts` compares views, choices, prompts, reflexes, roles, arguments, memory files and
+pictures, some 55,000 times, and 9,000 whole runs, all in 13 seconds. A run has a clock of its own, a small
+random world and a scripted service. A third of the runs end, stop or pause within a millisecond or so of
+something else. Every order has to match in time, content and progress. The script also does what the
+TypeScript tests do, and compares every letter of Unicode. `--part=parts|runs|recorded|pictures|files|tool`
+runs one part, and `--seed=N` changes the random ones. `--part=branches` needs Node, and fails if the
+cases miss a block of the TypeScript sources that is not listed as unreachable. Nothing contacts the real
+service.
+
 ## Known limits
 
+- Half of a surrogate pair in an intent, a name or a chat message becomes U+FFFD. JavaScript keeps it.
+- `MemoryFile.owned`, for a client with a player's token, wants the address as `new URL(address).href` has
+  it. The client itself, `src/controller/embodied/cli.ts`, has no counterpart.
 - Without its 21 tools, the holder of a player's token can do nothing. The policy for it is there.
 - Every call has a thread. On a small machine that allows fewer than `MCP_MAX_IN_FLIGHT`, further calls
   wait for one.
