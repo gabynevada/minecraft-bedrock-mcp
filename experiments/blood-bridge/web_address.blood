@@ -258,8 +258,14 @@ fn read_groups(text: str) -> Vec<u64> fails { BadAddress } {
 fn read_ipv6(text: str) -> str fails { BadAddress } {
     let groups: Vec<u64> = []
     if find_in(text, "::") is .Some(at) {
-        let (front, back) = (read_groups(text[..at])?, read_groups(text[at + 2..])?)
-        if front.len() + back.len() > 7 { fail BadAddress.Invalid }
+        // Bun, which runs the TypeScript bridge, differs from the standard: it ignores one colon at the
+        // end, and refuses `::` for exactly two groups in front of an IPv4 address.
+        let tail: str = text[at + 2..].clone()
+        let is_odd = tail.len() > 1 && tail.ends_with(":") && !tail.contains(".")
+        if is_odd { tail = tail[..tail.len() - 1].clone() }
+        let (front, back) = (read_groups(text[..at])?, read_groups(tail)?)
+        let written = front.len() + back.len()
+        if written > (if is_odd { 6 } else { 7 }) || (written == 6 && tail.contains(".")) { fail BadAddress.Invalid }
         // An IPv4 address can only be the end of the whole.
         if text[..at].contains(".") { fail BadAddress.Invalid }
         groups = front

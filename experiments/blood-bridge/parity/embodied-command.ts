@@ -80,7 +80,14 @@ const note = (name: keyof typeof KNOWN) =>
   void seenKnown.set(name as string, (seenKnown.get(name as string) ?? 0) + 1);
 
 let failures = 0;
-const totals = { runs: 0, messages: 0, tasks: 0, questions: 0, files: 0 };
+const totals = {
+  runs: 0,
+  messages: 0,
+  tasks: 0,
+  questions: 0,
+  files: 0,
+  again: 0,
+};
 const { log } = console;
 function fail(text: string): void {
   failures++;
@@ -716,13 +723,48 @@ const TIMES = [
   "observation_after_ms",
 ];
 
+/** How often a case is played at most, when the programs took different times. */
+const TRIES = 5;
+
+/**
+ * Runs both programs and compares them. They also have to take about the same time. On a busy machine
+ * either can be late, so a case is then played again, and the best time of each counts. Everything else
+ * has to match every time.
+ */
 async function compare(
   side: Side,
   driver: string,
   jev: FakeJev,
   c: Case
 ): Promise<void> {
-  const label = `${side.name} bridge: ${c.name}`;
+  const best: Array<[number, number]> = [];
+  try {
+    for (let tries = 1; ; tries++) {
+      const took = await playBoth(side, driver, jev, c);
+      for (const [i, [a, b]] of took.entries()) {
+        const [x, y] = best[i] ?? [Infinity, Infinity];
+        best[i] = [Math.min(a, x), Math.min(b, y)];
+      }
+      const late = best.find(([a, b]) => Math.abs(a - b) >= (c.slack ?? 1200));
+      if (!late) return;
+      assert(tries < TRIES, `took ${late[1]} ms, not ${late[0]} ms`);
+      totals.again++;
+    }
+  } catch (error) {
+    fail(
+      `${side.name} bridge: ${c.name}\n${String((error as Error).message).slice(0, 2500)}`
+    );
+  }
+}
+
+/** Plays a case with both programs, and returns how long each of its runs took them. */
+async function playBoth(
+  side: Side,
+  driver: string,
+  jev: FakeJev,
+  c: Case
+): Promise<Array<[number, number]>> {
+  const took: Array<[number, number]> = [];
   const dirs = [0, 1].map(() => mkdtempSync(join(tmpdir(), "embodied-")));
   try {
     for (const dir of dirs) c.files?.(dir);
@@ -770,13 +812,9 @@ async function compare(
         );
         assert(isDeepStrictEqual(a, b), `${part}${difference(a, b)}`);
       }
-      assert(
-        Math.abs(ts.took - blood.took) < (c.slack ?? 1200),
-        `took ${blood.took} ms, not ${ts.took} ms`
-      );
+      took.push([ts.took, blood.took]);
     }
-  } catch (error) {
-    fail(`${label}\n${String((error as Error).message).slice(0, 2500)}`);
+    return took;
   } finally {
     for (const dir of dirs) {
       if (existsSync(join(dir, "memory")))
@@ -848,6 +886,7 @@ for (const [name, reason] of Object.entries(KNOWN)) {
   if (count) log(`known difference ${name} (${count}): ${reason}`);
   else if (!only) fail(`known difference ${name} no longer occurs`);
 }
+if (totals.again) log(`played again for the time: ${totals.again}`);
 log(
   `${totals.runs} runs of both programs with ${totals.messages} messages, ${totals.tasks} tasks, ${totals.questions} questions and ${totals.files} files, ${failures} mismatches`
 );

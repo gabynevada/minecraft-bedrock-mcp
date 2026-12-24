@@ -141,6 +141,11 @@ fn agent_execute_looking(hub: Shared<Mutex<State>>, caller: Caller, input: Field
     if is_off { return agent_refused("AGENT_DISABLED: configure MCP_AGENT_MODE=manual") }
     let request = input.clone()
     if !is_among(READING_ACTIONS, action) && request.raw("request_id") is .None { request.set_str("request_id", uuid_from(fresh_bytes(hub))) }
+    let is_noted = Shared.with_mutex(hub, { mut s =>
+        let i = s.this_call() ?? return false
+        s.calls[i].acting = .Some(Acting { caller: caller.clone(), request: request.clone() })
+        true
+    })
     let result = agent_run(hub, caller, request, action, generation, profile, mut sent_ms) catch {
         AgentLost { error, .. } => {
             let data = Fields {}
@@ -150,23 +155,27 @@ fn agent_execute_looking(hub: Shared<Mutex<State>>, caller: Caller, input: Field
             Outcome { success: false, message: "RESULT_UNKNOWN: $error. Query status before retrying.", data: data.json(), code: "TOOL_ERROR", outcome: "unknown", retryable: .Some(false) }
         },
     }
-    if caller.link is .Some(link) && Shared.with_mutex(hub, { s => s.is_over(link.ticket) }) { cancel_action(hub, caller, request) }
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(hub, { mut s =>
+        let is_over = if caller.link is .Some(link) { s.is_over(link.ticket) } else { false }
+        if is_noted && s.this_call() is .Some(i) {
+            // Nothing is left to do if the end of the connection has done it. See [[State.close_request]].
+            if is_over { s.cancel_acting(i, now) } else { s.calls[i].acting = .None }
+        } else if is_over { s.cancel_action(caller, request, now) }
+    })
     result
 }
 
-/// Asks the pack to stop the action of a call whose client is gone. Others in the queue go on.
-fn cancel_action(hub: Shared<Mutex<State>>, caller: Caller, request: Fields) needs { std.sys.Clock } {
+/// Asks the pack to stop an action whose caller is gone.
+fn State.cancel_action(mut s: State, caller: Caller, request: Fields, now: u64) {
     let id = request.raw("request_id") ?? return
     let input = Fields {}
     input.set_str("action", "status")
     if request.raw("agent_id") is .Some(agent) { input.set("agent_id", agent) } else { input.set("agent", request.raw("agent") ?? request.raw("name") ?? return) }
     input.set("action_id", id)
-    let now = std.sys.Clock.now()
-    Shared.with_mutex(hub, { mut s =>
-        // Another world does not know the action.
-        if caller.link is .Some(link) && !link.is_same(s) { return }
-        let _ = s.send_errand_with(caller, "cancel", input, "", now)
-    })
+    // Another world does not know the action.
+    if caller.link is .Some(link) && !link.is_same(s) { return }
+    let _ = s.send_errand_with(caller, "cancel", input, "", now)
 }
 
 fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action: str, generation: str, profile: str, mut sent_ms: u64) -> Outcome needs { std.sys.Clock } fails { AgentLost } {

@@ -289,8 +289,8 @@ badly, 77 calls in 6 seconds, and compares what they send, print and return.
 with a fake decision service: 294 runs of both in 75 seconds. A proxy between them sends signals,
 drops connections and breaks answers at every message. In three scenes the minute of a run ends during a
 look, a question or an action. It compares the messages, the tasks, the
-questions, stdout and the exit status. `--only=TEXT` runs the cases with that name. It needs `blood` in
-the `PATH`. `parity/controller-real.ts` runs nine goals with both programs on a real server. Its first
+questions, stdout and the exit status. A case is played again when the programs took different times, and
+the best time of each counts. `--only=TEXT` runs the cases with that name. It needs `blood` in the `PATH`. `parity/controller-real.ts` runs nine goals with both programs on a real server. Its first
 lines show how.
 
 `bun parity/embodied-command.ts` does the same for `bridge embodied` and `src/controller/embodied/cli.ts`:
@@ -565,7 +565,9 @@ service.
   wait for one.
 - When one answer lets several calls go on, the order of their next tasks is open. JavaScript runs them
   one after the other on its only thread. Here each has its own, and keeping an order would have every
-  call wait for the slowest computation of another.
+  call wait for the slowest computation of another. The same goes for what a call still tidies up after
+  its client has hung up, such as a job or a ticking area, and what that client asks next. Only the action
+  of a player always stops first.
 - JSON may have 128 levels. TypeScript reads deeper requests, which matters only for a value that
   `persistent_data` stores. `std.json.Cursor`, which reads all JSON here, has this limit built in. Only
   `std.json.Doc` can be told another one.

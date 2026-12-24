@@ -32,6 +32,9 @@ test "hosts that are numbers become addresses" {
     assert href_of("http://[0:0:1:0:0:0:0:A]/") == "http://[0:0:1::a]/"
     assert href_of("http://[::ffff:127.0.0.1]/") == "http://[::ffff:7f00:1]/"
     assert href_of("http://[1::2::3]/") == "invalid"
+    // As Bun has it, and not the standard.
+    assert href_of("http://[1:2:3::4:1.2.3.4]/") == "invalid" && href_of("http://[1:2:3:4::5:1.2.3.4]/") == "http://[1:2:3:4:0:5:102:304]/"
+    assert href_of("http://[1::8:]/") == "http://[1::8]/" && href_of("http://[1::2:3:4:5:6:7:]/") == "invalid" && href_of("http://[1:2:]/") == "invalid"
 }
 
 test "what is no address of the web is refused" {

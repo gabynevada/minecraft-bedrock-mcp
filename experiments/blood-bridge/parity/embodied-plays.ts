@@ -123,11 +123,11 @@ export const usual: EmbodiedScene[] = [
   },
   {
     name: "its time ends in a look that confirms an action",
-    plan: { ...EXPLORE, duration_ms: 500 },
+    plan: { ...EXPLORE, duration_ms: 1500 },
     play: {
       reply: (kind, n) =>
         kind === "look" && n === 4
-          ? { before: () => Bun.sleep(900) }
+          ? { before: () => Bun.sleep(2000) }
           : undefined,
     },
     // Its receipt has no view.
