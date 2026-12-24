@@ -1476,6 +1476,14 @@ const PACKS: Array<[string, PairSetup, ((side: AnySide) => void)?]> = [
 
 async function runPart(part: Part, executable: string): Promise<boolean> {
   const started = Date.now();
+  // Only a call may change who owns a player. When a bridge notices a loss by
+  // itself depends on its timer of 3 seconds; agents.ts compares that.
+  const holdLeases = (pair: Pair) => {
+    for (const { pack } of [pair.ts, pair.blood]) {
+      pack.world.renewsAll = true;
+      pack.world.leaseMs = Infinity;
+    }
+  };
   const withPair = async (
     setup: PairSetup,
     work: (pair: Pair) => Promise<void>
@@ -1510,7 +1518,10 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
       });
       break;
     case "control":
-      await withPair({}, (pair) => compare(pair, "control", controlCases()));
+      await withPair({}, async (pair) => {
+        holdLeases(pair);
+        await compare(pair, "control", controlCases());
+      });
       break;
     case "lost":
       await withPair({}, async (pair) => {
@@ -1552,9 +1563,10 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
       await withPair({}, (pair) => compareCrowd(pair, 60));
       break;
     case "random":
-      await withPair({}, (pair) =>
-        compare(pair, "random calls", randomCases(400))
-      );
+      await withPair({}, async (pair) => {
+        holdLeases(pair);
+        await compare(pair, "random calls", randomCases(400));
+      });
       break;
   }
   for (const [name, { reason, parts }] of Object.entries(KNOWN)) {
