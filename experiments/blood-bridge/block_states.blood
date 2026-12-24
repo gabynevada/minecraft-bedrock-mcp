@@ -140,16 +140,17 @@ fn index_in(names: [str], name: str) -> Option<u64> {
     .None
 }
 
-// ── Doors ──────────────────────────────────────────────────────────────────
+// ── Two names for one state ────────────────────────────────────────────────
 
 const CLOCKWISE: [str; 4] = ["north", "east", "south", "west"]
+const FACINGS: [str; 6] = ["down", "up", "north", "south", "west", "east"]
 const CARDINAL: str = "minecraft:cardinal_direction"
 
 fn is_door(block: str) -> bool { block.ends_with("_door") }
 
-/// What each `direction` of a door means. New games also give a cardinal direction, and the usual
-/// pair says which number goes with which.
-fn door_directions(states: Fields) -> Option<Vec<str>> {
+/// What each `direction` of a block means. New games also give a cardinal direction, and any valid
+/// pair says which number goes with which: one more turns clockwise.
+fn direction_names(states: Fields) -> Option<Vec<str>> {
     let direction = state_index(states.raw("direction"), 4)?
     let given = states.raw(CARDINAL)?
     if state_type(given) != 's' { return .None }
@@ -158,7 +159,30 @@ fn door_directions(states: Fields) -> Option<Vec<str>> {
     .Some(Vec.from_fn<str>(4, { i => CLOCKWISE[(offset + i) % 4].clone() }))
 }
 
-/// The usual states with those supplied. Either name for the direction of a door sets the other too.
+/// An old and a new name for one state, with the values that belong together, as JSON text. The game
+/// refuses a block whose two names disagree.
+struct StateAlias { old: str, new: str, pairs: Vec<(str, str)> }
+
+fn StateAlias.numbered(old: str, new: str, names: [str], first: u64) -> StateAlias {
+    let pairs: Vec<(str, str)> = []
+    for i in first..names.len() { pairs.push(("$i", quoted(names[i]))) }
+    StateAlias { old: old.clone(), new: new.clone(), pairs }
+}
+
+/// The aliases among the usual states of a block.
+fn aliases_of(usual: Fields) -> Vec<StateAlias> {
+    let halves: Vec<(str, str)> = [("false", "\"bottom\""), ("true", "\"top\"")]
+    let all: Vec<StateAlias> = [
+        StateAlias { old: "top_slot_bit", new: "minecraft:vertical_half", pairs: move halves },
+        StateAlias.numbered("facing_direction", "minecraft:facing_direction", FACINGS, 0),
+        StateAlias.numbered("facing_direction", CARDINAL, FACINGS, 2),
+        StateAlias.numbered("direction", CARDINAL, direction_names(usual) ?? [], 0),
+    ]
+    all.retain({ a => a.pairs.any({ p => usual.raw(a.old) == .Some(p.0.clone()) && usual.raw(a.new) == .Some(p.1.clone()) }) })
+    all
+}
+
+/// The usual states with those supplied. Either name of a state sets the other too.
 fn merge_states(block: str, usual: Fields, supplied: Fields) -> Fields fails { Halted } {
     for i in 0..supplied.names.len() {
         let name = supplied.names[i]
@@ -169,30 +193,30 @@ fn merge_states(block: str, usual: Fields, supplied: Fields) -> Fields fails { H
     }
     let merged = usual.clone()
     for i in 0..supplied.names.len() { merged.set(supplied.names[i], supplied.values[i]) }
-    if !is_door(block) { return merged }
-    let directions = door_directions(usual) ?? return merged
-    let cardinal = state_text(merged.raw(CARDINAL) ?? "\"\"")
-    let known = index_in(directions, cardinal)
-    let direction = state_index(merged.raw("direction"), 4)
-    if direction is .None || known is .None { fail Halted { why: "Invalid door direction alias on $block" } }
-    let facing = direction ?? 0
-    let by_name = supplied.raw(CARDINAL) is .Some(_)
-    let by_number = supplied.raw("direction") is .Some(_)
-    if by_name && by_number && directions[facing] != cardinal {
-        fail Halted { why: "Conflicting direction and $CARDINAL on $block" }
+    for a in aliases_of(usual) {
+        let given = supplied.raw(a.new)
+        let by_new = given is .Some(_) && supplied.raw(a.old) is .None
+        let key = if by_new { a.new.clone() } else { a.old.clone() }
+        let value = merged.raw(key) ?? ""
+        let i = a.pairs.find_index({ p => value == if by_new { p.1.clone() } else { p.0.clone() } }) ?? fail Halted {
+            why: "Unsupported $key value on $block"
+        }
+        if given is .Some(text) && text != a.pairs[i].1 { fail Halted { why: "Conflicting ${a.old} and ${a.new} on $block" } }
+        merged.set(a.old, a.pairs[i].0)
+        merged.set(a.new, a.pairs[i].1)
     }
-    if by_name && !by_number { merged.set("direction", "${known ?? 0}") } else { merged.set_str(CARDINAL, directions[facing]) }
     merged
 }
 
 // ── Turning ────────────────────────────────────────────────────────────────
 
 /// States that stay as they are when a structure turns.
-const FIXED_STATES: [str; 25] = [
+const FIXED_STATES: [str; 34] = [
     "upside_down_bit", "upper_block_bit", "open_bit", "door_hinge_bit", "minecraft:vertical_half", "vertical_half",
     "top_slot_bit", "waterlogged", "waterlogged_bit", "persistent_bit", "update_bit", "powered_bit", "age", "age_bit",
     "moisturized_amount", "growth", "lit", "active", "active_bit", "infiniburn_bit", "color", "stone_slab_type",
-    "stone_slab_type_2", "stone_slab_type_3", "stone_slab_type_4",
+    "stone_slab_type_2", "stone_slab_type_3", "stone_slab_type_4", "in_wall_bit", "locked", "repeater_delay",
+    "output_lit_bit", "output_subtract_bit", "end_portal_eye_bit", "extinguished", "sculk_sensor_phase", "damage",
 ]
 
 /// The direction that `name` becomes.
@@ -223,6 +247,7 @@ fn turn_states(q: geometry.Quarter, block: str, states: Fields) -> Fields fails 
     let out = states.clone()
     let stairs = block.ends_with("_stairs")
     let door = is_door(block)
+    let names = direction_names(states)
     let mirrored = q.mirror_x || q.mirror_z
     for i in 0..states.names.len() {
         let key = states.names[i]
@@ -238,12 +263,12 @@ fn turn_states(q: geometry.Quarter, block: str, states: Fields) -> Fields fails 
                 let name = state_text(value)
                 std.json.encode(turn_direction(q, name) ?? fail Halted { why: "Unsupported direction $name on $block" })
             },
-            "facing_direction" => turn_facing(q, value, ["down", "up", "north", "south", "west", "east"], key, block)?,
+            "facing_direction" => turn_facing(q, value, FACINGS, key, block)?,
             "weirdo_direction" if stairs => turn_facing(q, value, ["east", "west", "south", "north"], key, block)?,
             "minecraft:corner" if stairs => turn_corner(value, mirrored, block)?,
-            "direction" if door => {
+            "direction" if door || names is .Some(_) => {
                 let usual: Vec<str> = ["east", "south", "west", "north"]
-                turn_facing(q, value, door_directions(states) ?? move usual, key, block)?
+                turn_facing(q, value, names ?? move usual, key, block)?
             },
             "door_hinge_bit" if mirrored => match value {
                 "true" => "false",

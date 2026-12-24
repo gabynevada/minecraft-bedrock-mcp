@@ -87,21 +87,6 @@ const KNOWN = {
       ts.envelope = await readRetained(side, delivery["uri"] as string);
     },
   },
-  inheritedNames: {
-    part: "written",
-    reason:
-      "TypeScript looks directions and stair corners up in plain objects, which also have members such as `constructor`. It then drops the state or keeps a wrong one. Blood refuses such a value.",
-    settle: (ts, blood) => {
-      assert.equal(ts.envelope!["success"], true);
-      assert.equal(blood.envelope!["success"], false);
-      assert.match(
-        blood.envelope!["message"] as string,
-        /^Schematic failed: Unsupported (?:direction|stair corner) (?:constructor|toString) on /
-      );
-      assert.deepEqual(blood.tasks, ts.tasks.slice(0, blood.tasks.length));
-      Object.assign(ts, structuredClone(blood));
-    },
-  },
   halfCharacter: {
     part: "written",
     reason:
@@ -110,20 +95,6 @@ const KNOWN = {
       const text = JSON.stringify(ts);
       assert(text.includes("\\ud800") && JSON.stringify(blood).includes("�"));
       Object.assign(ts, JSON.parse(text.replaceAll(/\\+ud800/g, "�")));
-    },
-  },
-  roundedEdge: {
-    part: "written",
-    reason:
-      "TypeScript works out the far edge of the runs as origin + size - 1. Next to 2^53 the first sum is rounded, so it accepts a box that ends one block beyond the safe integers. Blood refuses it.",
-    settle: (ts, blood) => {
-      assert.equal(ts.envelope!["success"], true);
-      const data = ts.envelope!["data"] as JsonObject;
-      const edges = Object.values(data["bounds"] as Record<string, number>);
-      assert(!edges.every(Number.isSafeInteger));
-      assert(blood.invalid);
-      delete ts.envelope;
-      Object.assign(ts, structuredClone(blood));
     },
   },
 } satisfies Record<string, { part: string; reason: string; settle: Settle }>;
@@ -151,11 +122,38 @@ const REGISTRY: Record<string, States> = {
     upside_down_bit: false,
     "minecraft:corner": "none",
   },
-  "minecraft:oak_slab": { "minecraft:vertical_half": "bottom" },
-  "minecraft:chest": { "minecraft:cardinal_direction": "north" },
+  // Two names for one state, as in the game, and blocks with only the new one.
+  "minecraft:oak_slab": {
+    "minecraft:vertical_half": "bottom",
+    top_slot_bit: false,
+  },
+  "minecraft:chest": {
+    "minecraft:cardinal_direction": "north",
+    facing_direction: 2,
+  },
+  "minecraft:new_slab": { "minecraft:vertical_half": "bottom" },
+  "minecraft:new_chest": { "minecraft:cardinal_direction": "north" },
+  "minecraft:fence_gate": {
+    "minecraft:cardinal_direction": "south",
+    in_wall_bit: false,
+    open_bit: false,
+    direction: 0,
+  },
+  "minecraft:unpowered_repeater": {
+    "minecraft:cardinal_direction": "south",
+    locked: false,
+    repeater_delay: 0,
+    direction: 0,
+  },
+  // Its usual names already disagree, so neither explains the other.
+  "minecraft:odd_slab": {
+    "minecraft:vertical_half": "top",
+    top_slot_bit: false,
+  },
   "minecraft:observer": {
     "minecraft:facing_direction": "down",
     powered_bit: false,
+    facing_direction: 0,
   },
   "minecraft:barrel": { facing_direction: 0, open_bit: false },
   // Direction 0 means east.
@@ -393,7 +391,8 @@ const stats = {
   unknown: 0,
 };
 const captured = { regionsTruncated: false, cellsTruncated: false, stats };
-const SAFE = Number.MAX_SAFE_INTEGER;
+/** The edge of the world. */
+const EDGE = 30_000_000;
 
 /** Names of states that the two languages could sort differently. */
 const ODD_NAMES: States = {
@@ -524,13 +523,13 @@ const validCases: Case[] = [
     ],
   }),
   ...both({ ...place(HOUSE), ...captured, size: [1, 1, 1] }),
-  // The ends of the world, and of whole numbers.
+  // The ends of the world.
   ...both(place([box([0, -64, 0], [0, 319, 0], "stone")])),
-  ...both(place([cell([SAFE, 64, -SAFE], "stone")])),
+  ...both(place([cell([EDGE, 64, -EDGE], "stone")])),
   ...both(
-    place([cell([SAFE, 64, 1 - SAFE], "stone")], { origin: at([0, 1, -1]) })
+    place([cell([EDGE, 64, 1 - EDGE], "stone")], { origin: at([0, 1, -1]) })
   ),
-  ...both({ ...one, origin: at([SAFE - 2, 64, -SAFE]) }),
+  ...both({ ...one, origin: at([EDGE - 2, 64, -EDGE]) }),
   // Too large for one fill, or for one task.
   ...both(place([box([0, 64, 0], [39, 103, 39], "stone")])),
   ...both(place([box([0, 0, 0], [2, 299, 200], "stone")])),
@@ -686,6 +685,8 @@ const turnedCases: Case[] = [
       ["barrel", { facing_direction: 6 }],
       ["barrel", { facing_direction: -1 }],
       ["iron_door", { direction: 4 }],
+      ["new_chest", { "minecraft:cardinal_direction": "constructor" }],
+      ["oak_stairs", { "minecraft:corner": "toString" }],
       ["stone", { constructor: "x" }],
     ] as [string, States?, string?][]
   ).map(([block, states, mirror]) =>
@@ -695,47 +696,96 @@ const turnedCases: Case[] = [
       })
     )
   ),
+  // Either name of a state, both, and both ways to be wrong.
   ...(
     [
-      ["chest", { "minecraft:cardinal_direction": "constructor" }],
-      ["oak_stairs", { "minecraft:corner": "toString" }],
-    ] as [string, States][]
-  ).map(([block, states]) =>
-    ok(
-      place([cell([0, 64, 0], block, states)], { transform: { rotation: 90 } }),
-      {
-        known: "inheritedNames",
-      }
-    )
+      [
+        "oak_slab",
+        "minecraft:vertical_half",
+        ["bottom", "top"],
+        "top_slot_bit",
+        [false, true],
+      ],
+      [
+        "odd_slab",
+        "minecraft:vertical_half",
+        ["bottom", "top"],
+        "top_slot_bit",
+        [false, true],
+      ],
+      [
+        "chest",
+        "minecraft:cardinal_direction",
+        ["north", "east", "south", "west", "up"],
+        "facing_direction",
+        [0, 1, 2, 3, 4, 5, 6],
+      ],
+      [
+        "observer",
+        "minecraft:facing_direction",
+        ["down", "up", "north", "south", "west", "east", "in"],
+        "facing_direction",
+        [0, 1, 2, 3, 4, 5, 6],
+      ],
+      [
+        "fence_gate",
+        "minecraft:cardinal_direction",
+        ["north", "east", "south", "west", "down"],
+        "direction",
+        [0, 1, 2, 3, 4, -1, 0.5],
+      ],
+      [
+        "unpowered_repeater",
+        "minecraft:cardinal_direction",
+        ["west"],
+        "direction",
+        [3],
+      ],
+    ] as [string, string, string[], string, (number | boolean)[]][]
+  ).flatMap(([block, now, names, old, values]) =>
+    [
+      {},
+      ...names.map((name) => ({ [now]: name })),
+      ...values.map((value) => ({ [old]: value })),
+      ...names.flatMap((name) =>
+        values.map((value) => ({ [now]: name, [old]: value }))
+      ),
+    ].map((states, i): Case => ({
+      args: place(
+        [cell([0, 64, 0], "stone"), cell([4, 64, 0], block, states as States)],
+        { transform: TURNS[i % TURNS.length]! }
+      ),
+      expect: "same",
+    }))
   ),
-  // Next to the largest whole numbers, where sums are rounded.
+  // At the edge of the world, which a turn may cross.
   ...TURNS.flatMap((transform) =>
     [
       place(
         [
-          box([SAFE - 4, 64, 0], [SAFE, 64, 1], "stone"),
-          cell([SAFE, 65, 1], "dirt"),
+          box([EDGE - 4, 64, 0], [EDGE, 64, 1], "stone"),
+          cell([EDGE, 65, 1], "dirt"),
         ],
         { transform }
       ),
       place(
         [
-          box([-SAFE, 64, 0], [9 - SAFE, 64, 1], "stone"),
-          cell([1 - SAFE, 65, 1], "dirt"),
+          box([-EDGE, 64, 0], [9 - EDGE, 64, 1], "stone"),
+          cell([1 - EDGE, 65, 1], "dirt"),
         ],
         { transform }
       ),
-      place([box([0, 64, SAFE - 9], [2, 64, SAFE], "stone")], { transform }),
-      { ...one, origin: at([SAFE - 2, 64, 0]), transform },
-      { ...chunky, origin: at([-SAFE, 64, SAFE - 6]), transform },
-      { ...striped, origin: at([SAFE - 4, 64, -SAFE]), transform },
+      place([box([0, 64, EDGE - 9], [2, 64, EDGE], "stone")], { transform }),
+      { ...one, origin: at([EDGE - 2, 64, 0]), transform },
+      { ...chunky, origin: at([-EDGE, 64, EDGE - 6]), transform },
+      { ...striped, origin: at([EDGE - 4, 64, -EDGE]), transform },
     ].map((args): Case => ({ args, expect: "same" }))
   ),
   // The states of the first group are wrong, or the place of the second is.
   ...["rail", "stone"].map((block) =>
     fails(
       voxels([2, 1, 40], [block, "rail"], (_x, _y, z) => Number(z > 20), {
-        origin: at([SAFE - 1, 64, 0]),
+        origin: at([EDGE - 1, 64, 0]),
         transform: { rotation: 90 },
       })
     )
@@ -754,8 +804,6 @@ const turnedCases: Case[] = [
 ];
 
 const refusedCases: Case[] = [
-  ok(plan({ ...one, origin: at([SAFE - 1, 64, 0]) }), { known: "roundedEdge" }),
-  ok(plan({ ...one, origin: at([0, 64, SAFE - 1]) }), { known: "roundedEdge" }),
   fails(
     plan({
       palette: ["", "skip", "air"],
@@ -827,8 +875,8 @@ const invalidCases: Case[] = invalid(
   { regions: [region], checkpoint_id: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" },
   { regions: [region], checkpoint_id: "1234567-81234-1234-8234-1234567890ab" },
   { regions: [{ ...region, x: 0.5 }] },
-  { regions: [{ ...region, x: SAFE + 1 }] },
-  { regions: [{ ...region, x: SAFE }], origin: { x: 1 } },
+  { regions: [{ ...region, x: EDGE + 1 }] },
+  { regions: [{ ...region, x: EDGE }], origin: { x: 1 } },
   { regions: [{ ...region, y: 320 }] },
   { regions: [{ ...region, y2: -65 }] },
   { regions: [{ ...region, z2: "3" }] },
@@ -847,7 +895,7 @@ const invalidCases: Case[] = invalid(
   '{"regions":[{"x":0,"y":64,"z":0,"block":"stone","states":{"a":1e999}}]}',
   { regions: Array.from({ length: 8001 }, () => region) },
   { regions: [box([0, 0, 0], [199, 99, 100], "stone")] },
-  { regions: [box([-SAFE, 0, -SAFE], [SAFE, 319, SAFE], "stone")] },
+  { regions: [box([-EDGE, 0, -EDGE], [EDGE, 319, EDGE], "stone")] },
   {
     regions: [box([0, 0, 0], [199, 99, 99], "stone"), cell([0, 0, 0], "stone")],
   },
@@ -899,7 +947,10 @@ const invalidCases: Case[] = invalid(
     ],
   },
   { ...one, origin: at([0, 318, 0]) },
-  { ...one, origin: at([SAFE, 64, 0]) },
+  { ...one, origin: at([EDGE, 64, 0]) },
+  { ...one, origin: at([EDGE - 1, 64, 0]) },
+  { ...one, origin: at([0, 64, -EDGE - 1]) },
+  { ...one, origin: at([Number.MAX_SAFE_INTEGER - 1, 64, 0]) },
   { ...one, regions: [region] },
   { palette: ["stone"], size: [1, 1, 1] },
   { palette: ["stone"], voxels: [[1, 0]] },
@@ -1644,7 +1695,22 @@ const KINDS: [string, States[]][] = [
       { "minecraft:corner": "outer_right" },
     ],
   ],
-  ["chest", [{}, { "minecraft:cardinal_direction": "east" }]],
+  [
+    "chest",
+    [{}, { "minecraft:cardinal_direction": "east" }, { facing_direction: 5 }],
+  ],
+  [
+    "oak_slab",
+    [{}, { "minecraft:vertical_half": "top" }, { top_slot_bit: true }],
+  ],
+  [
+    "fence_gate",
+    [
+      {},
+      { direction: 2, open_bit: true },
+      { "minecraft:cardinal_direction": "north" },
+    ],
+  ],
   ["oak_door", [{}, { direction: 2 }, { upper_block_bit: true }]],
   ["red_bed", [{}, { head_piece_bit: true, direction: 3 }]],
 ];

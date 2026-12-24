@@ -18,7 +18,7 @@ const TS_CELLS_PER_RUN: u64 = 4
 const TAME: i64 = 4_503_599_627_370_496
 const MAX_CONFLICTS: u64 = 64
 const DEFAULT_TTL: i64 = 300
-const UNSAFE_TURN: str = "Transformed coordinates exceed safe integer bounds"
+const UNSAFE_TURN: str = "Transformed coordinates reach beyond the world"
 
 // ── Planning ───────────────────────────────────────────────────────────────
 
@@ -209,7 +209,7 @@ fn Structure.lay_out(s: Structure, hub: Shared<Mutex<State>>, w: Work, tracked: 
             })
         })
         let high = groups.bounds().to
-        if high.x > SAFE_INT || high.z > SAFE_INT { fail Halted { why: UNSAFE_TURN } }
+        if high.x > geometry.WORLD_EDGE || high.z > geometry.WORLD_EDGE { fail Halted { why: UNSAFE_TURN } }
     } else if by_runs || merged {
         merge_groups(mut groups.list)
     } else {

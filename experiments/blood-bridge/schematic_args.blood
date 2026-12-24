@@ -91,11 +91,11 @@ fn Structure.read_turn(mut s: Structure, args: Fields) fails { BadArgs } {
     s.turn_json = shown.json()
 }
 
-/// `o + p`, which must lie in the world and among the numbers that JavaScript keeps exact.
+/// `o + p`, which must lie in the world.
 fn placed_at(o: geometry.Spot, x: i64, y: i64, z: i64, name: str) -> geometry.Spot fails { BadArgs } {
     let at = geometry.Spot { x: o.x + x, y: o.y + y, z: o.z + z }
-    if at.x.abs() > SAFE_INT || at.y.abs() > SAFE_INT || at.z.abs() > SAFE_INT {
-        fail BadArgs { why: "$name: Coordinates plus origin must remain safe integers" }
+    if at.x.abs() > geometry.WORLD_EDGE || at.z.abs() > geometry.WORLD_EDGE {
+        fail BadArgs { why: "$name: Placed X and Z coordinates must be within ±${geometry.WORLD_EDGE} after applying origin" }
     }
     if at.y < MIN_Y || at.y > MAX_Y {
         fail BadArgs { why: "$name: Placed Y coordinates must be within -64..319 after applying origin" }

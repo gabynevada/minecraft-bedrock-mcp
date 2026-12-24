@@ -172,7 +172,7 @@ set the pace.
 `schematic` sends the same tasks in the same order as the TypeScript bridge, and `block_query` `read`
 returns the same structures. Results over 32 KB are sent inline, not as a resource.
 
-`bun parity/schematic.ts` sends the same calls to both bridges, with a fake world each: about 2,300
+`bun parity/schematic.ts` sends the same calls to both bridges, with a fake world each: about 2,500
 calls in half a minute, with partial and failed writes, lost answers, dropped connections and older
 packs. `--seed` changes the random ones, and `--part` runs one part. KNOWN in the script lists the
 accepted differences. `parity/schematic-real.ts` runs 35 steps on a real server.

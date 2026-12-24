@@ -89,6 +89,22 @@ test "a large box splits along its longest side" {
     assert out.len() == 4 && out[1].from.x == 10_000 && out.all({ b => b.cells() == 20_000 })
 }
 
+test "either name of a state sets the other on slabs, chests and gates" {
+    let tries: [(str, str, str, str); 4] = [
+        ("oak_slab", r#"{"top_slot_bit":false,"minecraft:vertical_half":"bottom"}"#, r#"{"minecraft:vertical_half":"top"}"#, r#"{"top_slot_bit":true,"minecraft:vertical_half":"top"}"#),
+        ("chest", r#"{"facing_direction":2,"minecraft:cardinal_direction":"north"}"#, r#"{"facing_direction":4}"#, r#"{"facing_direction":2,"minecraft:cardinal_direction":"north"}"#),
+        ("observer", r#"{"facing_direction":0,"minecraft:facing_direction":"down"}"#, r#"{"minecraft:facing_direction":"south"}"#, r#"{"facing_direction":4,"minecraft:facing_direction":"west"}"#),
+        ("fence_gate", r#"{"direction":0,"minecraft:cardinal_direction":"south"}"#, "{}", r#"{"direction":1,"minecraft:cardinal_direction":"west"}"#),
+    ]
+    for (name, usual, supplied, wanted) in tries {
+        let block = "minecraft:$name"
+        let turned = try {
+            turn_states(geometry.Quarter { quarters: 1 }, block, merge_states(block, states_of(usual), states_of(supplied))?)?
+        } catch { Halted { .. } => Fields {} }
+        assert turned.json() == wanted
+    }
+}
+
 test "either name of a door's direction sets the other" {
     let usual = states_of(r#"{"direction":0,"minecraft:cardinal_direction":"south"}"#)
     let by_name = merge_states("minecraft:oak_door", usual, states_of(r#"{"minecraft:cardinal_direction":"north"}"#)) catch { Halted { .. } => Fields {} }

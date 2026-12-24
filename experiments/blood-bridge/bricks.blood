@@ -151,19 +151,19 @@ pub fn Quarter.vector(q: Quarter, x: i64, z: i64) -> (i64, i64) {
     }
 }
 
-/// The largest whole number that JavaScript keeps exact.
-const SAFE_WHOLE: f64 = 9007199254740991.0
+/// How far from the origin the world goes along x and z.
+pub const WORLD_EDGE: i64 = 30_000_000
 
 /// Where a position goes when `around` turns and keeps its lowest corner in place. `None` when that
-/// is beyond the numbers that JavaScript keeps exact. The sums are rounded as they are there.
+/// is beyond the world.
 pub fn Quarter.spot(q: Quarter, p: Spot, around: Brick) -> Option<Spot> {
     if !q.changes() { return .Some(p) }
     let (ex, ez) = q.vector(around.to.x - around.from.x, around.to.z - around.from.z)
-    let (x, z) = q.vector(p.x - around.from.x, p.z - around.from.z)
-    let nx = around.from.x.to_f64() + x.to_f64() - std.num.min(ex, 0).to_f64()
-    let nz = around.from.z.to_f64() + z.to_f64() - std.num.min(ez, 0).to_f64()
-    if nx.abs() > SAFE_WHOLE || nz.abs() > SAFE_WHOLE { return .None }
-    .Some(Spot { x: nx.to_i64(), y: p.y, z: nz.to_i64() })
+    let (dx, dz) = q.vector(p.x - around.from.x, p.z - around.from.z)
+    let x = around.from.x + dx - std.num.min(ex, 0)
+    let z = around.from.z + dz - std.num.min(ez, 0)
+    if x.abs() > WORLD_EDGE || z.abs() > WORLD_EDGE { return .None }
+    .Some(Spot { x, y: p.y, z })
 }
 
 /// How many cells in a row hold the same number.

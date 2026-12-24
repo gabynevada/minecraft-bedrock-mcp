@@ -98,6 +98,9 @@ const TWO_NAMES = [
   box([1, 4, 1], [5, 4, 5], "oak_slab", { "minecraft:vertical_half": "top" }),
   cell([5, 1, 1], "chest", { "minecraft:cardinal_direction": "west" }),
   cell([1, 2, 1], "observer", { "minecraft:facing_direction": "south" }),
+  cell([2, 1, 3], "fence_gate", { "minecraft:cardinal_direction": "west" }),
+  cell([4, 1, 3], "unpowered_repeater", { direction: 1 }),
+  cell([3, 1, 4], "furnace", { facing_direction: 4 }),
 ];
 const DOORS = [
   cell([3, 2, 0], "wooden_door", { upper_block_bit: true }),
@@ -161,15 +164,13 @@ const STEPS: Step[] = [
   ...TURNS.flatMap((transform): Step[] => [
     {
       what: `hut turned ${JSON.stringify(transform)}`,
-      args: { regions: [...HUT, ...DOORS], origin, transform },
+      args: { regions: [...HUT, ...TWO_NAMES, ...DOORS], origin, transform },
     },
   ]),
   {
-    // A turn completes the states, and sets only the name that was given. The pack then refuses the
-    // contradiction. TypeScript takes care of both names for doors only, and Blood does the same.
+    // The pack refuses a block whose two names disagree, so a turn must change both.
     what: "blocks with two names for a state, turned",
     args: { regions: TWO_NAMES, origin, transform: { rotation: 90 } },
-    fails: true,
   },
   {
     what: "a bed cannot turn",
