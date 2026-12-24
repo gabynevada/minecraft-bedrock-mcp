@@ -185,7 +185,7 @@ export class Pack {
   private polling = false;
   private readonly loop: Promise<void>;
   private readonly ticker: ReturnType<typeof setInterval>;
-  private busy = false;
+  protected busy = false;
 
   constructor(
     private readonly url: string,

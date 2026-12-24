@@ -173,9 +173,14 @@ interface Case {
   sends?: number;
   script?: Script;
   before?: (side: AnySide) => unknown;
+  /** Happens so many milliseconds after the call can get no further by itself. Until then the
+   * player's action does not end. */
   during?: [number, (side: AnySide) => unknown];
   after?: (side: AnySide) => unknown;
+  /** Hangs up so many milliseconds after that moment. */
   hangUp?: number;
+  /** How often a bridge must look before an action can end. */
+  looks?: number;
 }
 
 interface Result {
@@ -251,12 +256,25 @@ async function call(side: AnySide, c: Case): Promise<Result> {
   pack.seen.length = 0;
   pack.world.begin(c.script);
   await c.before?.(side);
+  const isHeld = !!c.during || c.hangUp !== undefined;
+  pack.world.pace = isHeld ? "held" : "waits";
+  pack.world.looksNeeded = c.looks ?? 0;
   const started = Date.now();
+  let isOver = false;
+  const after = async (ms: number) => {
+    await pack.stuck(() => isOver);
+    await Bun.sleep(ms);
+  };
   const during = c.during
-    ? Bun.sleep(c.during[0]).then(() => c.during![1](side))
+    ? after(c.during[0])
+        .then(() => c.during![1](side))
+        .then(() => (pack.world.pace = "waits"))
     : undefined;
-  const answer = await send(side, c);
+  const hangUp = new AbortController();
+  if (c.hangUp !== undefined) void after(c.hangUp).then(() => hangUp.abort());
+  const answer = await send(side, c, hangUp.signal);
   const elapsed = Date.now() - started;
+  isOver = true;
   await during;
   if (!answer) await Bun.sleep(80);
   await pack.settle();
@@ -267,13 +285,13 @@ async function call(side: AnySide, c: Case): Promise<Result> {
   return { ...(await told(side, c, answer)), tasks, elapsed };
 }
 
-const send = (side: AnySide, c: Case) =>
+const send = (side: AnySide, c: Case, signal?: AbortSignal) =>
   ask(
     side,
     c.who,
     "tools/call",
     `"name":"${c.tool}","arguments":${typeof c.args === "string" ? c.args : JSON.stringify(c.args ?? {})},`,
-    c.hangUp === undefined ? {} : { signal: AbortSignal.timeout(c.hangUp) }
+    c.hangUp === undefined || !signal ? {} : { signal }
   ).catch((error: unknown) => {
     if (c.hangUp === undefined) throw error;
     return undefined;
@@ -695,7 +713,7 @@ const waitCases = (): Case[] => [
   ),
   use(PIP, "wait", { duration_ms: 60, after: 0 }),
   // Longer than the time after which a bridge asks again anyway.
-  use(PIP, "wait", { duration_ms: 1500 }),
+  use(PIP, "wait", { duration_ms: 1500 }, { looks: 1 }),
   // A stop from the same player ends it, and what waits behind it.
   use(
     PIP,
@@ -1038,7 +1056,13 @@ const lostCases = (): Case[] =>
         } as never),
       }),
     ]),
-    use(PIP, tool, args, { expect: "same", hangUp: 60 }),
+    ...[0, 1].map((n) =>
+      use(PIP, tool, args, {
+        expect: "same",
+        hangUp: 60,
+        script: onTask(n, { silent: true }),
+      })
+    ),
     use(PIP, "release"),
   ]);
 
@@ -1513,6 +1537,13 @@ async function runPart(part: Part, executable: string): Promise<boolean> {
               { expect: "same" }
             ),
             use(PIP, "observe", { image: false }, { expect: "same" }),
+            // The bridge asks again before the action has ended.
+            use(
+              PIP,
+              "move",
+              { observe_after: true },
+              { expect: "same", looks: 2 }
+            ),
             use(PIP, "release"),
           ]);
         });

@@ -43,6 +43,9 @@ interface Play {
   agent?: string;
   main: Step[];
   side?: Step[];
+  /** What ends actions: see AgentWorld.pace and AgentWorld.looksNeeded. */
+  pace?: PlayerWorld["pace"];
+  looks?: number;
   before?: (world: PlayerWorld) => void;
   /** What the pack does, by the number of the task. */
   script?: Script;
@@ -185,39 +188,42 @@ const PLAYS: Play[] = [
       look,
       close,
     ],
-    side: [sleep(400), { op: "cancel" }],
-    script: onTask(1, { pause: 900 }),
+    side: [sleep(500), { op: "cancel" }],
+    script: onTask(1, { pause: 1500 }),
     says: ["true", "", "", "view", "completed", "null"],
   },
   {
     name: "a cancelled look does not end an action",
     main: [claim, wait(700), close],
-    side: [sleep(300), { op: "cancel" }],
+    looks: 1,
+    side: [sleep(500), { op: "cancel" }],
     says: ["true", "completed", "null"],
   },
   {
     name: "closing during an action",
     main: [claim, wait(4000), look],
-    side: [sleep(400), close],
+    pace: "held",
+    side: [sleep(500), close],
     says: ["true", "", "PLAYER_OPERATION_FAILED"],
   },
   {
     name: "closing during a look",
     main: [claim, observe, look],
-    side: [sleep(400), close],
-    script: onTask(1, { pause: 900 }),
+    side: [sleep(500), close],
+    script: onTask(1, { pause: 1500 }),
     says: ["true", "", "PLAYER_OPERATION_FAILED"],
   },
   {
     name: "closing during the claim",
     main: [claim, look],
-    side: [sleep(200), close],
-    script: onTask(0, { before: () => Bun.sleep(600) }),
+    side: [sleep(500), close],
+    script: onTask(0, { before: () => Bun.sleep(1500) }),
     says: ["SESSION_CLOSED", "PLAYER_OPERATION_FAILED"],
   },
   {
     name: "the world starts again during an action",
     main: [claim, wait(4000), observe, claim, close],
+    pace: "held",
     events: [[500, drop]],
     says: ["true", "", "PLAYER_OPERATION_FAILED", "SESSION_CLOSED", "null"],
   },
@@ -275,6 +281,8 @@ function newPack(port: number, play: Play): AgentPack {
   world.promptJobs = true;
   world.scene = randomScene(random(3));
   world.add(ME, "Pip");
+  world.pace = play.pace ?? "waits";
+  world.looksNeeded = play.looks ?? 0;
   play.before?.(world);
   world.begin(play.script);
   return new AgentPack(`http://127.0.0.1:${port}`, world, {});

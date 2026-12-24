@@ -208,6 +208,8 @@ export class PlayerWorld extends AgentWorld {
       renewed: Date.now(),
       history: new Map(),
       queue: [],
+      clock: 0,
+      waits: new Map(),
       yaw: 45,
       createId: undefined,
       createSignature: "",
@@ -229,7 +231,7 @@ export class PlayerWorld extends AgentWorld {
     const run = this.agents.get(agent)?.current;
     if (run?.result.action !== "wait") return;
     run.result.evidence["wake"] = news.kind === "damage" ? "health" : "event";
-    run.until = 0;
+    run.over = true;
   }
 
   protected override planned(m: FakeAgent, input: AgentInput): Planned {

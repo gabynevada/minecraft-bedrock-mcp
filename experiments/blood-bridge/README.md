@@ -207,7 +207,10 @@ answers, bad certificates, and clients that hang up. It needs `openssl` 3.4. Bot
 
 `bun parity/agents.ts` compares managed players for every role: about 2,000 calls and 1,700 tasks in 25
 seconds, from several controllers at once, on a simulated world that follows the pack's rules for
-owners and queues (`agent-world.ts`). It covers every token at every endpoint, wrong settings,
+owners and queues (`agent-world.ts`). There an action ends once a call waits long enough for it, or
+when something else ends it, and not by the clock, so that a busy machine changes nothing. Hang-ups and
+other events come when a call can get no further by itself. Only the cases about time use the clock. It
+covers every token at every endpoint, wrong settings,
 conflicts, releases, renewals, idle controllers, retries, hangups, lost answers, dropped connections,
 old packs, and restarts of the bridge and the world. It compares the text of each action, the schemas
 and the pictures, and asks both restriction policies about 106,000 actions.
