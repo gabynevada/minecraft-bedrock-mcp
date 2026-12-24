@@ -70,10 +70,6 @@ const PARTS = [
 type Part = (typeof PARTS)[number];
 
 const KNOWN: Record<string, { parts: readonly Part[]; reason: string }> = {
-  missingTools: {
-    parts: ["lists"],
-    reason: "Blood lacks embodied_agent. Nobody can see or call it.",
-  },
   stepWording: {
     parts: ["views", "random"],
     reason:
@@ -2557,33 +2553,33 @@ const stable = (v: Json): string =>
   );
 
 async function compareLists(pair: Pair): Promise<void> {
-  const MISSING = ["embodied_agent"];
   for (const who of [ADMIN, TEAM, PLAYER]) {
     const [a, b] = await both(pair, (side) => ask(side, who, "tools/list", ""));
     const [theirs, ours] = [a, b].map(
       ({ body }) => (body["result"] as { tools: JsonObject[] }).tools
     );
-    const wanted = theirs!.filter(
-      (t) => !MISSING.includes(t["name"] as string)
-    );
-    if (wanted.length < theirs!.length) note("missingTools");
-    if (who === PLAYER) assert.equal(wanted.length, 21);
+    if (who === PLAYER) assert.equal(theirs!.length, 21);
+    // Whatever the order of the others, the one that costs money comes last.
+    if (who === ADMIN)
+      for (const list of [theirs!, ours!])
+        assert.equal(list.at(-1)!["name"], "embodied_agent");
     const names = (list: JsonObject[]) =>
       list.map((t) => t["name"] as string).sort((a, b) => (a < b ? -1 : 1));
-    same(`tools of ${who.path}`, names(wanted), names(ours!));
+    same(`tools of ${who.path}`, names(theirs!), names(ours!));
     // A restricted caller reads its few tools in the same order.
     if (who !== ADMIN)
       same(
         "order of tools",
-        wanted.map((t) => t["name"]),
+        theirs!.map((t) => t["name"]),
         ours!.map((t) => t["name"])
       );
-    for (const other of wanted) {
+    for (const other of theirs!) {
       const mine = ours!.find((t) => t["name"] === other["name"])!;
       // Other scripts compare the remaining tools.
       const about = [
         "agent",
         "agent_goal",
+        "embodied_agent",
         "observe",
         "jobs",
         "look",

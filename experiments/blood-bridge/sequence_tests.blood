@@ -4,7 +4,7 @@ namespace bridge
 
 /// What a tool says without a pack: why it refuses the arguments, or the message of its result.
 priv fn said(tool: str, text: str) -> str {
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
         let result = try { call_tool(hub, tool, std.json.Cursor.new(text), Caller {})? } catch { BadArgs { why } => return why }

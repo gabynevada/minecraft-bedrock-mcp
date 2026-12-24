@@ -229,7 +229,8 @@ fn wait_for_change(hub: Shared<Mutex<State>>, caller: Caller, agent: str, after:
         let now = std.sys.Clock.now()
         if now >= until { return }
         let waits = Shared.with_mutex(hub, { s =>
-            if s.stopping || (caller.link is .Some(l) && (!l.is_same(s) || s.is_over(l.ticket))) { return false }
+            let drains = if caller.link is .Some(l) { l.drains } else { false }
+            if (s.stopping && !drains) || (caller.link is .Some(l) && (!l.is_same(s) || s.is_over(l.ticket))) { return false }
             let i = s.find_controller(caller.controller) ?? return false
             if !s.controllers[i].leases.any({ l => l.agent == agent }) { return false }
             // Without reports, only the time can tell.

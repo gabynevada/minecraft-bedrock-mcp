@@ -524,10 +524,13 @@ fn find_outcome(got: Answer, kind: str, now: i64) -> Outcome fails { std.json.Ba
 
 /// Runs a tool for `caller`, or answers `None` when the caller has no tool of that name.
 pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor, caller: Caller) -> Option<Outcome>
-    needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { BadArgs }
 {
     let raw = args.raw() catch { std.json.Bad { .. } => fail BadArgs { why: "arguments: Invalid JSON" } }
-    let .Some(result) = run_tool(hub, name, read_args(raw, "arguments")?, caller)? else { return .None }
+    let given = read_args(raw, "arguments")?
+    // Not a part of [[run_tool]], so that no sequence can start a run.
+    let told_by: Option<Outcome> = if name == "embodied_agent" && caller.role == .Admin { .Some(embodied_agent(hub, given, caller)?) } else { run_tool(hub, name, given, caller)? }
+    let .Some(result) = told_by else { return .None }
     let told = result.clone()
     if !told.success && caller.role != .Player { told.message = with_hint(told.message) }
     .Some(told)

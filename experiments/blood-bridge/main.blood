@@ -65,7 +65,7 @@ fn keep_house(hub: Shared<Mutex<State>>, handle: http.ServerHandle) needs { std.
 
 /// Serves MCP until a signal arrives. Returns why it stopped early, or nothing.
 fn serve_mcp(hub: Shared<Mutex<State>>, move srv: http.BoundServer, handle: http.ServerHandle, crew: Crew, signals: std.sys.SignalWatcher, access: Access) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
 {
     provide { http.SseHub.None, McpWorker(hub, access) } {
         scope {
@@ -171,6 +171,7 @@ fn run(token: str, route: WikiRoute, service: Option<bridge.goal.Jev>) -> str
         s.pack_port = pack_port
         s.settings = settings.clone()
         s.goals.has_service = service is .Some(_)
+        s.embodied.dir = memory_dir(setting("JEV_MEMORY_DIR"), setting("HOME"))
     })
     // A small machine has fewer threads. Requests then wait for one.
     let workers = std.num.min(settings.max_requests + SPARE_WORKERS, http.WorkerPool.max_workers())
