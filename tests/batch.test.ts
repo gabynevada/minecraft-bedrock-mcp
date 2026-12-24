@@ -326,3 +326,25 @@ describe("BaseTool.executeBatch", () => {
     expect(res.message).toContain("failure list truncated");
   });
 });
+
+test("a connection lost during a batch does not hide that its effect is unknown", async () => {
+  const { world } = makeFakeWorld();
+  const connection = new AbortController();
+  const tool = new BatchTool();
+  tool.setWorld(Object.assign(world, { connectionSignal: connection.signal }));
+  tool.setBatchExecutor(async () => {
+    connection.abort(new Error("World connection changed"));
+    return {
+      success: false,
+      outcome: "unknown",
+      retryable: false,
+      data: { job_id: "job" },
+    };
+  });
+  const result = await tool.execute({ commands: ["setblock 1 2 3 stone"] });
+  expect(result).toMatchObject({
+    success: false,
+    outcome: "unknown",
+    data: { job_id: "job", chunkLoaded: true },
+  });
+});

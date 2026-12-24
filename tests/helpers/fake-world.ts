@@ -183,6 +183,13 @@ export interface FakeBiomeLocate {
   elapsedMs: number;
 }
 
+/** Splits a command like the game: quotes hold a word with spaces together. */
+function commandWords(command: string): string[] {
+  return (command.match(/"(?:\\.|[^"\\])*"|\S+/g) ?? []).map((word) =>
+    word.startsWith('"') ? (JSON.parse(word) as string) : word
+  );
+}
+
 export class FakeWorld {
   readonly jobs = new JobEngine("fake-generation", {
     acquire: () => undefined,
@@ -556,11 +563,12 @@ export class FakeWorld {
       case "scoreboard": {
         // objectives add <id> <criteria> [display...]
         // players set|add|remove|reset <player> <obj> [n]
+        const parts = commandWords(cmd);
         const sub = (parts[1] ?? "").toLowerCase();
         if (sub === "objectives" && (parts[2] ?? "").toLowerCase() === "add") {
           const id = parts[3];
           if (!id) return 0;
-          const display = parts.slice(5).join(" ").replace(/^"|"$/g, "");
+          const display = parts.slice(5).join(" ");
           if (!this.scoreboard.has(id))
             this.scoreboard.set(id, {
               displayName: display || id,

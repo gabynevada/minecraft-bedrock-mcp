@@ -433,9 +433,9 @@ export class SystemTool extends BaseTool {
         const titleOptions = {
           ...(args.subtitle !== undefined ? { subtitle: args.subtitle } : {}),
           times: {
-            fadeIn: args.fade_in || 10,
-            stay: args.stay || 70,
-            fadeOut: args.fade_out || 20,
+            fadeIn: args.fade_in ?? 10,
+            stay: args.stay ?? 70,
+            fadeOut: args.fade_out ?? 20,
           },
         };
         await screen.setTitle(args.title, titleOptions);

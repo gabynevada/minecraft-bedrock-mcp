@@ -69,21 +69,23 @@ export class BatchTool extends BaseTool {
    * block-affecting commands worth keeping chunk-loaded. Each tuple is one
    * (x,y,z) triple's token indices within the whitespace-split command.
    */
-  private static readonly COORD_TOKENS: Record<string, number[][]> = {
-    setblock: [[1, 2, 3]],
-    fill: [
-      [1, 2, 3],
-      [4, 5, 6],
-    ],
-    clone: [
-      [1, 2, 3],
-      [4, 5, 6],
-      [7, 8, 9],
-    ],
-    summon: [[2, 3, 4]],
-    // `structure load <name> <x> <y> <z>`
-    structure: [[3, 4, 5]],
-  };
+  private static readonly COORD_TOKENS = new Map<string, number[][]>(
+    Object.entries({
+      setblock: [[1, 2, 3]],
+      fill: [
+        [1, 2, 3],
+        [4, 5, 6],
+      ],
+      clone: [
+        [1, 2, 3],
+        [4, 5, 6],
+        [7, 8, 9],
+      ],
+      summon: [[2, 3, 4]],
+      // `structure load <name> <x> <y> <z>`
+      structure: [[3, 4, 5]],
+    })
+  );
 
   override readonly nativeInputSchema = z.object(inputFields);
   readonly inputSchema: InputSchema = toolInputMetadata(inputFields);
@@ -119,7 +121,9 @@ export class BatchTool extends BaseTool {
         .replace(/^\//, "")
         .trim()
         .split(/\s+/);
-      const triples = BatchTool.COORD_TOKENS[tokens[0]?.toLowerCase() ?? ""];
+      const triples = BatchTool.COORD_TOKENS.get(
+        tokens[0]?.toLowerCase() ?? ""
+      );
       if (!triples) continue;
 
       for (const [xi, yi, zi] of triples) {
@@ -179,16 +183,25 @@ export class BatchTool extends BaseTool {
       const run = () =>
         this.batchExecutor!(commands, args.stop_on_error === true);
       if (!bounds) return run();
-      return withLoadedRegion(this.world, bounds, async (context) => {
-        const result = await run();
-        return {
-          ...result,
-          data: {
-            ...(result.data as Record<string, unknown>),
-            chunkLoaded: context.chunkLoaded,
-          },
-        };
-      });
+      let finished: ToolCallResult | undefined;
+      try {
+        return await withLoadedRegion(this.world, bounds, async (context) => {
+          const result = await run();
+          finished = {
+            ...result,
+            data: {
+              ...(result.data as Record<string, unknown>),
+              chunkLoaded: context.chunkLoaded,
+            },
+          };
+          return finished;
+        });
+      } catch (error) {
+        // Losing the connection also ends the wait for the region. It must not
+        // hide what is known about the commands.
+        if (finished) return finished;
+        throw error;
+      }
     }
     const stopOnError = args.stop_on_error === true;
     const results: Array<{

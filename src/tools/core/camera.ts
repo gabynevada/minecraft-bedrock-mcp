@@ -341,6 +341,9 @@ export class CameraTool extends BaseTool {
         args.auto_clear !== false
       ) {
         const scheduled = owner;
+        // The end of this request aborts its signal. That must not cut the
+        // animation short, so from here on only the timer or a newer call acts.
+        if (owner.abort) signal?.removeEventListener("abort", owner.abort);
         owner.timer = setTimeout(
           () => {
             scheduled.cleanup ??= this.clearOwned(scheduled);
