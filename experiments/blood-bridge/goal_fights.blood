@@ -1,0 +1,504 @@
+/// The two fights that a goal can be: `protect`, from `src/controller/protect-controller.ts` and
+/// `protect-goal.ts`, and `hunt`, from `hunt-controller.ts` and `hunt-goal.ts`.
+///
+/// Each step looks once and does at most one thing. `bridge.goal` decides what that may be.
+namespace bridge
+
+/// How soon a running escort must be renewed, in ticks.
+const RENEW_ESCORT_TICKS: f64 = 40.0
+/// How long after the last hit the ward is still in danger.
+const DANGER_TICKS: f64 = 200.0
+/// How often a quiet escort looks at everything, at least.
+const FULL_LOOK_MS: f64 = 5000.0
+/// Searches in a row that may fail.
+const MAX_SEARCH_FAILURES: u64 = 6
+
+/// The member of a progress that holds a number, plus what this session saw.
+fn put_sum(mut p: bridge.goal.Progress, name: str, base: f64, more: f64) { p.set(name, json_number(base + more)) }
+
+// ── Protect ────────────────────────────────────────────────────────────────
+
+/// One session of protecting.
+struct Guarding {
+    goal: bridge.goal.ProtectGoal
+    /// The order that the pack knows, and the ward.
+    registration: str
+    ward: str
+    t: bridge.goal.Tactics
+    /// The damage before this session: to the ward and to the guardian.
+    ward_damage: f64
+    self_damage: f64
+    /// When the ward was lost, or 0, and when it was last searched for.
+    lost_at: f64 = 0.0
+    searched_at: f64 = 0.0
+    before: Option<bridge.goal.Before> = .None
+    /// When the service was last asked. The first question of a calm session comes later.
+    asked_at: f64
+    /// Whether a cheap look is enough, and when the last full one was.
+    quiet: bool = false
+    full_look_at: f64 = 0.0
+    /// Whether the ward was hit or threatened a moment ago, and whether a shield hold just opened a gap.
+    is_tense: bool = false
+    has_gap: bool = false
+}
+
+fn GoalRun.protect_session(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, goal: bridge.goal.ProtectGoal, mut p: bridge.goal.Progress) -> bridge.goal.GoalEnd
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
+{
+    if goal.persistent { run.prepare(hub, goal.resupply, mut p)? }
+    let known = text_member(std.json.Cursor.new("{\"id\":${p.get("player_entity_id") ?? "\"\""}}"), "id") ?? ""
+    let told = run.assign(hub, .Protect, goal.registration(run.ids.next(), known, run.expires_at))?
+    let c = std.json.Cursor.new(told)
+    let (registration, ward) = (text_member(c, "registration") ?? "", text_member(c, "player_entity_id") ?? "")
+    p.set_text("player_entity_id", ward)
+    p.set_text("player_name", text_member(c, "player_name") ?? "")
+    let at = bridge.goal.now()
+    let (ward_damage, self_damage) = (p.count("observed_damage"), p.count("observed_self_damage"))
+    let ids = run.ids.fork()
+    let left = run.start.limits.max_actions - run.actions
+    let g = Guarding { goal: goal.clone(), registration, ward, ward_damage, self_damage, asked_at: at.wall, t: bridge.goal.Tactics.new(.Protect, left, run.expires_at, p.clone(), ids, at) }
+    let end = try {
+        let found: Option<bridge.goal.GoalEnd> = .None
+        while found is .None && !run.is_halted(hub) && goal_wall() < run.expires_at && g.t.actions < left { found = run.guard_step(hub, service, turns, mut g)? }
+        found ?? g.t.ended(run.is_halted(hub), bridge.goal.now())
+    } catch { bridge.goal.Fault { reason } => g.t.failed(reason, run.is_halted(hub), bridge.goal.now()) }
+    run.show(hub, g.t.progress, g.t.reported)
+    p = g.t.progress.clone()
+    run.revoke(hub, .Protect)?
+    end
+}
+
+fn GoalRun.guard_look(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guarding, profile: str) -> bridge.goal.Observation needs { std.sys.Clock } fails { bridge.goal.Fault } {
+    let sight = run.look_well(hub, mut g.t, profile)?
+    let v = sight.view.clone()
+    if profile == "combat" || v.profile == "combat" { g.full_look_at = goal_wall() }
+    let .Some(w) = v.ward else { fail goal_fault("PROTECTION_UNAVAILABLE") }
+    if w.watch.registration != g.registration { fail goal_fault("PROTECTION_UNAVAILABLE") }
+    if sight.part(["protection", "tracking"]) is .Some(tracking) { g.t.progress.set("tracking", tracking) }
+    put_sum(mut g.t.progress, "observed_damage", g.ward_damage, w.damage)
+    put_sum(mut g.t.progress, "observed_self_damage", g.self_damage, w.watch.self_damage ?? 0.0)
+    g.t.progress.set("aggression", v.last_events(8))
+    if sight.part(["protection", "incoming"]) is .Some(incoming) { g.t.progress.set("incoming", incoming) }
+    if sight.part(["self", "navigation"]) is .Some(way) { g.t.progress.set("navigation", way) } else { g.t.progress.drop("navigation") }
+    g.t.observed(v)
+    v
+}
+
+/// Forgets that the last questions and fights went badly.
+fn Guarding.calm_down(mut g: Guarding) {
+    g.t.progress.drop("reassessment")
+    g.t.progress.drop("combat_recovery")
+}
+
+fn GoalRun.escort_on(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guarding, v: bridge.goal.Observation) needs { std.sys.Clock } fails { bridge.goal.Fault } {
+    g.t.progress.add("routine_decisions", 1.0)
+    let order = bridge.goal.Order {
+        action: "behavior"
+        behavior: .Some(bridge.goal.Behavior { kind: "escort", registration: g.registration.clone(), follow_distance: .Some(g.goal.follow_distance), continuous: true })
+    }
+    let _ = run.carry_out(hub, mut g.t, order, v)?
+}
+
+/// Whether the pack still walks the player along with the ward.
+fn Guarding.is_moving(g: Guarding, v: bridge.goal.Observation) -> bool {
+    let .Some(n) = v.me.navigation else { return false }
+    n.registration == g.registration && (n.expires_tick ?? 0.0) > v.tick && n.state != "interrupted" && n.state != "expired"
+}
+
+/// Keeps the escort going, says how it goes and waits for news.
+fn GoalRun.keep_escort(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guarding, v: bridge.goal.Observation, watches: bool) needs { std.sys.Clock } fails { bridge.goal.Fault } {
+    let way = v.me.navigation.clone()
+    let expires = if way is .Some(n) { n.expires_tick ?? 0.0 } else { 0.0 }
+    if !g.is_moving(v) || expires - v.tick <= RENEW_ESCORT_TICKS { run.escort_on(hub, mut g, v)? }
+    let state: str = if way is .Some(n) { n.state.clone() } else { "" }
+    g.t.report(if state == "blocked" { "impaired" } else if state == "holding" || (way is .None && watches) { "watch" } else if state == "searching" { "search" } else { "escort" })
+    g.quiet = !g.is_tense
+    run.show(hub, g.t.progress, g.t.reported)
+    run.wait_for_news(hub)
+}
+
+/// Ends a calm session that should first visit the chest.
+fn Guarding.wants_chest(g: Guarding, v: bridge.goal.Observation, wall: f64) -> bool {
+    if !g.goal.persistent || g.goal.resupply is .None { return false }
+    bridge.goal.wants_restock(number_in(g.t.progress.get("guardian") ?? "{}", "next_resupply_at") ?? 0.0, v, wall)
+}
+
+/// One step of protecting. Returns nothing while the goal goes on.
+fn GoalRun.guard_step(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut g: Guarding) -> Option<bridge.goal.GoalEnd>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
+{
+    let v = run.guard_look(hub, mut g, if g.quiet { "escort" } else { "combat" })?
+    if g.quiet && v.profile == "escort" {
+        let calm_ms = g.goal.calm_check_ms
+        let refresh = if calm_ms > 0.0 { std.f64.min(FULL_LOOK_MS, calm_ms) } else { FULL_LOOK_MS }
+        if goal_wall() - g.full_look_at < refresh && bridge.goal.is_quiet_escort(v, g.registration) && v.me.navigation is .Some(n) {
+            g.lost_at = 0.0
+            g.calm_down()
+            if (n.expires_tick ?? 0.0) - v.tick <= RENEW_ESCORT_TICKS { run.escort_on(hub, mut g, v)? }
+            g.t.progress.set_text("decision_source", "routine")
+            g.t.report(if n.state == "holding" { "watch" } else { "escort" })
+            run.show(hub, g.t.progress, g.t.reported)
+            run.wait_for_news(hub)
+            return .None
+        }
+        v = run.guard_look(hub, mut g, "combat")?
+    }
+    g.quiet = false
+    let at = bridge.goal.now()
+    if g.t.progress.reassessment is .Some(r) { if at.wall >= r.deadline { return .Some(g.t.finish("needs_plan", "REASSESSMENT_EXHAUSTED", at)) } }
+    if v.find(g.ward) is .Some(i) { g.t.progress.set("last_seen", "{\"position\":${point_json(v.visible[i].position)},\"tick\":${json_number(v.tick)}}") }
+    let followup = g.t.shield_followup(v, at)
+    let plan = bridge.goal.protect_plan(g.goal, v, followup, at.wall)
+    g.t.offered(plan, at)
+    g.is_tense = is_ward_in_danger(v)
+    g.has_gap = followup is .Some(_)
+    let watches = plan.routine is .Watch
+    if is_among(["TARGET_NOT_VISIBLE", "TARGET_DIMENSION_CHANGED", "TARGET_UNAVAILABLE"], plan.reason) && !g.is_tense {
+        if g.lost_at == 0.0 { g.lost_at = goal_wall() }
+        if !g.goal.persistent && goal_wall() - g.lost_at >= g.goal.lost_contact_timeout_ms { return .Some(g.t.finish("needs_plan", "TARGET_LOST", bridge.goal.now())) }
+        run.keep_escort(hub, mut g, v, watches)?
+        return .None
+    }
+    match run.wait_for_landing(hub, mut g.t, v, plan.reason == "PROTECTOR_HEALTH_LOW" || plan.reason == "NO_SAFE_STEP") {
+        .Fine => {},
+        .Again => return .None,
+        .Over(end) => return .Some(end.clone()),
+    }
+    if plan.reason == "TARGET_NOT_VISIBLE" { return run.seek_ward(hub, mut g, v)? }
+    g.lost_at = 0.0
+    if plan.reason.len() > 0 { return .Some(g.t.finish("needs_plan", plan.reason, bridge.goal.now())) }
+    // Rules decide while it is calm. The service is asked now and then, if there is a choice.
+    let moving = g.is_moving(v)
+    let holds = if v.me.navigation is .Some(n) { n.state == "holding" } else { false }
+    let options = plan.branches.fold(0u64, { sum, b => sum + b.choices.len() })
+    let check_in = (!moving || holds) && !(plan.routine is .Absent) && g.goal.calm_check_ms > 0.0 && goal_wall() - g.asked_at >= g.goal.calm_check_ms && options > 1
+    let taken: Option<bridge.goal.Choice> = if !check_in && plan.routine is .Take(c) { .Some(c.clone()) } else { .None }
+    let follows = if taken is .Some(c) { if c.input is .Some(o) { o.kind() == "escort" || o.kind() == "regroup" } else { false } } else { false }
+    if !check_in && ((watches && moving) || follows) {
+        g.calm_down()
+        g.t.progress.set_text("decision_source", "routine")
+        if watches && g.wants_chest(v, goal_wall()) { return .Some(g.t.finish("needs_plan", "RESUPPLY_NEEDED", bridge.goal.now())) }
+        run.keep_escort(hub, mut g, v, watches)?
+        return .None
+    }
+    // Anything else needs the player for itself, so the escort ends before the service is asked.
+    if moving { let _ = run.carry_out(hub, mut g.t, bridge.goal.Order { action: "stop" }, v)? }
+    if taken is .Some(choice) {
+        g.calm_down()
+        g.t.progress.set_text("decision_source", "routine")
+        g.t.progress.add("routine_decisions", 1.0)
+        g.t.report(choice.phase)
+        let order = g.t.order_for(choice, v)
+        if run.carry_out(hub, mut g.t, order, v)? { g.t.report(choice.phase) }
+        run.show(hub, g.t.progress, g.t.reported)
+        run.sleep(hub, 200.0)
+        return .None
+    }
+    let is_alone = plan.branches.len() == 1 && if plan.branch("escort") is .Some(b) { b.choices.any({ c => c.key == "watch" }) } else { false }
+    if (watches && !check_in) || is_alone {
+        if g.wants_chest(v, goal_wall()) { return .Some(g.t.finish("needs_plan", "RESUPPLY_NEEDED", bridge.goal.now())) }
+        g.calm_down()
+        g.t.failures = 0
+        g.t.report("watch")
+        run.keep_escort(hub, mut g, v, watches)?
+        return .None
+    }
+    run.guard_by_choice(hub, service, turns, mut g, v, plan, at, check_in)?
+}
+
+fn is_ward_in_danger(v: bridge.goal.Observation) -> bool {
+    let .Some(w) = v.ward else { return false }
+    w.watch.events.any({ e => v.tick - e.tick <= DANGER_TICKS }) || w.watch.threats.any({ t => t.expires_tick >= v.tick })
+}
+
+/// Looks for a ward that was attacked a moment ago. The pack turns the head by itself, so the player
+/// only walks now and then, to where the ward was last seen.
+fn GoalRun.seek_ward(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guarding, v: bridge.goal.Observation) -> Option<bridge.goal.GoalEnd> needs { std.sys.Clock } fails { bridge.goal.Fault } {
+    let wall = goal_wall()
+    if g.lost_at == 0.0 { g.lost_at = wall }
+    g.t.report("search")
+    if wall - g.lost_at >= g.goal.lost_contact_timeout_ms { return .Some(g.t.finish("needs_plan", "TARGET_LOST", bridge.goal.now())) }
+    let far = if v.ward is .Some(w) && w.tracking is .Some(seen) && v.me.position is .Some(me) { bridge.goal.distance(me, seen.last_seen) > g.goal.follow_distance } else { false }
+    if far && wall - g.lost_at >= 1000.0 && wall - g.searched_at >= 1500.0 {
+        g.searched_at = wall
+        let order = bridge.goal.Order {
+            action: "behavior"
+            behavior: .Some(bridge.goal.Behavior { kind: "search", registration: g.registration.clone(), follow_distance: .Some(g.goal.follow_distance) })
+        }
+        let _ = run.carry_out(hub, mut g.t, order, v)?
+        return .None
+    }
+    run.show(hub, g.t.progress, g.t.reported)
+    run.sleep(hub, 200.0)
+    .None
+}
+
+/// Lets the service choose, looks again if that took long, and does what was chosen.
+fn GoalRun.guard_by_choice(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut g: Guarding, seen: bridge.goal.Observation, plan: bridge.goal.Plan, at: bridge.goal.Moment, check_in: bool) -> Option<bridge.goal.GoalEnd>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
+{
+    let v = seen.clone()
+    let wall = goal_wall()
+    g.asked_at = wall
+    let state = g.t.question_state(plan, v, g.before, wall)
+    g.before = .Some(bridge.goal.Before.of(.Protect, v, wall))
+    let context = bridge.goal.DecisionContext { agent_id: v.me.agent_id.clone() ?? "", combat: !check_in, deadline: .Some(std.f64.min(run.expires_at, at.wall + bridge.goal.OBSERVATION_WINDOW_MS)) }
+    let choice = match run.ask_service(hub, service, turns, mut g.t, plan, state, context)? {
+        .Selected(c) => c.clone(),
+        .Done(end) => return .Some(end.clone()),
+        .Retry(_) | .Aborted => return .None,
+    }
+    g.t.selected(choice, bridge.goal.now())
+    if run.is_halted(hub) { return .None }
+    let took = bridge.goal.now().mono - at.mono
+    if took > bridge.goal.OBSERVATION_WINDOW_MS {
+        g.t.note_reason("decision_discarded", "DECISION_EXPIRED", bridge.goal.now())
+        return .None
+    }
+    // A quick choice rests on its own look, because the pack checks everything again.
+    let had_gap = g.has_gap
+    if had_gap || took > bridge.goal.QUICK_DECISION_MS {
+        let fresh = run.guard_look(hub, mut g, "combat")?
+        let now = bridge.goal.now()
+        let gap = g.t.shield_followup(fresh, now)
+        if had_gap && gap is .None { return .None }
+        let (old_harm, new_harm) = (ward_harm(v), ward_harm(fresh))
+        if had_gap && (new_harm > old_harm || (fresh.me.health ?? 20.0) < (v.me.health ?? 20.0)) {
+            g.t.discard_shield("damage_changed", now)
+            return .None
+        }
+        if choice.evidence is .Some(hit) {
+            let .Some(w) = fresh.ward else { return .None }
+            if !w.watch.events.any({ e => e.event_id == hit.event_id }) { return .None }
+            if fresh.me.entity_id != .Some(hit.victim_id.clone()) && fresh.find(g.ward) is .None { return .None }
+            if fresh.find(hit.attacker_id) is .None {
+                g.t.lost_sight("DEFENSE_ATTACKER_NOT_VISIBLE", now)
+                run.show(hub, g.t.progress, g.t.reported)
+                run.sleep(hub, 100.0)
+                return .None
+            }
+        }
+        let .Some(again) = bridge.goal.protect_plan(g.goal, fresh, gap, now.wall).refresh(choice) else {
+            g.t.progress.add("stale_decisions", 1.0)
+            g.t.report("revalidating")
+            return .None
+        }
+        choice = again.clone()
+        v = fresh
+    }
+    // Only more fighting is bounded. A choice to heal or to follow is still good.
+    if choice.kind() == "engage" && g.t.is_sight_lost(bridge.goal.now()) { return .Some(g.t.finish("needs_plan", "COMBAT_VISIBILITY_EXHAUSTED", bridge.goal.now())) }
+    g.t.report(choice.phase)
+    if choice.input is .None {
+        g.t.progress.drop("combat_recovery")
+        g.t.failures = 0
+        run.show(hub, g.t.progress, g.t.reported)
+        run.sleep(hub, 500.0)
+        return .None
+    }
+    let order = g.t.permitted_order(choice, v, g.registration)
+    if run.carry_out(hub, mut g.t, order, v)? { g.t.report(choice.phase) }
+    let wall_now = goal_wall()
+    let fighting = if v.ward is .Some(w) { w.watch.events.any({ e => e.attacker_id.len() > 0 && e.expires_at > wall_now }) } else { false }
+    run.show(hub, g.t.progress, g.t.reported)
+    run.sleep(hub, if fighting { 0.0 } else if g.t.progress.combat_recovery is .Some(_) { 100.0 } else { 200.0 })
+    .None
+}
+
+fn ward_harm(v: bridge.goal.Observation) -> f64 { if v.ward is .Some(w) { w.damage } else { 0.0 } }
+
+// ── Hunt ───────────────────────────────────────────────────────────────────
+
+/// One session of hunting.
+struct Hunting {
+    goal: bridge.goal.HuntGoal
+    registration: str
+    t: bridge.goal.Tactics
+    memory: bridge.goal.SearchMemory = bridge.goal.SearchMemory {}
+    /// What happened before this session: damage to the hunter and to its quarries, and kills.
+    self_damage: f64
+    quarry_damage: f64
+    kills: f64
+    /// The names of the quarries that are dead for good.
+    killed: Vec<str>
+    began_at: f64
+    search_failures: u64 = 0
+    before: Option<bridge.goal.Before> = .None
+}
+
+/// The names in a list that the bridge itself wrote.
+fn names_in(json: str) -> Vec<str> { std.json.decode<Vec<str>>(json) ?? [] }
+
+fn hunt_end(goal: bridge.goal.HuntGoal) -> str { if goal.until == "first_kill" { "FIRST_KILL" } else { "ALL_KILLED" } }
+
+fn GoalRun.hunt_session(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, goal: bridge.goal.HuntGoal, mut p: bridge.goal.Progress) -> bridge.goal.GoalEnd
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
+{
+    let killed = names_in(p.get("killed") ?? "[]")
+    // Paused after the last kill: nobody is left to hunt.
+    if goal.is_complete(p.count("kills").to_u64(), killed) { return goal_end("completed", hunt_end(goal)) }
+    let told = run.assign(hub, .Hunt, goal.registration(run.ids.next(), killed, run.created_at, run.expires_at))?
+    let registration = text_member(std.json.Cursor.new(told), "registration") ?? ""
+    let at = bridge.goal.now()
+    let (self_damage, quarry_damage, kills) = (p.count("observed_self_damage"), p.count("observed_quarry_damage"), p.count("kills"))
+    let ids = run.ids.fork()
+    let left = run.start.limits.max_actions - run.actions
+    let h = Hunting { goal: goal.clone(), registration, self_damage, quarry_damage, kills, killed, began_at: at.wall, t: bridge.goal.Tactics.new(.Hunt, left, run.expires_at, p.clone(), ids, at) }
+    let end = try {
+        let found: Option<bridge.goal.GoalEnd> = .None
+        while found is .None && !run.is_halted(hub) && goal_wall() < run.expires_at && h.t.actions < left { found = run.hunt_step(hub, service, turns, mut h)? }
+        found ?? h.t.ended(run.is_halted(hub), bridge.goal.now())
+    } catch { bridge.goal.Fault { reason } => h.t.failed(reason, run.is_halted(hub), bridge.goal.now()) }
+    run.show(hub, h.t.progress, h.t.reported)
+    p = h.t.progress.clone()
+    run.revoke(hub, .Hunt)?
+    end
+}
+
+fn GoalRun.hunt_look(mut run: GoalRun, hub: Shared<Mutex<State>>, mut h: Hunting) -> bridge.goal.Observation needs { std.sys.Clock } fails { bridge.goal.Fault } {
+    let sight = run.look_well(hub, mut h.t, "combat")?
+    let v = sight.view.clone()
+    let .Some(now) = v.hunt else { fail goal_fault("HUNT_UNAVAILABLE") }
+    if now.watch.registration != h.registration { fail goal_fault("HUNT_UNAVAILABLE") }
+    h.t.progress.set("quarry", sight.part(["hunt", "quarry"]) ?? "[]")
+    put_sum(mut h.t.progress, "kills", h.kills, now.kills.to_f64())
+    if now.kills > 0 { h.t.progress.set("kill_log", last_items(sight.part(["hunt", "kills"]) ?? "[]", 8)) }
+    for q in now.quarry { if q.state == "killed" && !h.killed.contains(q.name) { h.killed.push(q.name.clone()) } }
+    h.t.progress.set("killed", json_list([quoted(name) for name in h.killed]))
+    put_sum(mut h.t.progress, "observed_self_damage", h.self_damage, now.watch.self_damage ?? 0.0)
+    put_sum(mut h.t.progress, "observed_quarry_damage", h.quarry_damage, now.quarry_damage)
+    h.t.progress.set("aggression", v.last_events(8))
+    if sight.part(["hunt", "incoming"]) is .Some(incoming) { h.t.progress.set("incoming", incoming) }
+    h.t.progress.set("hunting_from", json_number(now.hunting_from))
+    if v.sees_quarry() { h.t.progress.set("last_contact_at", json_number(goal_wall())) }
+    h.t.observed(v)
+    v
+}
+
+/// The last `count` elements of a JSON array.
+fn last_items(json: str, count: u64) -> str {
+    let all: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(json)
+        while list.next_elem()? is .Some(item) { all.push(std.text.from_utf8_lossy(item.raw()?)) }
+    } catch { std.json.Bad { .. } => return json.clone() }
+    if all.len() > count { all.drop_front(all.len() - count) }
+    json_list(all)
+}
+
+/// Notes how a pursuit went. One that failed puts the quarry in contact, where a bow may reach it.
+fn Hunting.pursued(mut h: Hunting, choice: bridge.goal.Choice, completed: bool) {
+    if choice.kind() != "pursue" { return }
+    h.t.progress.add("pursuits", 1.0)
+    h.memory.blocked = if completed { "" } else { choice.quarry.clone() }
+}
+
+/// One step of hunting. Returns nothing while the goal goes on.
+fn GoalRun.hunt_step(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut h: Hunting) -> Option<bridge.goal.GoalEnd>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
+{
+    let v = run.hunt_look(hub, mut h)?
+    let at = bridge.goal.now()
+    if h.t.progress.reassessment is .Some(r) { if at.wall >= r.deadline { return .Some(h.t.finish("needs_plan", "REASSESSMENT_EXHAUSTED", at)) } }
+    if h.goal.is_complete(h.t.progress.count("kills").to_u64(), h.killed) { return .Some(h.t.finish("completed", hunt_end(h.goal), at)) }
+    if h.goal.give_up_after_ms is .Some(patience) {
+        let contact = if h.t.progress.get("last_contact_at") is .Some(_) { h.t.progress.count("last_contact_at") } else { h.began_at }
+        let from = if v.hunt is .Some(now) { now.hunting_from } else { 0.0 }
+        if at.wall - std.f64.max(contact, from) >= patience { return .Some(h.t.finish("needs_plan", "QUARRY_LOST", at)) }
+    }
+    let plan = bridge.goal.hunt_plan(h.goal, v, mut h.memory, at.wall)
+    match run.wait_for_landing(hub, mut h.t, v, plan.reason == "NO_SAFE_STEP") {
+        .Fine => {},
+        .Again => return .None,
+        .Over(end) => return .Some(end.clone()),
+    }
+    if plan.reason.len() > 0 { return .Some(h.t.finish("needs_plan", plan.reason, bridge.goal.now())) }
+    if plan.waiting.len() > 0 {
+        h.t.progress.drop("reassessment")
+        h.t.progress.drop("combat_recovery")
+        h.t.failures = 0
+        h.t.report(plan.waiting)
+        run.show(hub, h.t.progress, h.t.reported)
+        run.sleep(hub, 200.0)
+        return .None
+    }
+    if plan.routine is .Take(choice) { return run.hunt_by_rule(hub, mut h, choice, v)? }
+    run.hunt_by_choice(hub, service, turns, mut h, v, plan, at)?
+}
+
+/// Pursues, searches or heals as the rules say.
+fn GoalRun.hunt_by_rule(mut run: GoalRun, hub: Shared<Mutex<State>>, mut h: Hunting, choice: bridge.goal.Choice, v: bridge.goal.Observation) -> Option<bridge.goal.GoalEnd> needs { std.sys.Clock } fails { bridge.goal.Fault } {
+    h.t.progress.drop("reassessment")
+    h.t.progress.drop("combat_recovery")
+    h.t.progress.set_text("decision_source", "routine")
+    h.t.progress.add("routine_decisions", 1.0)
+    let searches = choice.kind() == "search"
+    if searches {
+        // A place that cannot be reached is no surprise. Only several in a row count.
+        h.t.failures = 0
+        h.t.progress.add("searches", 1.0)
+        if choice.input is .Some(o) && o.position is .Some(place) { h.t.progress.set("search_point", point_json(place)) }
+    }
+    h.t.report(choice.phase)
+    let order = h.t.permitted_order(choice, v, h.registration)
+    let completed = run.carry_out(hub, mut h.t, order, v)?
+    h.pursued(choice, completed)
+    if searches {
+        if choice.sighting is .Some(s) { h.memory.done(s) } else { h.memory.index += 1 }
+        h.search_failures = if completed { 0 } else { h.search_failures + 1 }
+        if h.search_failures >= MAX_SEARCH_FAILURES { return .Some(h.t.finish("needs_plan", "SEARCH_EXHAUSTED", bridge.goal.now())) }
+        h.t.failures = 0
+    }
+    run.show(hub, h.t.progress, h.t.reported)
+    run.sleep(hub, if completed { 0.0 } else { 200.0 })
+    .None
+}
+
+/// Lets the service choose, looks again if that took long, and does what was chosen.
+fn GoalRun.hunt_by_choice(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut h: Hunting, seen: bridge.goal.Observation, plan: bridge.goal.Plan, at: bridge.goal.Moment) -> Option<bridge.goal.GoalEnd>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
+{
+    let v = seen.clone()
+    let wall = goal_wall()
+    let state = h.t.question_state(plan, v, h.before, wall)
+    h.before = .Some(bridge.goal.Before.of(.Hunt, v, wall))
+    let context = bridge.goal.DecisionContext { agent_id: v.me.agent_id.clone() ?? "", combat: true, deadline: .Some(std.f64.min(run.expires_at, at.wall + bridge.goal.OBSERVATION_WINDOW_MS)) }
+    let choice = match run.ask_service(hub, service, turns, mut h.t, plan, state, context)? {
+        .Selected(c) => c.clone(),
+        .Done(end) => return .Some(end.clone()),
+        .Retry(_) | .Aborted => return .None,
+    }
+    if run.is_halted(hub) { return .None }
+    let took = goal_wall() - at.wall
+    if took > bridge.goal.OBSERVATION_WINDOW_MS { return .None }
+    if took > bridge.goal.QUICK_DECISION_MS {
+        let fresh = run.hunt_look(hub, mut h)?
+        let now = bridge.goal.now()
+        let target = choice.quarry.clone()
+        if choice.evidence is .Some(hit) {
+            let .Some(watched) = fresh.hunt else { return .None }
+            if !watched.watch.events.any({ e => e.event_id == hit.event_id }) { return .None }
+            if target.len() == 0 { target = hit.attacker_id.clone() }
+        }
+        if target.len() > 0 && fresh.find(target) is .None {
+            h.t.lost_sight(if choice.quarry.len() > 0 { "HUNT_TARGET_NOT_VISIBLE" } else { "DEFENSE_ATTACKER_NOT_VISIBLE" }, now)
+            run.show(hub, h.t.progress, h.t.reported)
+            run.sleep(hub, 100.0)
+            return .None
+        }
+        let .Some(again) = bridge.goal.hunt_plan(h.goal, fresh, mut h.memory, now.wall).refresh(choice) else {
+            h.t.progress.add("stale_decisions", 1.0)
+            h.t.report("revalidating")
+            return .None
+        }
+        choice = again.clone()
+        v = fresh
+    }
+    if choice.kind() == "engage" && h.t.is_sight_lost(bridge.goal.now()) { return .Some(h.t.finish("needs_plan", "COMBAT_VISIBILITY_EXHAUSTED", bridge.goal.now())) }
+    h.t.report(choice.phase)
+    let order = h.t.permitted_order(choice, v, h.registration)
+    let completed = run.carry_out(hub, mut h.t, order, v)?
+    h.pursued(choice, completed)
+    if completed { h.t.report(choice.phase) }
+    .None
+}

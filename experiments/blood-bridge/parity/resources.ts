@@ -28,11 +28,6 @@ const PARTS = ["lists", "receipts", "results", "addresses", "room"] as const;
 type Part = (typeof PARTS)[number];
 
 const KNOWN = {
-  goalHelp: {
-    part: "lists",
-    reason:
-      "TypeScript serves minecraft://help/agent-goal, which explains the tool agent_goal. Blood has no such tool, does not list the text and calls it not found.",
-  },
   listChanged: {
     part: "lists",
     reason:
@@ -197,19 +192,17 @@ async function lists(pair: Pair): Promise<void> {
     const [ts, blood] = await both(pair, (side) =>
       ask(side, "resources/list", params)
     );
-    const result = ts.body["result"] as JsonObject;
-    const all = result["resources"] as JsonObject[];
-    result["resources"] = all.filter((r) => r["name"] !== "agent-goal-help");
-    if (all.length === (result["resources"] as Json[]).length + 1)
-      seen.add("goalHelp");
     same("resources/list", ts, blood);
     const [a, b] = await both(pair, (side) =>
       ask(side, "resources/templates/list", params)
     );
     same("resources/templates/list", a, b);
   }
-  const help = await read(pair.blood, "minecraft://help/agent-goal");
-  assert.match(JSON.stringify(help.body), /Resource not found: minecraft:/);
+  const help = await both(pair, (side) =>
+    read(side, "minecraft://help/agent-goal")
+  );
+  assert.match(JSON.stringify(help[0].body), /Run bounded physical goals/);
+  same("minecraft://help/agent-goal", ...help);
 
   // Timings, after calls whose results have the same length on both bridges.
   const calls: Array<[string, JsonObject, Script?]> = [

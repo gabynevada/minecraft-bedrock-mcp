@@ -34,6 +34,12 @@ pub fn Ids.next(mut ids: Ids) -> str {
     bridge.uuid_from(std.crypto.hmac_sha256(ids.key, "goal ${ids.count}"))
 }
 
+/// Another source of IDs, for one session.
+pub fn Ids.fork(mut ids: Ids) -> Ids {
+    ids.count += 1
+    Ids.new(std.crypto.hmac_sha256(ids.key, "session ${ids.count}"))
+}
+
 /// What later events and an escalation repeat of an observation.
 struct Glimpse {
     captured_at: f64
@@ -46,6 +52,9 @@ struct Glimpse {
     damage: f64 = 0.0
 }
 
+/// The phase and the counters that the goal showed last.
+pub struct Reported { pub phase: str, pub actions: u64, pub decisions: u64, pub input_tokens: f64 }
+
 /// A fight whose damage the next observation tells.
 struct Fighting { json: str, before: (f64, f64) }
 
@@ -54,6 +63,8 @@ pub struct Tactics {
     max_actions: u64
     expires_at: f64
     pub progress: Progress
+    /// Nothing until the first report. The status shows these, not the counters themselves.
+    pub reported: Option<Reported> = .None
     ids: Ids
     gap: ShieldFollowup = ShieldFollowup {}
     observation_id: str = ""
@@ -172,10 +183,11 @@ fn Tactics.note_latest(mut t: Tactics, kind: str, more: str, at: Moment) {
     t.note(kind, more, seen, at)
 }
 
-/// Reports a phase. Copy the counters to the status afterwards.
+/// Reports a phase, and with it the counters.
 pub fn Tactics.report(mut t: Tactics, phase: str) {
     t.progress.set_text("phase", phase)
     if t.fight == .Protect { t.progress.set_text("coverage", coverage_in(phase)) }
+    t.reported = .Some(Reported { phase: phase.clone(), actions: t.actions, decisions: t.decisions, input_tokens: t.input_tokens })
 }
 
 /// How well the ward is covered in this phase.
@@ -190,7 +202,10 @@ fn coverage_in(phase: str) -> str {
 
 fn Plan.holds_shield(p: Plan) -> bool { p.branches.any({ b => b.choices.any({ c => c.braces() }) }) }
 
-fn Choice.braces(c: Choice) -> bool { if c.input is .Some(o) { o.kind() == "brace" } else { false } }
+/// The kind of its behavior, or empty.
+pub fn Choice.kind(c: Choice) -> str { if c.input is .Some(o) { o.kind() } else { "" } }
+
+fn Choice.braces(c: Choice) -> bool { c.kind() == "brace" }
 
 /// Counts a plan that offers a shield hold.
 pub fn Tactics.offered(mut t: Tactics, plan: Plan, at: Moment) {

@@ -59,8 +59,13 @@ const refuse = (reason: string): never => {
 };
 const reading = ["status", "list", "inventory"];
 
-/** How long an action takes in milliseconds, and why it fails, if it does. */
-function plan(input: AgentInput): { ms: number; reason?: string } {
+/** How long an action takes in milliseconds, why it fails, if it does, and what its receipt shows. */
+export interface Planned {
+  ms: number;
+  reason?: string;
+  evidence?: Record<string, unknown>;
+}
+function plan(input: AgentInput): Planned {
   switch (input.action) {
     case "move":
     case "use":
@@ -211,7 +216,7 @@ export class AgentWorld extends ScriptedWorld {
     return { ...actor, owner: m.owner, identity: m.identity };
   }
 
-  private notify(
+  protected notify(
     m: FakeAgent,
     kind: AgentChange["kind"],
     actionId?: string
@@ -313,7 +318,8 @@ export class AgentWorld extends ScriptedWorld {
       m.batch = { result, steps: [...input.steps!], results: [] };
       return result;
     }
-    const { ms, reason } = plan(input);
+    const { ms, reason, evidence } = this.planned(m, input);
+    Object.assign(result.evidence, evidence);
     m.current = {
       result,
       until: Date.now() + ms,
@@ -345,6 +351,11 @@ export class AgentWorld extends ScriptedWorld {
       this.finish(m, reason ? "failed" : "completed", reason);
     } else if (input.yaw !== undefined) m.yaw = input.yaw;
     return result;
+  }
+
+  /** Decides about an action when it begins. */
+  protected planned(_m: FakeAgent, input: AgentInput): Planned {
+    return plan(input);
   }
 
   private isTaken(name: string, self?: FakeAgent): boolean {
@@ -412,7 +423,7 @@ export class AgentWorld extends ScriptedWorld {
     }
   }
 
-  private snapshot(m: FakeAgent, action?: AgentAction): JsonObject {
+  protected snapshot(m: FakeAgent, action?: AgentAction): JsonObject {
     const here = m.lifecycle !== "absent";
     return structuredClone({
       agent_id: m.identity,
@@ -539,7 +550,7 @@ export class AgentWorld extends ScriptedWorld {
       );
     if (op === "protect" || op === "hunt") {
       if (m.owner !== task.owner) refuse("CONTROL_IN_USE");
-      return ok(`${op} registered`, { registration: "r" });
+      return ok(`${op} registered`, this.assigned(m, task));
     }
     if (op === "observe") {
       if (m.lifecycle === "absent") refuse("NOT_JOINED");
@@ -609,7 +620,12 @@ export class AgentWorld extends ScriptedWorld {
     };
   }
 
-  private observation(m: FakeAgent, task: AgentTask): unknown {
+  /** The answer to a standing order. */
+  protected assigned(_m: FakeAgent, _task: AgentTask): unknown {
+    return { registration: "r" };
+  }
+
+  protected observation(m: FakeAgent, task: AgentTask): unknown {
     const rays: number[] = [];
     // Hills under a sky, with some glass.
     for (let j = 0; j < 27; j++)
