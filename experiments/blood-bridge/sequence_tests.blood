@@ -7,7 +7,7 @@ priv fn said(tool: str, text: str) -> str {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         defer Shared.release_mutex(move hub)
-        let result = try { call_tool(hub, tool, std.json.Cursor.new(text), "")? } catch { BadArgs { why } => return why }
+        let result = try { call_tool(hub, tool, std.json.Cursor.new(text), Caller {})? } catch { BadArgs { why } => return why }
         if result is .Some(done) { done.message.clone() } else { "no such tool" }
     }
 }
@@ -18,7 +18,7 @@ test "every step is checked before the first one runs" {
     let good = r#"{"tool":"world","type":"get_time"}"#
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"world\",\"type\":\"set_time\"}]}") == "Invalid world step: time: Required"
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"nope\",\"arguments\":{}}]}") == "Tool 'nope' not found in registry"
-    assert said("sequence", "{\"steps\":[$good,{\"tool\":\"agent\",\"arguments\":{}}]}") == "Tool 'agent' is not supported by this bridge"
+    assert said("sequence", "{\"steps\":[$good,{\"tool\":\"agent_goal\",\"arguments\":{}}]}") == "Tool 'agent_goal' is not supported by this bridge"
     assert said("sequence", "{\"steps\":[$good,{\"tool\":\"blocks\",\"type\":\"sequence\"}]}") == "Nested sequences are not supported"
     assert said("sequence", "{\"steps\":[$good]}").starts_with("Sequence failed: 1/1 steps executed, 1 failed.\nStep 1: World not available")
 }
@@ -74,7 +74,7 @@ test "results that are too large together keep only their outcome" {
 test "sequences share the room for results, and say when it ran out" {
     let hub = Shared.new_mutex<State>(State.new("secret", "run"))
     defer Shared.release_mutex(move hub)
-    Shared.with_mutex(hub, { mut s => s.sequence_bytes = MAX_SEQUENCE_BYTES - 200 })
+    Shared.with_mutex(hub, { mut s => s.sequence_bytes = [(ADMIN_OWNER, OWNER_SEQUENCE_BYTES - 200)] })
     let log = StepLog {}
     log.add(hub, Step { kind: "execute" }, 1, Outcome { success: true, message: "x".repeat(10) })
     log.add(hub, Step { kind: "execute" }, 1, Outcome { success: true, message: "x".repeat(200) })

@@ -195,92 +195,38 @@ const KNOWN_DIFFERENCES = {
       }
     },
   },
-  unsupported: {
-    reason:
-      "The managed-player selectors `agent` and `agent_id` are out of scope. Blood neither advertises nor accepts them.",
-    settle: (ts, blood) => {
-      assert(ts.envelope, "TypeScript accepts this call");
-      assert(blood.invalid, "Blood refuses this call");
-      assert.deepEqual(blood.tasks, []);
-      Object.assign(ts, { invalid: blood.invalid, tasks: [] });
-      delete ts.envelope;
-    },
-  },
 } satisfies Record<string, { reason: string; settle: Settle }>;
 
 /** Differences outside the results of calls. */
 const OTHER_DIFFERENCES = [
-  "Tool descriptions leave out what Blood does not support; DESCRIPTION_EDITS lists the changes.",
   "The advertised result schema leaves out `error` and `delivery`, which Blood never sends.",
   "Ticking-area names differ. The script checks that each bridge adds and removes the same name.",
   "Group handles are random. The script checks that each is a new version 4 UUID and used throughout.",
-  "The jobs schema leaves out what needs a managed player: jobs of kind agent, blueprints, and the operations agent and build.",
-  "The look schema states with dependentRequired what TypeScript states with branches, so only its members are compared here. first-person.ts and look-real.ts compare the tool.",
+  "agents.ts compares agent, observe and jobs for every caller, and the selectors of look and player.",
 ];
 
-const DESCRIPTION_EDITS: Record<string, Array<[string, string]>> = {
-  execute_command: [],
-  world: [],
-  effects: [],
-  sounds: [],
-  blocks: [],
-  block_query: [],
-  look: [
-    [
-      " Use it to check a room from inside, a view from a window, or how a build looks from where someone will stand. For overhead/plan/elevation views use `scan`.",
-      "",
-    ],
-  ],
+/** The tools whose descriptions and schemas are compared here. */
+const COMPARED_TOOLS = [
+  "agent",
+  "execute_command",
+  "world",
+  "effects",
+  "sounds",
+  "blocks",
+  "block_query",
+  "look",
   // wiki.ts compares its calls.
-  minecraft_wiki: [],
-  entities: [],
-  biome: [],
-  player: [],
-  persistent_data: [],
-  system: [],
-  camera: [],
-  batch: [],
-  jobs: [
-    [
-      "generation, kind; agent jobs require agent or agent_id.",
-      "generation, kind:commands.",
-    ],
-    [" Restricted credentials can only submit physical gameplay.", ""],
-    [
-      " For physical construction, call capabilities then blueprint with job_id, generation, agent or agent_id and 1-512 ordered blocks [{position:{x,y,z},block,face?}]. Or blocks:{origin,palette:{A:'white_carpet'},rows:['AA','.A']} from NW (+X,+Z; dot skips). Optional wait_ms up to 15000 on blueprint. Position is the destination. Support face defaults to Up. Uses actual inventory, walks, retries and verifies. Poll status for build metrics and failures. Matching block IDs are skipped. After fixing a blocker, resubmit under a new ID. For larger layouts append type:build operations to an agent job.",
-      "",
-    ],
-  ],
-  // There are no resources to page through, and no managed players.
-  sequence: [
-    [", with paginated results", ""],
-    ["; agent.batch remains available", ""],
-  ],
-};
-
-/** Changes a TypeScript schema, once its references are gone, to what Blood supports. */
-const SCHEMA_EDITS: Record<string, (schema: JsonObject) => JsonObject> = {
-  jobs: (schema) => {
-    const append = (schema["anyOf"] as JsonObject[])
-      .map((branch) => branch["properties"] as Record<string, JsonObject>)
-      .find(({ action }) => action!["const"] === "append")!;
-    const items = append["operations"]!["items"] as { oneOf: JsonObject[] };
-    const kindOf = (branch: JsonObject) =>
-      (branch["properties"] as Record<string, JsonObject>)["type"]!["const"];
-    const kinds = ["command", "set", "fill", "agent", "build"];
-    assert.deepEqual(items.oneOf.map(kindOf), kinds);
-    items.oneOf = items.oneOf.slice(0, 3);
-    return schema;
-  },
-  look: (schema) => {
-    const properties = membersOf(schema);
-    const player = properties["player_name"] as JsonObject;
-    const [before, after] = ["the local/first player", "the first player"];
-    assert(words(player["description"]).includes(before));
-    player["description"] = words(player["description"]).replace(before, after);
-    return { properties };
-  },
-};
+  "minecraft_wiki",
+  "entities",
+  "biome",
+  "player",
+  "persistent_data",
+  "system",
+  "camera",
+  "batch",
+  "jobs",
+  "sequence",
+];
 
 class ScriptedWorld extends FakeWorld {
   script: Script | undefined;
@@ -629,26 +575,9 @@ function hideAreaNames(tasks: JsonObject[]): void {
   }
 }
 
-/** Every member that some branch allows. */
-function membersOf(schema: JsonObject): JsonObject {
-  const all: JsonObject = {};
-  for (const branch of (schema["anyOf"] ?? [schema]) as JsonObject[])
-    Object.assign(all, branch["properties"]);
-  return all;
-}
-
-/** Whether a branch is for a managed player. */
-function isUnsupported(branch: Json): boolean {
-  const { required } = (branch ?? {}) as { required?: Json[] };
-  return (
-    Array.isArray(required) &&
-    (required.includes("agent") || required.includes("agent_id"))
-  );
-}
-
 /**
- * Replaces references with what they point to, and drops branches Blood does not support. A
- * reference to a definition that contains it becomes the number of definitions to go back.
+ * Replaces references with what they point to. A reference to a definition that contains it becomes
+ * the number of definitions to go back.
  */
 function plainSchema(node: Json, defs: JsonObject, open: string[] = []): Json {
   if (Array.isArray(node))
@@ -656,11 +585,9 @@ function plainSchema(node: Json, defs: JsonObject, open: string[] = []): Json {
       .map((item) => plainSchema(item, defs, open))
       .flatMap((item) => {
         const branch = item as { anyOf?: Json[] } | null;
-        const nested =
-          branch && typeof branch === "object" && "anyOf" in branch
-            ? branch.anyOf!
-            : [item];
-        return nested.filter((b) => !isUnsupported(b));
+        return branch && typeof branch === "object" && "anyOf" in branch
+          ? branch.anyOf!
+          : [item];
       });
   if (!node || typeof node !== "object") return node;
   const { $ref, $defs: _defs, ...own } = node;
@@ -672,7 +599,7 @@ function plainSchema(node: Json, defs: JsonObject, open: string[] = []): Json {
       ? { back: open.length - open.indexOf(name) }
       : (plainSchema(defs[name], defs, [...open, name]) as JsonObject);
   }
-  const plain: JsonObject = {
+  return {
     ...target,
     ...Object.fromEntries(
       Object.entries(own).map(([key, value]) => [
@@ -681,13 +608,22 @@ function plainSchema(node: Json, defs: JsonObject, open: string[] = []): Json {
       ])
     ),
   };
-  // Zod lists the selectors that a branch forbids. Without them, no branch allows them either.
-  const properties = plain["properties"] as JsonObject | undefined;
-  if (properties && plain["additionalProperties"] === false)
-    for (const name of ["agent", "agent_id"])
-      if (properties[name] && "not" in (properties[name] as JsonObject))
-        delete properties[name];
-  return plain;
+}
+
+/** Puts choices in a fixed order, because their order means nothing. */
+function sortedChoices(node: Json): Json {
+  if (Array.isArray(node)) return node.map(sortedChoices);
+  if (!node || typeof node !== "object") return node;
+  return Object.fromEntries(
+    Object.entries(node)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([key, value]) => {
+        const inner = sortedChoices(value);
+        return key === "anyOf" && Array.isArray(inner)
+          ? [key, inner.map((v) => JSON.stringify(v)).sort()]
+          : [key, inner];
+      })
+  );
 }
 
 async function compareTools(ts: Side, blood: Side): Promise<number> {
@@ -700,32 +636,22 @@ async function compareTools(ts: Side, blood: Side): Promise<number> {
   const ours = all.filter((tool) => !elsewhere.includes(words(tool["name"])));
   assert.deepEqual(
     new Set(ours.map((tool) => tool["name"])),
-    new Set(Object.keys(DESCRIPTION_EDITS))
+    new Set(COMPARED_TOOLS)
   );
-  assert.equal(ours.length, Object.keys(DESCRIPTION_EDITS).length);
+  assert.equal(ours.length, COMPARED_TOOLS.length);
   for (const tool of ours) {
     const name = words(tool["name"]);
     const other = theirs.find((t) => t["name"] === name)!;
-    let description = words(other["description"]);
-    for (const [from, to] of DESCRIPTION_EDITS[name]!) {
-      assert(description.includes(from), `${name}: stale description edit`);
-      description = description.replace(from, to);
-    }
-    assert.equal(tool["description"], description, name);
+    assert.equal(tool["description"], other["description"], name);
     assert.equal(tool["title"], other["title"], name);
     assert.deepEqual(tool["annotations"], other["annotations"], name);
     const [a, b] = [other, tool].map((t) => {
       const schema = t["inputSchema"] as JsonObject;
-      return plainSchema(
-        schema,
-        (schema["$defs"] ?? {}) as JsonObject
-      ) as JsonObject;
+      return sortedChoices(
+        plainSchema(schema, (schema["$defs"] ?? {}) as JsonObject)
+      );
     });
-    assert.deepEqual(
-      name === "look" ? { properties: membersOf(b!) } : b,
-      SCHEMA_EDITS[name]?.(a!) ?? a,
-      `${name}: input schema`
-    );
+    assert.deepEqual(b, a, `${name}: input schema`);
     const [full, part] = [other, tool].map(
       (t) => (t["outputSchema"] as { properties: JsonObject }).properties
     );
@@ -2083,16 +2009,9 @@ const playerCases: Case[] = [
     "success",
     playerReplies({ getTags: { data: "vip" } })
   ),
-  fails(
-    "player",
-    { action: "get_info", agent: "Bob" },
-    { known: "unsupported" }
-  ),
-  fails(
-    "player",
-    { action: "teleport", x: 1, y: 2, z: 3, agent_id: "b-1" },
-    { known: "unsupported" }
-  ),
+  // This pack has no managed players.
+  fails("player", { action: "get_info", agent: "Bob" }),
+  fails("player", { action: "teleport", x: 1, y: 2, z: 3, agent_id: "b-1" }),
   ...invalid(
     "player",
     {},

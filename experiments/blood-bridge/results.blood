@@ -92,6 +92,8 @@ fn json_start(text: str, most: u64) -> str {
 
 struct KeptResult {
     id: str
+    /// Who may read it.
+    owner: str
     text: UnitText
     images: Vec<str>
     bytes: u64
@@ -102,16 +104,16 @@ fn result_uri(id: str, part: str) -> str { "minecraft://results/$id/$part" }
 
 fn State.prune_results(mut s: State, now_ms: i64) { s.results.retain({ r => r.expires_ms > now_ms }) }
 
-/// Keeps a result, and drops the oldest ones that leave no room for it.
+/// Keeps a result, and drops others that leave no room for it: first the oldest of the same owner, so
+/// that nobody pushes out the results of others while having some.
 fn State.keep_result(mut s: State, move r: KeptResult, now_ms: i64) {
     s.prune_results(now_ms)
     let kept = s.results.fold(0u64, { sum, old => sum + old.bytes })
-    let drop: u64 = 0
-    while drop < s.results.len() && (s.results.len() - drop >= KEPT_RESULTS || kept + r.bytes > KEPT_BYTES) {
-        kept -= s.results[drop].bytes
-        drop += 1
+    while s.results.len() > 0 && (s.results.len() >= KEPT_RESULTS || kept + r.bytes > KEPT_BYTES) {
+        let i = s.results.find_index({ old => old.owner == r.owner }) ?? 0
+        kept -= s.results[i].bytes
+        let _ = s.results.try_remove(i)
     }
-    s.results.drop_front(drop)
     s.results.push(move r)
 }
 
@@ -146,8 +148,8 @@ fn inline_images(images: Vec<str>) -> u64 {
     images.len()
 }
 
-/// Splits a result into what the reply holds and what is kept for later.
-fn deliver(hub: Shared<Mutex<State>>, move o: Outcome) -> Delivery needs { std.sys.Clock } {
+/// Splits a result into what the reply holds and what is kept for `owner` to read later.
+fn deliver(hub: Shared<Mutex<State>>, move o: Outcome, owner: str) -> Delivery needs { std.sys.Clock } {
     let message: str = std.json.encode(o.message)
     let envelope = o.ordered(message, o.data, "")
     let total = o.images.len()
@@ -162,7 +164,7 @@ fn deliver(hub: Shared<Mutex<State>>, move o: Outcome) -> Delivery needs { std.s
     if bytes <= KEPT_BYTES {
         let id = uuid_from(fresh_bytes(hub))
         let now_ms = wall_ms()
-        let kept = KeptResult { id: id.clone(), text: UnitText.of(move exact), images: std.mem.replace(mut o.images, []), bytes, expires_ms: now_ms + RESULT_TTL_MS }
+        let kept = KeptResult { id: id.clone(), owner: owner.clone(), text: UnitText.of(move exact), images: std.mem.replace(mut o.images, []), bytes, expires_ms: now_ms + RESULT_TTL_MS }
         place = ",\"uri\":\"${result_uri(id, "index")}\",\"expiresAt\":${kept.expires_ms}"
         uri = result_uri(id, "index")
         file_result(hub, move kept, now_ms)
@@ -209,10 +211,10 @@ fn resource_json(uri: str, mime: str, text: str) -> str {
     "{\"uri\":$place,\"mimeType\":\"$mime\",\"text\":$body}"
 }
 
-/// One part of a kept result, or why there is none.
-fn State.read_result(mut s: State, id: str, part: str, now_ms: i64) -> str fails { NoResource } {
+/// One part of a kept result for `owner`, or why there is none.
+fn State.read_result(mut s: State, owner: str, id: str, part: str, now_ms: i64) -> str fails { NoResource } {
     s.prune_results(now_ms)
-    let i = s.results.find_index({ r => r.id == id }) ?? fail NoResource { what: "Result unavailable or expired" }
+    let i = s.results.find_index({ r => r.id == id && r.owner == owner }) ?? fail NoResource { what: "Result unavailable or expired" }
     let r = s.results[i]
     let uri = result_uri(id, part)
     if part == "index" {

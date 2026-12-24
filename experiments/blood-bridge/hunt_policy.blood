@@ -1,0 +1,338 @@
+/// The `hunt` goal: whom to pursue or fight now, and where to search, as in
+/// `src/controller/hunt-policy.ts`.
+namespace bridge.goal
+
+/// A checked `hunt` goal. [[read_goal]] makes it.
+pub struct HuntGoal {
+    pub players: Vec<str> = []
+    pub head_start_ms: f64 = 10000.0
+    /// `first_kill`, `all_killed` or `limit`.
+    pub until: str = "all_killed"
+    pub respawn_grace_ms: f64 = 30000.0
+    pub arena: Option<Arena> = .None
+    /// `none`, `mobs` or `mobs_and_players`.
+    pub allow_retaliation: str = "mobs"
+    pub aggression_ttl_ms: f64 = 30000.0
+    pub give_up_after_ms: Option<f64> = .None
+    pub announce: bool = true
+}
+
+@derive(Copy) pub struct Arena { pub center: bridge.render.Vec3, pub radius: f64 }
+
+/// Where to look next when no quarry is in sight.
+pub struct SearchMemory {
+    /// The centre of the sweeps without an arena: where the hunt began.
+    pub origin: Option<bridge.render.Vec3> = .None
+    /// The next direction of a sweep.
+    pub index: u64 = 0
+    /// For each quarry, the tick of the last sighting that was searched.
+    pub searched: Vec<Sighting> = []
+    /// A quarry whose pursuit failed, or empty. The service then weighs a bow or another try.
+    pub blocked: str = ""
+}
+
+/// Within this range the service chooses what to do.
+const CONTACT_RANGE: f64 = 6.0
+/// Damage this recent means that the hunter is under pressure.
+const PRESSURE_TICKS: f64 = 200.0
+/// The directions of a sweep in eighths of a turn. Opposite sides follow each other.
+const SWEEP: [f64; 8] = [0.0, 4.0, 2.0, 6.0, 1.0, 5.0, 3.0, 7.0]
+
+const HUNT_REASSESS: str = "Briefly reobserve and reconsider because essential context is missing. Do not use just because two useful actions are competitive. Repeated reassessment exhausts the retry budget and escalates to the controlling agent."
+
+fn HuntGoal.is_inside(g: HuntGoal, p: bridge.render.Vec3) -> bool { if g.arena is .Some(a) { flat(p, a.center) <= a.radius } else { true } }
+
+fn HuntGoal.may_strike_back(g: HuntGoal, e: Seen) -> bool { g.allow_retaliation != "none" && (e.kind != "player" || g.allow_retaliation == "mobs_and_players") }
+
+/// Remembers that a sighting was searched.
+pub fn SearchMemory.done(mut m: SearchMemory, s: Sighting) {
+    for old in mut m.searched {
+        if old.name == s.name {
+            old.tick = s.tick
+            return
+        }
+    }
+    m.searched.push(s.clone())
+}
+
+fn SearchMemory.knows(m: SearchMemory, name: str, tick: f64) -> bool { m.searched.any({ s => s.name == name && s.tick == tick }) }
+
+/// What permits a strike: that the target is a quarry, or a hit by it.
+struct Authority { quarry: str = "", evidence: Option<Evidence> = .None }
+
+/// Every way to fight one target.
+fn strike_choices(v: Observation, me: bridge.render.Vec3, items: Vec<Item>, target: Seen, registration: str, label: str, pressed: bool, by: Authority) -> Vec<Choice> {
+    let d = distance(me, target.position)
+    let phase: str = if by.quarry.len() > 0 { "engage" } else { "defend" }
+    let base = Choice { phase, quarry: by.quarry.clone(), evidence: by.evidence.clone(), input: .Some(engage_order(target, "melee", registration)) }
+    let out: Vec<Choice> = []
+    for item in weapons(items, "melee", 6) {
+        put_choice(mut out, Choice {
+            key: "melee_${bridge.show_number(item.slot)}"
+            description: "Equip ${item.kind}, safely approach, track and strike $label for at most 3.5 seconds; durability=${shown(item.durability)}; enchantments=${item.enchantments.clone() ?? "[]"}"
+            item: .Some(item.clone())
+            ..base.clone()
+        })
+    }
+    if out.len() == 0 { out.push(Choice { key: "unarmed", description: "Select an empty hand, safely approach and strike $label", ..base.clone() }) }
+    if !pressed && d <= BOW_RANGE && v.has_arrows() {
+        for item in weapons(items, "bow", 4) {
+            put_choice(mut out, Choice {
+                key: "bow_${bridge.show_number(item.slot)}"
+                description: "Equip ${item.kind}, track, aim, charge and release one guarded shot at $label; impact is not guaranteed; distance=${fixed(d)}; clear firing lane now=${flag_text(clear_shot(v, target))}; durability=${shown(item.durability)}"
+                item: .Some(item.clone())
+                input: .Some(engage_order(target, "bow", registration))
+                ..base.clone()
+            })
+        }
+    }
+    sort_by_range(mut out, d > 4.0)
+    out
+}
+
+/// Where to search next: back into the arena, at the latest sighting that was not searched yet, or
+/// else on a sweep around the arena's centre or the place where the hunt began.
+pub fn search_waypoint(goal: HuntGoal, v: Observation, mut memory: SearchMemory) -> (bridge.render.Vec3, Option<Sighting>) {
+    let me = v.me.position ?? NOWHERE
+    if goal.arena is .Some(a) { if !goal.is_inside(me) { return (a.center, .None) } }
+    let latest: Option<(Sight, str)> = .None
+    if v.hunt is .Some(h) {
+        for q in h.quarry {
+            let s = q.last_seen ?? continue
+            if q.state != "hunting" || memory.knows(q.name, s.tick) || !(flat(me, s.position) > 3.0) { continue }
+            if if latest is .Some(l) { s.tick > l.0.tick } else { true } { latest = .Some((s, q.name.clone())) }
+        }
+    }
+    if latest is .Some(l) { return (l.0.position, .Some(Sighting { name: l.1.clone(), tick: l.0.tick })) }
+    let wide: f64 = 16.0
+    let center = me
+    if goal.arena is .Some(a) {
+        center = a.center
+        wide = least(a.radius * 0.6, 32.0)
+    } else {
+        center = memory.origin ?? me
+        memory.origin = .Some(center)
+    }
+    let radius = if memory.index / 8 % 2 == 1 { wide / 2.0 } else { wide }
+    let (sin, cos) = bridge.render.sin_cos(SWEEP[memory.index % 8] * std.f64.PI / 4.0)
+    (bridge.render.Vec3 { x: center.x + sin * radius, y: me.y, z: center.z + cos * radius }, .None)
+}
+
+fn search_choice(goal: HuntGoal, v: Observation, mut memory: SearchMemory, registration: str, phase: str) -> Choice {
+    let (point, sighting) = search_waypoint(goal, v, mut memory)
+    Choice {
+        description: "Walk to a search waypoint, watching for the quarry"
+        phase: phase.clone()
+        input: .Some(Order { position: .Some(point), ..follow_order("search", registration, 3.0) })
+        sighting
+    }
+}
+
+fn pursue_choice(target: Seen, name: str, registration: str) -> Choice {
+    Choice {
+        key: "pursue"
+        description: "Sprint toward quarry $name on checked ground for up to two seconds, routing around obstacles; no attack"
+        phase: "pursue"
+        quarry: target.id.clone()
+        input: .Some(Order {
+            action: "behavior"
+            entity_id: .Some(target.id.clone())
+            position: .Some(raised(target.position))
+            behavior: .Some(Behavior { kind: "pursue", registration: registration.clone() })
+        })
+    }
+}
+
+/// What the plan knows about the chase. The numbers are places in `visible`, the nearest first.
+struct Chase {
+    /// Quarries that may be struck.
+    huntable: Vec<u64>
+    /// Others that hit the hunter and may be struck back.
+    attackers: Vec<u64>
+    /// Hits on the hunter that still count.
+    events: Vec<Evidence>
+}
+
+/// The quarry that this entity is. Two with one ID cannot be told apart, so the last one counts.
+fn Hunt.quarry_of(h: Hunt, id: str) -> Option<view Quarry> from { h } {
+    let at: Option<u64> = .None
+    for i in 0..h.quarry.len() { if h.quarry[i].entity_id == id && id.len() > 0 { at = .Some(i) } }
+    h.quarry.get_view(at ?? return .None)
+}
+
+fn Hunt.name_of(h: Hunt, id: str) -> str { if h.quarry_of(id) is .Some(q) { q.name.clone() } else { "" } }
+
+fn Chase.of(goal: HuntGoal, v: Observation, h: Hunt, me: bridge.render.Vec3, now: f64) -> Chase {
+    let events = h.watch.events.filter({ e => e.attacker_id.len() > 0 && v.is_me(e.victim_id) && e.expires_at > now })
+    let huntable: Vec<u64> = []
+    let attackers: Vec<u64> = []
+    for i in 0..v.visible.len() {
+        let e = v.visible[i]
+        if h.quarry_of(e.id) is .Some(q) {
+            if q.state == "hunting" { huntable.push(i) }
+        } else if !v.is_me(e.id) && goal.may_strike_back(e) && events.any({ hit => hit.attacker_id == e.id }) {
+            attackers.push(i)
+        }
+    }
+    huntable.sort_by({ a, b => by_number(distance(me, v.visible[a].position), distance(me, v.visible[b].position)) })
+    attackers.sort_by({ a, b => by_number(distance(me, v.visible[a].position), distance(me, v.visible[b].position)) })
+    attackers.truncate(2)
+    Chase { huntable: move huntable, attackers: move attackers, events: move events }
+}
+
+/// What rules choose while there is nothing to weigh.
+fn hunt_routine(goal: HuntGoal, v: Observation, h: Hunt, chase: Chase, recovery: Vec<Choice>, mut memory: SearchMemory, me: bridge.render.Vec3, now: f64) -> Plan {
+    let registration = h.watch.registration
+    if !goal.is_inside(me) { return Plan { routine: .Take(search_choice(goal, v, mut memory, registration, "return")) } }
+    if chase.huntable.len() > 0 {
+        let target = v.visible[chase.huntable[0]]
+        return Plan { routine: .Take(pursue_choice(target, h.name_of(target.id), registration)) }
+    }
+    let hurt = h.watch.events.any({ e => e.expires_at > now && v.tick - e.tick <= PRESSURE_TICKS })
+    if v.health_or_full() <= CALM_HEAL_AT && !hurt { if calm_recovery(recovery) is .Some(c) { return Plan { routine: .Take(c.clone()) } } }
+    if !h.quarry.any({ q => q.state == "hunting" }) { return Plan { waiting: "waiting" } }
+    Plan { routine: .Take(search_choice(goal, v, mut memory, registration, "search")) }
+}
+
+/// What a hunter may do now.
+pub fn hunt_plan(goal: HuntGoal, v: Observation, mut memory: SearchMemory, now: f64) -> Plan {
+    let .Some(h) = v.hunt else { return no_plan([], "HUNT_UNAVAILABLE") }
+    let me = v.me.position ?? return no_plan([], "HUNT_UNAVAILABLE")
+    if h.watch.reason.len() > 0 { return no_plan([], h.watch.reason) }
+    if now < h.hunting_from { return Plan { waiting: "head_start" } }
+    let registration = h.watch.registration.clone()
+    let chase = Chase.of(goal, v, h, me, now)
+    let near = chase.huntable.any({ i => distance(me, v.visible[i].position) <= CONTACT_RANGE })
+    let low = v.health_or_full() <= LOW_HEALTH
+    let pressed = h.watch.threats.any({ t => t.kind == "melee_approach" && t.urgency == "high" && t.expires_tick >= v.tick })
+    let items = item_choices(v)
+    let recovery = recovery_choices(v, items, registration, "hunter", "")
+    let shield = shield_threat(v, now)
+    let contact = shield is .Some(_) || near || chase.attackers.len() > 0 || chase.huntable.len() > 1
+        || (memory.blocked.len() > 0 && chase.huntable.any({ i => v.visible[i].id == memory.blocked }))
+    if !contact { return hunt_routine(goal, v, h, chase, recovery, mut memory, me, now) }
+    let branches: Vec<Branch> = []
+    let labels: Vec<str> = []
+    for i in 0..std.num.min(chase.huntable.len(), 3) {
+        let target = v.visible[chase.huntable[i]]
+        let name = h.name_of(target.id)
+        let d = distance(me, target.position)
+        labels.push("Attack quarry $name (${target.id}), ${fixed(d)} blocks away")
+        let choices = strike_choices(v, me, items, target, registration, "quarry $name", pressed, Authority { quarry: target.id.clone() })
+        if d > CONTACT_RANGE { choices.push(pursue_choice(target, name, registration)) }
+        branches.push(Branch { name: "quarry_$i", choices: move choices })
+    }
+    for i in 0..chase.attackers.len() {
+        let target = v.visible[chase.attackers[i]]
+        labels.push("Defend the hunter against ${target.kind} ${target.id}, which recently damaged it")
+        let by = Authority { evidence: .Some(last_hit(chase.events, target.id)) }
+        branches.push(Branch { name: "defend_$i", choices: strike_choices(v, me, items, target, registration, "confirmed attacker ${target.id}", pressed, by) })
+    }
+    if recovery.len() > 0 {
+        labels.push("Use a supported inventory item to recover the hunter's health or hunger")
+        branches.push(Branch { name: "recover", choices: recovery.clone() })
+    }
+    let escape: Vec<Choice> = if low || chase.attackers.len() > 0 || near { hunt_escapes(goal, v, me, recovery, registration) } else { [] }
+    if shield is .Some(i) { put_choice(mut escape, shield_choice("brace", v.visible[i], registration)) }
+    if escape.len() > 0 {
+        labels.push(if shield is .Some(_) { "Create space using checked movement or hold your shield toward a witnessed threat" } else { "Create space on checked ground, optionally then heal" })
+        branches.push(Branch { name: "escape", choices: move escape })
+    }
+    if branches.len() == 0 { return no_plan([], "NO_SAFE_STEP") }
+    let activity = Question { id: "activity", instructions: activity_prompt(.Hunt) }
+    for i in 0..branches.len() { activity.options.push((branches[i].name.clone(), labels[i].clone())) }
+    let questions: Vec<Question> = [move activity]
+    for b in branches {
+        questions.push(Question {
+            id: b.name.clone()
+            instructions: branch_prompt(b.name, .Hunt, shield is .Some(_))
+            options: option_list(b.choices, HUNT_REASSESS)
+        })
+    }
+    Plan { questions, branches, state: hunt_state(goal, v, h, chase, me, Mood { low, pressed }) }
+}
+
+fn hunt_escapes(goal: HuntGoal, v: Observation, me: bridge.render.Vec3, recovery: Vec<Choice>, registration: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for side in ["backward", "left", "right"] {
+        if !v.steps.allow(side) { continue }
+        let next = next_step(v, me, side)
+        // A step out of the arena must at least lead towards its centre.
+        if goal.arena is .Some(a) { if !goal.is_inside(next) && flat(next, a.center) >= flat(me, a.center) { continue } }
+        add_escapes(mut out, side, recovery, registration, "", "")
+    }
+    out
+}
+
+/// What the service gets to know, as JSON.
+fn hunt_state(goal: HuntGoal, v: Observation, h: Hunt, chase: Chase, me: bridge.render.Vec3, mood: Mood) -> str {
+    let out: str = "{"
+    add_number(mut out, "observed_tick", v.tick)
+    add_number(mut out, "camera_yaw", v.yaw)
+    add_text(mut out, "until", goal.until)
+    let hunter: str = "{"
+    add(mut hunter, "position", bridge.point_json(me))
+    add_maybe(mut hunter, "health", v.me.health)
+    add_maybe(mut hunter, "hunger", v.hunger)
+    add_json(mut hunter, "effects", v.effects_json)
+    if v.on_ground is .Some(on) { add_flag(mut hunter, "on_ground", on) }
+    add_number(mut hunter, "selected_slot", v.selected_slot)
+    add_flag(mut hunter, "inside_arena", goal.is_inside(me))
+    add_flag(mut hunter, "shield_equipped", v.shield_equipped)
+    add(mut out, "hunter", "$hunter}")
+    add_flag(mut out, "critical_health", mood.low)
+    add_json(mut out, "incoming_threats", h.watch.incoming_json)
+    add_flag(mut out, "incoming_melee_pressure", mood.pressed)
+    add_list(mut out, "quarries", [quarry_json(v, chase, me, q) for q in h.quarry])
+    add(mut out, "kills", "${h.kills}")
+    let attackers: Vec<str> = []
+    for i in 0..chase.attackers.len() {
+        let e = v.visible[chase.attackers[i]]
+        let one = bridge.Fields {}
+        one.merge(e.json) ?? ()
+        one.set("branch_id", "\"defend_$i\"")
+        one.set("distance", bridge.json_number(distance(me, e.position)))
+        one.set("remaining_health", if e.health is .Some(x) { bridge.json_number(x) } else { "null" })
+        one.set("tactics", tactics_json(v, me, e))
+        attackers.push(one.json())
+    }
+    add_list(mut out, "confirmed_attackers", attackers)
+    let hits: Vec<str> = []
+    let events = h.watch.events
+    for i in if events.len() > 8 { events.len() - 8 } else { 0 }..events.len() {
+        let e = events[i]
+        let by: str = if e.has_attacker { quote(e.attacker_id) } else { "null" }
+        hits.push("{\"attacker_id\":$by,\"damage\":${bridge.json_number(e.damage)},\"cause\":${quote(e.cause)},\"age_ticks\":${bridge.json_number(most(0.0, v.tick - e.tick))}}")
+    }
+    add_list(mut out, "recent_damage_to_hunter", hits)
+    add_number(mut out, "observed_quarry_damage", h.quarry_damage)
+    add_maybe(mut out, "observed_self_damage", h.watch.self_damage)
+    add(mut out, "inventory", v.items_json)
+    add(mut out, "possible_steps", v.steps_json)
+    "$out}"
+}
+
+/// One quarry as the prompt describes it: as seen now, or when it was last seen.
+fn quarry_json(v: Observation, chase: Chase, me: bridge.render.Vec3, q: Quarry) -> str {
+    let out: str = "{"
+    add_text(mut out, "name", q.name)
+    add_text(mut out, "state", q.state)
+    add_number(mut out, "kills", q.kills)
+    let at = chase.huntable.find_index({ i => v.visible[i].id == q.entity_id })
+    add_flag(mut out, "visible", at is .Some(_))
+    if at is .Some(i) {
+        let e = v.visible[chase.huntable[i]]
+        if i < 3 { add_text(mut out, "branch_id", "quarry_$i") }
+        add_text(mut out, "entity_id", e.id)
+        add(mut out, "position", bridge.point_json(e.position))
+        add_number(mut out, "bearing", e.bearing)
+        add_number(mut out, "distance", distance(me, e.position))
+        add(mut out, "remaining_health", if e.health is .Some(x) { bridge.json_number(x) } else { "null" })
+        add_flag(mut out, "health_known", e.health is .Some(_))
+        add(mut out, "tactics", tactics_json(v, me, e))
+    } else if q.last_seen is .Some(s) {
+        add_number(mut out, "last_seen_age_ticks", v.tick - s.tick)
+        add_number(mut out, "last_seen_distance", distance(me, s.position))
+    }
+    "$out}"
+}

@@ -7,7 +7,7 @@
  * The same calls go to both bridges, each with its own simulated pack and world (two-bridges.ts).
  * The tasks, their order and timing, the results, and the worlds that the jobs leave must be equal.
  * The parts are independent: `requests`, `streams`, `spawns`, `lost` and `random`. Without `--part`
- * they run side by side, in processes of their own.
+ * they run side by side, in processes of their own. agents.ts compares jobs of kind `agent`.
  *
  * Every accepted difference is in KNOWN with its reason. One that no longer shows up fails its part.
  */
@@ -86,21 +86,6 @@ const KNOWN: Record<
     settle: (ts: Result, blood: Result) => void;
   }
 > = {
-  needsPlayer: {
-    reason:
-      "Jobs of kind `agent`, blueprints, and the operations `agent` and `build` need managed players, which Blood does not have. It says so and sends nothing.",
-    parts: ["requests"],
-    settle: (ts, blood) => {
-      assert(ts.envelope, "TypeScript accepts the arguments");
-      assert.match(
-        blood.invalid ?? messageOf(blood),
-        /needs a managed player, which this bridge does not have/
-      );
-      assert.deepEqual(blood.tasks, []);
-      Object.assign(ts, structuredClone(blood));
-      if (!blood.envelope) delete ts.envelope;
-    },
-  },
   stepWording: {
     reason:
       "TypeScript shows zod's list of problems with a step, Blood one sentence. Both must name the same tool, and nothing may have run.",
@@ -443,13 +428,6 @@ const same = (args: Case["args"], more: Partial<Case> = {}): Case => ({
 });
 const invalid = (...list: Case["args"][]): Case[] =>
   list.map((args) => ({ tool: "jobs", args, expect: "invalid" }));
-const unsupported = (args: Case["args"], tool = "jobs"): Case => ({
-  tool,
-  args,
-  expect: "same",
-  known: ["needsPlayer"],
-});
-
 const refuse = (statusMessage: string): Reply => ({
   statusCode: -1,
   statusMessage,
@@ -819,25 +797,20 @@ const invalidCases: Case[] = [
 ];
 
 const cell = { position: at, block: "stone" };
-const needsPlayerCases: Case[] = [
-  unsupported(job("create", "p", { kind: "agent", agent: "bot" })),
-  unsupported(job("create", "p", { kind: "agent", agent_id: "1" })),
-  unsupported(job("blueprint", "p", { agent: "bot", blocks: [cell] })),
-  unsupported(
-    job("blueprint", "p", {
-      agent_id: "1",
-      wait_ms: 5,
-      blocks: { origin: at, palette: { A: "stone" }, rows: ["A.A"] },
-    })
-  ),
-  unsupported(append("p", 0, [{ type: "build", ...cell }])),
-  unsupported(
-    append("p", 0, [say("a"), { type: "agent", input: { action: "jump" } }])
-  ),
-  unsupported(
-    seq(step("jobs", append("p", 0, [{ type: "build", ...cell }]))),
-    "sequence"
-  ),
+/** Operations for managed players in a job that does not exist, or that is of commands. */
+const playerCases: Case[] = [
+  ok(create("p")),
+  ...[
+    [{ type: "build", ...cell }],
+    [say("a"), { type: "agent", input: { action: "jump" } }],
+  ].flatMap((operations) => [
+    fails(append("p", 0, operations), "OPERATION_FORBIDDEN"),
+    fails(append("none", 0, operations), "JOB_NOT_FOUND"),
+    fails(seq(step("jobs", append("p", 0, operations))), "Sequence failed", {
+      tool: "sequence",
+    }),
+  ]),
+  ok(job("cancel", "p")),
 ];
 
 /** The pack refuses, garbles or drops its answers. */
@@ -1641,7 +1614,7 @@ const lanesOf: Record<Part, () => Lane[]> = {
     { groups: [["waits", waitCases]] },
     { groups: [["operations", operationCases]] },
     { groups: [["refused arguments", invalidCases]] },
-    { groups: [["managed players", needsPlayerCases]] },
+    { groups: [["operations for players", playerCases]] },
     { groups: [["odd answers", replyCases]] },
     {
       setup: { capabilities: { jobEvents: false } },

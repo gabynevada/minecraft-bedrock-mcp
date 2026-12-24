@@ -15,35 +15,61 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 
 ## What it does
 
-| Tool              | Supported                                      | Missing                                  |
-| ----------------- | ---------------------------------------------- | ---------------------------------------- |
-| `execute_command` | All commands                                   |                                          |
-| `world`           | Every action                                   |                                          |
-| `effects`         | `add`, `list`, `remove`, `clear`               |                                          |
-| `sounds`          | `play_player`, `play_world`                    |                                          |
-| `blocks`          | Every action                                   |                                          |
-| `block_query`     | Every op                                       |                                          |
-| `look`            | Any player's eyes or a free camera             | Managed-player selectors                 |
-| `minecraft_wiki`  | Every action, over HTTPS                       |                                          |
-| `scan`            | Every action                                   |                                          |
-| `entities`        | Every op                                       |                                          |
-| `biome`           | `list`, `get`, `locate`                        |                                          |
-| `player`          | Every action                                   | Managed-player selectors                 |
-| `persistent_data` | `get`, `set`, `delete`, `list_keys`            |                                          |
-| `build_shape`     | Every shape, `build` and `describe`            |                                          |
-| `schematic`       | Every action                                   |                                          |
-| `system`          | Every scoreboard and screen action, `sequence` |                                          |
-| `camera`          | Every action                                   |                                          |
-| `batch`           | Up to 1,000 commands                           |                                          |
-| `jobs`            | Every action for commands, sets and fills      | `blueprint`, kind `agent`, `build` steps |
-| `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools or missing options |
+| Tool              | Supported                                      | Missing               |
+| ----------------- | ---------------------------------------------- | --------------------- |
+| `agent`           | Every action, for each role                    |                       |
+| `observe`         | Every quality, for restricted callers          |                       |
+| `execute_command` | All commands                                   |                       |
+| `world`           | Every action                                   |                       |
+| `effects`         | `add`, `list`, `remove`, `clear`               |                       |
+| `sounds`          | `play_player`, `play_world`                    |                       |
+| `blocks`          | Every action                                   |                       |
+| `block_query`     | Every op                                       |                       |
+| `look`            | Any player's eyes or a free camera             |                       |
+| `minecraft_wiki`  | Every action, over HTTPS                       |                       |
+| `scan`            | Every action                                   |                       |
+| `entities`        | Every op                                       |                       |
+| `biome`           | `list`, `get`, `locate`                        |                       |
+| `player`          | Every action                                   |                       |
+| `persistent_data` | `get`, `set`, `delete`, `list_keys`            |                       |
+| `build_shape`     | Every shape, `build` and `describe`            |                       |
+| `schematic`       | Every action                                   |                       |
+| `system`          | Every scoreboard and screen action, `sequence` |                       |
+| `camera`          | Every action                                   |                       |
+| `batch`           | Up to 1,000 commands                           |                       |
+| `jobs`            | Every action, for each role                    |                       |
+| `sequence`        | 1–100 steps for the tools in this table        | Steps for other tools |
 
 It also has bearer authentication, Host and Origin checks, held polls, `subscriptions/listen`, and a
 clean shutdown on SIGINT and SIGTERM. A call stops when its client hangs up, and controllers take
-turns. `MCP_PORT`, `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`, `PACK_BIND_HOST`, `MCP_MAX_IN_FLIGHT`,
-`MCP_MAX_CONTROLLERS`, `MCP_CONTROLLER_IDLE_MS` and `MCP_SSE_KEEP_ALIVE_MS` work as in the TypeScript
-bridge. The TypeScript bridge has 23 tools, agents and
-per-player access; only the tools above exist here.
+turns. The TypeScript bridge also has `agent_goal`, `embodied_agent` and 21 small tools for the holder
+of a player's token. They are missing here.
+
+## Access
+
+| Endpoint      | Token                           | Can use                                                                              |
+| ------------- | ------------------------------- | ------------------------------------------------------------------------------------ |
+| `/mcp`        | `MCP_BRIDGE_TOKEN`              | Every tool but `observe`, and every resource                                         |
+| `/mcp/agent`  | One in `MCP_AGENT_CREDENTIALS`  | `agent`, `observe` and `jobs`, for its own players, and its own results and receipts |
+| `/mcp/player` | One in `MCP_PLAYER_CREDENTIALS` | Nothing yet but its own kept results, because its tools are missing                  |
+
+A token works at its own endpoint only. The settings are those of the TypeScript bridge:
+
+- `MCP_AGENT_MODE`: `manual` turns managed players on. The default is `off`.
+- `MCP_AGENT_SPAWN`: where players appear, `{"x":0,"y":64,"z":0}` for example.
+- `MCP_AGENT_PROFILES`: other ways for players to begin, which an administrator chooses by name with
+  `X-MCP-Agent-Id`.
+- `MCP_AGENT_CREDENTIALS`: `{"NAME":{"token":"..","max_agents":4,"spawn":{..}}}`.
+- `MCP_PLAYER_CREDENTIALS`: `{"PLAYER_ID":{"token":".."}}`.
+- `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS`: lists with commas. A host may be `10.0.0.*`.
+- `MCP_CONTROLLER_IDLE_MS`, `MCP_MAX_CONTROLLERS`, `MCP_MAX_IN_FLIGHT` and `MCP_SSE_KEEP_ALIVE_MS`.
+- `MCP_PORT`, and `PACK_BIND_HOST`: an IPv4 address or `localhost`.
+
+A bridge with wrong settings does not start, and says which one is wrong but not what it holds.
+
+A client names its controller with `X-MCP-Controller-Id`. Only one controller at a time can move a
+player. The bridge renews its lease every 3 seconds, and gives the player back when the controller
+releases it, sends nothing for a minute, or the bridge stops.
 
 These resources match the TypeScript bridge:
 
@@ -55,24 +81,29 @@ These resources match the TypeScript bridge:
 
 `minecraft://help/agent-goal` is missing, because it explains a tool that is missing.
 
-A sequence checks every step before it runs the first. It refuses `agent` and `agent_goal`,
-and every option that the table above lists as missing.
+A sequence checks every step before it runs the first. It refuses `agent_goal`.
 
 - `hub.blood`: the queue between tool calls and the pack.
 - `calls.blood`: which call a thread works for, and whether its client is still there.
 - `queue.blood`: what a poll gets next, and how much of it.
 - `capacity.blood`: room for scans and reads, and reads that equal calls share.
 - `pack.blood`: the HTTP API that the pack polls.
-- `mcp.blood`: the MCP endpoint.
+- `mcp.blood`: the MCP endpoints.
 - `envelope.blood`: reads a message and checks it against its headers.
-- `admission.blood`: how many calls and controllers there may be.
 - `listen.blood`: the streams of `subscriptions/listen`.
+- `callers.blood`: tokens, roles, allowed hosts and the settings about managed players.
+- `controllers.blood`: controllers, how many there may be, and their leases on players.
+- `changes.blood`: what the pack reports about players and jobs without being asked.
+- `agents.blood`: the service behind managed players, and the `agent` tool.
+- `agent_args.blood`: the schemas and checks of players' actions, which `jobs` shares.
+- `agent_policy.blood`: what restricted callers may do, checked again before anything is sent.
+- `observe.blood`: the `observe` tool.
 - `wiki.blood`: the `minecraft_wiki` tool.
 - `wiki_http.blood`: asks the wiki, on threads of its own.
 - `tools.blood`: tool dispatch, shared helpers, `execute_command` and `block_query`.
 - `world.blood`, `effects.blood`, `sounds.blood`, `blocks.blood`: one tool each.
 - `sequence.blood`: the `sequence` tool, and the `sequence` actions of the other tools.
-- `jobs.blood`: the `jobs` tool, and the requests about jobs that `batch.blood` shares.
+- `jobs.blood`: the `jobs` tool with blueprints, and the requests about jobs that `batch.blood` shares.
 - `batch.blood`: runs many commands as one job in the pack, for `batch` and for spawns without a group.
 - `system.blood`, `camera.blood`: one tool each. The hub keeps which call controls which camera.
 - `areas.blood`: temporary ticking areas for the tools that change or read far chunks.
@@ -83,7 +114,7 @@ and every option that the table above lists as missing.
 - `text_views.blood`: cross-sections, floor plans and maps as text.
 - `snapshots.blood`: what scans saw, for 30 seconds and one controller each.
 - `results.blood`: splits a result into the reply and what is kept, and reads the pages.
-- `receipts.blood`: what became of each task.
+- `receipts.blood`: what became of each task, for the caller that sent it.
 - `resources.blood`: the MCP resources, and the timings of the tools.
 - `entities.blood`, `biome.blood`: one tool each. `biome` keeps the biome list and the queue of
   `locate` calls in the hub.
@@ -96,6 +127,15 @@ and every option that the table above lists as missing.
 - `checkpoint.blood`: copies of regions that `schematic` can put back.
 - `export.blood`: structures read from the world, for `capture` and `block_query` `read`.
 - `look.blood`, `rays.blood`: the first-person view, drawn by the `bridge.render` files.
+- `protect_policy.blood`, `hunt_policy.blood`, `reactive_policy.blood`: what a goal of `agent_goal` may
+  do now, and what the decision service gets to know. No tool uses the `goal` files yet; see below.
+- `combat_facts.blood`, `combat_prompts.blood`, `shield_followup.blood`: what these policies share.
+- `tactics.blood`, `goal_progress.blood`, `goal_feedback.blood`: the steps of a fight with their limits,
+  retries and records, and the rest of the goals that needs no managed player.
+- `goal_view.blood`, `goal_order.blood`, `goal_args.blood`, `goal_help.blood`, `goal_json.blood`:
+  observations, actions and answers, the tool's arguments and help, and JSON as JavaScript writes it.
+- `jev.blood`, `decision_payload.blood`, `decision_scheduler.blood`: the client of the decision service,
+  its size limits, and whose turn it is.
 - `fields.blood`: strict argument checks, JSON objects and JavaScript number text.
 - `hints.blood`: the advice added to failure messages.
 
@@ -135,6 +175,28 @@ That is about 1,700 checks in half a minute. `bun parity/wiki.ts` compares `mine
 wiki on this machine, with 1,480 checks in half a minute: odd, broken, slow, large and redirected
 answers, bad certificates, and clients that hang up. It needs `openssl` 3.4. Both scripts take
 `--part=NAME` and `--seed=N`.
+
+`bun parity/agents.ts` compares managed players for every role: about 2,000 calls and 1,700 tasks in 25
+seconds, from several controllers at once, on a simulated world that follows the pack's rules for
+owners and queues (`agent-world.ts`). It covers every token at every endpoint, wrong settings,
+conflicts, releases, renewals, idle controllers, retries, hangups, lost answers, dropped connections,
+old packs, and restarts of the bridge and the world. It compares the text of each action, the schemas
+and the pictures, and asks both restriction policies about 106,000 actions.
+`--part=access|actions|control|views|jobs|lost|lists|policies|random` runs one part, and `--seed=N`
+changes the random calls. `policies` needs `blood` in the `PATH`.
+
+`parity/agents-real.ts` makes 81 such calls on a real server: players walk, dig, build a blueprint, look
+and change hands. Its first lines show the settings that it needs.
+
+### For goals
+
+A goal inside the bridge is one more caller of `agents.blood`. It makes a `Caller` with the rights of
+whoever started it and a new secret `controller`, and opens it with `State.open_controller`.
+`agent_delegate` takes the player over in one step, `agent_execute` runs an action and waits for its
+end, and `agent_observe` looks. `last_change` read before a look, and `wait_for_change` after it, miss no
+report. `agent_assign` gives the pack a standing order to protect or hunt. A `Link` with `roams` survives a
+lost connection, and `cancel_ticket` ends its waits. `close_controller` returns once the player is free.
+The timer renews its leases like all others.
 
 ## The wiki
 
@@ -290,21 +352,42 @@ busy M1 Max. Half or more of Blood's time for the first two goes into reading 4 
 In the game both bridges take equally long, 0.2 s for a small house, as with shapes. A request may
 have 4 MiB on both bridges, so a structure without repetition ends at about 650,000 blocks.
 
+## Goals
+
+The deciding part of `agent_goal` is here, in the namespace `bridge.goal`. The managed players and the
+service that runs goals are not, so the tool does not exist yet.
+
+`bun parity/policies.ts` gives both languages the same observations, answers, arguments and times, and
+compares every character of the plans, prompts, requests and records. It asks some 62,000 times in
+25 seconds: what the TypeScript tests ask, and random and changed cases (`--seed=N`). KNOWN in the script
+lists the accepted differences. `--part=plans|sessions|requests|client` runs one part.
+`--part=branches` needs Node, and fails if the cases miss a block of the TypeScript sources that is not
+listed as unreachable. `--part=client` runs both clients against a fake service on this machine: slow,
+broken, oversized, refused and rate-limited answers, and bad certificates. No script calls the real one.
+
+Medians in microseconds from `--part=speed`, one thread, on a busy M1 Max:
+
+| Scene                  | Read, TS → Blood | Plan, TS → Blood | Request, TS → Blood |
+| ---------------------- | ---------------- | ---------------- | ------------------- |
+| One attacker           | 1.8 → 9.4        | 6.2 → 7.8        | 8.5 → 3.8           |
+| 21 attackers, 37 items | 9.7 → 76         | 59 → 82          | 553 → 328           |
+| One quarry             | 1.5 → 6.8        | 4.5 → 4.0        | 3.8 → 2.4           |
+
+The client checks a certificate's chain, name and dates against the roots of the system, and sends
+nothing before that. It does not check whether a certificate was revoked. Blood's TLS was never audited,
+and its authors advise against using it in production. That is one more reason not to deploy this
+bridge with a real key.
+
 ## Known limits
 
-- Without managed players, `jobs` refuses jobs of kind `agent`, blueprints, and the operations `agent`
-  and `build`. Its schema leaves them out. Events of managed players are ignored.
-- All callers have the same rights, so they can read each other's kept results and receipts, but not
-  snapshots. A controller names itself with `X-MCP-Controller-Id`.
+- Without its 21 tools, the holder of a player's token can do nothing. The policy for it is there.
 - Every call has a thread. There are eight more than `MCP_MAX_IN_FLIGHT`, or as many as the machine
   allows. On a small one, further calls wait for a thread.
 - When one answer lets several calls go on, the order of their next tasks is open.
 - The TypeScript bridge refuses the eleventh large picture that waits to be drawn. This one draws it.
 - `/api/status` leaves out `performance`, which only measurements of the TypeScript bridge use.
 - JSON may have 128 levels. TypeScript reads deeper requests.
-- A `Host` header that is no valid address gives 403 or 400. TypeScript answers with an internal error.
 - A reply without a body names a media type, because the HTTP library always writes one.
-- When a client leaves a camera call for several players, the cameras of all of them are cleared.
-  TypeScript clears only the first.
-- `PACK_BIND_HOST` takes an IPv4 address or `localhost`.
+- The decision service must speak TLS 1.3 and answer with at most 8 MiB. Reading the system's roots
+  takes the first request 0.2 s. A name lookup cannot be interrupted.
 - State names that are not ASCII may come in another order. Minecraft has none.

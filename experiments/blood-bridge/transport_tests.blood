@@ -6,6 +6,18 @@ const CHAT: str = "\"type\":\"cmd\",\"cmd\":\"say hi\""
 const BLOCK_READ: str = "\"type\":\"blockQueryOp\",\"op\":\"get\""
 const ONE_SECOND: u64 = 1_000_000_000
 
+/// Begins a call of an administrator's controller, and says why it could not.
+priv fn State.start(mut s: State, request: u64, name: str, profile: str, now: u64) -> str {
+    try {
+        let _ = s.begin_call(request, Caller {}, name, profile, "key $name $request", now)?
+        ""
+    } catch {
+        Unadmitted.Gone => "gone",
+        Unadmitted.Full => "full",
+        Unadmitted.ProfileChanged => "profile",
+    }
+}
+
 priv fn refusal_of(s: State, id: str) -> str {
     let i = s.pending.find_index({ p => p.id == id }) ?? return ""
     (s.pending[i].refused ?? ("", "")).0
@@ -13,7 +25,7 @@ priv fn refusal_of(s: State, id: str) -> str {
 
 test "a call whose client hung up queues nothing more, except under a shield" {
     let s = connected()
-    assert s.begin_call(1, "a", "", 0) is .Welcome
+    assert s.start(1, "a", "", 0) == ""
     let before = s.enqueue(CHAT, 0)?
     s.close_request(1, false, 0)
     let after = s.enqueue(CHAT, 0)?
@@ -25,15 +37,15 @@ test "a call whose client hung up queues nothing more, except under a shield" {
 test "a client can hang up before a worker takes its request" {
     let s = connected()
     s.close_request(7, false, 0)
-    assert s.begin_call(7, "a", "", 0) is .Gone
+    assert s.start(7, "a", "", 0) == "gone"
     // A request that the full queue refused never gets a worker.
     s.close_request(8, true, 0)
-    assert s.begin_call(8, "a", "", 0) is .Welcome
+    assert s.start(8, "a", "", 0) == ""
 }
 
 test "a call does not go on in another world" {
     let s = connected()
-    let _ = s.begin_call(1, "a", "", 0)
+    let _ = s.start(1, "a", "", 0)
     s.disconnect("gone")
     s.connected = true
     assert refusal_of(s, s.enqueue(CHAT, 0)?) == WORLD_CHANGED
@@ -41,25 +53,73 @@ test "a call does not go on in another world" {
 
 test "controllers and calls have limits, and an idle controller makes room" {
     let s = connected()
-    s.limits = Limits { in_flight: 2, controllers: 1, idle_ms: 1000 }
-    assert s.begin_call(1, "a", "x", 0) is .Welcome
-    assert s.begin_call(2, "b", "x", 0) is .Full
-    assert s.begin_call(3, "a", "y", 0) is .Taken
+    s.settings.max_requests = 2
+    s.settings.max_controllers = 1
+    s.settings.idle_ns = ONE_SECOND
+    assert s.start(1, "a", "x", 0) == "" && s.start(2, "b", "x", 0) == "full" && s.start(3, "a", "y", 0) == "profile"
+    s.mark_used(s.calls[0].caller.controller.clone())
     s.end_call(1, Reply { status: 200, body: "" }, 0)
-    assert s.begin_call(4, "b", "x", ONE_SECOND) is .Full
-    assert s.begin_call(5, "b", "x", ONE_SECOND + 1) is .Welcome
+    assert s.start(4, "b", "x", ONE_SECOND) == "full" && s.start(5, "b", "x", ONE_SECOND + 1) == ""
+}
+
+test "a controller that never sent a proper message does not last" {
+    let s = connected()
+    let _ = s.start(1, "a", "", 0)
+    s.end_call(1, Reply { status: 400, body: "" }, 0)
+    assert s.controllers.len() == 0
+}
+
+test "a client that hangs up ends its ticket, but not under a shield" {
+    let s = connected()
+    let caller = s.begin_call(1, Caller {}, "a", "", "k", 0)?
+    let ticket = (caller.link ?? Link { epoch: 0, connected: true }).ticket
+    assert !s.is_over(ticket)
+    s.close_request(1, false, 0)
+    assert s.is_over(ticket)
+    s.calls[0].shields = 1
+    assert !s.is_over(ticket)
+    s.end_call(1, Reply { status: 200, body: "" }, 0)
+    assert s.tickets.len() == 0
+}
+
+test "only callers with the same rights share a read, a receipt and a checkpoint" {
+    let s = connected()
+    let bounds = Bounds { min: render.Cell { x: 0, y: 0, z: 0 }, max: render.Cell { x: 1, y: 1, z: 1 } }
+    let begin = [Caller {}, Caller {}, Caller { role: Role.Agent, principal: "admin" }, Caller { role: Role.Agent, principal: "b" }]
+    let leads: Vec<bool> = []
+    for i in 0..begin.len() {
+        let _ = s.begin_call(i + 1, begin[i], "a", "", "k$i", 0)?
+        let (_, first) = s.join_read(bounds)
+        leads.push(first)
+        s.calls = []
+    }
+    assert leads == [true, false, true, true]
+    let _ = s.begin_call(9, begin[2], "a", "", "k", 0)?
+    let id = s.enqueue(BLOCK_READ, 0)?
+    assert s.receipts.read(id, begin[2].owner(), 0) is .Some(_) && s.receipts.read(id, begin[0].owner(), 0) is .None && s.receipts.read(id, begin[3].owner(), 0) is .None
+}
+
+test "a principal's sequences cannot take all the room for results" {
+    let s = connected()
+    let _ = s.begin_call(1, Caller { role: Role.Agent, principal: "a" }, "a", "", "k", 0)?
+    assert s.hold_bytes(OWNER_SEQUENCE_BYTES) && !s.hold_bytes(1)
+    s.calls = []
+    assert s.hold_bytes(OWNER_SEQUENCE_BYTES) && !s.hold_bytes(1)
+    s.free_bytes(ADMIN_OWNER, OWNER_SEQUENCE_BYTES)
+    assert s.hold_bytes(1) && s.sequence_bytes.len() == 2
 }
 
 test "reads take turns between controllers, and commands keep their place" {
     let s = connected()
     for r in [(1u64, "a", BLOCK_READ), (2u64, "a", BLOCK_READ), (3u64, "b", BLOCK_READ), (4u64, "b", CHAT), (5u64, "a", BLOCK_READ)] {
-        let _ = s.begin_call(r.0, r.1, "", 0)
+        let _ = s.start(r.0, r.1, "", 0)
         let _ = s.enqueue(r.2, 0)?
         s.calls = []
     }
     let order: Vec<str> = []
+    let ids = s.pending.map({ p => p.id.clone() })
     for task in s.take(0) { order.push(task.id.clone()) }
-    assert order == ["run-1", "run-3", "run-2", "run-4", "run-5"]
+    assert order == [ids[0].clone(), ids[2].clone(), ids[1].clone(), ids[3].clone(), ids[4].clone()]
 }
 
 test "tasks that are too large, or too many bytes together, are refused" {

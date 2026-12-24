@@ -9,6 +9,7 @@ const KEEP_ALIVE_MS: u64 = 15_000
 /// An open stream.
 struct Listener {
     request: u64
+    /// The controller that opened it.
     owner: str
     /// The ID of the JSON-RPC request, as JSON text.
     id: str
@@ -70,7 +71,7 @@ fn State.speak(mut s: State, request: u64, now: u64, mut out: std.bytes.Bytes) -
         out.push_str(farewell(s.listeners[i].id))
         return .Done
     }
-    if now >= s.listeners[i].last_ns + s.limits.keep_alive_ms * 1_000_000 {
+    if now >= s.listeners[i].last_ns + s.settings.keep_alive_ms * 1_000_000 {
         s.listeners[i].last_ns = now
         out.push_str(": keepalive\n\n")
     }

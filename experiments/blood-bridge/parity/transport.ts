@@ -43,7 +43,7 @@ const KNOWN: Record<string, { part: Part; reason: string }> = {
   brokenHost: {
     part: "requests",
     reason:
-      "A Host header that is no valid address, such as 10.1.300.1, makes TypeScript answer with an internal error, 500. Blood refuses it with 403, or its HTTP library with 400.",
+      "Both refuse a Host header with a slash, TypeScript with 403 and the HTTP library of Blood with 400.",
   },
   cameraLeft: {
     part: "hangups2",
@@ -1733,8 +1733,8 @@ async function access(pair: Pair): Promise<void> {
       for (const end of ["", ":PORT", ":9"]) {
         const given = `${host}${end}`;
         const [a, b] = [await ask(own, given), await ask(bloodPort, given)];
-        if (a[0] === 500 && (b[0] === 403 || b[0] === 400)) {
-          assert.match(host, /300|\//);
+        if (a[0] === 403 && b[0] === 400) {
+          assert(host.includes("/"));
           seen.add("brokenHost");
         } else same(`host ${given}`, a, b);
         for (const origin of [`https://${given}`, `http://${given}`, given])

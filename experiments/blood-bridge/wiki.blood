@@ -81,7 +81,7 @@ fn WikiCall.read(args: Fields) -> WikiCall fails { BadArgs } {
 /// Why there is no result.
 enum WikiTrouble { Api(str), Shape, NotFound, Told(str) }
 
-fn minecraft_wiki(hub: Shared<Mutex<State>>, args: Fields, caller: str) -> Outcome
+fn minecraft_wiki(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     if is_text_member(args, "action", "sequence") {

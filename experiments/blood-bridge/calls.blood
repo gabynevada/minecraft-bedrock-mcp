@@ -9,10 +9,8 @@ namespace bridge
 struct ActiveCall {
     thread: u64
     request: u64
-    /// The controller that sent it.
-    owner: str
-    /// The connection that it began with.
-    link: Link
+    /// Whose call it is. Its link holds the connection that the call began with, and its ticket.
+    caller: Caller
     /// Whether the client has hung up.
     gone: bool = false
     /// Above zero while the call does something that must end even without its client.
@@ -21,20 +19,34 @@ struct ActiveCall {
     reading: u64 = 0
 }
 
-/// Starts the work on a request, unless its client has already hung up or there is no room.
-fn State.begin_call(mut s: State, request: u64, owner: str, profile: str, now: u64) -> Admission {
+/// Why no worker begins with a request.
+@derive(Copy)
+enum Unadmitted {
+    /// The client has already hung up.
+    Gone
+    ProfileChanged
+    Full
+}
+
+fn ActiveCall.link(c: ActiveCall) -> Link { c.caller.link ?? Link { epoch: 0, connected: false } }
+
+/// Starts the work on a request of `who`, unless its client has already hung up or there is no room.
+/// See [[State.admit]]. [[State.end_call]] ends it.
+fn State.begin_call(mut s: State, request: u64, who: Caller, name: str, profile: str, fresh: str, now: u64) -> Caller fails { Unadmitted } {
     if s.early_hang_ups.find_index({ r => r == request }) is .Some(i) {
         let _ = s.early_hang_ups.swap_remove(i) ?? 0
-        return .Gone
+        fail Unadmitted.Gone
     }
     s.expire(now)
-    let answer = s.admit(owner, profile, now)
-    if !(answer is .Welcome) {
-        s.answered.push(request)
-        return answer
+    let caller = s.admit(who, name, profile, fresh, now) catch {
+        why => {
+            s.answered.push(request)
+            fail why
+        },
     }
-    s.calls.push(ActiveCall { thread: std.perf.thread_id(), request, owner: owner.clone(), link: Link { epoch: s.epoch, connected: s.connected } })
-    .Welcome
+    caller.link = .Some(Link { epoch: s.epoch, connected: s.connected, ticket: s.open_ticket() })
+    s.calls.push(ActiveCall { thread: std.perf.thread_id(), request, caller: caller.clone() })
+    caller
 }
 
 /// Ends it. The server says later that the reply is out, unless the client has already gone. A reply
@@ -42,10 +54,14 @@ fn State.begin_call(mut s: State, request: u64, owner: str, profile: str, now: u
 fn State.end_call(mut s: State, request: u64, reply: Reply, now: u64) {
     let i = s.calls.find_index({ c => c.request == request }) ?? return
     let call = s.calls.swap_remove(i) ?? return
-    s.touch(call.owner, now)
-    if call.gone { return }
-    s.answered.push(request)
-    if reply.stream is .Open(id) { s.listeners.push(Listener { request, owner: call.owner, id: id.clone(), first: reply.body.clone(), last_ns: now }) }
+    s.close_ticket(call.link().ticket)
+    let owner = call.caller.controller.clone()
+    if !call.gone {
+        s.answered.push(request)
+        if reply.stream is .Open(id) { s.listeners.push(Listener { request, owner: owner.clone(), id: id.clone(), first: reply.body.clone(), last_ns: now }) }
+        s.touch(owner, now)
+    }
+    s.drop_unused(owner)
 }
 
 /// The server is done with a request: the reply is out, or the client hung up. One that the full queue
@@ -60,11 +76,19 @@ fn State.close_request(mut s: State, request: u64, refused: bool, now: u64) {
         let _ = s.answered.swap_remove(i) ?? 0
     } else if s.calls.find_index({ c => c.request == request }) is .Some(i) {
         s.calls[i].gone = true
+        cancel_ticket(mut s, s.calls[i].link().ticket)
+        s.touch(s.calls[i].caller.controller.clone(), now)
         if s.calls[i].reading > 0 { s.quit_read(s.calls[i].reading) }
     } else if !refused {
         // No worker has taken it yet.
         s.early_hang_ups.push(request)
     }
+}
+
+/// How many requests of a controller, or of all when `key` is empty, still count.
+fn State.open_requests(s: State, key: str) -> u64 {
+    s.calls.fold(0u64, { n, c => if !c.gone && (key.len() == 0 || c.caller.controller == key) { n + 1 } else { n } })
+        + s.listeners.fold(0u64, { n, l => if key.len() == 0 || l.owner == key { n + 1 } else { n } })
 }
 
 /// The call of this thread, if it works for one, or the one that the thread acts for.
@@ -73,7 +97,11 @@ fn State.this_call(s: State) -> Option<u64> {
     .Some(s.calls.find_index({ c => c.thread == thread }) ?? return .None)
 }
 
-fn State.this_owner(s: State) -> str { if s.this_call() is .Some(i) { s.calls[i].owner.clone() } else { "" } }
+/// The controller whose turn a read of this thread takes.
+fn State.this_controller(s: State) -> str { if s.this_call() is .Some(i) { s.calls[i].caller.controller.clone() } else { "" } }
+
+/// Who may read what this thread leaves behind.
+fn State.this_owner(s: State) -> str { if s.this_call() is .Some(i) { s.calls[i].caller.owner() } else { ADMIN_OWNER } }
 
 /// Whether the client of this thread's call has hung up, and nobody else waits for its work.
 fn State.is_abandoned(s: State) -> bool {
@@ -84,8 +112,8 @@ fn State.is_abandoned(s: State) -> bool {
 
 /// Whether the connection is another one than the call of this thread began with.
 fn State.is_elsewhere(s: State) -> bool {
-    let i = s.this_call() ?? return false
-    s.calls[i].link != Link { epoch: s.epoch, connected: true }
+    let link = s.calls[s.this_call() ?? return false].link()
+    link.epoch != s.epoch || !link.connected
 }
 
 /// Starts something that must end even without the client, such as removing a ticking area. Always

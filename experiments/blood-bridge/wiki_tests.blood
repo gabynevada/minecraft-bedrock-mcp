@@ -94,7 +94,7 @@ test "without a way to the wiki, a question fails at once" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let hub = Shared.new_mutex<State>(State.new("secret", "run"))
         let args = members_of(r#"{"action":"search","query":"a"}"#)
-        let result = minecraft_wiki(hub, args, "") catch { BadArgs { why } => failed(why) }
+        let result = minecraft_wiki(hub, args, Caller {}) catch { BadArgs { why } => failed(why) }
         assert result.message == "Minecraft Wiki search error: MediaWiki API call failed: The bridge has no way to the wiki"
         Shared.release_mutex(move hub)
     }

@@ -1,0 +1,149 @@
+/// Who may ask the decision service next, as in `src/controller/decision-scheduler.ts`.
+///
+/// This is only the bookkeeping. `jev.blood` waits.
+namespace bridge.goal
+
+/// What a request says about itself besides its content.
+pub struct DecisionContext {
+    pub agent_id: str
+    /// A fight goes first.
+    pub combat: bool = false
+    /// When the answer comes too late, in milliseconds of `Date.now()`.
+    pub deadline: Option<f64> = .None
+    /// A picture as base64, or empty.
+    pub first_person_png: str = ""
+}
+
+struct Waiter { id: u64, agent: Option<str>, combat: bool, deadline: f64 }
+
+/// Where a request stands.
+pub enum Turn { Waiting, Granted, Refused(str) }
+
+/// Lets a few requests run at once, and one for each agent. The first to come goes first, but a
+/// fight goes before the rest, except for every fourth turn. An agent's new request replaces its
+/// waiting one.
+pub struct DecisionScheduler {
+    concurrency: u64 = 4
+    max_pending: u64 = 32
+    queue_ms: f64 = 1000.0
+    active: Vec<Waiter> = []
+    queue: Vec<Waiter> = []
+    combat_streak: u64 = 0
+    next_id: u64 = 1
+    /// Decided turns that their callers have not seen yet, in the order of the decisions.
+    settled: Vec<(u64, str)> = []
+}
+
+pub fn DecisionScheduler.new(concurrency: u64, max_pending: u64, queue_ms: f64) -> DecisionScheduler fails { Fault } {
+    if concurrency < 1 || max_pending < 1 || !std.f64.is_finite(queue_ms) || queue_ms < 1.0 { fail fault("INVALID_DECISION_SCHEDULER") }
+    DecisionScheduler { concurrency, max_pending, queue_ms }
+}
+
+/// Asks for a turn. [[DecisionScheduler.turn]] tells what became of it.
+pub fn DecisionScheduler.ask(mut s: DecisionScheduler, context: Option<DecisionContext>, now: f64) -> u64 {
+    s.drain(now)
+    let id = s.next_id
+    s.next_id += 1
+    let deadline = now + s.queue_ms
+    let agent: Option<str> = .None
+    let combat = false
+    if context is .Some(c) {
+        if c.deadline is .Some(d) { deadline = least(d, deadline) }
+        agent = .Some(c.agent_id.clone())
+        combat = c.combat
+    }
+    if deadline <= now {
+        s.settled.push((id, "JEV_STALE"))
+        return id
+    }
+    if agent is .Some(_) {
+        if s.queue.find_index({ w => w.agent == agent }) is .Some(i) { s.refuse(s.queue[i].id, "JEV_SUPERSEDED") }
+    }
+    if s.queue.len() >= s.max_pending {
+        s.settled.push((id, "JEV_CAPACITY"))
+        return id
+    }
+    s.queue.push(Waiter { id, agent, combat, deadline })
+    s.drain(now)
+    id
+}
+
+/// Takes a waiting request out of the queue.
+fn DecisionScheduler.refuse(mut s: DecisionScheduler, id: u64, why: str) {
+    let i = s.queue.find_index({ w => w.id == id }) ?? return
+    let _ = s.queue.remove(i) ?? return
+    s.settled.push((id, why.clone()))
+}
+
+/// Refuses requests that waited too long, and gives out the free turns.
+pub fn DecisionScheduler.drain(mut s: DecisionScheduler, now: f64) {
+    let late: Vec<u64> = [w.id for w in s.queue if w.deadline <= now]
+    late.reverse()
+    for id in late { s.refuse(id, "JEV_STALE") }
+    while s.active.len() < s.concurrency {
+        let fight = s.first(true)
+        let rest = s.first(false)
+        let turn = if s.combat_streak >= 3 { if rest is .Some(_) { rest } else { fight } } else if fight is .Some(_) { fight } else { rest }
+        let i = turn ?? break
+        let next = s.queue.remove(i) ?? break
+        s.combat_streak = if next.combat { s.combat_streak + 1 } else { 0 }
+        s.settled.push((next.id, ""))
+        s.active.push(move next)
+    }
+}
+
+/// The first waiting request of one sort whose agent has none running.
+fn DecisionScheduler.first(s: DecisionScheduler, combat: bool) -> Option<u64> {
+    s.queue.find_index({ w => w.combat == combat && (w.agent is .None || !s.active.any({ a => a.agent == w.agent })) })
+}
+
+/// Where a request stands. A decision is told once.
+pub fn DecisionScheduler.turn(mut s: DecisionScheduler, id: u64, now: f64) -> Turn {
+    s.drain(now)
+    let i = s.settled.find_index({ t => t.0 == id }) ?? return .Waiting
+    let (_, why) = s.settled.remove(i) ?? return .Waiting
+    if why.len() == 0 { .Granted } else { .Refused(why) }
+}
+
+/// Gives up a request that still waits.
+pub fn DecisionScheduler.cancel(mut s: DecisionScheduler, id: u64, now: f64) {
+    s.drain(now)
+    s.refuse(id, "CANCELLED")
+    s.drain(now)
+}
+
+/// Ends a granted turn.
+pub fn DecisionScheduler.release(mut s: DecisionScheduler, id: u64, now: f64) {
+    let i = s.active.find_index({ a => a.id == id }) ?? return
+    let _ = s.active.remove(i) ?? return
+    s.drain(now)
+}
+
+/// How often a goal may still ask the service.
+@derive(Copy) pub struct ModelBudget {
+    /// Requests that were sent.
+    pub calls: u64 = 0
+    /// Requests that were wanted, sent or not.
+    pub attempts: u64 = 0
+    pub most: u64 = 300
+    /// Whether a request was refused because of the budget. The goal then ends.
+    pub is_spent: bool = false
+}
+
+fn ModelBudget.check(mut b: ModelBudget) fails { Fault } {
+    if b.calls < b.most { return }
+    b.is_spent = true
+    fail fault("MODEL_CALL_LIMIT")
+}
+
+/// Counts a request before it asks for a turn.
+pub fn ModelBudget.attempt(mut b: ModelBudget) fails { Fault } {
+    b.check()?
+    b.attempts += 1
+}
+
+/// Counts a request right before it is sent.
+pub fn ModelBudget.dispatch(mut b: ModelBudget) fails { Fault } {
+    b.check()?
+    b.calls += 1
+}

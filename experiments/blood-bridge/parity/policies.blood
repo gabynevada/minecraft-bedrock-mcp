@@ -1,0 +1,570 @@
+/// Runs the policies on what `policies.ts` sends, for it to compare with the TypeScript originals.
+/// Not part of the bridge.
+///
+/// A request is a letter, a count and so many texts. The answer to each is one text.
+namespace bridge.parity.policies
+
+// ── Showing ────────────────────────────────────────────────────────────────
+
+fn quote(text: str) -> str { bridge.goal.quote(text) }
+
+fn shown_or_null(text: str) -> str { if text.len() > 0 { quote(text) } else { "null" } }
+
+fn joined(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn choice_json(c: bridge.goal.Choice) -> str {
+    let input: str = if c.input is .Some(o) { o.json() } else { "null" }
+    let item: str = if c.item is .Some(i) { "[${bridge.json_number(i.slot)},${quote(i.kind)},${quote(i.fingerprint)}]" } else { "null" }
+    let evidence: str = if c.evidence is .Some(e) { quote(e.event_id) } else { "null" }
+    let sighting: str = if c.sighting is .Some(s) { "[${quote(s.name)},${bridge.json_number(s.tick)}]" } else { "null" }
+    let blocks: str = if c.blocks.len() > 0 { c.blocks.clone() } else { "null" }
+    joined([quote(c.description), quote(c.phase), input, item, evidence, shown_or_null(c.quarry), sighting, blocks])
+}
+
+fn plan_json(p: bridge.goal.Plan) -> str {
+    let questions: Vec<str> = []
+    for q in p.questions {
+        let options = joined([joined([quote(o.0), quote(o.1)]) for o in q.options])
+        questions.push(joined([quote(q.id), quote(q.instructions), options]))
+    }
+    let branches: Vec<str> = []
+    for b in p.branches { branches.push(joined([quote(b.name), joined([joined([quote(c.key), choice_json(c)]) for c in b.choices])])) }
+    let routine: str = match p.routine {
+        .Absent => "\"absent\"",
+        .Watch => "\"watch\"",
+        .Take(c) => choice_json(c),
+    }
+    joined([shown_or_null(p.reason), shown_or_null(p.waiting), routine, joined(questions), joined(branches), p.state.clone()])
+}
+
+/// A goal from the arguments that start it.
+fn goal_of(text: str) -> bridge.goal.Goal fails { bridge.BadArgs } { bridge.goal.read_goal(text)? }
+
+fn memory_of(text: str) -> bridge.goal.SearchMemory fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let m = bridge.goal.SearchMemory { index: c.field("index")?.as_u64()?, blocked: c.opt_str("blocked")? ?? "" }
+    if c.opt_field("origin")? is .Some(at) { m.origin = .Some(bridge.render.Vec3 { x: at.field("x")?.as_f64()?, y: at.field("y")?.as_f64()?, z: at.field("z")?.as_f64()? }) }
+    let searched = c.field("searched")?
+    while searched.next_field()? is .Some(f) { m.done(bridge.goal.Sighting { name: f.key_str()?, tick: f.value.as_f64()? }) }
+    m
+}
+
+fn memory_json(m: bridge.goal.SearchMemory) -> str {
+    let origin: str = if m.origin is .Some(p) { bridge.point_json(p) } else { "null" }
+    "[$origin,${m.index}]"
+}
+
+fn batch_of(c: std.json.Cursor) -> bridge.goal.Batch fails { std.json.Bad } {
+    let out = bridge.goal.Batch { input_tokens: c.opt_f64("inputTokens")? ?? 0.0, model: c.opt_str("model")? }
+    let answers = c.field("answers")?
+    while answers.next_field()? is .Some(f) {
+        let d = bridge.goal.Decision { choice: f.value.field("choice")?.as_str()?, confidence: f.value.field("confidence")?.as_f64()? }
+        if f.value.opt_field("probabilities")? is .Some(shares) {
+            let list: Vec<(str, f64)> = []
+            while shares.next_field()? is .Some(p) { list.push((p.key_str()?, p.value.as_f64()?)) }
+            d.probabilities = .Some(list)
+        }
+        out.answers.push((f.key_str()?, d))
+    }
+    out
+}
+
+fn questions_of(text: str) -> Vec<bridge.goal.Question> fails { std.json.Bad } {
+    let out: Vec<bridge.goal.Question> = []
+    let c = std.json.Cursor.new(text)
+    while c.next_field()? is .Some(f) {
+        let q = bridge.goal.Question { id: f.key_str()?, instructions: f.value.field("instructions")?.as_str()? }
+        let options = f.value.field("options")?
+        while options.next_field()? is .Some(o) { q.options.push((o.key_str()?, o.value.as_str()?)) }
+        out.push(q)
+    }
+    out
+}
+
+fn number_of(text: str) -> f64 { std.num.parse_f64(text) ?? std.f64.NAN }
+
+// ── Single calls ───────────────────────────────────────────────────────────
+
+/// A plan with everything that the combat goals ask of it: `goal, view, now, memory, batches, newer,
+/// followup`.
+/// Answers for each batch what it leads to, and for each choice what it is in the plan for `newer`.
+fn combat(a: Vec<str>) -> str fails { std.json.Bad, bridge.BadArgs } {
+    let goal = goal_of(a[0])?
+    let view = bridge.goal.Observation.read(a[1])?
+    let now = number_of(a[2])
+    let memory = memory_of(a[3])?
+    let plan = plan_for(goal, view, mut memory, followup_of(a[6])?, now)
+    let out: Vec<str> = [plan_json(plan), memory_json(memory)]
+    let batches = std.json.Cursor.new(a[4])
+    let picked: Vec<str> = []
+    while batches.next_elem()? is .Some(b) {
+        let batch = batch_of(b)?
+        picked.push(try { choice_json(plan.resolve(batch)?) } catch { bridge.goal.Fault { reason } => quote(reason) })
+    }
+    out.push(joined(picked))
+    if a[5].len() > 0 {
+        let fresh = plan_for(goal, bridge.goal.Observation.read(a[5])?, mut memory, .None, now)
+        let kept: Vec<str> = []
+        for b in plan.branches { for c in b.choices { kept.push(if fresh.refresh(c) is .Some(again) { choice_json(again) } else { "null" }) } }
+        out.push(joined(kept))
+    }
+    joined(out)
+}
+
+fn followup_of(text: str) -> Option<bridge.goal.ShieldFacts> fails { std.json.Bad } {
+    if text.len() == 0 { return .None }
+    let c = std.json.Cursor.new(text)
+    .Some(bridge.goal.ShieldFacts {
+        source_action_id: c.field("source_action_id")?.as_str()?
+        threat_id: c.field("threat_id")?.as_str()?
+        current_distance: c.field("current_distance")?.as_f64()?
+        remaining_window_ms: c.field("remaining_window_ms")?.as_f64()?
+        observed_tick: c.field("observed_tick")?.as_f64()?
+    })
+}
+
+fn plan_for(goal: bridge.goal.Goal, view: bridge.goal.Observation, mut memory: bridge.goal.SearchMemory, followup: Option<bridge.goal.ShieldFacts>, now: f64) -> bridge.goal.Plan {
+    match goal {
+        .Protect(g) => bridge.goal.protect_plan(g, view, followup, now),
+        .Hunt(g) => bridge.goal.hunt_plan(g, view, mut memory, now),
+        .Simple(_) => bridge.goal.Plan {},
+    }
+}
+
+fn simple_memory(c: std.json.Cursor) -> bridge.goal.Memory fails { std.json.Bad } {
+    bridge.goal.Memory { harvested: c.field("harvested")?.as_bool()?, failures: c.field("failures")?.as_u64()?, searches: c.field("searches")?.as_u64()? }
+}
+
+/// The simple goals: `goal, view, progress, behavior, threats, receipt`.
+fn simple(a: Vec<str>) -> str fails { std.json.Bad, bridge.BadArgs } {
+    let .Simple(goal) = goal_of(a[0])? else { return "null" }
+    let view = bridge.goal.Observation.read(a[1])?
+    let memory = simple_memory(std.json.Cursor.new(a[2]))?
+    let conduct = bridge.goal.read_conduct(a[3], ["ignore", "retreat"])?
+    let past = std.json.Cursor.new(a[4])
+    let threats = bridge.goal.RetreatMemory { retreating: past.field("retreating")?.as_bool()?, memory: simple_memory(past.field("retreat")?)? }
+    let c = bridge.goal.conducted_plan(goal, view, memory, conduct, mut threats)
+    let own = if c.retreats { threats.memory } else { memory }
+    let out: Vec<str> = [
+        bridge.goal.Goal.Simple(c.goal.clone()).json(),
+        bridge.goal.simple_state(c.goal, view, own),
+        shown_or_null(c.plan.reason),
+        if c.plan.complete { "true" } else { "false" },
+        joined([joined([quote(x.key), choice_json(x)]) for x in c.plan.choices]),
+        "${threats.retreating}".clone(),
+        threats.memory.json(),
+    ]
+    for mode in ["auto", "rules", "jev"] {
+        for has in [true, false] { out.push(if bridge.goal.ruled_decision(mode, c.plan.choices, has) is .Some(d) { d.json() } else { "null" }) }
+    }
+    let input = if c.plan.choices.len() > 0 { c.plan.choices[0].input.clone() ?? bridge.goal.Order {} } else { bridge.goal.Order { action: "stop" } }
+    let blocks: str = if c.plan.choices.len() > 0 { c.plan.choices[0].blocks.clone() } else { "" }
+    out.push(bridge.goal.guarded(input, view, "request", 3000.0, blocks).json())
+    let receipt = bridge.goal.Receipt.read(a[5])?
+    let done = "${own.record(c.goal, input, receipt)}"
+    out.push(done)
+    out.push(own.json())
+    joined(out)
+}
+
+fn request_json(text: str) -> str fails { bridge.BadArgs } {
+    match bridge.goal.read_goal_request(text)? {
+        .Start(s) => joined(["\"start\"", quote(s.agent), quote(s.agent_id), quote(s.request_id), s.goal.json(), s.conduct.json(), s.limits.json(), quote(s.decision), quote(s.goal.refuses(s.conduct))]),
+        .List => "[\"list\"]",
+        .Wait { goal_id, wait_ms } => "[\"wait\",${quote(goal_id)},$wait_ms]",
+        .About { action, goal_id } => joined([quote(action), quote(goal_id)]),
+        .Update { goal_id, conduct } => {
+            let farm = bridge.goal.Goal.Simple(.Farm(bridge.goal.NOWHERE))
+            let refusals: Vec<str> = [quote(farm.refuses(conduct)), quote(bridge.goal.Goal.Protect(bridge.goal.ProtectGoal {}).refuses(conduct)), quote(bridge.goal.Goal.Hunt(bridge.goal.HuntGoal {}).refuses(conduct))]
+            joined(["\"update\"", quote(goal_id), conduct.json(), joined(refusals)])
+        },
+    }
+}
+
+/// A scheduler with a list of events, `[time, what, ..]`. Tells after each which requests were decided.
+fn schedule(text: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let (most, pending, ms) = (c.index(0)?.as_u64()?, c.index(1)?.as_u64()?, c.index(2)?.as_f64()?)
+    let s = bridge.goal.DecisionScheduler.new(most, pending, ms) catch { bridge.goal.Fault { reason } => return quote(reason) }
+    let events = c.index(3)?
+    let ids: Vec<u64> = []
+    let known: Vec<bool> = []
+    let out: Vec<str> = []
+    while events.next_elem()? is .Some(e) {
+        let at = e.index(0)?.as_f64()?
+        match e.index(1)?.as_str()? {
+            "ask" => {
+                let agent = e.index(2)?
+                let context: Option<bridge.goal.DecisionContext> = if agent.kind()? == .Null { .None } else {
+                    let limit = e.index(4)?
+                    .Some(bridge.goal.DecisionContext { agent_id: agent.as_str()?, combat: e.index(3)?.as_bool()?, deadline: if limit.kind()? == .Null { .None } else { .Some(limit.as_f64()?) } })
+                }
+                ids.push(s.ask(context, at))
+                known.push(false)
+            },
+            "cancel" => {
+                let i = e.index(2)?.as_u64()?
+                if i < ids.len() && !known[i] { s.cancel(ids[i], at) }
+            },
+            "release" => {
+                let i = e.index(2)?.as_u64()?
+                if i < ids.len() { s.release(ids[i], at) }
+            },
+            _ => s.drain(at),
+        }
+        let told: Vec<str> = []
+        for i in 0..ids.len() {
+            if known[i] { continue }
+            let what: str = match s.turn(ids[i], at) {
+                .Waiting => continue,
+                .Granted => "granted",
+                .Refused(why) => why,
+            }
+            known[i] = true
+            told.push(joined(["$i", quote(what)]))
+        }
+        out.push(joined(told))
+    }
+    joined(out)
+}
+
+fn budget(text: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let b = bridge.goal.ModelBudget { most: c.index(0)?.as_u64()? }
+    let events = c.index(1)?
+    let out: Vec<str> = []
+    while events.next_elem()? is .Some(e) {
+        let ok = try {
+            b.attempt()?
+            // Without a turn, a request is never sent.
+            if e.as_bool()? { b.dispatch()? }
+            true
+        } catch {
+            bridge.goal.Fault { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+        out.push("[$ok,${b.calls},${b.attempts},${b.is_spent}]")
+    }
+    joined(out)
+}
+
+/// The rules of `goal_feedback.blood`: `view, registration, now, killed, known ID, goal`.
+fn rules(a: Vec<str>) -> str fails { std.json.Bad, bridge.BadArgs } {
+    let view = bridge.goal.Observation.read(a[0])?
+    let now = number_of(a[2])
+    let killed = bridge.goal.read_texts(a[3], "killed")?
+    let out: Vec<str> = [
+        "${bridge.goal.is_quiet_escort(view, a[1])}".clone(),
+        "${bridge.goal.is_kitted(view)}".clone(),
+        "${bridge.goal.wants_restock(now, view, now)}".clone(),
+        "${bridge.goal.wants_restock(now + 1.0, view, now)}".clone(),
+    ]
+    match goal_of(a[5])? {
+        .Protect(g) => out.push(g.registration("reg", a[4], now + 5.0)),
+        .Hunt(g) => {
+            out.push(g.registration("reg", killed, now, now + 5.0))
+            for kills in 0..2u64 { out.push("${g.is_complete(kills, killed)}") }
+        },
+        .Simple(_) => {},
+    }
+    joined(out)
+}
+
+/// `[y, x]` pairs, and what `Math.atan2` and `Math.hypot` make of them.
+fn angles(text: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let out: Vec<str> = []
+    while c.next_elem()? is .Some(e) {
+        let (y, x) = (e.index(0)?.as_f64()?, e.index(1)?.as_f64()?)
+        let p = bridge.render.Vec3 { x, y, z: x / 3.0 }
+        out.push("[\"${bridge.goal.arctangent(y, x).to_bits()}\",\"${bridge.goal.distance(p, bridge.goal.NOWHERE).to_bits()}\",\"${bridge.goal.across(x, y).to_bits()}\",${quote(bridge.goal.fixed(y.abs()))}]")
+    }
+    joined(out)
+}
+
+// ── Sessions ───────────────────────────────────────────────────────────────
+
+/// A goal that `policies.ts` leads through observations, questions and actions.
+struct Session {
+    goal: bridge.goal.Goal
+    protects: bool
+    t: bridge.goal.Tactics
+    at: bridge.goal.Moment
+    aborted: bool = false
+    view: Option<bridge.goal.Observation> = .None
+    memory: bridge.goal.SearchMemory = bridge.goal.SearchMemory {}
+    plan: bridge.goal.Plan = bridge.goal.Plan {}
+    before: Option<bridge.goal.Before> = .None
+}
+
+fn Session.pass_time(mut s: Session, ms: f64) { s.at = bridge.goal.Moment { wall: s.at.wall + ms, mono: s.at.mono + ms } }
+
+/// Sleeps, unless the goal was stopped.
+fn Session.sleep(mut s: Session, ms: f64) { if !s.aborted { s.pass_time(ms) } }
+
+fn end_json(e: bridge.goal.GoalEnd) -> str {
+    joined(["\"end\"", quote(e.state), quote(e.reason), "${e.actions}", "${e.decisions}", bridge.json_number(e.input_tokens), bridge.json_number(e.elapsed_ms)])
+}
+
+fn Session.observe(mut s: Session, c: std.json.Cursor) -> str fails { std.json.Bad, bridge.goal.Fault } {
+    let r = bridge.goal.Reading { profile: c.field("profile")?.as_str()? }
+    let tries = c.field("tries")?
+    loop {
+        let limit = s.t.begin_reading(mut r, s.aborted, s.at)?
+        let one = tries.next_elem()? ?? fail bridge.goal.Fault { reason: "script ended" }
+        let took = one.field("took")?.as_f64()?
+        let why: str = if one.opt_str("error")? is .Some(code) {
+            s.pass_time(took)
+            code
+        } else if one.opt_bool("timeout")? ?? false {
+            s.pass_time(limit)
+            "OBSERVATION_TIMEOUT"
+        } else if one.opt_bool("abort")? ?? false {
+            s.pass_time(took)
+            s.aborted = true
+            "REQUEST_CANCELLED"
+        } else {
+            s.pass_time(took)
+            let v = bridge.goal.Observation.read(std.text.from_utf8_lossy(one.field("view")?.raw()?))?
+            s.t.end_reading(r, v, c.field("generation")?.as_str()?, s.at)?
+            s.t.observed(v)
+            s.view = .Some(v)
+            return "\"seen\""
+        }
+        let ms = s.t.reading_failed(r, why, s.at)?
+        s.sleep(ms)
+    }
+}
+
+/// The choice with this number, counted among those of one kind if there are any.
+fn Session.choice(s: Session, c: std.json.Cursor) -> Option<bridge.goal.Choice> fails { std.json.Bad } {
+    let n = c.field("choice")?.as_u64()?
+    let kind = c.opt_str("kind")? ?? ""
+    let all: Vec<bridge.goal.Choice> = []
+    if s.plan.routine is .Take(c) { all.push(c.clone()) }
+    for b in s.plan.branches { for c in b.choices { if c.input is .Some(_) { all.push(c.clone()) } } }
+    if all.len() == 0 { return .None }
+    let some = all.filter({ x => if x.input is .Some(o) { o.kind() == kind } else { false } })
+    .Some(if some.len() > 0 { some[n % some.len()].clone() } else { all[n % all.len()].clone() })
+}
+
+/// An answer that picks something offered: `n` counts the activities and then the options.
+fn Session.fitting(s: Session, n: u64, reassess: bool) -> bridge.goal.Batch {
+    let activities = s.plan.questions[0].options
+    let activity = activities[n % activities.len()].0
+    let options: Vec<(str, str)> = if s.plan.question(activity) is .Some(q) { q.options.clone() } else { [] }
+    let own = options.len() - 1
+    let action: str = if reassess || own == 0 { "reassess" } else { options[n % own].0.clone() }
+    bridge.goal.Batch {
+        answers: [("activity", bridge.goal.Decision { choice: activity.clone(), confidence: 0.5 }), (activity.clone(), bridge.goal.Decision { choice: action, confidence: 1.0 })]
+        input_tokens: 7.0
+    }
+}
+
+fn Session.act(mut s: Session, c: std.json.Cursor) -> str fails { std.json.Bad, bridge.goal.Fault } {
+    let v = s.view.clone() ?? return "\"blind\""
+    let input = bridge.goal.Order {}
+    if c.opt_str("action")? is .Some(action) {
+        input.action = action.clone()
+        if action == "move" { input.forward = .Some(1.0) }
+    } else {
+        let choice = s.choice(c)? ?? return "\"nothing\""
+        input = s.t.permitted_order(choice, v, "reg")
+    }
+    let sent = s.t.send(input, v, s.aborted, s.at)? ?? return "false"
+    s.pass_time(c.field("took")?.as_f64()?)
+    let order = sent.order.json()
+    if c.opt_bool("throw")? ?? false {
+        s.t.lost(sent, v, s.at)
+        fail bridge.goal.Fault { reason: "thrown after $order" }
+    }
+    let text = std.text.from_utf8_lossy(c.field("snapshot")?.raw()?)
+    let receipt = bridge.goal.Receipt.read(text.replace("ACTION_ID", sent.order.request_id))?
+    let done = s.t.settle(sent, v, receipt, s.at)?
+    joined(["$done", order])
+}
+
+fn Session.told(mut s: Session, d: bridge.goal.Decided) -> str {
+    match d {
+        .Selected(choice) => choice_json(choice),
+        .Retry(ms) => {
+            s.sleep(ms)
+            "\"retry\""
+        },
+        .Done(end) => end_json(end),
+        .Aborted => "\"aborted\"",
+    }
+}
+
+fn Session.decide(mut s: Session, c: std.json.Cursor) -> str fails { std.json.Bad, bridge.goal.Fault } {
+    let v = s.view.clone() ?? return "\"blind\""
+    if s.plan.questions.len() == 0 { return "\"nothing\"" }
+    let state = s.t.question_state(s.plan, v, s.before, s.at.wall)
+    s.before = .Some(bridge.goal.Before.of(if s.protects { .Protect } else { .Hunt }, v, s.at.wall))
+    let asked = s.t.begin_decision(s.plan.questions.len(), s.at)
+    s.pass_time(c.field("took")?.as_f64()?)
+    if c.opt_bool("abort")? ?? false { s.aborted = true }
+    let d = if c.opt_str("error")? is .Some(why) { s.t.decision_failed(why, asked, s.aborted, s.at)? } else {
+        let batch = if c.opt_u64("fit")? is .Some(n) { s.fitting(n, c.opt_bool("reassess")? ?? false) } else { batch_of(c.field("batch")?)? }
+        s.t.decided(s.plan, batch, asked, s.aborted, s.at)?
+    }
+    joined([s.told(d), state])
+}
+
+fn Session.step(mut s: Session, c: std.json.Cursor) -> str fails { std.json.Bad, bridge.goal.Fault } {
+    match c.field("do")?.as_str()? {
+        "observe" => s.observe(c)?,
+        "plan" => {
+            let v = s.view.clone() ?? return "\"blind\""
+            let followup: Option<bridge.goal.ShieldFacts> = if s.protects { s.t.shield_followup(v, s.at) } else { .None }
+            let plan = plan_for(s.goal, v, mut s.memory, followup, s.at.wall)
+            s.t.offered(plan, s.at)
+            s.plan = plan
+            plan_json(s.plan)
+        },
+        "decide" => s.decide(c)?,
+        "act" => s.act(c)?,
+        "selected" => {
+            if s.choice(c)? is .Some(choice) { s.t.selected(choice, s.at) }
+            "null"
+        },
+        "sight" => {
+            s.t.lost_sight(c.field("reason")?.as_str()?, s.at)
+            "null"
+        },
+        "expired" => "${s.t.is_sight_lost(s.at)}",
+        "discard" => {
+            s.t.discard_shield(c.field("reason")?.as_str()?, s.at)
+            "null"
+        },
+        "abort" => {
+            s.aborted = true
+            "null"
+        },
+        "forgive" => {
+            s.t.failures = 0
+            "null"
+        },
+        "report" => {
+            s.t.report(c.field("phase")?.as_str()?)
+            "null"
+        },
+        "sleep" => {
+            s.pass_time(c.field("ms")?.as_f64()?)
+            "null"
+        },
+        "failed" => end_json(s.t.failed(c.field("reason")?.as_str()?, s.aborted, s.at)),
+        _ => end_json(s.t.ended(s.aborted, s.at)),
+    }
+}
+
+fn session(text: str) -> str fails { std.json.Bad, bridge.BadArgs } {
+    let c = std.json.Cursor.new(text)
+    let goal = goal_of(std.text.from_utf8_lossy(c.field("goal")?.raw()?))?
+    let protects = goal is .Protect(_)
+    let fight: bridge.goal.Fight = if protects { .Protect } else { .Hunt }
+    let at = bridge.goal.Moment { wall: c.field("wall")?.as_f64()?, mono: c.field("mono")?.as_f64()? }
+    let key: [u8; 32] = [7; 32]
+    let t = bridge.goal.Tactics.new(fight, c.field("max_actions")?.as_u64()?, c.field("expires_at")?.as_f64()?, bridge.goal.Progress.new(fight), bridge.goal.Ids.new(key), at)
+    let s = Session { goal, protects, t, at }
+    let out: Vec<str> = []
+    let steps = c.field("steps")?
+    while steps.next_elem()? is .Some(step) {
+        let said = try { s.step(step)? } catch {
+            bridge.goal.Fault { reason } => "{\"fault\":${quote(reason)}}",
+            std.json.Bad { .. } => "\"bad script\"",
+        }
+        out.push(joined([said, bridge.json_number(s.at.wall), "${s.t.actions}", "${s.t.decisions}", bridge.json_number(s.t.input_tokens), "${s.t.failures}", s.t.progress.json()]))
+    }
+    joined(out)
+}
+
+// ── Timing ─────────────────────────────────────────────────────────────────
+
+/// Times reading an observation, the plan, and the request: `rounds, goal, view, now`. Answers the
+/// median nanoseconds of each.
+fn timed(a: Vec<str>) -> str needs { std.sys.Clock } fails { std.json.Bad, bridge.BadArgs } {
+    let rounds = std.num.parse_u64(a[0]) ?? 1
+    let goal = goal_of(a[1])?
+    let now = number_of(a[3])
+    let (reads, plans, payloads): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    let size: u64 = 0
+    for _ in 0..rounds {
+        let first = std.sys.Clock.now()
+        let view = bridge.goal.Observation.read(a[2])?
+        let second = std.sys.Clock.now()
+        let memory = bridge.goal.SearchMemory {}
+        let plan = plan_for(goal, view, mut memory, .None, now)
+        let third = std.sys.Clock.now()
+        size += (bridge.goal.decision_payload("jev", plan.state, plan.questions) ?? "").len()
+        let fourth = std.sys.Clock.now()
+        reads.push(second - first)
+        plans.push(third - second)
+        payloads.push(fourth - third)
+    }
+    reads.sort()
+    plans.sort()
+    payloads.sort()
+    joined(["${reads[rounds / 2]}", "${plans[rounds / 2]}", "${payloads[rounds / 2]}", "${size / rounds}"])
+}
+
+fn answer(op: u8, a: Vec<str>) -> str needs { std.sys.Clock } {
+    try {
+        match op {
+            'C' => combat(a)?,
+            'M' => simple(a)?,
+            'G' => request_json(a[0])?,
+            'P' => bridge.goal.decision_payload(a[0], a[1], questions_of(a[2])?)?,
+            'J' => {
+                let jev = bridge.goal.Jev { key: "none", model: a[0].clone() }
+                jev.payload(a[1], questions_of(a[2])?, a[3], a[4])?
+            },
+            'A' => {
+                let b = bridge.goal.read_batch(a[0], questions_of(a[1])?)?
+                let one = b.single()
+                joined([joined([joined([quote(x.0), x.1.json()]) for x in b.answers]), bridge.json_number(b.input_tokens), quote(b.model.clone() ?? ""), one.json()])
+            },
+            'S' => schedule(a[0])?,
+            'B' => budget(a[0])?,
+            'R' => rules(a)?,
+            'X' => session(a[0])?,
+            'T' => bridge.goal.tidy(a[0])?,
+            'N' => angles(a[0])?,
+            'I' => {
+                let idle = std.num.parse_u64(a[1]) ?? 0
+                joined(["${bridge.goal.needs_intervention(a[0])}", quote(bridge.goal.shown_reason(a[0])), bridge.json_number(bridge.goal.session_pause(a[0], idle)), bridge.json_number(bridge.goal.next_restock(1.0)), quote(bridge.goal.GOAL_HELP)])
+            },
+            'D' => joined([quote(bridge.goal.GOAL_DESCRIPTION), bridge.goal.GOAL_SCHEMA]),
+            'V' => if bridge.goal.Jev.configured(.Some(a[0].clone()), if a[1] == "none" { .None } else { .Some(a[1].clone()) }) is .Some(j) { quote(j.model) } else { "null" },
+            _ => timed(a)?,
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => "{\"bad\":${quote("$expected at $at")}}",
+        bridge.BadArgs { why } => "{\"refused\":${quote(why)}}",
+        bridge.goal.Fault { reason } => "{\"fault\":${quote(reason)}}",
+    }
+}
+
+fn run() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let i = bridge.parity.Input { data }
+    let out = std.bytes.Bytes.new()
+    while i.at < i.data.len() {
+        let op = i.byte()
+        let texts: Vec<str> = []
+        for _ in 0..i.word() { texts.push(i.text()) }
+        bridge.parity.put_blob(mut out, answer(op, texts))
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("parity: $kind $path")
+            return 1
+        },
+    }
+    0
+}

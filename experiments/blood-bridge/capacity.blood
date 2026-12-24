@@ -69,7 +69,7 @@ fn enter_scan(hub: Shared<Mutex<State>>, epoch: u64, cells: u64) -> ScanRoom nee
     let small = cells <= SMALL_SCAN
     let ticket = Shared.with_mutex(hub, { mut s =>
         s.next_id += 1
-        let owner = s.this_owner()
+        let owner = s.this_controller()
         let ticket = s.next_id
         if small { s.small_scans.enter(ticket, owner, cells) } else { s.large_scans.enter(ticket, owner, cells) }
         ticket
@@ -127,7 +127,7 @@ fn State.request_read(mut s: State, request: Request, now: u64) -> u64 {
     s.next_id += 1
     let ticket = s.next_id
     s.permit_reads.push(PermitRead { ticket, thread: std.perf.thread_id(), request: request.clone() })
-    let owner = s.this_owner()
+    let owner = s.this_controller()
     s.permits.enter(ticket, owner, std.num.min(PERMITS, std.num.max(1u64, request.permits)))
     s.send_admitted(now)
     ticket
@@ -300,8 +300,8 @@ fn drop_flights(hub: Shared<Mutex<State>>, flights: Vec<Flight>) needs { std.sys
 
 // ── Sharing ────────────────────────────────────────────────────────────────
 
-/// A read of a structure that calls share when they ask for the same before the pack has seen any
-/// of it. The first call does it, for as long as one of them still waits.
+/// A read of a structure that calls of one owner share when they ask for the same before the pack has
+/// seen any of it. The first call does it, for as long as one of them still waits.
 struct SharedRead {
     id: u64
     key: str
@@ -319,7 +319,7 @@ fn State.is_read_abandoned(s: State, id: u64) -> bool {
 
 /// Joins an equal read, or starts one. Returns its ID and whether this call has to do it.
 fn State.join_read(mut s: State, bounds: Bounds) -> (u64, bool) {
-    let key = "${s.reads_epoch} ${bounds.json()}"
+    let key = "${s.reads_epoch} ${s.this_owner()} ${bounds.json()}"
     if s.reads.find_index({ r => r.key == key && r.waiting > 0 && r.result is .None }) is .Some(i) {
         s.reads[i].waiting += 1
         s.reads[i].takers += 1

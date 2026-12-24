@@ -64,3 +64,35 @@ export function withExactTrig<T>(use: () => T): T {
     Math.cos = cos;
   }
 }
+
+/** The arctangent of a fraction from 0 to 1. */
+function tangentOf(top: bigint, bottom: bigint): bigint {
+  let t = (top << BITS) / bottom;
+  // Halving the angle eight times leaves a series that ends soon.
+  for (let i = 0; i < 8; i++) t = (t << BITS) / (ONE + root(ONE * ONE + t * t));
+  const square = (t * t) >> BITS;
+  let sum = 0n;
+  for (let k = 1n; t !== 0n; k += 2n) {
+    sum += k & 2n ? -t / k : t / k;
+    t = (t * square) >> BITS;
+  }
+  return sum << 8n;
+}
+
+function root(n: bigint): bigint {
+  let r = 1n << BigInt(Math.ceil(n.toString(2).length / 2));
+  for (;;) {
+    const next = (r + n / r) >> 1n;
+    if (next >= r) return r;
+    r = next;
+  }
+}
+
+/** `Math.atan2`, correctly rounded. */
+export function exactAtan2(y: number, x: number): number {
+  if (!y || !x) return Math.atan2(y, x);
+  const [a, b] = [toFixed(Math.abs(y)), toFixed(Math.abs(x))];
+  const angle = a <= b ? tangentOf(a, b) : PI / 2n - tangentOf(b, a);
+  const size = toNumber(x < 0 ? PI - angle : angle);
+  return y < 0 ? -size : size;
+}

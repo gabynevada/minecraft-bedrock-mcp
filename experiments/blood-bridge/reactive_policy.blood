@@ -1,0 +1,268 @@
+/// The goals `follow`, `farm` and `retreat`: which short action is safe and useful now, as in
+/// `src/controller/policy.ts`, `behavior.ts` and `reactive-goal.ts`.
+namespace bridge.goal
+
+/// A checked goal of these kinds. [[read_goal]] makes it.
+pub enum SimpleGoal {
+    Follow { entity_id: str, distance: f64 },
+    Farm(bridge.render.Vec3),
+    Retreat { kinds: Vec<str>, distance: f64 },
+}
+
+/// How a goal behaves besides its purpose.
+pub struct Conduct {
+    pub allow_block_breaking: bool = false
+    /// Whether to back away from threats, which otherwise are ignored.
+    pub retreats: bool = false
+    pub threat_distance: f64 = 6.0
+    pub threat_types: Vec<str> = ["zombie", "husk", "skeleton", "creeper"]
+}
+
+/// What a goal remembers between its actions.
+@derive(Copy, std.Eq) pub struct Memory { pub harvested: bool = false, pub failures: u64 = 0, pub searches: u64 = 0 }
+
+/// What a goal remembers about threats.
+@derive(Copy, std.Eq) pub struct RetreatMemory { pub retreating: bool = false, pub memory: Memory = Memory {} }
+
+/// The choices of a simple goal, or its end.
+pub struct SimplePlan { pub complete: bool = false, pub reason: str = "", pub choices: Vec<Choice> = [] }
+
+/// How far away blocks can be reached.
+const REACH: f64 = 4.5
+const FARM_GOAL: str = "Harvest the mature wheat, then replant seeds. Preserve immature crops. Inspect the goal location if the current phase lacks visible evidence."
+
+pub fn SimpleGoal.kind(g: SimpleGoal) -> str {
+    match g {
+        .Follow { .. } => "follow",
+        .Farm(_) => "farm",
+        .Retreat { .. } => "retreat",
+    }
+}
+
+fn same_spot(a: bridge.render.Vec3, b: bridge.render.Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+fn below(p: bridge.render.Vec3) -> bridge.render.Vec3 { bridge.render.Vec3 { x: p.x, y: p.y - 1.0, z: p.z } }
+
+fn Observation.block_at(v: Observation, p: bridge.render.Vec3) -> Option<view SeenBlock> from { v } {
+    v.blocks.get_view(v.blocks.find_index({ b => same_spot(b.position, p) }) ?? return .None)
+}
+
+/// How far a visible entity is, from the character if its place is known.
+pub fn target_distance(v: Observation, target: Seen) -> f64 { if v.me.position is .Some(me) { distance(target.position, me) } else { target.distance } }
+
+/// The entity to follow, or the nearest threat.
+fn SimpleGoal.target(g: SimpleGoal, v: Observation) -> Option<u64> {
+    match g {
+        .Follow { entity_id, .. } => v.find(entity_id),
+        .Farm(_) => .None,
+        .Retreat { kinds, .. } => {
+            let best: Option<u64> = .None
+            for i in 0..v.visible.len() {
+                if !kinds.contains(v.visible[i].kind) { continue }
+                if if best is .Some(b) { target_distance(v, v.visible[i]) < target_distance(v, v.visible[b]) } else { true } { best = .Some(i) }
+            }
+            best
+        },
+    }
+}
+
+/// Whether the character is near enough, or far enough away.
+fn SimpleGoal.is_reached(g: SimpleGoal, away: f64) -> bool {
+    match g {
+        .Follow { distance: d, .. } => away <= d,
+        .Farm(_) => false,
+        .Retreat { distance: d, .. } => away >= d,
+    }
+}
+
+fn seeds_in(v: Observation) -> Option<view Item> from { v } {
+    v.items.get_view(v.items.find_index({ i => i.kind == "minecraft:wheat_seeds" && i.count > 0.0 }) ?? return .None)
+}
+
+fn Memory.json(m: Memory) -> str { "{\"harvested\":${flag_text(m.harvested)},\"failures\":${m.failures},\"searches\":${m.searches}}" }
+
+/// What the service gets to know, as JSON.
+pub fn simple_state(goal: SimpleGoal, v: Observation, memory: Memory) -> str {
+    let out: str = "{"
+    if goal is .Farm(place) {
+        add_text(mut out, "goal", FARM_GOAL)
+        add_text(mut out, "phase", if memory.harvested { "replant" } else { "harvest" })
+        if memory.harvested {
+            let ready = if v.block_at(below(place)) is .Some(b) { b.block == "minecraft:farmland" && b.distance <= REACH } else { false }
+            add_flag(mut out, "farmland_visible_and_in_reach", ready)
+        } else {
+            let crop = v.block_at(place)
+            add_flag(mut out, "wheat_visible", if crop is .Some(b) { b.block == "minecraft:wheat" } else { false })
+            add_flag(mut out, "crop_mature", if crop is .Some(b) { b.growth == .Some(7.0) } else { false })
+            add_flag(mut out, "crop_in_reach", if crop is .Some(b) { b.distance <= REACH } else { false })
+        }
+        add_flag(mut out, "seeds_available", seeds_in(v) is .Some(_))
+        add_flag(mut out, "seeds_equipped", v.items.any({ i => i.kind == "minecraft:wheat_seeds" && i.slot == v.selected_slot && i.slot <= 8.0 }))
+        add(mut out, "verified_progress", memory.json())
+        return "$out}"
+    }
+    let purpose: str = match goal {
+        .Follow { distance: d, .. } => "Approach this guide until within ${bridge.show_number(d)} blocks, then stop.",
+        .Retreat { distance: d, .. } => "Avoid combat and back away from the visible threat until at least ${bridge.show_number(d)} blocks away.",
+        .Farm(_) => "",
+    }
+    add_text(mut out, "goal", purpose)
+    if goal.target(v) is .Some(i) {
+        let e = v.visible[i]
+        let away = target_distance(v, e)
+        let target: str = "{"
+        add_text(mut target, "type", e.kind)
+        add_number(mut target, "distance", away)
+        add_flag(mut target, "goal_distance_reached", goal.is_reached(away))
+        add_number(mut target, "bearing", e.bearing)
+        add(mut out, "target", "$target}")
+    } else {
+        add_text(mut out, "target", "Not visible; search is needed")
+    }
+    add_number(mut out, "facing_pitch", v.pitch)
+    add(mut out, "safe_short_steps", v.steps_json)
+    add(mut out, "prior_action_failures", "${memory.failures}")
+    "$out}"
+}
+
+fn stuck(reason: str) -> SimplePlan { SimplePlan { reason: reason.clone() } }
+
+fn look_at(p: bridge.render.Vec3) -> Choice {
+    let middle = bridge.render.Vec3 { x: p.x + 0.5, y: p.y + 0.5, z: p.z + 0.5 }
+    Choice { key: "inspect", description: "Look at the goal location to gather current visible evidence", input: .Some(Order { action: "turn", position: .Some(middle) }) }
+}
+
+fn turn_to(key: str, description: str, yaw: f64) -> Choice {
+    Choice { key: key.clone(), description: description.clone(), input: .Some(Order { action: "turn", yaw: .Some(wrap(yaw)), pitch: .Some(0.0) }) }
+}
+
+fn step(key: str, description: str, forward: f64) -> Choice {
+    Choice { key: key.clone(), description: description.clone(), input: .Some(Order { action: "move", forward: .Some(forward), duration_ms: .Some(250.0), speed: .Some(1.0) }) }
+}
+
+/// What to do about the wheat, or why nothing can be done.
+fn farm_choice(place: bridge.render.Vec3, v: Observation, memory: Memory) -> Choice fails { Fault } {
+    if !memory.harvested {
+        let .Some(b) = v.block_at(place) else {
+            if memory.searches < 2 { return look_at(place) }
+            fail fault("TARGET_NOT_VISIBLE_OR_NOT_WHEAT")
+        }
+        if b.block != "minecraft:wheat" { fail fault("TARGET_NOT_VISIBLE_OR_NOT_WHEAT") }
+        let growth = b.growth ?? fail fault("UNKNOWN_CROP_MATURITY")
+        if growth != 7.0 { fail fault("CROP_NOT_MATURE") }
+        if b.distance > REACH { fail fault("TARGET_OUT_OF_REACH") }
+        return Choice {
+            key: "harvest"
+            description: "Harvest the observed mature wheat"
+            input: .Some(Order { action: "mine", position: .Some(place), timeout_ms: .Some(2000.0) })
+            blocks: "[{\"position\":${bridge.point_json(place)},\"block\":${quote(b.block)},\"states\":${b.states}}]"
+        }
+    }
+    let seeds = seeds_in(v) ?? fail fault("SEEDS_REQUIRED")
+    if v.selected_slot != seeds.slot || seeds.slot > 8.0 {
+        return Choice { key: "equip", description: "Equip available wheat seeds", input: .Some(Order { action: "equip", slot: .Some(seeds.slot), hotbar_slot: .Some(0.0) }) }
+    }
+    let ground = below(place)
+    let ready = if v.block_at(ground) is .Some(b) { b.block == "minecraft:farmland" && b.distance <= REACH } else { false }
+    if ready {
+        return Choice {
+            key: "replant"
+            description: "Replant seeds on the observed farmland"
+            input: .Some(Order { action: "place", position: .Some(ground), face: "Up", slot: .Some(seeds.slot) })
+            blocks: "[{\"position\":${bridge.point_json(place)},\"block\":\"minecraft:air\"},{\"position\":${bridge.point_json(ground)},\"block\":\"minecraft:farmland\"}]"
+        }
+    }
+    if memory.searches < 4 { return look_at(ground) }
+    fail fault("FARMLAND_NOT_VISIBLE")
+}
+
+/// What to do about the entity to follow or to avoid. Not to see it proves nothing.
+fn chase_choice(goal: SimpleGoal, v: Observation, memory: Memory) -> Option<Choice> fails { Fault } {
+    let .Some(i) = goal.target(v) else {
+        if memory.searches >= 8 { fail fault("TARGET_NOT_VISIBLE") }
+        return .Some(turn_to("search", "Turn to search for the target or threat", v.yaw + 45.0))
+    }
+    let target = v.visible[i]
+    if goal.is_reached(target_distance(v, target)) { return .None }
+    if target.bearing.abs() > 8.0 || v.pitch.abs() > 10.0 { return .Some(turn_to("face", "Face the visible target before moving", v.yaw + target.bearing)) }
+    let follows = goal is .Follow { .. }
+    if follows && v.steps.forward { return .Some(step("approach", "Take a short safe step forward", 1.0)) }
+    if !follows && v.steps.backward { return .Some(step("retreat", "Take a short safe step backward away from the threat", -1.0)) }
+    fail fault("NO_SAFE_STEP")
+}
+
+/// The actions that are safe and useful now. Rules or the service choose among them.
+pub fn simple_plan(goal: SimpleGoal, v: Observation, memory: Memory) -> SimplePlan {
+    if memory.failures >= 2 { return stuck("REPEATED_ACTION_FAILURE") }
+    if v.me.lifecycle != "alive" { return stuck("CHARACTER_NOT_ALIVE") }
+    let found: Option<Choice> = try {
+        if goal is .Farm(place) { .Some(farm_choice(place, v, memory)?) } else { chase_choice(goal, v, memory)? }
+    } catch { Fault { reason } => return stuck(reason) }
+    let choice = found ?? return SimplePlan { complete: true }
+    let help = Choice { key: "request_plan", description: "Stop and ask the main planner for a revised goal or help" }
+    SimplePlan { choices: [move choice, move help] }
+}
+
+/// What to do now, after a look at the threats.
+pub struct Conducted {
+    /// The goal that the plan is for: the given one, or a retreat.
+    pub goal: SimpleGoal
+    pub plan: SimplePlan
+    /// Whether the plan is a retreat from a threat, with a memory of its own.
+    pub retreats: bool = false
+}
+
+/// [[simple_plan]], but threats come first, and blocks are only broken with permission.
+pub fn conducted_plan(goal: SimpleGoal, v: Observation, memory: Memory, conduct: Conduct, mut threats: RetreatMemory) -> Conducted {
+    if !(goal is .Retreat { .. }) && conduct.retreats {
+        if threats.retreating || v.visible.any({ e => conduct.threat_types.contains(e.kind) && target_distance(v, e) < conduct.threat_distance }) {
+            threats.retreating = true
+            let retreat = SimpleGoal.Retreat { kinds: conduct.threat_types.clone(), distance: conduct.threat_distance }
+            let plan = simple_plan(retreat, v, threats.memory)
+            if !plan.complete { return Conducted { goal: move retreat, plan: move plan, retreats: true } }
+            threats = RetreatMemory {}
+        }
+    }
+    let plan = simple_plan(goal, v, memory)
+    if !conduct.allow_block_breaking && plan.choices.any({ c => c.key == "harvest" }) { plan = stuck("BLOCK_BREAKING_DISABLED") }
+    Conducted { goal: goal.clone(), plan }
+}
+
+/// Takes a receipt into account, and says whether the goal is done.
+pub fn Memory.record(mut m: Memory, goal: SimpleGoal, input: Order, receipt: Receipt) -> bool {
+    if receipt.state != "completed" {
+        m.failures += 1
+        return false
+    }
+    if input.action == "turn" { m.searches += 1 } else { m.searches = 0 }
+    if !(goal is .Farm(_)) { return false }
+    if input.action == "mine" {
+        let (before, grown) = block_in(receipt, "before")
+        if before == "minecraft:wheat" && grown == .Some(7.0) && block_in(receipt, "after").0 == "minecraft:air" { m.harvested = true }
+    }
+    if !m.harvested || input.action != "place" { return false }
+    let (after, growth) = block_in(receipt, "after")
+    after == "minecraft:wheat" && growth == .Some(0.0)
+}
+
+/// The type and the growth of the block that a member of the receipt describes, as JSON in a string.
+/// Without such a block both are missing.
+fn block_in(receipt: Receipt, name: str) -> (str, Option<f64>) {
+    let nothing: (str, Option<f64>) = ("", .None)
+    let text = receipt.text(name) ?? return nothing
+    let whole = tidy(text) ?? return nothing
+    let block = bridge.Fields {}
+    block.merge(whole) ?? return nothing
+    let states = bridge.Fields {}
+    if block.view("states") is .Some(s) { states.merge(s) ?? () }
+    (text_in(block, "type") ?? "", finite_in(states, "growth"))
+}
+
+/// What rules answer without the service, or nothing when it must be asked. `mode` is `auto`,
+/// `rules` or `jev`.
+pub fn ruled_decision(mode: str, choices: Vec<Choice>, has_service: bool) -> Option<Decision> {
+    let useful = choices.filter({ c => c.key != "request_plan" })
+    if mode != "jev" && useful.len() == 1 { return .Some(Decision { choice: useful[0].key.clone(), confidence: 1.0 }) }
+    if mode == "rules" || !has_service { return .Some(Decision { choice: "request_plan", confidence: 1.0 }) }
+    .None
+}

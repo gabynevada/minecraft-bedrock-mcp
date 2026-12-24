@@ -1,4 +1,5 @@
-/// The MCP 2026-07-28 endpoint: one JSON-RPC request per POST, and no sessions.
+/// The MCP 2026-07-28 endpoints: one JSON-RPC request per POST, and no sessions. Administrators use
+/// `/mcp`, restricted callers `/mcp/agent` and `/mcp/player`.
 namespace bridge
 
 const PROTOCOL: str = "2026-07-28"
@@ -30,30 +31,39 @@ fn tool_entry(name: str, description: str, schema: str, read_only: bool) -> str 
     "{\"name\":\"$name\",\"title\":\"$name\",\"description\":$about,\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"idempotentHint\":$read_only,\"openWorldHint\":$open_world},\"outputSchema\":$OUTPUT_SCHEMA}"
 }
 
-fn tool_list() -> str {
+/// The tools of a caller.
+fn tool_list(caller: Caller) -> str {
+    let restricted = caller.role != .Admin
+    let own: Vec<str> = [
+        tool_entry("agent", if restricted { GAMEPLAY_DESCRIPTION } else { AGENT_DESCRIPTION }, agent_schema(restricted), false)
+        tool_entry("jobs", if restricted { GAMEPLAY_JOBS_DESCRIPTION } else { JOBS_DESCRIPTION }, jobs_schema(restricted), false)
+    ]
+    if caller.role == .Player { return "[]" }
+    if restricted { return json_list([own[0].clone(), tool_entry("observe", OBSERVE_DESCRIPTION, observe_schema(), true), own[1].clone()]) }
     let tools: Vec<str> = [
+        own[0].clone(),
         tool_entry("execute_command", "Execute one Minecraft command. Use batch for many commands; use world.send_message for chat.", COMMAND_SCHEMA, false),
         tool_entry("world", WORLD_DESCRIPTION, with_sequence(WORLD_SCHEMA), false),
         tool_entry("effects", EFFECTS_DESCRIPTION, EFFECTS_SCHEMA, false),
         tool_entry("sounds", SOUNDS_DESCRIPTION, SOUNDS_SCHEMA, false),
         tool_entry("blocks", BLOCKS_DESCRIPTION, with_sequence(BLOCKS_SCHEMA), false),
         tool_entry("block_query", BLOCK_QUERY_DESCRIPTION, BLOCK_QUERY_SCHEMA, true),
-        tool_entry("look", LOOK_DESCRIPTION, LOOK_SCHEMA, true),
+        tool_entry("look", LOOK_DESCRIPTION, look_schema(), true),
         tool_entry("minecraft_wiki", WIKI_DESCRIPTION, wiki_schema(), true),
         entry_for_scan(),
         tool_entry("entities", ENTITIES_DESCRIPTION, entities_schema(), false),
         tool_entry("biome", BIOME_DESCRIPTION, BIOME_SCHEMA, true),
-        tool_entry("player", PLAYER_DESCRIPTION, with_sequence(PLAYER_SCHEMA), false),
+        tool_entry("player", PLAYER_DESCRIPTION, player_schema(), false),
         tool_entry("persistent_data", PERSIST_DESCRIPTION, PERSIST_SCHEMA, false),
         tool_entry("build_shape", BUILD_DESCRIPTION, build_schema(), false),
         tool_entry("schematic", SCHEMATIC_DESCRIPTION, SCHEMATIC_SCHEMA, false),
         tool_entry("system", SYSTEM_DESCRIPTION, system_schema(), false),
         tool_entry("camera", CAMERA_DESCRIPTION, camera_schema(), false),
         tool_entry("batch", BATCH_DESCRIPTION, BATCH_SCHEMA, false),
-        tool_entry("jobs", JOBS_DESCRIPTION, JOBS_SCHEMA, false),
+        own[1].clone(),
         tool_entry("sequence", SEQUENCE_DESCRIPTION, SEQUENCE_SCHEMA, false),
     ]
-    "[${std.text.join(tools, ",")}]"
+    json_list(tools)
 }
 
 fn rpc_error(status: u16, id: str, code: i64, message: str) -> Reply { rpc_refusal(status, id, code, message, "") }
@@ -79,7 +89,7 @@ fn tool_reply(d: Delivery, failing: bool) -> str {
     "\"content\":[{\"type\":\"text\",\"text\":$text}$more],\"structuredContent\":${d.envelope},\"isError\":$failing"
 }
 
-fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: str) -> Reply
+fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: Caller) -> Reply
     needs { std.sys.Clock, std.tasks.Tasks } fails { std.json.Bad }
 {
     let started = std.sys.Clock.now()
@@ -94,11 +104,11 @@ fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: str
     let outcome = done ?? return rpc_error(200, id, -32602, "Tool $name not found")
     let failing = !outcome.success
     let held = outcome.held
-    let fields = tool_reply(deliver(hub, move outcome), failing)
+    let fields = tool_reply(deliver(hub, move outcome, caller.owner()), failing)
     let label = action_label(args)
     let ms = (std.sys.Clock.now() - started).to_f64() / 1.0e6
     Shared.with_mutex(hub, { mut s =>
-        s.sequence_bytes -= held
+        s.free_bytes(caller.owner(), held)
         // With the braces around them.
         s.time_tool("$name.$label", ms, fields.len() + 2, failing)
     })
@@ -106,11 +116,11 @@ fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: str
 }
 
 /// Answers `resources/read`.
-fn read_answer_for(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor) -> Reply needs { std.sys.Clock } {
+fn read_answer_for(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: Caller) -> Reply needs { std.sys.Clock } {
     let uri = text_member(params, "uri") ?? return rpc_error(200, id, -32602, "Invalid params for resources/read: uri: Invalid input: expected string")
     let quoted: str = std.json.encode(uri)
     try {
-        rpc_result(id, "\"contents\":[${read_resource(hub, uri)?}],\"ttlMs\":0,\"cacheScope\":\"private\"")
+        rpc_result(id, "\"contents\":[${read_resource(hub, uri, caller)?}],\"ttlMs\":0,\"cacheScope\":\"private\"")
     } catch {
         BadUri {} => rpc_refusal(200, id, -32602, "Resource URI $uri is invalid", "{\"uri\":$quoted,\"reason\":\"invalid_uri\"}"),
         NoResource { what } => rpc_refusal(200, id, -32602, "Resource not found: $what", "{\"uri\":${std.json.encode(what)}}"),
@@ -118,12 +128,13 @@ fn read_answer_for(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor) 
     }
 }
 
-/// Answers one JSON-RPC request body. `caller` names the controller that sent it.
-pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: str, head: RpcHead = RpcHead {}) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
+/// Answers one JSON-RPC request body. `caller` sent it.
+pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: Caller, head: RpcHead = RpcHead {}) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
     let asked = match read_message(head, body) {
         .Refused(reply) => return reply.clone(),
         .Call(asked) => asked.clone(),
     }
+    Shared.with_mutex(hub, { mut s => s.mark_used(caller.controller) })
     let id = asked.id.clone()
     let params = std.json.Cursor.new(asked.params.text(body))
     let problems = param_problems(asked.method, asked.params.text(body))
@@ -134,11 +145,11 @@ pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: str, head: RpcHead 
     try {
         match asked.method {
             "server/discover" => rpc_result(id, "\"supportedVersions\":[\"$PROTOCOL\"],\"capabilities\":{\"tools\":{\"listChanged\":true},\"resources\":{\"listChanged\":true}},\"ttlMs\":0,\"cacheScope\":\"private\""),
-            "tools/list" => rpc_result(id, "\"tools\":${tool_list()},\"ttlMs\":0,\"cacheScope\":\"private\""),
+            "tools/list" => rpc_result(id, "\"tools\":${tool_list(caller)},\"ttlMs\":0,\"cacheScope\":\"private\""),
             "tools/call" => call(hub, id, params, caller)?,
-            "resources/list" => rpc_result(id, "\"resources\":$RESOURCE_LIST,\"ttlMs\":0,\"cacheScope\":\"private\""),
-            "resources/templates/list" => rpc_result(id, "\"resourceTemplates\":$RESOURCE_TEMPLATES,\"ttlMs\":0,\"cacheScope\":\"private\""),
-            "resources/read" => read_answer_for(hub, id, params),
+            "resources/list" => rpc_result(id, "\"resources\":${resource_list(caller)},\"ttlMs\":0,\"cacheScope\":\"private\""),
+            "resources/templates/list" => rpc_result(id, "\"resourceTemplates\":${resource_templates(caller)},\"ttlMs\":0,\"cacheScope\":\"private\""),
+            "resources/read" => read_answer_for(hub, id, params, caller),
             "subscriptions/listen" => listen(id, asked.params.text(body)),
             _ => rpc_error(404, id, -32601, "Method not found"),
         }
@@ -147,75 +158,12 @@ pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: str, head: RpcHead 
     }
 }
 
-/// Who may connect. The token is checked in constant time.
-@derive(std.Eq)
-pub struct Access {
-    pub token: str
-    pub port: u16
-    /// More hosts that clients may use, from `MCP_ALLOWED_HOSTS`. See [[matches_host]].
-    pub hosts: Vec<str> = []
-    /// The only origins, from `MCP_ALLOWED_ORIGINS`. If there are none, those of the hosts are.
-    pub origins: Vec<str> = []
-}
-
-/// Whether a host is the one allowed, with or without the port. `10.0.0.0/24` and `10.0.0.*` allow
-/// the 254 hosts of a network.
-fn matches_host(allowed: str, host: str, port: u16) -> bool {
-    let net: str = if allowed.ends_with(".0/24") { allowed[..allowed.len() - 4].clone() } else if allowed.ends_with(".*") { allowed[..allowed.len() - 1].clone() } else { "" }
-    let local: str = ":$port"
-    let name = if host.ends_with(local) { host[..host.len() - local.len()].clone() } else { host.clone() }
-    if net.len() > 0 {
-        let first = std.sys.Ipv4Addr.parse("${net}0") catch { std.Malformed { .. } => return false }
-        let given = std.sys.Ipv4Addr.parse(name) catch { std.Malformed { .. } => return false }
-        let last = given.bits() & 0xff
-        return first.bits() == given.bits() - last && last > 0 && last < 255
-    }
-    host == allowed || (!allowed.contains(":") && name == allowed)
-}
-
-fn Access.allows_host(a: Access, host: str) -> bool {
-    ["localhost", "127.0.0.1"].any({ name => matches_host(name, host, a.port) }) || a.hosts.any({ name => matches_host(name, host, a.port) })
-}
-
-fn Access.allows_origin(a: Access, origin: str) -> bool {
-    if a.origins.len() > 0 { return is_among(a.origins, origin) }
-    for scheme in ["https://", "http://"] {
-        if origin.starts_with(scheme) { return a.allows_host(origin[scheme.len()..].clone()) }
-    }
-    false
-}
-
-/// The answer for a request that may not connect, or `None` when it may.
-fn Access.refusal(a: Access, req: http.Request) -> Option<http.Response> {
-    let host = req.header("host") ?? ""
-    if !a.allows_host(host) {
-        return .Some(refusal_json(403, "{\"error\":${std.json.encode("Invalid Host header: $host")}}"))
-    }
-    if req.header("origin") is .Some(origin) {
-        if !a.allows_origin(origin) {
-            return .Some(refusal_json(403, "{\"error\":\"Invalid Origin header\"}"))
-        }
-    }
-    let given = req.bearer() ?? ""
-    if std.crypto.ct_eq(given, a.token) { return .None }
-    let why = if (req.header("authorization") ?? "").len() > 0 { "invalid_token" } else { "invalid_request" }
-    .Some(refusal_json(401, "{\"error\":\"Unauthorized\"}")
-        .with_header("WWW-Authenticate", "Bearer realm=\"minecraft-bedrock-mcp\", error=\"$why\""))
-}
-
-/// Whether a client may call itself that.
-fn is_controller(name: str) -> bool {
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false }
-    }
-    name.len() > 0 && name.len() <= 64
-}
-
 /// Sends every MCP request to a worker, because a tool call waits for the game.
 layer McpRoutes(hub: Shared<Mutex<State>>, access: Access): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "/mcp", 1, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/mcp/agent", 2, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/mcp/player", 3, http.BodyPlan.Worker {})?
     }
 
     /// Refuses what may not connect or is too large before its body arrives.
@@ -238,12 +186,7 @@ layer McpRoutes(hub: Shared<Mutex<State>>, access: Access): http.Exchange needs 
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.match_status == 405 && access.refusal(req) is .Some(refused) { return http.Outcome.Reply(refused.clone()) }
-        http.Outcome.Reply(if meta.match_status == 405 {
-            refusal_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
-        } else {
-            refusal_json(404, "{\"error\":\"Not found\"}")
-        })
+        http.Outcome.Reply(if meta.match_status == 405 { wrong_method(access, req) } else { refusal_json(404, "{\"error\":\"Not found\"}") })
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
@@ -253,20 +196,26 @@ layer McpRoutes(hub: Shared<Mutex<State>>, access: Access): http.Exchange needs 
     }
 }
 
+/// The answer to a request that is no `POST`, which first needs the right token.
+fn wrong_method(access: Access, req: http.Request) -> http.Response {
+    access.refusal(req) ?? refusal_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
+}
+
 layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if access.refusal(req) is .Some(refused) { return end_early(hub, meta.request_id, refused) }
-        let caller = req.header("x-mcp-controller-id") ?? "default"
-        let profile = req.header("x-mcp-agent-id") ?? "default"
-        if !is_controller(caller) || !is_controller(profile) {
+        let who = access.check(req) catch { refused => return end_early(hub, meta.request_id, refused) }
+        let name = req.header("x-mcp-controller-id") ?? "default"
+        // A player has no profile to choose.
+        let profile = if who.role == .Player { "default" } else { req.header("x-mcp-agent-id") ?? "default" }
+        if !is_plain_name(name, 64) || !is_plain_name(profile, 64) {
             return end_early(hub, meta.request_id, refusal_json(400, "{\"error\":\"Invalid controller or profile identity\"}"))
         }
         let now = std.sys.Clock.now()
-        match Shared.with_mutex(hub, { mut s => s.begin_call(meta.request_id, caller, profile, now) }) {
-            .Welcome => {},
-            .Gone => return http.Outcome.Abort,
-            .Full => return http.Outcome.Reply(refusal_json(503, "{\"error\":\"MCP capacity reached; retry later\"}").with_header("Retry-After", "5")),
-            .Taken => return http.Outcome.Reply(refusal_json(409, "{\"error\":\"Controller profile cannot change while active\"}")),
+        let fresh = uuid_from(fresh_bytes(hub))
+        let caller = try { Shared.with_mutex(hub, { mut s => s.begin_call(meta.request_id, who, name, profile, fresh, now)? }) } catch {
+            Unadmitted.Gone => return http.Outcome.Abort,
+            Unadmitted.Full => return http.Outcome.Reply(refusal_json(503, "{\"error\":\"MCP capacity reached; retry later\"}").with_header("Retry-After", "5")),
+            Unadmitted.ProfileChanged => return http.Outcome.Reply(refusal_json(409, "{\"error\":\"Controller profile cannot change while active\"}")),
         }
         let done = answer(hub, req.body_bytes(), caller, RpcHead.of(req))
         let ended = std.sys.Clock.now()

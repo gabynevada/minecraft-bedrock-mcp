@@ -10,7 +10,6 @@ const OFFER_WAIT_NS: u64 = 12_000_000
 /// After work arrives for a waiting pack, how long to gather more of the same burst.
 const BURST_MS: i64 = 4
 const REVISION: u64 = 2
-const MAX_ENDED_JOBS: u64 = 4096
 const LIMITS: str = r#"{"resultBytes":8388608,"results":512,"roster":256,"controlBytes":524288}"#
 
 /// Whether the pack's registration names exactly our revision and limits.
@@ -53,6 +52,7 @@ fn read_features(hello: std.json.Cursor) -> Features {
         small_batches: bulk_writes && flag(c, "smallWriteBatches")
         guarded_writes: bulk_writes && flag(c, "guardedWrites")
         write_modes: flag(c, "blockWriteModes")
+        agent_events: flag(c, "agentEvents")
         job_events: flag(c, "agentEvents") && flag(c, "jobEvents")
         first_offer: flag(c, "initialReadDispatch")
         guarded_views: flag(c, "guardedViews") && flag(c, "compactReads") && flag(c, "regionReadiness")
@@ -100,8 +100,7 @@ fn read_registration(body: [u8]) -> Registration fails { std.json.Bad } {
         .None => Option<Player>.None,
     }
     let generation: Option<str> = if speaks_revision(hello) { .Some(hello.field("generation")?.as_str()?) } else { .None }
-    // The simulated players brought the reports about jobs, and an older pack only names its world
-    // for them.
+    // Only a pack with managed players names its world for them, and an older one only for them.
     let job_world = if flag(member(hello, "capabilities"), "simulatedPlayer") {
         generation.clone() ?? text_member(hello, "agentGeneration") ?? ""
     } else { "" }
@@ -152,18 +151,6 @@ fn apply_metrics(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
     s.pace.observe(read_ticks(metrics), now)
     if s.generation is .None { return }
     if member(metrics, "players") is .Some(list) { s.see_players(read_players(list)?, roster_of(metrics)) }
-}
-
-/// Notes the jobs that the pack says have ended. Other events are for managed players.
-fn apply_agent_events(mut s: State, body: [u8]) fails { std.json.Bad } {
-    let given = std.json.Cursor.new(body)
-    if !s.features.job_events || (text_member(given, "generation") ?? "") != s.job_world { return }
-    let jobs = member(given, "jobs") ?? return
-    while jobs.next_elem()? is .Some(job) {
-        if (text_member(job, "scope") ?? "") != JOB_SCOPE { continue }
-        if s.ended_jobs.len() >= MAX_ENDED_JOBS { s.ended_jobs.drop_front(1) }
-        s.ended_jobs.push(job.field("id")?.as_str()?)
-    }
 }
 
 priv enum Turn { Stale, Wait, Body(str) }
@@ -252,6 +239,25 @@ fn from_pack(hub: Shared<Mutex<State>>, req: http.Request) -> bool {
     })
 }
 
+/// Files what the pack reports about players and jobs. Unlike other requests, this one always needs
+/// the token.
+fn take_reports(hub: Shared<Mutex<State>>, req: http.Request) -> http.Response {
+    let (body, token) = (req.body_bytes(), req.bearer())
+    let world = text_member(std.json.Cursor.new(body), "generation")
+    Shared.with_mutex(hub, { mut s =>
+        if token is .None || !s.features.agent_events || !s.knows(token) { return reply_json(401, "{\"error\":\"unauthorized\"}") }
+        if body.len() > REPORT_BYTES { return reply_json(500, "{\"error\":\"Error: Request body too large\"}") }
+        if world is .None || world != s.receipt_world() { return reply_json(409, "{\"error\":\"stale generation\"}") }
+        try {
+            apply_agent_events(mut s, body)?
+            reply_json(200, "{\"ok\":true}")
+        } catch {
+            std.json.Bad { .. } => reply_json(400, "{\"error\":\"invalid agent events\"}"),
+            BadReport {} => reply_json(400, "{\"error\":\"invalid agent events\"}"),
+        }
+    })
+}
+
 fn stale_reply() -> http.Response { reply_json(409, "{\"error\":\"stale registration\"}") }
 
 /// The pack's requests. Workers answer them, because a held poll must not keep the end of a job, on
@@ -293,7 +299,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
             }
             let f = r.features
             let extra: str = if r.generation is .Some(_) {
-                ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":${f.first_offer},\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"compactReads\":${f.compact},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"agentEvents\":${f.job_events},\"jobEvents\":${f.job_events}}"
+                ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":${f.first_offer},\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"compactReads\":${f.compact},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"simulatedPlayer\":${r.job_world.len() > 0},\"agentEvents\":${f.agent_events},\"jobEvents\":${f.job_events}}"
             } else { "" }
             let wall = std.sys.Clock.wall()
             let token = Shared.with_mutex(hub, { mut s =>
@@ -322,15 +328,15 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
             Shared.with_mutex(hub, { mut s => s.disconnect("pack signalled disconnect") })
             reply_json(200, "{\"ok\":true}")
         },
-        6 | 7 | 8 => {
+        8 => take_reports(hub, req),
+        6 | 7 => {
             if !from_pack(hub, req) { return stale_reply() }
             try {
                 Shared.with_mutex(hub, { mut s =>
                     if route == 7 { s.last_poll_ns = now }
                     match route {
                         6 => apply_event(mut s, req.body_bytes(), now)?,
-                        7 => apply_metrics(mut s, req.body_bytes(), now)?,
-                        _ => apply_agent_events(mut s, req.body_bytes())?,
+                        _ => apply_metrics(mut s, req.body_bytes(), now)?,
                     }
                 })
             } catch {

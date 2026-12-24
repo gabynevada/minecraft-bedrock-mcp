@@ -1,0 +1,142 @@
+/// Asks a fake decision service on this machine what `jev-cases.ts` says, with the client of the
+/// bridge. Not part of the bridge.
+///
+/// It reads one JSON object: the address, the key, the certificates to trust, and the cases. It
+/// writes one line of JSON for each case.
+namespace bridge.parity.jev
+
+struct Case {
+    path: str
+    timeout_ms: f64 = 1200.0
+    /// Milliseconds from the start of the case.
+    deadline: Option<f64> = .None
+    /// Only the requests from this number on have the deadline.
+    hurried: u64 = 0
+    stop_after: Option<f64> = .None
+    refuse: bool = false
+    picture: str = ""
+    /// How many ask at once, each `apart` ms after the last, and whether for one character.
+    crowd: u64 = 1
+    apart: u64 = 0
+    same: bool = false
+    choose: bool = false
+}
+
+fn Case.read(c: std.json.Cursor) -> Case fails { std.json.Bad } {
+    Case {
+        path: c.field("path")?.as_str()?
+        timeout_ms: c.opt_f64("timeoutMs")? ?? 1200.0
+        deadline: c.opt_f64("deadline")?
+        hurried: c.opt_u64("hurried")? ?? 0
+        stop_after: c.opt_f64("stopAfter")?
+        refuse: c.opt_bool("refuse")? ?? false
+        picture: c.opt_str("picture")? ?? ""
+        crowd: c.opt_u64("crowd")? ?? 1
+        apart: c.opt_u64("apart")? ?? 0
+        same: c.opt_bool("same")? ?? false
+        choose: c.opt_bool("choose")? ?? false
+    }
+}
+
+const STATE: str = r#"{"note":"é \"x\"","n":1.5}"#
+
+fn questions() -> Vec<bridge.goal.Question> {
+    [bridge.goal.Question { id: "action", instructions: "Pick one", options: [("left", "Go left"), ("right", "Go right")] }]
+}
+
+/// What one request leads to, how often it was sent, and how many milliseconds it took.
+fn ask(base: str, key: str, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, c: Case, n: u64) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis((c.apart * n).to_i64()))
+    let jev = bridge.goal.Jev { key: key.clone(), model: "jev-test", timeout_ms: c.timeout_ms, url: "$base${c.path}" }
+    let begun = bridge.goal.now()
+    let context = bridge.goal.DecisionContext {
+        agent_id: if c.same { "one" } else { "agent-$n" }
+        deadline: if c.deadline is .Some(ms) && n >= c.hurried { .Some(begun.wall + ms) } else { .None }
+        first_person_png: c.picture.clone()
+    }
+    let stop: Atomic<bool> = Atomic.new<bool>(c.stop_after == .Some(0.0))
+    let over: Atomic<bool> = Atomic.new<bool>(false)
+    let sent: Atomic<u64> = Atomic.new<u64>(0)
+    let said = scope {
+        let timer = fork { stop_later(stop, over, c.stop_after) }
+        let answer = try {
+            if c.choose {
+                let choices: Vec<bridge.goal.Choice> = [bridge.goal.Choice { key: o.0.clone(), description: o.1.clone() } for o in questions()[0].options]
+                jev.choose(turns, STATE, choices, .Some(context), "picture-id", { => stop.load(.Acquire) }, { => count(sent, c.refuse) })?.json()
+            } else {
+                shown(jev.evaluate(turns, STATE, questions(), .Some(context), "picture-id", { => stop.load(.Acquire) }, { => count(sent, c.refuse) })?)
+            }
+        } catch { bridge.goal.Fault { reason } => bridge.goal.quote(reason) }
+        over.store(true, .Release)
+        timer.join_ok()
+        answer
+    }
+    let ms = bridge.goal.now().mono - begun.mono
+    "[$said,${sent.load(.Acquire)},${bridge.json_number(ms)}]"
+}
+
+fn count(sent: Atomic<u64>, refuse: bool) -> bool {
+    if refuse { return false }
+    let _ = sent.fetch_add(1, .AcqRel)
+    true
+}
+
+fn stop_later(stop: Atomic<bool>, over: Atomic<bool>, after: Option<f64>) needs { std.sys.Clock } {
+    let ms = after ?? return
+    let until = std.sys.Clock.now() + (ms * 1.0e6).to_u64()
+    while std.sys.Clock.now() < until && !over.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+    stop.store(true, .Release)
+}
+
+fn shown(b: bridge.goal.Batch) -> str {
+    let answers = std.text.join([("${bridge.goal.quote(a.0)}:${a.1.json()}") for a in b.answers], ",")
+    "{\"model\":${bridge.goal.quote(b.model.clone() ?? "")},\"inputTokens\":${bridge.json_number(b.input_tokens)},\"answers\":{$answers}}"
+}
+
+fn run_all(base: str, key: str, cases: Vec<Case>) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let turns = Shared.new_mutex<bridge.goal.DecisionScheduler>(bridge.goal.DecisionScheduler {})
+    defer Shared.release_mutex(move turns)
+    let out: str = ""
+    for c in cases {
+        let all = std.tasks.run_workers<str>(c.crowd, { n => ask(base, key, turns, c, n) })
+        out.push("[${std.text.join(all, ",")}]\n")
+    }
+    out
+}
+
+fn run() needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    let c = std.json.Cursor.new(data)
+    let base = c.field("base")?.as_str()?
+    let key = c.field("key")?.as_str()?
+    let cases: Vec<Case> = []
+    let list = c.field("cases")?
+    while list.next_elem()? is .Some(one) { cases.push(Case.read(one)?) }
+    let near = http.ClientReactorConfig.default().with_allow_private_ips(true)
+    let out: str = match c.field("trust")?.as_str()? {
+        // As in the bridge: only HTTPS to public addresses, and the roots of the system.
+        "live" => provide { http.DnsLookup, http.Client.Live } { run_all(base, key, cases) },
+        "none" => provide { http.DnsLookup, http.Client.Reactor(near.with_allow_http(true)) } { run_all(base, key, cases) },
+        "system" => provide { http.DnsLookup, http.Client.Reactor(near) } { run_all(base, key, cases) },
+        pem => provide { std.sys.TlsRoots.Test } {
+            std.sys.TlsRoots.Test.set_pem(pem)
+            provide { http.DnsLookup, http.Client.Reactor(near) } { run_all(base, key, cases) }
+        },
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    try { run()? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("parity: $kind $path")
+            return 1
+        },
+        std.json.Bad { at, .. } => {
+            std.sys.Stdio.eprintln("parity: bad request at $at")
+            return 1
+        },
+    }
+    0
+}

@@ -1,0 +1,188 @@
+/// What the policies of `agent_goal` share: moments, faults, and JSON text exactly as JavaScript
+/// writes it, because the decision service reads that text.
+///
+/// The files of this namespace port the parts of `src/controller/` that need no managed player. They
+/// do no input or output, except `jev.blood`. The caller passes observations, receipts and the time.
+namespace bridge.goal
+
+/// A moment in milliseconds, as `Date.now()` and `performance.now()` give it.
+@derive(Copy) pub struct Moment { pub wall: f64, pub mono: f64 }
+
+/// Why something cannot go on: a code such as `ACTION_LIMIT`.
+pub struct Fault { pub reason: str }
+
+fn fault(reason: str) -> Fault { Fault { reason: reason.clone() } }
+
+/// The part of a text that one name takes.
+@derive(Copy) struct Span { from: u64, to: u64 }
+
+/// JSON text as `JSON.stringify(JSON.parse(text))` gives it. Half of a surrogate pair becomes U+FFFD.
+pub fn tidy(text: [u8]) -> str fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes(text)?
+    tidy_part(doc.root())
+}
+
+/// [[tidy]] for one value.
+fn tidy_part(n: std.json.DocNode) -> str {
+    let out: str = std.text.with_capacity(n.raw_bytes().len)
+    put_tidy(mut out, n)
+    out
+}
+
+fn put_tidy(mut out: str, n: std.json.DocNode) {
+    match n.kind() {
+        .Object => {
+            let start = out.len()
+            let names: Vec<Span> = []
+            out.push("{")
+            let odd = false
+            let it = n.fields()
+            while it.next(n) is .Some(f) {
+                if names.len() > 0 { out.push(",") }
+                let from = out.len()
+                put_string(mut out, f.key())
+                let name = Span { from, to: out.len() }
+                odd = odd || is_digit(out.byte(from + 1)) || names.any({ n => out[n.from..n.to] == out[name.from..name.to] })
+                names.push(name)
+                out.push(":")
+                put_tidy(mut out, f.value)
+            }
+            out.push("}")
+            // Members that are there twice, or look like numbers, change places in JavaScript.
+            if odd {
+                let known = bridge.Fields {}
+                known.merge(out[start..]) ?? ()
+                out = "${out[..start]}${known.listed().json()}"
+            }
+        },
+        .Array => {
+            out.push("[")
+            let it = n.elems()
+            let first = true
+            while it.next(n) is .Some(item) {
+                if !first { out.push(",") }
+                put_tidy(mut out, item)
+                first = false
+            }
+            out.push("]")
+        },
+        .Str => put_string(mut out, n.as_str_bytes() ?? []),
+        .Number => {
+            let raw = n.raw_bytes()
+            // A number that is too large for JavaScript is infinite there, which JSON cannot say.
+            if is_plain_whole(raw) { std.text.push_utf8(mut out, raw) ?? () } else { out.push(if n.as_f64() is .Some(x) { bridge.json_number(x) } else { "null" }) }
+        },
+        _ => std.text.push_utf8(mut out, n.raw_bytes()) ?? (),
+    }
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Whether JavaScript writes these digits as they are.
+fn is_plain_whole(raw: [u8]) -> bool {
+    if raw.len > 15 || (raw.len > 1 && raw[0] == '-' && raw[1] == '0') { return false }
+    for i in 0..raw.len { if !is_digit(raw[i]) && !(i == 0 && raw[i] == '-') { return false } }
+    true
+}
+
+/// Writes a string as JSON.
+fn put_string(mut out: str, text: [u8]) {
+    if std.json.find_escape(text, 0) < text.len {
+        out.push(quote(std.text.from_utf8_lossy(text)))
+        return
+    }
+    out.push("\"")
+    std.text.push_utf8(mut out, text) ?? ()
+    out.push("\"")
+}
+
+/// Refuses a text that goes on after its JSON, which a cursor alone would ignore.
+fn check_whole(text: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    c.skip_value()?
+    if !c.at_end() { fail std.json.Bad { at: c.offset(), expected: "the end", found: .Other } }
+}
+
+/// The JSON text of a string.
+pub fn quote(text: str) -> str { std.json.encode(text) }
+
+/// Adds a member to the text of an object that is not closed yet.
+fn add(mut out: str, name: str, value: str) {
+    if !out.ends_with("{") { out.push(",") }
+    out.push("\"")
+    out.push(name)
+    out.push("\":")
+    out.push(value)
+}
+
+/// Adds a member unless there is no JSON for it.
+fn add_json(mut out: str, name: str, value: str) { if value.len() > 0 { add(mut out, name, value) } }
+
+fn add_text(mut out: str, name: str, value: str) { add(mut out, name, quote(value)) }
+fn add_number(mut out: str, name: str, value: f64) { add(mut out, name, bridge.json_number(value)) }
+fn add_flag(mut out: str, name: str, value: bool) { add(mut out, name, flag_text(value)) }
+
+/// Adds a member unless JavaScript would have it undefined, and so leave it out.
+fn add_maybe(mut out: str, name: str, value: Option<f64>) { if value is .Some(x) { add_number(mut out, name, x) } }
+
+fn flag_text(value: bool) -> str { if value { "true" } else { "false" } }
+
+/// A number in the middle of a text, where JavaScript shows a missing one as `undefined`.
+fn shown(value: Option<f64>) -> str { if value is .Some(x) { bridge.show_number(x) } else { "undefined" } }
+
+/// The order of two numbers in `sort((a, b) => a - b)`.
+fn by_number(a: f64, b: f64) -> Ordering { if a - b < 0.0 { .Less } else if a - b > 0.0 { .Greater } else { .Equal } }
+
+/// `Math.min` and `Math.max` for numbers that are there.
+fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn most(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// `Math.hypot` of three numbers, which Bun computes like this.
+pub fn distance(a: bridge.render.Vec3, b: bridge.render.Vec3) -> f64 {
+    let (x, y, z) = (a.x - b.x, a.y - b.y, a.z - b.z)
+    (x * x + y * y + z * z).sqrt()
+}
+
+/// `Math.hypot` of two numbers, which Bun takes from the system. This is what Apple's library
+/// computes. The last bit matters: a search ends within exactly three blocks.
+fn across(x: f64, y: f64) -> f64 {
+    let (a, b) = (x.abs(), y.abs())
+    if a < b { std.f64.fma(a, a, b * b).sqrt() } else { std.f64.fma(b, b, a * a).sqrt() }
+}
+
+/// The horizontal distance.
+fn flat(a: bridge.render.Vec3, b: bridge.render.Vec3) -> f64 { across(a.x - b.x, a.z - b.z) }
+
+/// The sine and the cosine of a small angle, to twice the usual precision.
+fn fine_sin_cos(x: f64) -> (bridge.render.Exact, bridge.render.Exact) {
+    let turns = (x / bridge.render.HALF_PI_PARTS[0]).round()
+    let r = bridge.render.Exact { hi: x, lo: 0.0 }
+    for part in bridge.render.HALF_PI_PARTS {
+        let p = bridge.render.Exact.product(turns, part)
+        r = r.plus(-p.hi).plus(-p.lo)
+    }
+    let z = r.times(r)
+    let (sin, cos) = (r.times(bridge.render.series(z, 1.0)), bridge.render.series(z, 0.0))
+    let (less_sin, less_cos) = (bridge.render.Exact { hi: -sin.hi, lo: -sin.lo }, bridge.render.Exact { hi: -cos.hi, lo: -cos.lo })
+    match turns.to_i64() & 3 {
+        0 => (sin, cos),
+        1 => (cos, less_sin),
+        2 => (less_sin, less_cos),
+        _ => (less_cos, sin),
+    }
+}
+
+/// `Math.atan2`, correctly rounded. `std.f64.atan2` is often one or two bits off.
+pub fn arctangent(y: f64, x: f64) -> f64 {
+    let near = std.f64.atan2(y, x)
+    if near == 0.0 || !std.f64.is_finite(near) || !(y.abs() < 1.0e100 && x.abs() < 1.0e100) { return near }
+    // One step of Newton's method, with the sine and cosine of `near` to twice the usual precision.
+    let (sin, cos) = fine_sin_cos(near)
+    let up = bridge.render.Exact.product(y, cos.hi).plus(y * cos.lo)
+    let down = bridge.render.Exact.product(x, sin.hi).plus(x * sin.lo)
+    let off = up.plus(-down.hi).plus(-down.lo)
+    near + off.hi / (x * cos.hi + y * sin.hi)
+}
+
+/// An angle in degrees, from -180 up to 180. `%` keeps the sign of its left side, as in JavaScript.
+fn wrap(degrees: f64) -> f64 { (degrees + 540.0) % 360.0 - 180.0 }

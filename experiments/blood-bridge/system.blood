@@ -125,7 +125,7 @@ fn system(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
     let steps: Vec<Step> = []
     if category == "sequence" { steps = own_steps("system", args, [])? } else { check_system(args, category, action)? }
     if !is_online(hub) { fail Outcome { success: false, message: "World not available for system operations.", code: "TOOL_ERROR" } }
-    if category == "sequence" { return run_steps(hub, steps, "") }
+    if category == "sequence" { return run_steps(hub, steps, Caller {}) }
     let wanted = args.text("player_name")? ?? ""
     let data = Fields {}
     data.set_str("category", category)

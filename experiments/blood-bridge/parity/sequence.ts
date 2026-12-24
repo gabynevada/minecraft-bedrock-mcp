@@ -104,21 +104,18 @@ const KNOWN: Record<
   },
   unsupported: {
     reason:
-      "Blood lacks some tools (agent, agent_goal) and options (managed players). It refuses a sequence with such a step before anything runs.",
+      "Blood lacks the tool agent_goal. It refuses a sequence with such a step before anything runs.",
     parts: ["steps"],
     settle: (ts, blood) => {
       assert(ts.envelope, "TypeScript accepts the arguments");
       assert.doesNotMatch(messageOf(ts), /^Invalid \S+ step/);
       assert.deepEqual(blood.tasks, []);
-      if (blood.envelope) {
-        assert.equal(blood.envelope["success"], false);
-        assert.match(
-          messageOf(blood),
-          /^Tool '\w+' is not supported by this bridge$|^Invalid \w+ step: /
-        );
-      } else assert.match(blood.invalid!, /Unrecognized key: \\?"agent/);
+      assert.equal(blood.envelope!["success"], false);
+      assert.match(
+        messageOf(blood),
+        /^Tool '\w+' is not supported by this bridge$/
+      );
       Object.assign(ts, structuredClone(blood));
-      if (!blood.envelope) delete ts.envelope;
     },
   },
   halfCharacter: {
@@ -146,7 +143,7 @@ const KNOWN: Record<
 /** Differences outside single results. */
 const OTHER_DIFFERENCES = [
   "Task, job and ticking-area names differ. The script checks that each is used throughout.",
-  "tools.ts compares the schemas and descriptions, scan.ts and first-person.ts the pictures.",
+  "agents.ts compares steps for managed players, tools.ts the schemas and descriptions, scan.ts and first-person.ts the pictures.",
 ];
 
 // ── Calls ──────────────────────────────────────────────────────────────────
@@ -1362,41 +1359,27 @@ const refusedCases: Case[] = [
   fails("sequence", seq(step("world", {}), step("nope", {}))),
 ];
 
-/** The first step fails, so TypeScript runs none of the steps that Blood lacks. */
+/** The first step fails, so neither bridge runs the second one. */
+const afterFailure = (second: JsonObject, more: Partial<Case> = {}): Case => ({
+  tool: "sequence",
+  args: seq(run("say a"), second),
+  expect: "same",
+  script: nthTask(0, refuse("no")),
+  ...more,
+});
 const unsupportedCases: Case[] = [
-  step("agent", { action: "list" }),
-  step("agent_goal", { action: "list" }),
-  step("player", { action: "get_info", agent: "a" }),
-  step("player", { action: "get_info", agent_id: "a" }),
-].map((bad) => ({
-  tool: "sequence",
-  args: seq(run("say a"), bad),
-  expect: "same" as const,
-  script: nthTask(0, refuse("no")),
-  known: ["unsupported"],
-}));
-unsupportedCases.push(
   ...[
-    { steps: [{ type: "get_info", agent: "a" }] },
-    { steps: [wait(0)], agent_id: "a" },
-  ].map((args): Case => ({
-    tool: "player",
-    args: { action: "sequence", ...args },
-    expect: "same",
+    step("agent", { action: "list" }),
+    step("player", { action: "get_info", agent: "a" }),
+    step("player", { action: "get_info", agent_id: "a" }),
+    step("look", { agent: "a" }),
+  ].map((second) => afterFailure(second)),
+  // Nothing asks the wiki here. See wiki.ts.
+  afterFailure(step("minecraft_wiki", { action: "search", query: "a" })),
+  afterFailure(step("agent_goal", { action: "list" }), {
     known: ["unsupported"],
-  }))
-);
-
-/** A step for the wiki, which nothing asks because the step before it fails. See `wiki.ts`. */
-const wikiCase: Case = {
-  tool: "sequence",
-  args: seq(
-    run("say a"),
-    step("minecraft_wiki", { action: "search", query: "a" })
-  ),
-  expect: "failure",
-  script: nthTask(0, refuse("no")),
-};
+  }),
+];
 
 /** Structures and exact reads as steps, given both ways. */
 const structure: JsonObject = {
@@ -2126,10 +2109,7 @@ const lanesOf: Record<Part, () => Lane[]> = {
     ...chunks("sequence", stepCases, 4),
     { groups: [["refused sequences", refusedCases]] },
     {
-      groups: [
-        ["not in Blood", unsupportedCases],
-        ["the wiki", [wikiCase]],
-      ],
+      groups: [["not in Blood", unsupportedCases]],
     },
     { groups: [["structures", structureCases]] },
     { groups: [["the tools' own sequences", ownCases]] },

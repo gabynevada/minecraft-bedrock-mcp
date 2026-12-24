@@ -132,7 +132,7 @@ fn PackJob.cancel(j: PackJob, hub: Shared<Mutex<State>>) needs { std.sys.Clock }
 
 /// Asks how the job stands, once it has probably ended or a second has passed.
 fn PackJob.look(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str) -> Outcome needs { std.sys.Clock } {
-    await_job_end(hub, j.link, j.id, j.generation, JOB_WAIT_MS)
+    await_job_end(hub, j.link, Caller {}.scope(), j.id, j.generation, JOB_WAIT_MS)
     j.request(hub, action, more, "")
 }
 

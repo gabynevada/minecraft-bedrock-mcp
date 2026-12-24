@@ -2,23 +2,77 @@
 /// `src/tools/core/jobs.ts` and `src/jobs/service.ts`. The pack keeps the jobs. This bridge checks and
 /// passes on the requests, and waits for the ends of jobs that the pack reports.
 ///
-/// Only jobs of commands and block writes exist here: the others need managed players.
+/// A job of kind `agent` takes a player over from the controller that starts it, and runs its physical
+/// actions or builds a blueprint block by block.
 namespace bridge
 
-const JOBS_DESCRIPTION: str = "Stream up to 100,000 ordered operations into pack-resident jobs. capabilities returns generation and buffer limits. create requires job_id (timestamp_uuid), generation, kind:commands. append requires monotonically increasing sequence starting at 0 and operations; identical retries are safe. BACKPRESSURE means retry after progress. seal finishes input. status returns progress and optionally waits up to 1000 ms for completion (wait_ms); results returns the last 128 operation receipts (after cursor); cancel stops remaining work. Job acceptance is not completion. Jobs survive bridge reconnects, not world restarts. Use the TypeScript client jobs helper for large streams."
+const JOBS_DESCRIPTION: str = "Stream up to 100,000 ordered operations into pack-resident jobs. capabilities returns generation and buffer limits. create requires job_id (timestamp_uuid), generation, kind; agent jobs require agent or agent_id. append requires monotonically increasing sequence starting at 0 and operations; identical retries are safe. BACKPRESSURE means retry after progress. seal finishes input. status returns progress and optionally waits up to 1000 ms for completion (wait_ms); results returns the last 128 operation receipts (after cursor); cancel stops remaining work. Job acceptance is not completion. Jobs survive bridge reconnects, not world restarts. Restricted credentials can only submit physical gameplay. Use the TypeScript client jobs helper for large streams.$BLUEPRINT_DESCRIPTION"
+const GAMEPLAY_JOBS_DESCRIPTION: str = "Stream up to 100,000 ordered physical gameplay operations for your character. capabilities returns world generation and buffer limits. create requires kind:agent, agent or agent_id, generation and a timestamp_uuid job_id. append uses sequence numbers from 0 with operations. Retry identical uploads safely; wait on BACKPRESSURE. seal completes input; status optionally waits up to 1000 ms for completion (wait_ms). results returns receipts; cancel stops remaining work. Characters remain subject to native movement, reach, inventory and mining rules. Jobs survive bridge reconnects, not world restarts. Use the TypeScript client jobs helper for large streams.$BLUEPRINT_DESCRIPTION"
+const BLUEPRINT_DESCRIPTION: str = " For physical construction, call capabilities then blueprint with job_id, generation, agent or agent_id and 1-512 ordered blocks [{position:{x,y,z},block,face?}]. Or blocks:{origin,palette:{A:'white_carpet'},rows:['AA','.A']} from NW (+X,+Z; dot skips). Optional wait_ms up to 15000 on blueprint. Position is the destination. Support face defaults to Up. Uses actual inventory, walks, retries and verifies. Poll status for build metrics and failures. Matching block IDs are skipped. After fixing a blocker, resubmit under a new ID. For larger layouts append type:build operations to an agent job."
 
-const JOBS_SCHEMA: str = r##"{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[{"type":"object","properties":{"action":{"type":"string","const":"capabilities"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"create"},"job_id":{"$ref":"#/$defs/job"},"generation":{"$ref":"#/$defs/generation"},"kind":{"type":"string","const":"commands"},"on_error":{"type":"string","enum":["stop","continue"]}},"required":["action","job_id","generation","kind"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"append"},"job_id":{"$ref":"#/$defs/job"},"generation":{"$ref":"#/$defs/generation"},"sequence":{"type":"integer","minimum":0,"maximum":9007199254740991},"operations":{"minItems":1,"maxItems":1024,"type":"array","items":{"oneOf":[{"type":"object","properties":{"type":{"type":"string","const":"command"},"command":{"type":"string","maxLength":8192}},"required":["type","command"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"set"},"position":{"$ref":"#/$defs/point"},"block":{"$ref":"#/$defs/block"},"states":{"$ref":"#/$defs/states"}},"required":["type","position","block"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"fill"},"from":{"$ref":"#/$defs/point"},"to":{"$ref":"#/$defs/point"},"block":{"$ref":"#/$defs/block"},"states":{"$ref":"#/$defs/states"}},"required":["type","from","to","block"],"additionalProperties":false}]}}},"required":["action","job_id","generation","sequence","operations"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","enum":["seal","cancel"]},"job_id":{"$ref":"#/$defs/job"},"generation":{"$ref":"#/$defs/generation"}},"required":["action","job_id","generation"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"status"},"wait_ms":{"type":"integer","minimum":0,"maximum":1000},"job_id":{"$ref":"#/$defs/job"},"generation":{"$ref":"#/$defs/generation"}},"required":["action","job_id","generation"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"results"},"job_id":{"$ref":"#/$defs/job"},"generation":{"$ref":"#/$defs/generation"},"after":{"type":"integer","minimum":-1,"maximum":9007199254740991}},"required":["action","job_id","generation"],"additionalProperties":false}],"$defs":{"job":{"type":"string","minLength":1,"maxLength":96,"description":"Client-generated timestamp_uuid; retain for retries"},"generation":{"type":"string","minLength":1,"maxLength":128,"description":"World generation from capabilities; retain when resuming"},"point":{"type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false},"block":{"type":"string","minLength":1,"maxLength":256},"states":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":["string","number","boolean"]}}}}"##
+// ── Schemas ────────────────────────────────────────────────────────────────
 
-/// Who owns the jobs of this bridge. The TypeScript bridge calls its one token the same.
-const JOB_SCOPE: str = "admin:admin"
+const CELL_SCHEMA: str = r##""type":"object","properties":{"x":{"type":"integer","minimum":-30000000,"maximum":30000000},"y":{"type":"integer","minimum":-64,"maximum":319},"z":{"type":"integer","minimum":-30000000,"maximum":30000000}},"required":["x","y","z"],"additionalProperties":false"##
+const JOB_BLOCK_SCHEMA: str = r##"{"type":"string","minLength":1,"maxLength":256}"##
+const ITEM_BLOCK_SCHEMA: str = r##"{"type":"string","maxLength":128,"pattern":"^(minecraft:)?[a-z0-9_]+$","description":"Inventory item and expected block ID must match"}"##
+
+fn const_schema(value: str) -> str { "{\"type\":\"string\",\"const\":\"$value\"}" }
+
+/// The schema of the `jobs` tool. A restricted caller has only jobs of kind `agent`.
+fn jobs_schema(restricted: bool) -> str {
+    let key: Vec<(str, str)> = [("job_id", schema_ref("job")), ("generation", schema_ref("generation"))]
+    let on_error: str = r#"{"type":"string","enum":["stop","continue"]}"#
+    let cell: Vec<(str, str)> = [("position", schema_ref("target")), ("block", schema_ref("item")), ("face?", r#"{"type":"string","enum":["Up","Down","North","South","West","East"]}"#)]
+    let own_steps: Vec<str> = [object_schema([("type", const_schema("agent")), ("input", schema_ref("step"))])]
+    let build = cell.clone()
+    build.push(("type", const_schema("build")))
+    own_steps.push(object_schema(build))
+    let operations: str = if restricted { any_schema(own_steps) } else {
+        let states: str = STATES_SCHEMA
+        let all: Vec<str> = [
+            object_schema([("type", const_schema("command")), ("command", "{\"type\":\"string\",\"maxLength\":$MAX_COMMAND_CHARS}")])
+            object_schema([("type", const_schema("set")), ("position", schema_ref("cell")), ("block", schema_ref("block")), ("states?", states.clone())])
+            object_schema([("type", const_schema("fill")), ("from", schema_ref("cell")), ("to", schema_ref("cell")), ("block", schema_ref("block")), ("states?", states.clone())])
+        ]
+        all.append_cloned(own_steps)
+        "{\"oneOf\":[${std.text.join(all, ",")}]}"
+    }
+    let pattern = object_schema([
+        ("origin", schema_ref("cell"))
+        ("palette", "{\"type\":\"object\",\"propertyNames\":{\"type\":\"string\",\"pattern\":\"^[a-zA-Z0-9]$\"},\"additionalProperties\":${schema_ref("item")}}")
+        ("rows", r#"{"minItems":1,"maxItems":64,"type":"array","items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-zA-Z0-9.]+$"},"description":"One layer from NW origin, +X columns and +Z rows. Dot skips a cell."}"#)
+    ])
+    let blocks = any_schema(["{\"minItems\":1,\"maxItems\":$JOB_PAGE,\"type\":\"array\",\"items\":${object_schema(cell)}}", pattern])
+    let branches: Vec<str> = [ActionShape { action: "capabilities", members: [] }.schema("")]
+    let kinds: Vec<(str, Vec<(str, str)>)> = [
+        ("create", [("kind", const_schema("agent")), ("on_error?", on_error.clone())])
+        ("blueprint", [("blocks", blocks), ("wait_ms?", r#"{"type":"integer","minimum":0,"maximum":15000}"#), ("on_error?", on_error.clone())])
+        ("create", [("kind", const_schema("commands")), ("on_error?", on_error.clone())])
+        ("append", [("sequence", r#"{"type":"integer","minimum":0,"maximum":9007199254740991}"#), ("operations", "{\"minItems\":1,\"maxItems\":$MAX_APPEND,\"type\":\"array\",\"items\":$operations}")])
+        ("status", [("wait_ms?", r#"{"type":"integer","minimum":0,"maximum":1000}"#)])
+        ("results", [("after?", r#"{"type":"integer","minimum":-1,"maximum":9007199254740991}"#)])
+    ]
+    for i in 0..kinds.len() {
+        let (action, own) = kinds[i]
+        if restricted && i == 2 { continue }
+        let members = key.clone()
+        members.append_cloned(own)
+        let shape = ActionShape { action: action.clone(), members }
+        branches.push(if i < 2 { shape.selected() } else { shape.schema("") })
+    }
+    let ends: Vec<(str, str)> = [("action", r#"{"type":"string","enum":["seal","cancel"]}"#)]
+    ends.append_cloned(key)
+    branches.push(object_schema(ends))
+    let defs = "\"job\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":96,\"description\":\"Client-generated timestamp_uuid; retain for retries\"},\"generation\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"description\":\"World generation from capabilities; retain when resuming\"},\"cell\":{$CELL_SCHEMA},\"target\":{$CELL_SCHEMA,\"description\":\"Destination cell, not support. Order cells bottom up.\"},\"block\":$JOB_BLOCK_SCHEMA,\"item\":$ITEM_BLOCK_SCHEMA"
+    "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(branches, ",")}],\"$$defs\":{$defs,${action_defs()}}}"
+}
+
 const JOB_ERROR: str = "JOB_TRANSPORT_UNAVAILABLE: "
 /// The most operations in one `append`, and the most blocks in one fill.
 const MAX_APPEND: u64 = 1024
 const MAX_JOB_FILL: f64 = 4096.0
-/// The largest task that the TypeScript bridge sends, and what it adds to the members given to
-/// [[ask_on]]: braces and an ID of 36 characters.
-const MAX_JOB_TASK: u64 = 2_097_152
-const JOB_TASK_FRAME: u64 = 46
+/// The most rows of a pattern, and the most cells in one.
+const PATTERN_EDGE: u64 = 64
 
 // ── Requests ───────────────────────────────────────────────────────────────
 
@@ -31,12 +85,19 @@ struct JobRequest {
     more: str = ""
     /// The operations to run, as a JSON array or empty.
     operations: str = ""
+    /// Who asks.
+    caller: Caller = Caller {}
+    /// The player that the job takes over, by `agent` or `agent_id`, if it is of kind `agent`.
+    actor: Option<Fields> = .None
+    /// How long a blueprint waits for its end.
+    wait_ms: u64 = 0
 }
 
 fn JobRequest.task(r: JobRequest) -> str {
-    let task: str = "\"type\":\"jobOp\",\"scope\":\"$JOB_SCOPE\",\"input\":{\"action\":\"${r.action}\""
-    if r.key.len() > 0 { task.push(",${r.key}") }
-    task.push(r.more)
+    let task: str = "\"type\":\"jobOp\",\"scope\":${quoted(r.caller.scope())},\"input\":{\"action\":\"${r.action}\""
+    let key: str = if r.key.len() > 0 { ",${r.key}" } else { "" }
+    // In the order of the TypeScript schema.
+    if r.action == "status" { task.push("${r.more}$key") } else { task.push("$key${r.more}") }
     if r.operations.len() == 0 { return "$task}" }
     let hash: str = ""
     for byte in std.crypto.sha256(r.operations) { hash.push(hex_byte(byte)) }
@@ -45,9 +106,19 @@ fn JobRequest.task(r: JobRequest) -> str {
 
 fn JobRequest.send(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outcome needs { std.sys.Clock } {
     let task = r.task()
+    let before: Vec<Lease> = []
+    if r.actor is .Some(selector) {
+        let now = std.sys.Clock.now()
+        // The pack takes the player over from this caller in the same step.
+        let actor = Shared.with_mutex(hub, { s =>
+            before = s.leases_of(r.caller.controller)
+            s.agent_task(r.caller, "command", status_input(selector), "", now)
+        })
+        task = "$task,\"actor\":{\"id\":\"${uuid_from(fresh_bytes(hub))}\",$actor}"
+    }
     let got = try {
-        if task.len() + JOB_TASK_FRAME > MAX_JOB_TASK && link.connected && !link.is_over(hub) { fail failed("APPEND_BYTES_LIMIT") }
-        ask_on(hub, link, JOB_ERROR, task)?
+        if task.len() + TASK_ID_BYTES > MAX_TASK_BYTES && link.connected && !link.is_over(hub) { fail failed("APPEND_BYTES_LIMIT") }
+        ask_as(hub, .Some(link), r.caller.owner(), JOB_ERROR, task)?
     } catch {
         lost => {
             let told = lost.clone()
@@ -63,6 +134,7 @@ fn JobRequest.send(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outc
         },
     }
     let reports = Shared.with_mutex(hub, { s => s.features.job_events })
+    if r.actor is .Some(_) { got.data = r.take_over(hub, got, before) catch { std.json.Bad { .. } => return failed(BAD_RESULT) } }
     let data = r.told_data(got, reports) catch { std.json.Bad { .. } => return failed(BAD_RESULT) }
     Outcome { success: !got.failed, message: got.message.clone(), data, code: if got.failed { "TOOL_ERROR" } else { "" } }
 }
@@ -77,22 +149,35 @@ fn JobRequest.told_data(r: JobRequest, got: Answer, reports: bool) -> str fails 
     data.json()
 }
 
-/// Waits until the pack reports the end of a job, the time is over or the connection is. It only
+/// The data of a new job of kind `agent`, without the note that only the bridge needs: which player it
+/// took over. The caller no longer has a lease on it.
+fn JobRequest.take_over(r: JobRequest, hub: Shared<Mutex<State>>, got: Answer, before: Vec<Lease>) -> str fails { std.json.Bad } {
+    if got.failed || got.data == "null" { return got.data.clone() }
+    let summary = got.fields()?
+    let agent = text_of_member(summary, "transferred_agent_id")
+    let kept = Fields {}
+    for name in summary.names { if name != "transferred_agent_id" { kept.set(name, summary.raw(name) ?? "null") } }
+    let key = std.json.Cursor.new("{${r.key}}")
+    let generation = text_member(key, "generation") ?? ""
+    if agent.len() > 0 && kept.text_is("generation", generation) && kept.text_is("job_id", text_member(key, "job_id") ?? "") {
+        Shared.with_mutex(hub, { mut s => s.hand_over(r.caller.controller, before, agent, generation) })
+    }
+    kept.json()
+}
+
+/// Waits until the pack reports the end of a job of `scope`, the time is over or the connection is. It only
 /// saves needless requests: the caller must still ask how the job stands. A pack that does not report
 /// ends, or another world's job, is not waited for.
-fn await_job_end(hub: Shared<Mutex<State>>, link: Link, id: str, generation: str, ms: u64) needs { std.sys.Clock } {
+fn await_job_end(hub: Shared<Mutex<State>>, link: Link, scope: str, id: str, generation: str, ms: u64) needs { std.sys.Clock } {
+    let key = job_key(id, scope)
     if !Shared.with_mutex(hub, { s => s.connected && s.features.job_events && s.job_world == generation }) { return }
     let until = std.sys.Clock.now() + ms * 1_000_000
-    while std.sys.Clock.now() < until && !link.is_over(hub) && !Shared.with_mutex(hub, { s => s.ended_jobs.contains(id) }) {
+    while std.sys.Clock.now() < until && !link.is_over(hub) && !Shared.with_mutex(hub, { s => s.changes.last(key) > 0 }) {
         std.sys.Clock.sleep(std.time.millis(1))
     }
 }
 
 // ── Reading ────────────────────────────────────────────────────────────────
-
-fn needs_managed_player(name: str, given: str) -> BadArgs {
-    BadArgs { why: "$name: '$given' needs a managed player, which this bridge does not have" }
-}
 
 /// A required text of 1 to `most` characters.
 fn short_text(args: Fields, name: str, most: u64) -> str fails { BadArgs } {
@@ -103,7 +188,8 @@ fn short_text(args: Fields, name: str, most: u64) -> str fails { BadArgs } {
 
 /// The operations of an `append` as the pack takes them: with their members in the order of the
 /// TypeScript schema, because the pack compares the hash of this text when a page is sent again.
-fn read_operations(raw: str) -> str fails { BadArgs } {
+/// A restricted caller has only those of managed players.
+fn read_operations(raw: str, restricted: bool) -> str fails { BadArgs } {
     let out: str = "["
     let count: u64 = 0
     try {
@@ -113,7 +199,7 @@ fn read_operations(raw: str) -> str fails { BadArgs } {
             if count == MAX_APPEND { fail BadArgs { why: "operations: Too big: expected array to have <=$MAX_APPEND items" } }
             let at = "operations.$count"
             let given = read_args(item.raw()?, at)?
-            let one = read_operation(given) catch { BadArgs { why } => fail BadArgs { why: "$at.$why" } }
+            let one = read_operation(given, restricted) catch { BadArgs { why } => fail BadArgs { why: "$at.$why" } }
             if count > 0 { out.push(",") }
             out.push(one)
             count += 1
@@ -126,8 +212,9 @@ fn read_operations(raw: str) -> str fails { BadArgs } {
     "$out]"
 }
 
-fn read_operation(given: Fields) -> str fails { BadArgs } {
-    match need(given.word("type", ["command", "set", "fill", "agent", "build"])?, "type")? {
+fn read_operation(given: Fields, restricted: bool) -> str fails { BadArgs } {
+    let kinds: Vec<str> = if restricted { ["agent", "build"] } else { ["command", "set", "fill", "agent", "build"] }
+    match need(given.word("type", kinds)?, "type")? {
         "command" => {
             given.only(["type", "command"])?
             let command = need(given.text("command")?, "command")?
@@ -147,8 +234,97 @@ fn read_operation(given: Fields) -> str fails { BadArgs } {
             if volume(from, to) > MAX_JOB_FILL { fail BadArgs { why: "Split fills into at most 4096 blocks" } }
             "{\"type\":\"fill\",\"from\":${from.json()},\"to\":${to.json()},$material}"
         },
-        other => fail needs_managed_player("type", other),
+        "agent" => {
+            given.only(["type", "input"])?
+            "{\"type\":\"agent\",\"input\":${read_action_step(need(given.raw("input"), "input")?, "input", false)?}}"
+        },
+        _ => {
+            given.only(["type", "position", "block", "face"])?
+            build_operation(read_build_cell(given)?)
+        },
     }
+}
+
+/// A block that a player shall place.
+struct BuildCell { at: Cell, block: str, face: Option<str> = .None }
+
+/// Such a block as an operation of a job.
+fn build_operation(c: BuildCell) -> str {
+    let face: str = if c.face is .Some(side) { ",\"face\":\"$side\"" } else { "" }
+    "{\"position\":${c.at.json()},\"block\":${quoted(c.block)}$face,\"type\":\"build\"}"
+}
+
+/// The members `position`, `block` and `face`.
+fn read_build_cell(given: Fields) -> BuildCell fails { BadArgs } {
+    BuildCell {
+        at: job_point(given, "position")?
+        block: read_item_block(need(given.text("block")?, "block")?, "block")?
+        face: given.word("face", BLOCK_FACES)?
+    }
+}
+
+/// `^(minecraft:)?[a-z0-9_]+$` with at most 128 characters.
+fn read_item_block(text: str, at: str) -> str fails { BadArgs } {
+    let name: str = if text.starts_with("minecraft:") { text[10..].clone() } else { text.clone() }
+    let good = name.len() > 0 && text.len() <= 128
+    for i in 0..name.len() { if !(std.text.is_ascii_lower(name.byte(i)) || std.text.is_ascii_digit(name.byte(i)) || name.byte(i) == '_') { good = false } }
+    if !good { fail BadArgs { why: "$at: Invalid string: must match pattern /^(minecraft:)?[a-z0-9_]+$/" } }
+    text.clone()
+}
+
+/// The blocks of a blueprint: a list, or one layer as rows of symbols that a palette explains.
+fn read_blueprint(raw: str) -> Vec<BuildCell> fails { BadArgs, Outcome } {
+    if !raw.starts_with("[") { return read_pattern(raw)? }
+    let cells: Vec<BuildCell> = []
+    let _ = read_list(raw, "blocks", 1, JOB_PAGE, { item, at =>
+        let given = read_args(item, at)?
+        given.only(["position", "block", "face"])?
+        cells.push(read_build_cell(given)?)
+        ""
+    })?
+    cells
+}
+
+fn read_pattern(raw: str) -> Vec<BuildCell> fails { BadArgs, Outcome } {
+    let given = read_args(raw, "blocks")?
+    given.only(["origin", "palette", "rows"])?
+    let origin = job_point(given, "origin")?
+    let explained: str = need(given.raw("palette"), "palette")?
+    let palette = read_args(explained, "palette")?
+    for name in palette.names {
+        // JavaScript cannot hold a member of this name, so the TypeScript schema leaves it out.
+        if name == "__proto__" { continue }
+        if name.len() != 1 || !std.text.is_ascii_alnum(name.byte(0)) { fail BadArgs { why: "palette: Invalid key in record" } }
+        let _ = read_item_block(need(palette.text(name)?, name)?, "palette.$name")?
+    }
+    let rows: Vec<str> = []
+    let layer: str = need(given.raw("rows"), "rows")?
+    let _ = read_list(layer, "rows", 1, PATTERN_EDGE, { item, at =>
+        let row = std.json.Cursor.new(item).as_str() catch { std.json.Bad { .. } => fail BadArgs { why: "$at: Invalid input: expected string" } }
+        let good = row.len() > 0 && row.len() <= PATTERN_EDGE
+        for i in 0..row.len() { if !(std.text.is_ascii_alnum(row.byte(i)) || row.byte(i) == '.') { good = false } }
+        if !good { fail BadArgs { why: "$at: Invalid string: must match pattern /^[a-zA-Z0-9.]+$/" } }
+        rows.push(row)
+        ""
+    })?
+    let cells: Vec<BuildCell> = []
+    for z in 0..rows.len() {
+        let line: Vec<BuildCell> = []
+        for x in 0..rows[z].len() {
+            let symbol: str = rows[z][x..x + 1].clone()
+            if symbol == "." { continue }
+            let block = palette.text(symbol)? ?? ""
+            if block.len() == 0 { fail agent_refused("Error: MISSING_PALETTE_ENTRY: $symbol") }
+            line.push(BuildCell { at: Cell { x: origin.x + x.to_i64(), y: origin.y, z: origin.z + z.to_i64() }, block })
+        }
+        // The player walks back and forth.
+        if z % 2 == 1 { line.reverse() }
+        cells.append_cloned(line)
+    }
+    if cells.len() == 0 || cells.len() > JOB_PAGE || cells.any({ c => c.at.x > WORLD_EDGE || c.at.z > WORLD_EDGE }) {
+        fail agent_refused("INVALID_PATTERN: check world bounds and use 1-512 non-empty cells")
+    }
+    cells
 }
 
 fn job_point(given: Fields, name: str) -> Cell fails { BadArgs } {
@@ -169,41 +345,52 @@ fn job_material(given: Fields) -> str fails { BadArgs } {
     "$block,\"states\":${state_values(known, "states")?.listed().json()}"
 }
 
-fn read_job_request(args: Fields) -> JobRequest fails { BadArgs } {
+fn read_job_request(args: Fields, caller: Caller) -> JobRequest fails { BadArgs, Outcome } {
+    let restricted = caller.role != .Admin
     let action = need(args.word("action", ["capabilities", "create", "append", "seal", "cancel", "status", "results", "blueprint"])?, "action")?
-    if action == "blueprint" { fail needs_managed_player("action", action) }
-    let request = JobRequest { action: action.clone() }
+    let request = JobRequest { action: action.clone(), caller: caller.clone() }
     if action == "capabilities" {
         args.only(["action"])?
         return request
     }
-    let kind: str = if action == "create" { need(args.word("kind", ["commands", "agent"])?, "kind")? } else { "" }
-    if kind == "agent" { fail needs_managed_player("kind", kind) }
+    let kinds: Vec<str> = if restricted { ["agent"] } else { ["commands", "agent"] }
+    let kind: str = match action {
+        "create" => need(args.word("kind", kinds)?, "kind")?,
+        "blueprint" => "agent",
+        _ => "",
+    }
     let known: Vec<str> = ["action", "job_id", "generation"]
     match action {
-        "create" => {
-            known.push("kind")
-            known.push("on_error")
-        },
-        "append" => {
-            known.push("sequence")
-            known.push("operations")
-        },
+        "create" => for name in ["kind", "on_error"] { known.push(name.clone()) },
+        "blueprint" => for name in ["blocks", "wait_ms", "on_error"] { known.push(name.clone()) },
+        "append" => for name in ["sequence", "operations"] { known.push(name.clone()) },
         "status" => known.push("wait_ms"),
         "results" => known.push("after"),
         _ => {},
+    }
+    if kind == "agent" {
+        let chosen = ArgReader { given: args.clone() }
+        read_selector(mut chosen)?
+        known.append_cloned(chosen.known)
+        request.actor = .Some(chosen.out.clone())
     }
     args.only(known)?
     let (id, generation) = (short_text(args, "job_id", 96)?, short_text(args, "generation", 128)?)
     request.key = "\"job_id\":${quoted(id)},\"generation\":${quoted(generation)}"
     match action {
-        "create" => {
-            request.more = ",\"kind\":\"commands\""
+        "create" | "blueprint" => {
+            if action == "create" { request.more = ",\"kind\":\"$kind\"" }
             if args.word("on_error", ["stop", "continue"])? is .Some(way) { request.more.push(",\"on_error\":\"$way\"") }
+            if request.actor is .Some(selector) { for name in selector.names { request.more.push(",\"$name\":${selector.raw(name) ?? "null"}") } }
+            if action == "blueprint" { request.more.push(",\"kind\":\"$kind\"") }
+            if action == "blueprint" {
+                request.wait_ms = (args.whole("wait_ms", 0, 15_000)? ?? 0).to_u64()
+                request.operations = json_list(read_blueprint(need(args.raw("blocks"), "blocks")?)?.map({ c => build_operation(c) }))
+            }
         },
         "append" => {
             request.more = ",\"sequence\":${need(args.whole("sequence", 0, SAFE_INT)?, "sequence")?}"
-            request.operations = read_operations(need(args.raw("operations"), "operations")?)?
+            request.operations = read_operations(need(args.raw("operations"), "operations")?, restricted)?
         },
         "status" => if args.whole("wait_ms", 0, 1000)? is .Some(ms) { request.more = ",\"wait_ms\":$ms" },
         "results" => if args.whole("after", -1, SAFE_INT)? is .Some(after) { request.more = ",\"after\":$after" },
@@ -212,10 +399,22 @@ fn read_job_request(args: Fields) -> JobRequest fails { BadArgs } {
     request
 }
 
-fn jobs(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
-    let request = read_job_request(args)?
-    let link = current_link(hub)
+fn jobs(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+    let request = read_job_request(args, caller)?
+    let link = caller.own_link(hub)
+    if request.action == "blueprint" { return request.build(hub, link) }
     let ms = args.whole("wait_ms", 0, 1000)? ?? 0
-    if ms > 0 { await_job_end(hub, link, args.filled("job_id")?, args.filled("generation")?, ms.to_u64()) }
+    if ms > 0 { await_job_end(hub, link, caller.scope(), args.filled("job_id")?, args.filled("generation")?, ms.to_u64()) }
     request.send(hub, link)
+}
+
+/// Starts a blueprint, and waits for its end if the pack reports it.
+fn JobRequest.build(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outcome needs { std.sys.Clock } {
+    let accepted = r.send(hub, link)
+    let state = job_state(accepted)
+    if !accepted.success || accepted.detail("completion_events") != "true" || r.wait_ms == 0 || (state != "open" && state != "running") { return accepted }
+    let job = std.json.Cursor.new(accepted.data)
+    let (id, generation) = (text_member(job, "job_id") ?? "", text_member(job, "generation") ?? "")
+    await_job_end(hub, link, r.caller.scope(), id, generation, r.wait_ms)
+    JobRequest { action: "status", key: "\"job_id\":${quoted(id)},\"generation\":${quoted(generation)}", caller: r.caller.clone() }.send(hub, link)
 }

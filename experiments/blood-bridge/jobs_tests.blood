@@ -5,12 +5,12 @@ namespace bridge
 /// Why the tool refuses the arguments, or empty.
 priv fn job_refusal(text: str) -> str {
     try {
-        let _ = read_job_request(read_args(text, "arguments")?)?
+        let _ = read_job_request(read_args(text, "arguments")?, Caller {})?
         ""
-    } catch { BadArgs { why } => why }
+    } catch { BadArgs { why } => why, Outcome { message, .. } => message }
 }
 
-priv fn operations_text(list: str) -> str { read_operations(list) catch { BadArgs { why } => why } }
+priv fn operations_text(list: str) -> str { read_operations(list, false) catch { BadArgs { why } => why } }
 
 const JOB_KEY: str = r#""job_id":"a","generation":"g""#
 
@@ -26,11 +26,20 @@ test "each action has its own members" {
     assert job_refusal("{\"action\":\"cancel\",\"job_id\":\"${"é".repeat(97)}\",\"generation\":\"g\"}").contains("<=96")
 }
 
-test "work for managed players is refused by name" {
-    let why = "needs a managed player, which this bridge does not have"
-    assert job_refusal("{\"action\":\"create\",$JOB_KEY,\"kind\":\"agent\",\"agent\":\"bot\"}") == "kind: 'agent' $why"
-    assert job_refusal("{\"action\":\"blueprint\",$JOB_KEY,\"agent\":\"bot\",\"blocks\":[]}") == "action: 'blueprint' $why"
-    assert operations_text(r#"[{"type":"command","command":"a"},{"type":"build"}]"#) == "operations.1.type: 'build' $why"
+test "work for managed players names one of them" {
+    let start = "{\"action\":\"create\",$JOB_KEY,\"kind\":\"agent\""
+    assert job_refusal("$start,\"agent\":\"bot\"}") == "" && job_refusal("$start,\"agent_id\":\"1\"}") == ""
+    assert job_refusal("$start}") == "agent_id: Required" && job_refusal("$start,\"agent\":\"a\",\"agent_id\":\"1\"}").starts_with("Unrecognized key")
+    let steps = r#"[{"type":"build","position":{"x":1,"y":2,"z":3},"block":"stone","face":"Up"},{"type":"agent","input":{"yaw":1,"action":"turn"}}]"#
+    assert operations_text(steps) == r#"[{"position":{"x":1,"y":2,"z":3},"block":"stone","face":"Up","type":"build"},{"type":"agent","input":{"action":"turn","yaw":1}}]"#
+}
+
+test "a pattern is walked back and forth" {
+    let r = read_job_request(read_args("{\"action\":\"blueprint\",$JOB_KEY,\"agent\":\"bot\",\"blocks\":{\"origin\":{\"x\":5,\"y\":6,\"z\":7},\"palette\":{\"A\":\"stone\"},\"rows\":[\"A.A\",\"AA\"]}}", "arguments")?, Caller {})?
+    let at: Vec<str> = []
+    let list = std.json.Cursor.new(r.operations)
+    while list.next_elem()? is .Some(op) { at.push("${op.field("position")?.field("x")?.as_i64()?},${op.field("position")?.field("z")?.as_i64()?}") }
+    assert at == ["5,7", "7,7", "6,8", "5,8"] && r.more == ",\"agent\":\"bot\",\"kind\":\"agent\""
 }
 
 test "one page has one text, however it was written" {
@@ -58,12 +67,10 @@ test "a request names its owner and the hash of its operations" {
     assert JobRequest { action: "capabilities" }.told_data(got, true)? == "{\"a\":1}"
 }
 
-test "only the ends of this bridge's own jobs count" {
+test "the end of a job counts for its owner only" {
     let s = State.new("secret", "run")
     s.connected = true
-    s.features = Features { job_events: true }
-    s.job_world = "g"
+    s.features = Features { agent_events: true, job_events: true }
     apply_agent_events(mut s, r#"{"generation":"g","changes":[],"jobs":[{"id":"a","scope":"admin:admin"},{"id":"b","scope":"agent:x"}]}"#)?
-    apply_agent_events(mut s, r#"{"generation":"old","changes":[],"jobs":[{"id":"c","scope":"admin:admin"}]}"#)?
-    assert s.ended_jobs == ["a"]
+    assert s.changes.last(job_key("a", "admin:admin")) == 1 && s.changes.last(job_key("b", "admin:admin")) == 0
 }
