@@ -31,6 +31,9 @@ layer RemoteSeat(session: Session, halted: Atomic<bool>, looks: Atomic<u64>, dro
     fn close_look(_look: u64) {}
     // Nobody can pause it.
     fn park() {}
+    fn news() -> u64 { 0 }
+    fn rest(_seen: u64, _ns: u64) -> bool { false }
+    fn wake() {}
     fn new_id() -> str { bridge.new_id() ?? "" }
 }
 

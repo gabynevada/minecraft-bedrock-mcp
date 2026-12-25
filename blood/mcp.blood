@@ -236,6 +236,8 @@ layer McpWorker(hub: Hub, access: Access): http.WorkerHandler needs { std.sys.Cl
         let done = answer(hub, req.body_bytes(), caller, RpcHead.of(req))
         let ended = std.sys.Clock.now()
         Shared.with_mutex(hub.state, { mut s => s.end_call(meta.request_id, done, ended) })
+        // The call may have started or stopped something that goes on without it.
+        hub.tell()
         match done.stream {
             .No => http.Outcome.Reply(if done.status == 202 { http.Response.empty(202) } else { reply_json(done.status, done.body.clone()).with_content_type(done.type_name) }),
             .Ended => http.Outcome.Reply(http.Response.text(200, done.body.clone()).with_content_type("text/event-stream").with_header("Cache-Control", "no-cache, no-transform")),

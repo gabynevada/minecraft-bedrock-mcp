@@ -9,7 +9,7 @@
 /// `embodied_command.blood` has another seat, for a program that plays through a token.
 namespace bridge
 
-/// How often a run that waits looks for news.
+/// How often a run that waits looks for news that nobody tells.
 const PLAY_LOOK_NS: u64 = 1_000_000
 
 /// Something that happened to a run, and how things stood then.
@@ -46,6 +46,12 @@ shareable service Seat default NoSeat {
     fn close_look(look: u64);
     /// Waits until the run may go on after a pause. Stopping it or the end of its time ends the wait too.
     fn park();
+    /// Counts what [[Seat.wake]] has told, for [[Seat.rest]].
+    fn news() -> u64;
+    /// Waits for news that the caller had not `seen`, at most `ns`, or returns `false` if nobody tells any.
+    fn rest(seen: u64, ns: u64) -> bool;
+    /// Tells the thread of the run that something has come.
+    fn wake();
     /// A name that nobody can guess.
     fn new_id() -> str;
 }
@@ -59,6 +65,9 @@ layer NoSeat: Seat {
     fn drop_look(_look: u64) {}
     fn close_look(_look: u64) {}
     fn park() {}
+    fn news() -> u64 { 0 }
+    fn rest(_seen: u64, _ns: u64) -> bool { false }
+    fn wake() {}
     fn new_id() -> str { "" }
 }
 
@@ -71,6 +80,12 @@ layer HubSeat(hub: Hub, e: EmbodiedEntry): Seat needs { std.sys.Clock } {
     fn drop_look(look: u64) { Shared.with_mutex(hub.state, { mut s => cancel_ticket(mut s, look) }) }
     fn close_look(look: u64) { Shared.with_mutex(hub.state, { mut s => s.close_ticket(look) }) }
     fn park() { e.park(hub) }
+    fn news() -> u64 { Shared.with_mutex(hub.state, { s => s.signals.goals.count }) }
+    fn rest(seen: u64, ns: u64) -> bool {
+        hub.nap(.Goals, seen, ns)
+        true
+    }
+    fn wake() { hub.tell_goals() }
     fn new_id() -> str { uuid_from(fresh_bytes(hub)) }
 }
 
@@ -102,6 +117,7 @@ fn State.run_signs(s: State, serial: u64) -> bridge.embodied.Outside {
 fn post(desk: Shared<Mutex<Desk>>, event: bridge.embodied.Event) needs { Seat, std.sys.Clock } {
     let mail = Mail { event: event.clone(), at: bridge.goal.now(), out: Seat.signs() }
     Shared.with_mutex(desk, { mut d => d.mail.push(mail.clone()) })
+    Seat.wake()
 }
 
 /// Tells the run the first thing that has happened, and returns what it wants.
@@ -119,6 +135,7 @@ fn next_wish(desk: Shared<Mutex<Desk>>) -> (bridge.embodied.Wish, bridge.embodie
 /// Waits for mail. The run also hears when its time has come, or when others want something new.
 fn wait_for_mail(desk: Shared<Mutex<Desk>>, known: bridge.embodied.Outside, wake_at: Option<f64>) needs { Seat, std.sys.Clock } {
     loop {
+        let seen = Seat.news()
         if Shared.with_mutex(desk, { d => d.mail.len() > 0 }) { return }
         let out = Seat.signs()
         let left = (wake_at ?? std.f64.INFINITY) - bridge.goal.now().mono
@@ -126,7 +143,8 @@ fn wait_for_mail(desk: Shared<Mutex<Desk>>, known: bridge.embodied.Outside, wake
             post(desk, .Woke)
             return
         }
-        std.sys.Clock.sleep(std.time.nanos(if left < 1.0 { (left * 1.0e6).to_u64() + 1 } else { PLAY_LOOK_NS }))
+        let until: u64 = if left < 5.0 { (left * 1.0e6).to_u64() + 1 } else { NAP_NS }
+        if !Seat.rest(seen, until) { std.sys.Clock.sleep(std.time.nanos(std.num.min(until, PLAY_LOOK_NS))) }
     }
 }
 
@@ -180,6 +198,7 @@ fn play_run(hub: Hub, serial: u64, job: u64, service: Option<bridge.goal.Jev>, t
     let (found, dir) = Shared.with_mutex(hub.state, { s => (if s.embodied_run(serial) is .Some(i) { Option.Some(s.embodied.entries[i].clone()) } else { Option<EmbodiedEntry>.None }, s.embodied.dir.clone()) })
     if found is .Some(e) { e.play(hub, dir, service, turns) }
     Shared.with_mutex(hub.state, { mut s => s.goals.done.push(job) })
+    hub.tell_goals()
 }
 
 fn EmbodiedEntry.play(e: EmbodiedEntry, hub: Hub, dir: str, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>)
@@ -194,6 +213,7 @@ fn EmbodiedEntry.play(e: EmbodiedEntry, hub: Hub, dir: str, service: Option<brid
         s.embodied.entries[i].progress = ""
         s.embodied.entries[i].pause.finish()
     })
+    hub.tell_goals()
     // Nobody may think that the player is free before it is.
     e.player.close(hub)
     let state = text_member(std.json.Cursor.new(report), "state") ?? "needs_plan"
@@ -291,16 +311,18 @@ fn obey(order: bridge.embodied.Order, file: bridge.embodied.MemoryFile) -> bridg
 /// Waits until the run may go on after a pause. Stopping it or the end of its time ends the wait too.
 fn EmbodiedEntry.park(e: EmbodiedEntry, hub: Hub) needs { std.sys.Clock } {
     let id = Shared.with_mutex(hub.state, { mut s => if s.embodied_run(e.serial) is .Some(i) { s.embodied.entries[i].pause.park() } else { 0 } })
+    hub.tell_goals()
     let ends = e.begun.mono + e.plan.duration_ms
     loop {
         let is_late = bridge.goal.now().mono >= ends
-        let goes_on = Shared.with_mutex(hub.state, { mut s =>
+        let (goes_on, seen) = Shared.with_mutex(hub.state, { mut s =>
+            let seen = s.signals.goals.count
             let is_over = is_late || s.run_signs(e.serial).is_stopped
-            let i = s.embodied_run(e.serial) ?? return true
-            s.embodied.entries[i].pause.may_leave(id, is_over)
+            let i = s.embodied_run(e.serial) ?? return (true, seen)
+            (s.embodied.entries[i].pause.may_leave(id, is_over), seen)
         })
         if goes_on { return }
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 

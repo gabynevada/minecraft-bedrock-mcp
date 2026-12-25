@@ -11,8 +11,6 @@ const MAX_ACTIVE_GOALS: u64 = 64
 const MAX_GOAL_WAITERS: u64 = 64
 /// How long a goal that ended is remembered.
 const KEEP_GOAL_MS: f64 = 600_000.0
-/// How often a call looks whether a goal has changed.
-const GOAL_LOOK_NS: u64 = 2_000_000
 const CONTROL_LIMIT: str = "CONTROL_LIMIT"
 const MODEL_CALL_LIMIT: str = "MODEL_CALL_LIMIT"
 /// How long a join, a respawn or a visit to a chest may take.
@@ -178,6 +176,7 @@ fn State.launch_goal(mut s: State, i: u64, wall: f64) {
         r.memory.progress = .Some(move p)
     }
     s.goals.records[i] = move r
+    s.signals.goals.count += 1
 }
 
 /// Tells a goal to stop: a paused one at once, a running one when its thread is done. Returns the
@@ -215,14 +214,15 @@ fn wait_goal_turn(hub: Hub, serial: u64) needs { std.sys.Clock } {
         s.goals.records[i].next_turn - 1
     })
     loop {
-        let ready = Shared.with_mutex(hub.state, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn == mine } else { true } })
+        let (ready, seen) = Shared.with_mutex(hub.state, { s => (if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn == mine } else { true }, s.signals.goals.count) })
         if ready { return }
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 
 fn end_goal_turn(hub: Hub, serial: u64) {
     Shared.with_mutex(hub.state, { mut s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn += 1 } })
+    hub.tell_goals()
 }
 
 /// Halts a goal and waits until its player is free.
@@ -230,8 +230,10 @@ fn halt_and_wait(hub: Hub, serial: u64, state: str) needs { std.sys.Clock } {
     let (now, wall) = (std.sys.Clock.now(), goal_wall())
     let task = Shared.with_mutex(hub.state, { mut s => if s.goal_at(serial) is .Some(i) { s.halt_goal(i, state, now, wall) } else { Option<str>.None } })
     if task is .Some(id) { wait_errands(hub, [id.clone()], false) }
-    while Shared.with_mutex(hub.state, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].runs } else { false } }) {
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+    loop {
+        let (runs, seen) = Shared.with_mutex(hub.state, { s => (if s.goal_at(serial) is .Some(i) { s.goals.records[i].runs } else { false }, s.signals.goals.count) })
+        if !runs { return }
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 
@@ -293,14 +295,17 @@ fn wait_for_goal(hub: Hub, id: str, ms: u64, caller: Caller) -> Outcome needs { 
     }
     while waits {
         let now = std.sys.Clock.now()
-        waits = Shared.with_mutex(hub.state, { mut s =>
+        let (goes_on, seen) = Shared.with_mutex(hub.state, { mut s =>
             s.expire(now)
-            let i = s.goal_at(serial) ?? return false
-            if now < begun + ms * 1_000_000 && s.goals.records[i].stops == stops && !s.has_left(caller) { return true }
+            let seen = s.signals.goals.count
+            let i = s.goal_at(serial) ?? return (false, seen)
+            if now < begun + ms * 1_000_000 && s.goals.records[i].stops == stops && !s.has_left(caller) { return (true, seen) }
             s.goals.records[i].waiters -= 1
-            false
+            (false, seen)
         })
-        if waits { std.sys.Clock.sleep(std.time.nanos(LOOK_AGAIN_NS)) }
+        waits = goes_on
+        // Short, because the caller may leave.
+        if waits { hub.nap(.Goals, seen, LOOK_AGAIN_NS) }
     }
     if Shared.with_mutex(hub.state, { s => s.has_left(caller) }) { return agent_refused(REQUEST_CANCELLED) }
     goal_told(hub, serial)
@@ -436,20 +441,22 @@ fn claim_goal(hub: Hub, start: bridge.goal.GoalStart, caller: Caller) -> Outcome
             s.goals.claims[i].result = .Some(result.clone())
         }
     })
+    hub.tell_goals()
     result
 }
 
 /// Waits for the first request, and tells how its goal stands now.
 fn shared_claim(hub: Hub, key: str) -> Outcome needs { std.sys.Clock } {
     loop {
-        let told = Shared.with_mutex(hub.state, { s =>
-            let i = s.goals.claims.find_index({ c => c.key == key }) ?? return Option<Outcome>.Some(no_goal())
-            let first = s.goals.claims[i].result.clone() ?? return Option<Outcome>.None
+        let (told, seen) = Shared.with_mutex(hub.state, { s =>
+            let seen = s.signals.goals.count
+            let i = s.goals.claims.find_index({ c => c.key == key }) ?? return (Option<Outcome>.Some(no_goal()), seen)
+            let first = s.goals.claims[i].result.clone() ?? return (Option<Outcome>.None, seen)
             let id = s.goals.claims[i].goal
-            if s.goals.records.find_index({ r => r.id == id }) is .Some(at) { .Some(s.goals.records[at].told()) } else { .Some(first) }
+            (if s.goals.records.find_index({ r => r.id == id }) is .Some(at) { .Some(s.goals.records[at].told()) } else { .Some(first) }, seen)
         })
         if told is .Some(result) { return result.clone() }
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 

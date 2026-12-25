@@ -150,6 +150,8 @@ export class FakeJev {
   /** For each path, how many requests are open, and the most that were at once. */
   readonly open = new Map<string, { now: number; most: number }>();
   private readonly sockets = new Set<Socket>();
+  /** How many connections were ever made to it. */
+  connections = 0;
   /** Answers instead of the paths above: a whole HTTP response, or nothing to stay silent. */
   answer: ((request: Heard) => Promise<string | undefined>) | undefined;
   private constructor(
@@ -168,6 +170,7 @@ export class FakeJev {
 
   private serve(s: Socket): void {
     this.sockets.add(s);
+    this.connections++;
     s.on("close", () => this.sockets.delete(s));
     s.on("error", () => {});
     let waiting = Buffer.alloc(0);

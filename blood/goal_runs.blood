@@ -6,9 +6,10 @@
 /// So one that is stuck holds up nobody else. Before each wait it shows how it stands.
 namespace bridge
 
-/// How often the threads of goals are looked after: while there are goals, and otherwise.
-const TEND_GOALS_NS: u64 = 2_000_000
-const IDLE_GOALS_NS: u64 = 20_000_000
+/// How often the threads of goals are looked after at least: when all have to end, and otherwise. News
+/// about a goal and the end of its time come in between.
+const LAST_GOALS_NS: u64 = 2_000_000
+const TEND_GOALS_NS: u64 = 20_000_000
 const FRESH_GUARDIAN: str = r#"{"recoveries":0,"joins":0,"respawns":0,"resupplies":0}"#
 /// How long the pack may take for an action of a simple goal, and for its last stop.
 const SIMPLE_WAIT_MS: f64 = 3000.0
@@ -58,6 +59,15 @@ fn State.wish_halt(mut s: State, i: u64, state: str) {
     let turn = s.goals.records[i].next_turn
     s.goals.records[i].next_turn += 1
     s.goals.records[i].halts.push(GoalHalt { turn, state: state.clone() })
+    s.signals.goals.count += 1
+}
+
+/// How long until the time of a goal is over, at most [[TEND_GOALS_NS]].
+fn State.next_goal_end(s: State, wall: f64) -> u64 {
+    let left = TEND_GOALS_NS.to_f64() / 1.0e6
+    for r in s.goals.records { if r.is_timed && !has_goal_ended(r.state) { left = std.f64.min(left, r.expires_at - wall) } }
+    // The clock of goals has whole milliseconds.
+    (std.f64.max(1.0, left) * 1.0e6).to_u64()
 }
 
 fn State.serve_halt(mut s: State, i: u64, now: u64, wall: f64) {
@@ -71,6 +81,7 @@ fn State.serve_halt(mut s: State, i: u64, now: u64, wall: f64) {
     if s.goals.records[i].runs { return }
     s.goals.records[i].halts.drop_front(1)
     s.goals.records[i].turn += 1
+    s.signals.goals.count += 1
 }
 
 /// Whether some goal may go on, so that its limits must be watched closely.
@@ -89,11 +100,14 @@ fn run_goals(hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bri
             let (now, wall) = (std.sys.Clock.now(), goal_wall())
             let done: Vec<u64> = []
             let busy = false
+            let (pause, seen) = (0u64, 0u64)
             let due = Shared.with_mutex(hub.state, { mut s =>
+                seen = s.signals.goals.count
                 let due = s.tend_goals(now, wall)
                 due.append_copy(s.due_runs())
                 done = std.mem.replace(mut s.goals.done, [])
                 busy = s.has_goals() || s.has_runs()
+                pause = if last { LAST_GOALS_NS } else { s.next_goal_end(wall) }
                 due
             })
             for t in due {
@@ -116,7 +130,7 @@ fn run_goals(hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bri
                 jobs = move names
             }
             if last && !busy && jobs.len() == 0 { break }
-            std.sys.Clock.sleep(std.time.nanos(if busy || last { TEND_GOALS_NS } else { IDLE_GOALS_NS }))
+            hub.nap(.Goals, seen, pause)
         }
         for t in move threads { std.tasks.Task.join_ok<()>(move t) }
     }
@@ -206,6 +220,7 @@ fn run_goal(hub: Hub, serial: u64, job: u64, service: Option<bridge.goal.Jev>, t
         })
     }
     Shared.with_mutex(hub.state, { mut s => s.goals.done.push(job) })
+    hub.tell_goals()
 }
 
 /// Takes note of how a run went: an end, or the reason of a failure.

@@ -64,6 +64,7 @@ fn keep_house(hub: Hub, handle: http.ServerHandle) needs { std.sys.Clock } {
     Shared.with_mutex(hub.state, { mut s =>
         s.stopping = true
         s.signals.news.count += 1
+        s.signals.goals.count += 1
     })
     hub.tell()
     handle.wake()
@@ -207,6 +208,7 @@ fn run(token: str, route: WikiRoute, service: Option<bridge.goal.Jev>, signals: 
         let goals = fork { run_goals(hub, service, turns, closing) }
         let fault = serve_mcp(hub, move srv, handle, crew, signals, access)
         closing.store(true, .Release)
+        hub.tell_goals()
         goals.join_ok()
         roots.join_ok()
         close_controllers(hub)

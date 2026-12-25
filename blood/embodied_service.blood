@@ -150,12 +150,13 @@ fn embodied_print(request: bridge.embodied.EmbodiedRequest) -> str {
 /// Waits for the answer to the first request, and gives the same one.
 fn shared_embodied(hub: Hub, id: str) -> Outcome needs { std.sys.Clock } {
     loop {
-        let told = Shared.with_mutex(hub.state, { s =>
-            let i = s.embodied.asks.find_index({ a => a.id == id }) ?? return Option<Outcome>.Some(agent_refused("EMBODIED_OPERATION_UNAVAILABLE"))
-            s.embodied.asks[i].result.clone()
+        let (told, seen) = Shared.with_mutex(hub.state, { s =>
+            let seen = s.signals.goals.count
+            let i = s.embodied.asks.find_index({ a => a.id == id }) ?? return (Option<Outcome>.Some(agent_refused("EMBODIED_OPERATION_UNAVAILABLE")), seen)
+            (s.embodied.asks[i].result.clone(), seen)
         })
         if told is .Some(result) { return result.clone() }
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 
@@ -243,7 +244,11 @@ fn settle_embodied(hub: Hub, action: str, agent: str, plan: Option<bridge.embodi
 
 /// Waits until the run of a player is over and the player is free.
 fn wait_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
-    while Shared.with_mutex(hub.state, { s => if s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].works } else { false } }) { std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS)) }
+    loop {
+        let (works, seen) = Shared.with_mutex(hub.state, { s => (if s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].works } else { false }, s.signals.goals.count) })
+        if !works { return }
+        hub.nap(.Goals, seen, NAP_NS)
+    }
 }
 
 fn stop_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
@@ -264,13 +269,16 @@ fn State.has_parked(s: State, agent: str, id: u64) -> Option<bool> {
 }
 
 fn pause_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
-    let id = Shared.with_mutex(hub.state, { mut s => if s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].pause.pause() } else { 0 } })
+    let id = Shared.with_mutex(hub.state, { mut s =>
+        s.signals.goals.count += 1
+        if s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].pause.pause() } else { 0 }
+    })
     loop {
         // In one step, because the run may end at any moment.
-        let parked = Shared.with_mutex(hub.state, { mut s =>
+        let (parked, seen) = Shared.with_mutex(hub.state, { mut s =>
             let parked = s.has_parked(agent, id)
             if parked == .Some(true) && s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].state = "paused" }
-            parked
+            (parked, s.signals.goals.count)
         })
         match parked {
             .None => {
@@ -279,7 +287,7 @@ fn pause_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
             },
             .Some(is_done) => if is_done { return },
         }
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 
@@ -291,6 +299,7 @@ fn resume_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
         if is_going { s.embodied.entries[i].state = "running" }
         is_going
     })
+    hub.tell_goals()
     if !is_going { wait_embodied(hub, agent) }
 }
 
@@ -350,6 +359,7 @@ fn launch_bound(hub: Hub, mut player: BoundPlayer, agent: str, plan: bridge.embo
 /// run makes room.
 fn State.list_run(mut s: State, move entry: EmbodiedEntry) {
     if s.embodied_at(entry.agent) is .Some(i) { s.embodied.entries[i] = move entry } else { s.embodied.entries.push(move entry) }
+    s.signals.goals.count += 1
     if s.embodied.entries.len() <= MAX_EMBODIED { return }
     if s.embodied.entries.find_index({ e => !e.works && !s.embodied.changing.contains(e.agent) }) is .Some(i) { let _ = s.embodied.entries.try_remove(i) }
 }

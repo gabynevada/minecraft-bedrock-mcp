@@ -20,6 +20,8 @@ enum Topic {
     News
     /// Questions for the wiki.
     Wiki
+    /// Goals and runs of embodied agents: one to start, to halt or to pause, or what came of one.
+    Goals
 }
 
 /// What happened about one topic, and who waits for more.
@@ -34,6 +36,7 @@ struct Signals {
     work: Signal = Signal {}
     news: Signal = Signal {}
     wiki: Signal = Signal {}
+    goals: Signal = Signal {}
     /// Bells that no thread uses.
     free: Vec<u64> = []
 }
@@ -50,6 +53,7 @@ fn Signals.to_wake(mut s: Signals) -> Vec<u64> {
     s.work.to_wake(mut out)
     s.news.to_wake(mut out)
     s.wiki.to_wake(mut out)
+    s.goals.to_wake(mut out)
     out
 }
 
@@ -58,6 +62,7 @@ fn Signals.count(s: Signals, topic: Topic) -> u64 {
         .Work => s.work.count,
         .News => s.news.count,
         .Wiki => s.wiki.count,
+        .Goals => s.goals.count,
     }
 }
 
@@ -69,6 +74,7 @@ fn Signals.lie_down(mut s: Signals, topic: Topic, seen: u64) -> Option<u64> {
         .Work => s.work.asleep.push(bell),
         .News => s.news.asleep.push(bell),
         .Wiki => s.wiki.asleep.push(bell),
+        .Goals => s.goals.asleep.push(bell),
     }
     .Some(bell)
 }
@@ -78,6 +84,7 @@ fn Signals.get_up(mut s: Signals, topic: Topic, bell: u64) {
         .Work => s.work.asleep.retain({ b => b != bell }),
         .News => s.news.asleep.retain({ b => b != bell }),
         .Wiki => s.wiki.asleep.retain({ b => b != bell }),
+        .Goals => s.goals.asleep.retain({ b => b != bell }),
     }
     s.free.push(bell)
 }
@@ -114,6 +121,12 @@ fn Hub.ring(h: Hub, bells: Vec<u64>) {
 /// Wakes everyone whom something new concerns. A nap does this first, so only a thread that goes on
 /// with something else has to.
 fn Hub.tell(h: Hub) { h.ring(Shared.with_mutex(h.state, { mut s => s.signals.to_wake() })) }
+
+/// Counts news about a goal or a run that was changed under another lock, and wakes who waits for it.
+fn Hub.tell_goals(h: Hub) {
+    Shared.with_mutex(h.state, { mut s => s.signals.goals.count += 1 })
+    h.tell()
+}
 
 /// Waits until something happens that the caller had not `seen` when it last looked, at most `ns`.
 fn Hub.nap(h: Hub, topic: Topic, seen: u64, ns: u64) needs { std.sys.Clock } {

@@ -76,6 +76,7 @@ fn State.close_ticket(mut s: State, id: u64) { s.tickets.retain({ t => t.id != i
 fn cancel_ticket(mut s: State, id: u64) {
     for t in mut s.tickets { if t.id == id || (t.parent == id && id > 0) { t.over = true } }
     s.signals.news.count += 1
+    s.signals.goals.count += 1
 }
 
 /// Ends the waits of the call that answers a client's request.
