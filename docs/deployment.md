@@ -77,10 +77,11 @@ Read [SECURITY.md](../SECURITY.md). Never publish port 8059.
 ## Existing persistent Docker world
 
 Copy `.env.example` to `.env`. Set `BDS_DATA_DIR` to your server data directory
-and replace the placeholder `MCP_BRIDGE_TOKEN` with a strong secret. The default
-Compose file uses the world name `Escorial`. Prepare that world with cheats and
-Beta APIs enabled and activate the behavior pack in its
-`world_behavior_packs.json`:
+and replace the placeholder `MCP_BRIDGE_TOKEN` with a strong secret. Set
+`LEVEL_NAME` to your world's directory name under `BDS_DATA_DIR/worlds`. The
+default is `mcpworld`, and BDS creates a new, empty world if there is none with
+that name. Prepare your world with cheats and Beta APIs enabled and activate the
+behavior pack in its `world_behavior_packs.json`:
 
 ```json
 [{ "pack_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "version": [1, 0, 0] }]
@@ -153,8 +154,12 @@ docker compose -f docker-compose.vmware.yml up -d --build
 ```
 
 After deployment, direct-connect Minecraft clients to `VM_IP:19132`. Consoles
-should discover `Escorial` under Play -> Friends -> LAN Games when the VM is on
-the same LAN.
+should discover your `SERVER_NAME` under Play -> Friends -> LAN Games when the VM
+is on the same LAN.
+
+Both VMware scripts copy `SERVER_NAME` and `LEVEL_NAME` from the local `.env` to
+the VM. They stop without changing anything if the server data has worlds but
+none named `LEVEL_NAME`.
 
 For routine code/config updates after the VM exists:
 

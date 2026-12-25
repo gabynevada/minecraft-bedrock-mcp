@@ -47,11 +47,11 @@ services:
       GAMEMODE: survival
       DIFFICULTY: normal
       ALLOW_CHEATS: "true"
-      SERVER_NAME: "${SERVER_NAME:-Escorial}"
+      SERVER_NAME: "${SERVER_NAME:-Bedrock MCP Bridge}"
       # BDS 1.26.52+ only accepts client connections over NetherNet; without
       # this players cannot join (server logs "TRANSPORT TYPE ERROR").
       TRANSPORT: nethernet
-      LEVEL_NAME: "${LEVEL_NAME:-Escorial}"
+      LEVEL_NAME: "${LEVEL_NAME:-mcpworld}"
       MEMORY_LIMIT: 4G
     deploy:
       resources:
