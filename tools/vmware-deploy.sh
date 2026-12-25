@@ -60,6 +60,15 @@ get_env() {
 
 LOCAL_DATA="$(get_env BDS_DATA_DIR)"
 MCP_BRIDGE_TOKEN="$(get_env MCP_BRIDGE_TOKEN)"
+SERVER_NAME="$(get_env SERVER_NAME)"
+SERVER_NAME="${SERVER_NAME:-Bedrock MCP Bridge}"
+LEVEL_NAME="$(get_env LEVEL_NAME)"
+LEVEL_NAME="${LEVEL_NAME:-mcpworld}"
+# The world's directory name, without the quotes .env allows around a value.
+WORLD_NAME="$LEVEL_NAME"
+case "$WORLD_NAME" in
+  \"*\"|\'*\') WORLD_NAME="${WORLD_NAME:1:${#WORLD_NAME}-2}" ;;
+esac
 MCP_PORT="$(get_env MCP_PORT)"
 MCP_PORT="${MCP_PORT:-8060}"
 MCP_ALLOWED_HOSTS="$(get_env MCP_ALLOWED_HOSTS)"
@@ -89,6 +98,14 @@ TYPESAFE_MODEL="$(get_env TYPESAFE_MODEL)"
 
 if [[ -z "$LOCAL_DATA" || ! -d "$LOCAL_DATA" ]]; then
   echo "BDS_DATA_DIR from .env does not exist: ${LOCAL_DATA:-<empty>}" >&2
+  exit 1
+fi
+
+# BDS would create a new, empty world instead of using the existing one.
+WORLDS="$(ls "$LOCAL_DATA/worlds" 2>/dev/null || true)"
+if [[ -n "$WORLDS" && ! -d "$LOCAL_DATA/worlds/$WORLD_NAME" ]]; then
+  echo "There is no world named '$WORLD_NAME'. Set LEVEL_NAME in .env to one of:" >&2
+  echo "$WORLDS" >&2
   exit 1
 fi
 
@@ -156,6 +173,8 @@ rsync -az -e "ssh ${SSH_OPTS[*]}" --delete "$LOCAL_DATA"/ "$SSH_TARGET:$REMOTE_D
 echo "Writing VM .env..."
 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "cat > '$REMOTE_ROOT/.env'" <<EOF
 BDS_DATA_DIR=$REMOTE_HOME/$REMOTE_DATA
+SERVER_NAME=$SERVER_NAME
+LEVEL_NAME=$LEVEL_NAME
 MCP_BRIDGE_TOKEN=$MCP_BRIDGE_TOKEN
 MCP_PORT=$MCP_PORT
 MCP_ALLOWED_HOSTS=$MCP_ALLOWED_HOSTS
@@ -186,4 +205,4 @@ fi
 
 echo
 echo "Done. Test Minecraft direct connect against the VM's LAN IP on port 19132."
-echo "If direct connect works, check Play -> Friends -> LAN Games for Escorial."
+echo "If direct connect works, check Play -> Friends -> LAN Games for $SERVER_NAME."

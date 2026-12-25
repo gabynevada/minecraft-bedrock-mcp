@@ -6,6 +6,7 @@ RUN bun install --production --frozen-lockfile
 
 COPY src/ ./src/
 COPY scripts/third-party-notices.mjs ./scripts/third-party-notices.mjs
+COPY scripts/licenses/ ./scripts/licenses/
 RUN bun run build && bun scripts/third-party-notices.mjs
 
 # Same Alpine release as the build image, so the executable's libc matches.

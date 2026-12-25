@@ -32,8 +32,9 @@ The fixture is a minimal generated world; see its provenance notes in
 `tests/bds/world-template/README.md` in the repository.
 
 `THIRD_PARTY_NOTICES.md` is generated from installed runtime dependencies by
-`scripts/third-party-notices.mjs`. Regenerate and commit it after dependency
-updates. The Docker build generates the same notices from its production
+`scripts/third-party-notices.mjs`, and from `scripts/licenses/` for the Bun runtime
+inside the compiled bridge. Regenerate and commit it after dependency updates. A new
+Bun version needs the `LICENSE.md` of its release there; the script fails without it. The Docker build generates the same notices from its production
 installation. Dependencies retain their own licenses. Container base-image
 components retain the licenses/notices provided by their upstream images.
 
@@ -63,8 +64,8 @@ point to the exact commit being built. It never moves a tag. Bump the version
 when releasing different code. A matching tag pushed manually is also supported.
 
 Changing repository visibility alone does not publish an existing draft.
-For the first public launch, review the prepared draft and publish it manually,
-or run Release on its matching tag after making the repository public.
+For the first public release, make the repository public and then merge a version
+bump. The tag `v0.1.0` marks a draft that was never published; do not reuse it.
 
 Before merging a version bump, document compatibility, migration steps, and
 known limitations in the PR; GitHub generates notes from the merged changes.

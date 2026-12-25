@@ -41,13 +41,13 @@ services:
       GAMEMODE: survival
       DIFFICULTY: normal
       ALLOW_CHEATS: "true"
-      SERVER_NAME: "${SERVER_NAME:-Escorial}"
+      SERVER_NAME: "${SERVER_NAME:-Bedrock MCP Bridge}"
       # BDS 1.26.52+ only accepts client connections over NetherNet; without
       # this players cannot join (server logs "TRANSPORT TYPE ERROR").
       TRANSPORT: nethernet
       # World generated with the Beta APIs experiment enabled (required by
       # the mcp-bridge pack's @minecraft/server-net import).
-      LEVEL_NAME: "${LEVEL_NAME:-Escorial}"
+      LEVEL_NAME: "${LEVEL_NAME:-mcpworld}"
       # Set CONTENT_LOG_CONSOLE_OUTPUT_ENABLED=true to surface
       # behavior-pack script errors on the console when debugging.
       MEMORY_LIMIT: 4G

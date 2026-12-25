@@ -59,6 +59,7 @@ jobs:
       - name: Build and verify release bundle from a clean directory
         run: |
           bun run release:package
+          git diff --exit-code -- THIRD_PARTY_NOTICES.md
           bundle_dir="$RUNNER_TEMP/bedrock-mcp-bundle"
           mkdir -p "$bundle_dir"
           tar -xzf release/bedrock-mcp-bridge-*.tar.gz -C "$bundle_dir"

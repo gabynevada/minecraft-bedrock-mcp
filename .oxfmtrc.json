@@ -11,6 +11,7 @@
     "bun.lock",
     "behavior-pack/scripts",
     "THIRD_PARTY_NOTICES.md",
+    "scripts/licenses",
     "release",
     ".local"
   ]
