@@ -326,10 +326,10 @@ fn State.camera_answered(mut s: State, id: str) {
 /// A call that has its cameras.
 struct CameraRun { serial: u64, targets: Vec<str>, link: Link }
 
-fn CameraRun.held(r: CameraRun, hub: Shared<Mutex<State>>) -> Vec<str> { Shared.with_mutex(hub, { s => s.held_cameras(r.serial) }) }
+fn CameraRun.held(r: CameraRun, hub: Hub) -> Vec<str> { Shared.with_mutex(hub.state, { s => s.held_cameras(r.serial) }) }
 
 /// Does one shot for every player still held. `None` means that the connection is over.
-fn CameraRun.shoot(r: CameraRun, hub: Shared<Mutex<State>>, shot: Shot) -> Option<Outcome> needs { std.sys.Clock } {
+fn CameraRun.shoot(r: CameraRun, hub: Hub, shot: Shot) -> Option<Outcome> needs { std.sys.Clock } {
     if r.link.is_over(hub) { return .None }
     if r.held(hub).len() == 0 { return .Some(cancelled("Camera action superseded by a newer call")) }
     if shot.kind == "wait" {
@@ -352,7 +352,7 @@ fn CameraRun.shoot(r: CameraRun, hub: Shared<Mutex<State>>, shot: Shot) -> Optio
     .Some(result)
 }
 
-fn CameraRun.play(r: CameraRun, hub: Shared<Mutex<State>>, c: CameraCall) -> Option<Outcome> needs { std.sys.Clock } {
+fn CameraRun.play(r: CameraRun, hub: Hub, c: CameraCall) -> Option<Outcome> needs { std.sys.Clock } {
     let result = Outcome { success: true, message: "" }
     let parts: Vec<str> = []
     for shot in c.shots {
@@ -374,7 +374,7 @@ fn CameraRun.play(r: CameraRun, hub: Shared<Mutex<State>>, c: CameraCall) -> Opt
         defer lower_shield(hub)
         while !r.link.is_lost(hub) {
             let name = r.held(hub).get_cloned(0) ?? break
-            Shared.with_mutex(hub, { mut s => s.release_camera(r.serial, name) })
+            Shared.with_mutex(hub.state, { mut s => s.release_camera(r.serial, name) })
             let got = run_command(hub, clear_command(name))
             cleared.push(got.nested())
             if !got.success { failing = true }
@@ -394,13 +394,13 @@ fn CameraRun.play(r: CameraRun, hub: Shared<Mutex<State>>, c: CameraCall) -> Opt
 
 /// The result of a call whose connection ended or whose client hung up. It still tries to clear its
 /// cameras.
-fn CameraRun.cut_short(r: CameraRun, hub: Shared<Mutex<State>>) -> Outcome needs { std.sys.Clock } {
+fn CameraRun.cut_short(r: CameraRun, hub: Hub) -> Outcome needs { std.sys.Clock } {
     raise_shield(hub)
     defer lower_shield(hub)
     let cleanup: Vec<str> = []
     for name in r.held(hub) {
         if !r.held(hub).contains(name) { continue }
-        Shared.with_mutex(hub, { mut s => s.release_camera(r.serial, name) })
+        Shared.with_mutex(hub.state, { mut s => s.release_camera(r.serial, name) })
         cleanup.push(run_command(hub, clear_command(name)).nested())
     }
     let result = cancelled("Camera cancelled; cleanup attempted for still-owned targets")
@@ -410,23 +410,23 @@ fn CameraRun.cut_short(r: CameraRun, hub: Shared<Mutex<State>>) -> Outcome needs
 
 fn names_json(names: Vec<str>) -> str { "[${std.text.join(names.map({ n => quoted(n) }), ",")}]" }
 
-fn camera(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn camera(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let c = CameraCall.read(args)?
     if !is_online(hub) { fail failed("Minecraft world not connected") }
     let link = current_link(hub)
-    let online = Shared.with_mutex(hub, { s => s.players.map({ p => p.name.clone() }) })
+    let online = Shared.with_mutex(hub.state, { s => s.players.map({ p => p.name.clone() }) })
     let targets: Vec<str> = []
     for name in c.players ?? online.clone() { if !targets.contains(name) { targets.push(name.clone()) } }
     if targets.len() == 0 { fail failed("No players online for camera action") }
     let missing = targets.filter({ name => !online.contains(name) })
     if missing.len() > 0 { fail failed("Players not online: ${std.text.join(missing, ", ")}") }
-    let r = CameraRun { serial: Shared.with_mutex(hub, { mut s => s.hold_cameras(targets) }), targets, link }
+    let r = CameraRun { serial: Shared.with_mutex(hub.state, { mut s => s.hold_cameras(targets) }), targets, link }
     let got = if c.is_sequence { r.play(hub, c) } else { r.shoot(hub, c.shots[0]) }
     let .Some(result) = got else { return r.cut_short(hub) }
     // Without a connection, an unknown outcome is worth telling.
     if link.is_over(hub) && (result.outcome != "unknown" || !link.is_lost(hub)) { return r.cut_short(hub) }
     let now = std.sys.Clock.now()
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         if result.success && c.clear_after is .Some(seconds) {
             for hold in mut s.cameras { if hold.serial == r.serial { hold.clear_at = .Some(now + (seconds * 1.0e9).to_u64()) } }
         } else {

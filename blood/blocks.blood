@@ -89,8 +89,8 @@ fn Edit.outcome(e: Edit, placed: f64, now: i64) -> Outcome {
 }
 
 /// Sends the write once and returns how many cells it placed.
-fn Edit.write(e: Edit, hub: Shared<Mutex<State>>, link: Link) -> f64 needs { std.sys.Clock } fails { Outcome } {
-    let modes = Shared.with_mutex(hub, { s => s.features.write_modes })
+fn Edit.write(e: Edit, hub: Hub, link: Link) -> f64 needs { std.sys.Clock } fails { Outcome } {
+    let modes = Shared.with_mutex(hub.state, { s => s.features.write_modes })
     if !modes && e.mode.len() > 0 && e.mode != "replace" {
         let why = "Connected behavior pack does not support block placement modes; rebuild and redeploy it."
         fail not_started("$BLOCKS_ERROR$why", "BLOCK_MODES_UNSUPPORTED", true)
@@ -107,7 +107,7 @@ fn edit_not_started() -> Outcome { not_started("$BLOCKS_ERROR$WORLD_CHANGED", "W
 /// Writes while the area is held. New chunks can take seconds to come up, so a write that the pack
 /// refused is tried again. One with an unknown effect never is, and neither is one without an area.
 /// When the connection ends meanwhile, the last refusal says best what became of the write.
-fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>, link: Link, held: bool) -> f64 needs { std.sys.Clock } fails { Outcome } {
+fn Edit.write_held(e: Edit, hub: Hub, link: Link, held: bool) -> f64 needs { std.sys.Clock } fails { Outcome } {
     let last = failed("")
     for wait_s in [0.0f64, 0.8, 1.5, 2.5, 4.0] {
         if !link.sleep(hub, wait_s) { fail if wait_s == 0.0 { edit_not_started() } else { last } }
@@ -119,7 +119,7 @@ fn Edit.write_held(e: Edit, hub: Shared<Mutex<State>>, link: Link, held: bool) -
 
 /// Writes with a temporary ticking area over the target, so that it works away from players.
 /// Without the area the write still goes ahead, once.
-fn Edit.run(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } fails { Outcome } {
+fn Edit.run(e: Edit, hub: Hub) -> f64 needs { std.sys.Clock } fails { Outcome } {
     let link = current_link(hub)
     let area = AreaBox.between(e.from, e.to).hold(hub, link) catch { WorldChanged {} => fail edit_not_started() }
     let result = try { Result<f64, Outcome>.Ok(e.write_held(hub, link, area.held)?) } catch {
@@ -132,7 +132,7 @@ fn Edit.run(e: Edit, hub: Shared<Mutex<State>>) -> f64 needs { std.sys.Clock } f
     }
 }
 
-fn blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn blocks(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
     let action = need(args.word("action", ["set_block", "fill_area", "get_top_solid_block", "sequence"])?, "action")?
@@ -160,7 +160,7 @@ fn top_task(args: Fields) -> str fails { BadArgs } {
     "\"type\":\"dimQuery\",\"query\":\"getTopSolidBlock\",\"x\":${x ?? 0},\"z\":${z ?? 0},\"yMax\":${y ?? MAX_Y}"
 }
 
-fn top_block(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn top_block(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let task = top_task(args)?
     need_world(hub, .Some(false))?
     let found = need_data(ask_ok(hub, BLOCKS_ERROR, task)?, BLOCKS_ERROR)?

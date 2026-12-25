@@ -73,7 +73,10 @@ fn State.open_timed_ticket(mut s: State, parent: u64, until_ns: u64) -> u64 {
 fn State.close_ticket(mut s: State, id: u64) { s.tickets.retain({ t => t.id != id }) }
 
 /// Ends every wait of a call.
-fn cancel_ticket(mut s: State, id: u64) { for t in mut s.tickets { if t.id == id || (t.parent == id && id > 0) { t.over = true } } }
+fn cancel_ticket(mut s: State, id: u64) {
+    for t in mut s.tickets { if t.id == id || (t.parent == id && id > 0) { t.over = true } }
+    s.signals.news.count += 1
+}
 
 /// Ends the waits of the call that answers a client's request.
 fn State.hang_up(mut s: State, http: u64) {
@@ -138,24 +141,24 @@ fn State.send_errand_with(mut s: State, caller: Caller, op: str, input: Fields, 
 }
 
 /// Waits until errands are done or lost. When the bridge stops, only `to_the_end` still waits.
-fn wait_errands(hub: Shared<Mutex<State>>, tasks: Vec<str>, to_the_end: bool) needs { std.sys.Clock } {
+fn wait_errands(hub: Hub, tasks: Vec<str>, to_the_end: bool) needs { std.sys.Clock } {
     loop {
         let now = std.sys.Clock.now()
-        let left = Shared.with_mutex(hub, { mut s =>
+        let (left, seen) = Shared.with_mutex(hub.state, { mut s =>
             s.expire(now)
             s.drop_errands(now)
-            (to_the_end || !s.stopping) && s.errands.any({ e => tasks.contains(e.task) })
+            ((to_the_end || !s.stopping) && s.errands.any({ e => tasks.contains(e.task) }), s.signals.news.count)
         })
         if !left { return }
-        std.sys.Clock.sleep(std.time.millis(1))
+        hub.nap(.News, seen, NAP_NS)
     }
 }
 
 /// Gives back everything that a controller owns, and waits until the pack has done so. A client's
 /// next request opens a new controller. One of the bridge stays open.
-fn release_controller(hub: Shared<Mutex<State>>, caller: Caller) needs { std.sys.Clock } {
+fn release_controller(hub: Hub, caller: Caller) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let tasks = Shared.with_mutex(hub, { mut s =>
+    let tasks = Shared.with_mutex(hub.state, { mut s =>
         let i = s.find_controller(caller.controller) ?? return []
         let own = s.controllers[i].client.len() == 0
         let sent = s.close_controller(caller.controller, now)
@@ -166,15 +169,15 @@ fn release_controller(hub: Shared<Mutex<State>>, caller: Caller) needs { std.sys
 }
 
 /// Closes a controller of the bridge itself, and waits until its players are free.
-fn close_controller(hub: Shared<Mutex<State>>, key: str) needs { std.sys.Clock } {
+fn close_controller(hub: Hub, key: str) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    wait_errands(hub, Shared.with_mutex(hub, { mut s => s.close_controller(key, now) }), false)
+    wait_errands(hub, Shared.with_mutex(hub.state, { mut s => s.close_controller(key, now) }), false)
 }
 
 /// Closes every controller, for a shutdown, and waits until the pack has done all that it was told.
-fn close_controllers(hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+fn close_controllers(hub: Hub) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let tasks = Shared.with_mutex(hub, { mut s =>
+    let tasks = Shared.with_mutex(hub.state, { mut s =>
         for key in s.controllers.map({ c => c.caller.controller.clone() }) { let _ = s.close_controller(key, now) }
         s.errands.map({ e => e.task.clone() })
     })

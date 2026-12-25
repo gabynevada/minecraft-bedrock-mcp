@@ -154,7 +154,7 @@ fn turn_groups(mut groups: Groups, turn: geometry.Quarter, source: geometry.Bric
 }
 
 /// Works out every fill. `tracked` completes the states, so that they can be compared later.
-fn Structure.lay_out(s: Structure, hub: Shared<Mutex<State>>, w: Work, tracked: bool) -> Layout
+fn Structure.lay_out(s: Structure, hub: Hub, w: Work, tracked: bool) -> Layout
     needs { std.sys.Clock } fails { Halted, Outcome }
 {
     let groups = Groups.new()
@@ -423,10 +423,10 @@ fn with_fills(before: render.Volume, l: Layout, fills: Vec<geometry.Brick>, pick
 
 /// Plans or places a structure. With a checkpoint it stays inside its region, and afterwards the
 /// region is read again to see that all went in.
-fn Structure.run(s: Structure, hub: Shared<Mutex<State>>, epoch: u64, mut kept: Option<Checkpoint>) -> Outcome
+fn Structure.run(s: Structure, hub: Hub, epoch: u64, mut kept: Option<Checkpoint>) -> Outcome
     needs { std.sys.Clock } fails { Halted, Outcome }
 {
-    let features = Shared.with_mutex(hub, { h => h.features })
+    let features = Shared.with_mutex(hub.state, { h => h.features })
     let w = Work { hub_epoch: epoch, features, fills: [], materials: [], tolerant: true }
     let l = s.lay_out(hub, w, kept.is_some())?
     if kept is .Some(c) {
@@ -476,7 +476,7 @@ fn Structure.run(s: Structure, hub: Shared<Mutex<State>>, epoch: u64, mut kept: 
 
 // ── Checkpoints ────────────────────────────────────────────────────────────
 
-fn make_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, bounds: Bounds, seconds: i64) -> Outcome needs { std.sys.Clock } fails { Halted } {
+fn make_checkpoint(hub: Hub, epoch: u64, bounds: Bounds, seconds: i64) -> Outcome needs { std.sys.Clock } fails { Halted } {
     let seen = observe(hub, bounds)?
     let cells = seen.volume.indices.len()
     if seen.observed < cells {
@@ -488,7 +488,7 @@ fn make_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, bounds: Bounds, second
     let now_ms = wall_ms()
     let expires_ms = now_ms + seconds * 1000
     let c = Checkpoint { id: id.clone(), expires_ms, bounds, original: seen.volume.clone() }
-    Shared.with_mutex(hub, { mut h =>
+    Shared.with_mutex(hub.state, { mut h =>
         if h.epoch != epoch { fail Halted { why: "World changed during checkpoint capture" } }
         h.keep_checkpoint(c.clone(), now_ms)?
     })
@@ -522,7 +522,7 @@ fn structure_of(v: render.Volume) -> Structure {
 
 /// Puts a region back as it was. Without `overwrite`, any change since the last verified placement
 /// stops it.
-fn restore_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, mut c: Checkpoint, overwrite: bool) -> Outcome
+fn restore_checkpoint(hub: Hub, epoch: u64, mut c: Checkpoint, overwrite: bool) -> Outcome
     needs { std.sys.Clock } fails { Halted, Outcome }
 {
     if c.uncertain && !overwrite { return placement_not_started("Checkpoint baseline is uncertain; explicit overwrite is required", "") }
@@ -562,7 +562,7 @@ fn restore_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, mut c: Checkpoint, 
     if result.success {
         let restored = observe(hub, c.bounds)?
         let same = restored.observed == restored.volume.indices.len() && volume_differences(restored.volume, c.original).len() == 0
-        if !same || Shared.with_mutex(hub, { h => h.epoch != epoch }) {
+        if !same || Shared.with_mutex(hub.state, { h => h.epoch != epoch }) {
             result.success = false
             result.code = "TOOL_ERROR"
             result.outcome = "partial"
@@ -585,11 +585,11 @@ fn halted(why: str, uncertain: bool) -> Outcome {
 }
 
 /// Runs `restore`, or a placement that follows a checkpoint.
-fn with_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, id: str, s: Option<Structure>, overwrite: bool) -> Outcome
+fn with_checkpoint(hub: Hub, epoch: u64, id: str, s: Option<Structure>, overwrite: bool) -> Outcome
     needs { std.sys.Clock }
 {
     let now_ms = wall_ms()
-    let taken = try { Shared.with_mutex(hub, { mut h => h.borrow_checkpoint(id, now_ms)? }) } catch {
+    let taken = try { Shared.with_mutex(hub.state, { mut h => h.borrow_checkpoint(id, now_ms)? }) } catch {
         Halted { why } => return halted(why, false),
     }
     let c = taken ?? return placement_not_started("Checkpoint is in use", "")
@@ -613,7 +613,7 @@ fn with_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, id: str, s: Option<Str
         Halted { why } => halted(why, c.uncertain),
         early => early,
     }
-    Shared.with_mutex(hub, { mut h => h.return_checkpoint(c.clone()) })
+    Shared.with_mutex(hub.state, { mut h => h.return_checkpoint(c.clone()) })
     result
 }
 
@@ -621,7 +621,7 @@ fn with_checkpoint(hub: Shared<Mutex<State>>, epoch: u64, id: str, s: Option<Str
 
 const SCHEMATIC_ACTIONS: [str; 6] = ["capture", "place", "plan", "checkpoint", "restore", "discard_checkpoint"]
 
-fn schematic(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn schematic(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let action = args.word("action", SCHEMATIC_ACTIONS)? ?? "place"
     match action {
         "capture" => {
@@ -634,7 +634,7 @@ fn schematic(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys
             let bounds = read_bounds(args)?
             let seconds = args.whole("ttl_seconds", 30, 900)? ?? DEFAULT_TTL
             need_world(hub, .None)?
-            let epoch = Shared.with_mutex(hub, { h => h.epoch })
+            let epoch = Shared.with_mutex(hub.state, { h => h.epoch })
             make_checkpoint(hub, epoch, bounds, seconds) catch { Halted { why } => halted(why, false) }
         },
         "restore" => {
@@ -642,7 +642,7 @@ fn schematic(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys
             let id = need(read_checkpoint_id(args)?, "checkpoint_id")?
             let policy = need(args.word("conflict_policy", ["abort", "overwrite"])?, "conflict_policy")?
             need_world(hub, .None)?
-            let epoch = Shared.with_mutex(hub, { h => h.epoch })
+            let epoch = Shared.with_mutex(hub.state, { h => h.epoch })
             with_checkpoint(hub, epoch, id, .None, policy == "overwrite")
         },
         "discard_checkpoint" => {
@@ -650,7 +650,7 @@ fn schematic(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys
             let id = need(read_checkpoint_id(args)?, "checkpoint_id")?
             need_world(hub, .None)?
             let now_ms = wall_ms()
-            try { Shared.with_mutex(hub, { mut h => h.discard_checkpoint(id, now_ms)? }) } catch {
+            try { Shared.with_mutex(hub.state, { mut h => h.discard_checkpoint(id, now_ms)? }) } catch {
                 Halted { why } => return halted(why, false),
             }
             Outcome { success: true, message: "Checkpoint discarded" }
@@ -658,7 +658,7 @@ fn schematic(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys
         _ => {
             let s = Structure.read(args)?
             need_world(hub, .None)?
-            let epoch = Shared.with_mutex(hub, { h => h.epoch })
+            let epoch = Shared.with_mutex(hub.state, { h => h.epoch })
             if s.checkpoint != "" {
                 let id = s.checkpoint.clone()
                 return with_checkpoint(hub, epoch, id, .Some(move s), false)

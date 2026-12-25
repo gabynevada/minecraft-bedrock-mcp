@@ -1,0 +1,130 @@
+/// How threads wait for each other. A thread that finds nothing to do naps until another one tells that
+/// something happened, instead of looking again and again.
+///
+/// What happens is counted under the lock of [[State]], and the sleepers wake once it is free. Every nap
+/// has an end of its own as well, because some things that end a wait are not told: the time, or a flag
+/// outside the state.
+namespace bridge
+
+/// How many threads can nap at once. Any more look again every millisecond.
+const BELLS: u64 = 512
+/// How long a call naps at most before it looks again whether it still has to wait.
+const NAP_NS: u64 = 5_000_000
+
+/// What a thread waits for.
+@derive(Copy)
+enum Topic {
+    /// Tasks that the pack can fetch.
+    Work
+    /// Anything else that may end a wait: an answer, a lost connection, a free place.
+    News
+    /// Questions for the wiki.
+    Wiki
+}
+
+/// What happened about one topic, and who waits for more.
+struct Signal {
+    count: u64 = 0
+    /// The count when the sleepers were last woken.
+    told: u64 = 0
+    asleep: Vec<u64> = []
+}
+
+struct Signals {
+    work: Signal = Signal {}
+    news: Signal = Signal {}
+    wiki: Signal = Signal {}
+    /// Bells that no thread uses.
+    free: Vec<u64> = []
+}
+
+fn Signal.to_wake(mut s: Signal, mut out: Vec<u64>) {
+    if s.count == s.told { return }
+    s.told = s.count
+    if s.asleep.len() > 0 { out.append_move(std.mem.take(mut s.asleep)) }
+}
+
+/// The bells of all threads that something new concerns.
+fn Signals.to_wake(mut s: Signals) -> Vec<u64> {
+    let out: Vec<u64> = []
+    s.work.to_wake(mut out)
+    s.news.to_wake(mut out)
+    s.wiki.to_wake(mut out)
+    out
+}
+
+fn Signals.count(s: Signals, topic: Topic) -> u64 {
+    match topic {
+        .Work => s.work.count,
+        .News => s.news.count,
+        .Wiki => s.wiki.count,
+    }
+}
+
+/// Has a thread wait at a bell, or says `None` when something happened since it looked.
+fn Signals.lie_down(mut s: Signals, topic: Topic, seen: u64) -> Option<u64> {
+    if s.count(topic) != seen { return .None }
+    let bell = s.free.pop() catch { std.NotFound { .. } => return .None }
+    match topic {
+        .Work => s.work.asleep.push(bell),
+        .News => s.news.asleep.push(bell),
+        .Wiki => s.wiki.asleep.push(bell),
+    }
+    .Some(bell)
+}
+
+fn Signals.get_up(mut s: Signals, topic: Topic, bell: u64) {
+    match topic {
+        .Work => s.work.asleep.retain({ b => b != bell }),
+        .News => s.news.asleep.retain({ b => b != bell }),
+        .Wiki => s.wiki.asleep.retain({ b => b != bell }),
+    }
+    s.free.push(bell)
+}
+
+struct Bells { all: Vec<std.sync.Semaphore> }
+
+/// The state that all threads share, and the bells that wake them. [[Hub.release]] frees it.
+pub struct Hub { pub state: Shared<Mutex<State>>, bells: Shared<Bells> }
+
+pub fn Hub.new(move state: State) -> Hub { Hub.with_bells(move state, BELLS) }
+
+/// One whose threads look again every millisecond of [[std.sys.Clock]], for calls that never wait and for
+/// tests with a clock of their own.
+pub fn Hub.without_bells(move state: State) -> Hub { Hub.with_bells(move state, 0) }
+
+fn Hub.with_bells(move state: State, count: u64) -> Hub {
+    state.signals.free = [i for i in 0..count]
+    Hub {
+        state: Shared.new_mutex<State>(move state)
+        bells: Shared.new<Bells>(Bells { all: [std.sync.Semaphore.new(0) for _ in 0..count] })
+    }
+}
+
+pub fn Hub.release(move h: Hub) {
+    let Hub { state, bells } = move h
+    Shared.release_mutex(move state)
+    Shared.release(move bells)
+}
+
+fn Hub.ring(h: Hub, bells: Vec<u64>) {
+    if bells.len() > 0 { Shared.with(h.bells, { b => for i in bells { b.all[i].release(1) } }) }
+}
+
+/// Wakes everyone whom something new concerns. A nap does this first, so only a thread that goes on
+/// with something else has to.
+fn Hub.tell(h: Hub) { h.ring(Shared.with_mutex(h.state, { mut s => s.signals.to_wake() })) }
+
+/// Waits until something happens that the caller had not `seen` when it last looked, at most `ns`.
+fn Hub.nap(h: Hub, topic: Topic, seen: u64, ns: u64) needs { std.sys.Clock } {
+    let (bell, others, missed) = Shared.with_mutex(h.state, { mut s =>
+        // First, so that this thread does not wake itself.
+        let others = s.signals.to_wake()
+        (s.signals.lie_down(topic, seen), move others, s.signals.count(topic) != seen)
+    })
+    h.ring(others)
+    if bell is .Some(i) {
+        let _ = Shared.with(h.bells, { b => b.all[i].acquire_timeout(1, std.time.nanos(ns)) })
+        Shared.with_mutex(h.state, { mut s => s.signals.get_up(topic, i) })
+    } else if !missed { std.sys.Clock.sleep(std.time.nanos(std.num.min(ns, 1_000_000))) }
+}

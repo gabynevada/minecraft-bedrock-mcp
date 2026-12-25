@@ -78,7 +78,7 @@ fn State.has_goals(s: State) -> bool { s.goals.records.any({ r => r.runs || r.ha
 
 /// Pursues goals and plays embodied runs until `closing` is set, which must not happen before every
 /// call has ended. All of them have stopped then. `turns` says who may ask the service next, whatever it is asked for.
-fn run_goals(hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, closing: Atomic<bool>)
+fn run_goals(hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, closing: Atomic<bool>)
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
 {
     scope {
@@ -89,7 +89,7 @@ fn run_goals(hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns:
             let (now, wall) = (std.sys.Clock.now(), goal_wall())
             let done: Vec<u64> = []
             let busy = false
-            let due = Shared.with_mutex(hub, { mut s =>
+            let due = Shared.with_mutex(hub.state, { mut s =>
                 let due = s.tend_goals(now, wall)
                 due.append_copy(s.due_runs())
                 done = std.mem.replace(mut s.goals.done, [])
@@ -180,14 +180,14 @@ fn error_message(error: str) -> str {
 }
 
 /// Pursues a goal until it ends or is halted, frees its player and says how it went.
-fn run_goal(hub: Shared<Mutex<State>>, serial: u64, job: u64, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+fn run_goal(hub: Hub, serial: u64, job: u64, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
     let key = fresh_bytes(hub)
-    let found = Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { Option.Some(s.goals.records[i].clone()) } else { Option<GoalRecord>.None } })
+    let found = Shared.with_mutex(hub.state, { s => if s.goal_at(serial) is .Some(i) { Option.Some(s.goals.records[i].clone()) } else { Option<GoalRecord>.None } })
     if found is .Some(r) {
         let run = GoalRun.of(r, key)
         let ended: Result<bridge.goal.GoalEnd, str> = try { Result<bridge.goal.GoalEnd, str>.Ok(run.pursue(hub, service, turns)?) } catch { bridge.goal.Fault { reason } => .Err(reason) }
         if ended is .Ok(end) {
-            Shared.with_mutex(hub, { mut s =>
+            Shared.with_mutex(hub.state, { mut s =>
                 let i = s.goal_at(serial) ?? return
                 s.goals.records[i].actions = r.actions + end.actions
                 s.goals.records[i].decisions = r.decisions + end.decisions
@@ -197,7 +197,7 @@ fn run_goal(hub: Shared<Mutex<State>>, serial: u64, job: u64, service: Option<br
         // Nobody may think that the player is free before it is.
         close_controller(hub, r.caller.controller)
         let wall = goal_wall()
-        Shared.with_mutex(hub, { mut s =>
+        Shared.with_mutex(hub.state, { mut s =>
             s.close_ticket(r.looks)
             let i = s.goal_at(serial) ?? return
             s.goals.records[i].memory = run.memory.clone()
@@ -205,7 +205,7 @@ fn run_goal(hub: Shared<Mutex<State>>, serial: u64, job: u64, service: Option<br
             s.goals.records[i].settle_run(ended, wall)
         })
     }
-    Shared.with_mutex(hub, { mut s => s.goals.done.push(job) })
+    Shared.with_mutex(hub.state, { mut s => s.goals.done.push(job) })
 }
 
 /// Takes note of how a run went: an end, or the reason of a failure.
@@ -233,7 +233,7 @@ fn GoalRecord.settle_run(mut r: GoalRecord, ended: Result<bridge.goal.GoalEnd, s
 
 fn goal_end(state: str, reason: str) -> bridge.goal.GoalEnd { bridge.goal.GoalEnd { state: state.clone(), reason: reason.clone(), actions: 0, decisions: 0, input_tokens: 0.0, elapsed_ms: 0.0 } }
 
-fn GoalRun.pursue(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) -> bridge.goal.GoalEnd
+fn GoalRun.pursue(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) -> bridge.goal.GoalEnd
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     if run.actions >= run.start.limits.max_actions || goal_wall() >= run.expires_at { return goal_end("limit", CONTROL_LIMIT) }
@@ -246,7 +246,7 @@ fn GoalRun.pursue(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<b
 
 /// Whether the goal was halted, or the bridge stops. Once its time is over, this waits for the halt,
 /// so that such a goal always ends in the same way.
-fn GoalRun.is_halted(run: GoalRun, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
+fn GoalRun.is_halted(run: GoalRun, hub: Hub) -> bool needs { std.sys.Clock } {
     let wall = goal_wall()
     loop {
         if is_goal_ticket_over(hub, run.looks) { return true }
@@ -257,7 +257,7 @@ fn GoalRun.is_halted(run: GoalRun, hub: Shared<Mutex<State>>) -> bool needs { st
 }
 
 /// Sleeps, but not longer than the goal goes on.
-fn GoalRun.sleep(run: GoalRun, hub: Shared<Mutex<State>>, ms: f64) needs { std.sys.Clock } {
+fn GoalRun.sleep(run: GoalRun, hub: Hub, ms: f64) needs { std.sys.Clock } {
     if ms <= 0.0 { return }
     let until = std.sys.Clock.now() + (ms * 1.0e6).to_u64()
     loop {
@@ -268,7 +268,7 @@ fn GoalRun.sleep(run: GoalRun, hub: Shared<Mutex<State>>, ms: f64) needs { std.s
 }
 
 /// Waits until something happens to the player that the last look did not see, but not long.
-fn GoalRun.wait_for_news(run: GoalRun, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+fn GoalRun.wait_for_news(run: GoalRun, hub: Hub) needs { std.sys.Clock } {
     let left = std.f64.min(1000.0, std.f64.max(0.0, run.expires_at - goal_wall()))
     wait_for_change(hub, run.looker, run.agent, run.seen, left.to_u64(), "")
 }
@@ -279,7 +279,7 @@ fn GoalRun.wait_for_news(run: GoalRun, hub: Shared<Mutex<State>>) needs { std.sy
 struct GoalSight { view: bridge.goal.Observation, raw: str }
 
 /// Looks through the player's eyes until `ticket` ends. Fails with a reason that may be shown.
-fn GoalRun.look(mut run: GoalRun, hub: Shared<Mutex<State>>, profile: str, ticket: u64) -> GoalSight needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.look(mut run: GoalRun, hub: Hub, profile: str, ticket: u64) -> GoalSight needs { std.sys.Clock } fails { bridge.goal.Fault } {
     // A hit since the last look needs all details at once, and a second look would come late.
     let hit = profile == "escort" && last_change(hub, run.looker, run.agent, true) > run.seen
     run.seen = last_change(hub, run.looker, run.agent, false)
@@ -306,7 +306,7 @@ fn GoalSight.part(g: GoalSight, path: [str]) -> Option<str> {
 /// Runs an action and waits for its end. Fails when nobody knows what became of it. A goal that is
 /// halted still waits, even while the bridge stops, because the player must not be given away in the
 /// middle.
-fn GoalRun.act(run: GoalRun, hub: Shared<Mutex<State>>, order: bridge.goal.Order) -> bridge.goal.Receipt needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.act(run: GoalRun, hub: Hub, order: bridge.goal.Order) -> bridge.goal.Receipt needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let lost = "ACTION_UNAVAILABLE"
     let input = Fields {}
     input.merge(order.json()) ?? fail goal_fault(lost)
@@ -320,8 +320,8 @@ fn GoalRun.act(run: GoalRun, hub: Shared<Mutex<State>>, order: bridge.goal.Order
 // ── The decision service ───────────────────────────────────────────────────
 
 /// Counts a request that the goal wants to make, if its budget allows one.
-fn GoalRun.count_attempt(run: GoalRun, hub: Shared<Mutex<State>>) fails { bridge.goal.Fault } {
-    let allowed = Shared.with_mutex(hub, { mut s =>
+fn GoalRun.count_attempt(run: GoalRun, hub: Hub) fails { bridge.goal.Fault } {
+    let allowed = Shared.with_mutex(hub.state, { mut s =>
         let i = s.goal_at(run.serial) ?? return false
         let is_fine = try { s.goals.records[i].budget.attempt()?; true } catch { bridge.goal.Fault { .. } => false }
         if !is_fine { s.goals.records[i].reason = MODEL_CALL_LIMIT }
@@ -331,8 +331,8 @@ fn GoalRun.count_attempt(run: GoalRun, hub: Shared<Mutex<State>>) fails { bridge
 }
 
 /// Counts a request right before it is sent, and says whether the budget allows it.
-fn count_dispatch(hub: Shared<Mutex<State>>, serial: u64) -> bool {
-    Shared.with_mutex(hub, { mut s =>
+fn count_dispatch(hub: Hub, serial: u64) -> bool {
+    Shared.with_mutex(hub.state, { mut s =>
         let i = s.goal_at(serial) ?? return false
         let is_fine = try { s.goals.records[i].budget.dispatch()?; true } catch { bridge.goal.Fault { .. } => false }
         if !is_fine { s.goals.records[i].reason = MODEL_CALL_LIMIT }
@@ -340,7 +340,7 @@ fn count_dispatch(hub: Shared<Mutex<State>>, serial: u64) -> bool {
     })
 }
 
-fn is_goal_ticket_over(hub: Shared<Mutex<State>>, ticket: u64) -> bool { Shared.with_mutex(hub, { s => s.stopping || s.is_over(ticket) }) }
+fn is_goal_ticket_over(hub: Hub, ticket: u64) -> bool { Shared.with_mutex(hub.state, { s => s.stopping || s.is_over(ticket) }) }
 
 // ── Follow, farm and retreat ───────────────────────────────────────────────
 
@@ -364,15 +364,15 @@ fn SimpleRun.end(w: SimpleRun, state: str, reason: str) -> bridge.goal.GoalEnd {
     bridge.goal.GoalEnd { state: state.clone(), reason: reason.clone(), actions: w.actions, decisions: w.decisions, input_tokens: w.input_tokens, elapsed_ms: 0.0 }
 }
 
-fn SimpleRun.is_closed(w: SimpleRun, hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } { goal_wall() >= w.ends_at || is_goal_ticket_over(hub, w.window) }
+fn SimpleRun.is_closed(w: SimpleRun, hub: Hub) -> bool needs { std.sys.Clock } { goal_wall() >= w.ends_at || is_goal_ticket_over(hub, w.window) }
 
-fn GoalRun.pursue_simple(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, goal: bridge.goal.SimpleGoal) -> bridge.goal.GoalEnd
+fn GoalRun.pursue_simple(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, goal: bridge.goal.SimpleGoal) -> bridge.goal.GoalEnd
     needs { http.Client, std.sys.Clock, std.tasks.Tasks }
 {
     let wall = goal_wall()
     let ms = std.f64.max(100.0, run.expires_at - wall)
     let until = std.sys.Clock.now() + (ms * 1.0e6).to_u64()
-    let window = Shared.with_mutex(hub, { mut s => s.open_timed_ticket(run.looks, until) })
+    let window = Shared.with_mutex(hub.state, { mut s => s.open_timed_ticket(run.looks, until) })
     let w = SimpleRun { goal: goal.clone(), window, ends_at: wall + ms }
     let most = run.start.limits.max_actions - run.actions
     let end = try {
@@ -388,13 +388,13 @@ fn GoalRun.pursue_simple(mut run: GoalRun, hub: Shared<Mutex<State>>, service: O
         let stop = bridge.goal.Order { action: "stop", request_id: run.ids.next(), wait_ms: LAST_STOP_MS }
         let _ = try { run.act(hub, stop)?.action_id } catch { bridge.goal.Fault { reason } => reason }
     }
-    Shared.with_mutex(hub, { mut s => s.close_ticket(window) })
+    Shared.with_mutex(hub.state, { mut s => s.close_ticket(window) })
     end
 }
 
 /// Shows the counters and the phase of a simple goal.
-fn GoalRun.show_simple(run: GoalRun, hub: Shared<Mutex<State>>, w: SimpleRun, phase: str) {
-    Shared.with_mutex(hub, { mut s =>
+fn GoalRun.show_simple(run: GoalRun, hub: Hub, w: SimpleRun, phase: str) {
+    Shared.with_mutex(hub.state, { mut s =>
         let i = s.goal_at(run.serial) ?? return
         s.goals.records[i].actions = run.actions + w.actions
         s.goals.records[i].decisions = run.decisions + w.decisions
@@ -404,7 +404,7 @@ fn GoalRun.show_simple(run: GoalRun, hub: Shared<Mutex<State>>, w: SimpleRun, ph
 }
 
 /// Looks once, decides and acts. Returns nothing while the goal goes on.
-fn GoalRun.simple_step(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut w: SimpleRun) -> Option<bridge.goal.GoalEnd>
+fn GoalRun.simple_step(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut w: SimpleRun) -> Option<bridge.goal.GoalEnd>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let begun = bridge.goal.now().mono
@@ -452,7 +452,7 @@ fn GoalRun.simple_step(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Opt
 }
 
 /// Lets rules choose, or else the service.
-fn GoalRun.decide_simple(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, w: SimpleRun, chosen: bridge.goal.Conducted, v: bridge.goal.Observation, memory: bridge.goal.Memory, begun: f64) -> bridge.goal.Decision
+fn GoalRun.decide_simple(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, w: SimpleRun, chosen: bridge.goal.Conducted, v: bridge.goal.Observation, memory: bridge.goal.Memory, begun: f64) -> bridge.goal.Decision
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     if bridge.goal.ruled_decision(run.start.decision, chosen.plan.choices, service is .Some(_)) is .Some(ruled) { return ruled.clone() }
@@ -469,9 +469,9 @@ fn GoalRun.decide_simple(mut run: GoalRun, hub: Shared<Mutex<State>>, service: O
 
 /// Shows the progress of a fight, and the counters if it has reported any. The run holds what earlier
 /// sessions did.
-fn GoalRun.show(run: GoalRun, hub: Shared<Mutex<State>>, p: bridge.goal.Progress, reported: Option<bridge.goal.Reported>) {
+fn GoalRun.show(run: GoalRun, hub: Hub, p: bridge.goal.Progress, reported: Option<bridge.goal.Reported>) {
     let detail = p.json()
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         let i = s.goal_at(run.serial) ?? return
         s.goals.records[i].detail = detail
         let r = reported.clone() ?? return
@@ -484,7 +484,7 @@ fn GoalRun.show(run: GoalRun, hub: Shared<Mutex<State>>, p: bridge.goal.Progress
 
 /// Runs sessions of a fight: one, or for a persistent goal another one after every failure that time
 /// may mend.
-fn GoalRun.sessions(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) -> bridge.goal.GoalEnd
+fn GoalRun.sessions(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) -> bridge.goal.GoalEnd
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let persistent = is_persistent(run.start.goal)
@@ -501,7 +501,7 @@ fn GoalRun.sessions(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option
         run.actions += end.actions
         run.decisions += end.decisions
         run.input_tokens += end.input_tokens
-        let is_spent = Shared.with_mutex(hub, { s => if s.goal_at(run.serial) is .Some(i) { s.goals.records[i].budget.is_spent } else { true } })
+        let is_spent = Shared.with_mutex(hub.state, { s => if s.goal_at(run.serial) is .Some(i) { s.goals.records[i].budget.is_spent } else { true } })
         let is_final = !persistent || end.state != "needs_plan" || bridge.goal.needs_intervention(end.reason) || is_spent || run.is_halted(hub)
             || goal_wall() >= run.expires_at || run.actions >= run.start.limits.max_actions
         if is_final {
@@ -525,7 +525,7 @@ fn note_guardian(mut p: bridge.goal.Progress, change: (mut Fields) -> ()) {
 fn count_member(mut f: Fields, name: str) { f.set(name, json_number((number_in(f.json(), name) ?? 0.0) + 1.0)) }
 
 /// Takes note that a persistent goal starts over.
-fn GoalRun.recover(mut run: GoalRun, hub: Shared<Mutex<State>>, reason: str) needs { std.sys.Clock } {
+fn GoalRun.recover(mut run: GoalRun, hub: Hub, reason: str) needs { std.sys.Clock } {
     let wall = goal_wall()
     let p = std.mem.replace(mut run.memory.progress, .None) ?? bridge.goal.Progress.new(.Protect)
     note_guardian(mut p, { mut g =>
@@ -538,7 +538,7 @@ fn GoalRun.recover(mut run: GoalRun, hub: Shared<Mutex<State>>, reason: str) nee
     p.set_text("coverage", "impaired")
     let detail = p.json()
     run.memory.progress = .Some(move p)
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         let i = s.goal_at(run.serial) ?? return
         s.goals.records[i].detail = detail
         s.goals.records[i].phase = "recovering"
@@ -546,7 +546,7 @@ fn GoalRun.recover(mut run: GoalRun, hub: Shared<Mutex<State>>, reason: str) nee
 }
 
 /// One session of a fight. The pack knows the order for as long as it lasts.
-fn GoalRun.session(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) -> bridge.goal.GoalEnd
+fn GoalRun.session(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>) -> bridge.goal.GoalEnd
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let goal = run.start.goal.clone()
@@ -565,7 +565,7 @@ fn GoalRun.session(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<
 }
 
 /// Gives the pack a standing order and returns its answer.
-fn GoalRun.assign(run: GoalRun, hub: Shared<Mutex<State>>, fight: bridge.goal.Fight, config: str) -> str needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.assign(run: GoalRun, hub: Hub, fight: bridge.goal.Fight, config: str) -> str needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let result = agent_assign(hub, run.actor, run.agent, order_op(fight), config) catch { AgentLost { error, .. } => fail goal_fault(error_message(error)) }
     if !result.success { fail goal_fault(result.message) }
     result.data
@@ -573,12 +573,12 @@ fn GoalRun.assign(run: GoalRun, hub: Shared<Mutex<State>>, fight: bridge.goal.Fi
 
 /// Ends the standing order after a session. A pack that is away cannot answer, but the order expires
 /// there by itself, and what the session did must not be lost.
-fn GoalRun.revoke(run: GoalRun, hub: Shared<Mutex<State>>, fight: bridge.goal.Fight) needs { std.sys.Clock } {
+fn GoalRun.revoke(run: GoalRun, hub: Hub, fight: bridge.goal.Fight) needs { std.sys.Clock } {
     let _ = try { agent_assign(hub, run.actor, run.agent, order_op(fight), "null")?.success } catch { AgentLost { .. } => false }
 }
 
 /// Brings a persistent goal's player back into the world, alive and equipped.
-fn GoalRun.prepare(mut run: GoalRun, hub: Shared<Mutex<State>>, chest: Option<bridge.render.Vec3>, mut p: bridge.goal.Progress) needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.prepare(mut run: GoalRun, hub: Hub, chest: Option<bridge.render.Vec3>, mut p: bridge.goal.Progress) needs { std.sys.Clock } fails { bridge.goal.Fault } {
     if p.get("guardian") is .None { p.set("guardian", FRESH_GUARDIAN) }
     run.show(hub, p, .None)
     let selector = selector_of("agent_id", run.agent)
@@ -591,7 +591,7 @@ fn GoalRun.prepare(mut run: GoalRun, hub: Shared<Mutex<State>>, chest: Option<br
     let c = std.json.Cursor.new(state.data)
     if !state.success || (text_member(c, "player_name") ?? "").len() == 0 { fail goal_fault(state.message) }
     run.generation = text_member(c, "generation") ?? ""
-    Shared.with_mutex(hub, { mut s => if s.goal_at(run.serial) is .Some(i) { s.goals.records[i].generation = run.generation.clone() } })
+    Shared.with_mutex(hub.state, { mut s => if s.goal_at(run.serial) is .Some(i) { s.goals.records[i].generation = run.generation.clone() } })
     let place = chest ?? return
     if woke.len() == 0 {
         let next = number_in(p.get("guardian") ?? "{}", "next_resupply_at") ?? 0.0
@@ -619,7 +619,7 @@ fn GoalRun.prepare(mut run: GoalRun, hub: Shared<Mutex<State>>, chest: Option<br
 }
 
 /// Takes what the player needs from a chest, and returns the list of it as JSON.
-fn GoalRun.visit_chest(mut run: GoalRun, hub: Shared<Mutex<State>>, place: bridge.render.Vec3) -> str needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.visit_chest(mut run: GoalRun, hub: Hub, place: bridge.render.Vec3) -> str needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let input = Fields {}
     input.set_str("action", "behavior")
     input.set_str("agent_id", run.agent)
@@ -643,15 +643,15 @@ fn GoalRun.visit_chest(mut run: GoalRun, hub: Shared<Mutex<State>>, place: bridg
 // ── The steps of a fight ───────────────────────────────────────────────────
 
 /// Looks until it works, as often and as long as `Tactics` allows.
-fn GoalRun.look_well(mut run: GoalRun, hub: Shared<Mutex<State>>, mut t: bridge.goal.Tactics, profile: str) -> GoalSight needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.look_well(mut run: GoalRun, hub: Hub, mut t: bridge.goal.Tactics, profile: str) -> GoalSight needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let r = bridge.goal.Reading { profile: profile.clone() }
     loop {
         let ms = t.begin_reading(mut r, run.is_halted(hub), bridge.goal.now())?
         run.show(hub, t.progress, t.reported)
         let until = std.sys.Clock.now() + (ms * 1.0e6).to_u64()
-        let ticket = Shared.with_mutex(hub, { mut s => s.open_timed_ticket(run.looks, until) })
+        let ticket = Shared.with_mutex(hub.state, { mut s => s.open_timed_ticket(run.looks, until) })
         let got = try { Result<GoalSight, str>.Ok(run.look(hub, profile, ticket)?) } catch { bridge.goal.Fault { reason } => .Err(reason) }
-        let is_late = Shared.with_mutex(hub, { mut s =>
+        let is_late = Shared.with_mutex(hub.state, { mut s =>
             let late = s.is_over(ticket)
             s.close_ticket(ticket)
             late
@@ -668,7 +668,7 @@ fn GoalRun.look_well(mut run: GoalRun, hub: Shared<Mutex<State>>, mut t: bridge.
 }
 
 /// Sends an order and takes its receipt. Says whether it completed.
-fn GoalRun.carry_out(mut run: GoalRun, hub: Shared<Mutex<State>>, mut t: bridge.goal.Tactics, order: bridge.goal.Order, v: bridge.goal.Observation) -> bool needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.carry_out(mut run: GoalRun, hub: Hub, mut t: bridge.goal.Tactics, order: bridge.goal.Order, v: bridge.goal.Observation) -> bool needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let sent = t.send(order, v, run.is_halted(hub), bridge.goal.now())? ?? return false
     run.show(hub, t.progress, t.reported)
     let receipt = run.act(hub, sent.order) catch {
@@ -681,7 +681,7 @@ fn GoalRun.carry_out(mut run: GoalRun, hub: Shared<Mutex<State>>, mut t: bridge.
 }
 
 /// Asks the service about a plan, and pauses before the goal may ask again.
-fn GoalRun.ask_service(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut t: bridge.goal.Tactics, plan: bridge.goal.Plan, state: str, context: bridge.goal.DecisionContext) -> bridge.goal.Decided
+fn GoalRun.ask_service(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut t: bridge.goal.Tactics, plan: bridge.goal.Plan, state: str, context: bridge.goal.DecisionContext) -> bridge.goal.Decided
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let asked = t.begin_decision(plan.questions.len(), bridge.goal.now())
@@ -708,7 +708,7 @@ fn GoalRun.ask_service(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Opt
 enum Landing { Fine, Again, Over(bridge.goal.GoalEnd) }
 
 /// Waits a moment for the ground when a knock leaves nothing to do. That must not last long.
-fn GoalRun.wait_for_landing(run: GoalRun, hub: Shared<Mutex<State>>, mut t: bridge.goal.Tactics, v: bridge.goal.Observation, is_stuck: bool) -> Landing needs { std.sys.Clock } {
+fn GoalRun.wait_for_landing(run: GoalRun, hub: Hub, mut t: bridge.goal.Tactics, v: bridge.goal.Observation, is_stuck: bool) -> Landing needs { std.sys.Clock } {
     if v.on_ground == .Some(true) { t.progress.drop("landing_recovery") }
     let at = bridge.goal.now()
     if t.progress.landing_recovery is .Some(r) {

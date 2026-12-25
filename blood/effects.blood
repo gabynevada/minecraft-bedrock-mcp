@@ -81,7 +81,7 @@ fn EffectCall.outcome(c: EffectCall, got: Answer, now: i64) -> Outcome fails { s
     done(message, data)
 }
 
-fn effects(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn effects(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     let c = EffectCall.read(args)?

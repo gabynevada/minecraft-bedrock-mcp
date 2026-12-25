@@ -31,7 +31,7 @@ struct ReadPool {
 
 fn ReadPool.enter(mut p: ReadPool, ticket: u64, owner: str, cost: u64) {
     if !p.turns.contains(owner) { p.turns.push(owner.clone()) }
-    p.waiting.push(PoolWaiter { ticket, owner: owner.clone(), cost, since_ns: std.perf.now_ns() })
+    p.waiting.push(PoolWaiter { ticket, owner: owner.clone(), cost, since_ns: measured_ns() })
     p.admit()
 }
 
@@ -42,7 +42,7 @@ fn ReadPool.admit(mut p: ReadPool) {
         if p.waiting[i].cost > p.free { return }
         let .Some(next) = p.waiting.try_remove(i) else { return }
         p.free -= next.cost
-        p.wait_ms.add((std.perf.now_ns() - next.since_ns).to_f64() / 1.0e6)
+        p.wait_ms.add((measured_ns() - next.since_ns).to_f64() / 1.0e6)
         p.held.push((next.ticket, next.cost))
         p.turns.drop_front(1)
         if p.waiting.any({ w => w.owner == owner }) { p.turns.push(owner) }
@@ -70,9 +70,9 @@ fn ReadPool.leave(mut p: ReadPool, ticket: u64) {
 struct ScanRoom { ticket: u64, small: bool }
 
 /// Waits for room for `cells`, which [[ScanRoom.leave]] gives back.
-fn enter_scan(hub: Shared<Mutex<State>>, epoch: u64, cells: u64) -> ScanRoom needs { std.sys.Clock } fails { WorldChanged } {
+fn enter_scan(hub: Hub, epoch: u64, cells: u64) -> ScanRoom needs { std.sys.Clock } fails { WorldChanged } {
     let small = cells <= SMALL_SCAN
-    let ticket = Shared.with_mutex(hub, { mut s =>
+    let ticket = Shared.with_mutex(hub.state, { mut s =>
         s.next_id += 1
         let owner = s.this_controller()
         let ticket = s.next_id
@@ -83,18 +83,22 @@ fn enter_scan(hub: Shared<Mutex<State>>, epoch: u64, cells: u64) -> ScanRoom nee
     errdefer room.leave(hub)
     loop {
         let now = std.sys.Clock.now()
-        let admitted = Shared.with_mutex(hub, { mut s =>
+        let (admitted, seen) = Shared.with_mutex(hub.state, { mut s =>
             s.expire(now)
             if s.epoch != epoch || s.stopping || s.is_abandoned() { fail WorldChanged {} }
-            if small { s.small_scans.has(ticket) } else { s.large_scans.has(ticket) }
+            (if small { s.small_scans.has(ticket) } else { s.large_scans.has(ticket) }, s.signals.news.count)
         })
         if admitted { return room }
-        std.sys.Clock.sleep(std.time.millis(1))
+        hub.nap(.News, seen, NAP_NS)
     }
 }
 
-fn ScanRoom.leave(r: ScanRoom, hub: Shared<Mutex<State>>) {
-    Shared.with_mutex(hub, { mut s => if r.small { s.small_scans.leave(r.ticket) } else { s.large_scans.leave(r.ticket) } })
+fn ScanRoom.leave(r: ScanRoom, hub: Hub) {
+    Shared.with_mutex(hub.state, { mut s =>
+        if r.small { s.small_scans.leave(r.ticket) } else { s.large_scans.leave(r.ticket) }
+        s.signals.news.count += 1
+    })
+    hub.tell()
 }
 
 // ── Sending ────────────────────────────────────────────────────────────────
@@ -185,6 +189,7 @@ fn State.release_permits(mut s: State, tickets: Vec<u64>, now: u64) {
     for ticket in tickets { if !held.contains(ticket) { s.permits.leave(ticket) } }
     for ticket in held { s.permits.leave(ticket) }
     s.send_admitted(now)
+    s.signals.news.count += 1
 }
 
 /// A read under way, or the requests that take its place.
@@ -256,7 +261,7 @@ fn State.advance(mut s: State, mut flights: Vec<Flight>, now: u64) -> (u64, Vec<
 /// `rolling`, a new read leaves whenever one is done, and one that still waits for a permit after a
 /// failure is not sent; otherwise a whole window leaves at a time. Returns how many tasks left and
 /// whether every end allowed more.
-fn send_reads(hub: Shared<Mutex<State>>, epoch: u64, reads: [Request], rolling: bool, take: (u64, u64, Landed) -> Verdict) -> (u64, bool)
+fn send_reads(hub: Hub, epoch: u64, reads: [Request], rolling: bool, take: (u64, u64, Landed) -> Verdict) -> (u64, bool)
     needs { std.sys.Clock } fails { WorldChanged }
 {
     let next: u64 = 0
@@ -270,7 +275,7 @@ fn send_reads(hub: Shared<Mutex<State>>, epoch: u64, reads: [Request], rolling: 
                 let slot: u64 = 0
                 while flights.any({ f => f.slot == slot }) { slot += 1 }
                 let now = std.sys.Clock.now()
-                let ticket = Shared.with_mutex(hub, { mut s => s.request_read(reads[next], now) })
+                let ticket = Shared.with_mutex(hub.state, { mut s => s.request_read(reads[next], now) })
                 flights.push(Flight { slot, read: next, ticket })
                 next += 1
             }
@@ -278,10 +283,11 @@ fn send_reads(hub: Shared<Mutex<State>>, epoch: u64, reads: [Request], rolling: 
         if flights.len() == 0 { return (sent, more) }
         let now = std.sys.Clock.now()
         // All under one lock: answers that arrived together count together.
-        let (left, landed) = Shared.with_mutex(hub, { mut s =>
+        let (left, landed, seen) = Shared.with_mutex(hub.state, { mut s =>
             s.expire(now)
             if s.epoch != epoch || s.is_abandoned() { fail WorldChanged {} }
-            s.advance(mut flights, now)?
+            let (left, landed) = s.advance(mut flights, now)?
+            (left, landed, s.signals.news.count)
         })
         sent += left
         let done: Vec<u64> = []
@@ -292,21 +298,21 @@ fn send_reads(hub: Shared<Mutex<State>>, epoch: u64, reads: [Request], rolling: 
                 .Stop => {
                     more = false
                     flight.todo = []
-                    if rolling { Shared.with_mutex(hub, { mut s => s.give_up_waiting(flights) }) }
+                    if rolling { Shared.with_mutex(hub.state, { mut s => s.give_up_waiting(flights) }) }
                 },
                 .Again(instead) => flight.todo = instead.clone(),
             }
             if flight.todo.len() > 0 { flights.push(move flight) } else { done.push(flight.ticket) }
         }
         // Together, so that the next poll finds all that may leave now.
-        if done.len() > 0 { Shared.with_mutex(hub, { mut s => s.release_permits(done, now) }) }
-        if left == 0 && landed.len() == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        if done.len() > 0 { Shared.with_mutex(hub.state, { mut s => s.release_permits(done, now) }) }
+        if left == 0 && landed.len() == 0 { hub.nap(.News, seen, NAP_NS) }
     }
 }
 
-fn drop_flights(hub: Shared<Mutex<State>>, flights: Vec<Flight>) needs { std.sys.Clock } {
+fn drop_flights(hub: Hub, flights: Vec<Flight>) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         for f in flights {
             if f.id.len() > 0 { let _ = s.forget(f.id) }
             // It may have left without this call having noticed.
@@ -377,26 +383,31 @@ fn State.leave_read(mut s: State, i: u64) {
 }
 
 /// [[observe]] for a structure that is only read out, which equal calls at the same time share.
-fn observe_shared(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { Halted } {
+fn observe_shared(hub: Hub, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { Halted } {
     bounds.check_size()?
-    if !Shared.with_mutex(hub, { s => s.features.regions && s.this_call() is .Some(_) }) { return observe(hub, bounds)? }
-    let (id, leads) = Shared.with_mutex(hub, { mut s => s.join_read(bounds) })
+    if !Shared.with_mutex(hub.state, { s => s.features.regions && s.this_call() is .Some(_) }) { return observe(hub, bounds)? }
+    let (id, leads) = Shared.with_mutex(hub.state, { mut s => s.join_read(bounds) })
     if leads {
         let result = try { Result<Observation, str>.Ok(observe(hub, bounds)?) } catch { Halted { why } => .Err(why) }
-        Shared.with_mutex(hub, { mut s => s.finish_read(id, result) })
+        Shared.with_mutex(hub.state, { mut s =>
+            s.finish_read(id, result)
+            s.signals.news.count += 1
+        })
+        hub.tell()
         match move result {
             .Ok(seen) => return seen,
             .Err(why) => fail Halted { why },
         }
     }
     loop {
-        let (found, gone) = Shared.with_mutex(hub, { mut s =>
+        let (found, gone, seen) = Shared.with_mutex(hub.state, { mut s =>
+            let seen = s.signals.news.count
             if s.is_abandoned() {
                 s.quit_read(id)
                 if s.reads.find_index({ r => r.id == id }) is .Some(i) { s.leave_read(i) }
-                return (Option<Result<Observation, str>>.None, true)
+                return (Option<Result<Observation, str>>.None, true, seen)
             }
-            (s.take_read(id), false)
+            (s.take_read(id), false, seen)
         })
         if gone { fail Halted { why: CALLER_GONE } }
         if found is .Some(result) {
@@ -405,6 +416,6 @@ fn observe_shared(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation need
                 .Err(why) => fail Halted { why: why.clone() },
             }
         }
-        std.sys.Clock.sleep(std.time.millis(1))
+        hub.nap(.News, seen, NAP_NS)
     }
 }

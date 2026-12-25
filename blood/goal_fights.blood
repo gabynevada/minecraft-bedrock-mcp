@@ -42,7 +42,7 @@ struct Guarding {
     has_gap: bool = false
 }
 
-fn GoalRun.protect_session(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, goal: bridge.goal.ProtectGoal, mut p: bridge.goal.Progress) -> bridge.goal.GoalEnd
+fn GoalRun.protect_session(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, goal: bridge.goal.ProtectGoal, mut p: bridge.goal.Progress) -> bridge.goal.GoalEnd
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     if goal.persistent { run.prepare(hub, goal.resupply, mut p)? }
@@ -68,7 +68,7 @@ fn GoalRun.protect_session(mut run: GoalRun, hub: Shared<Mutex<State>>, service:
     end
 }
 
-fn GoalRun.guard_look(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guarding, profile: str) -> bridge.goal.Observation needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.guard_look(mut run: GoalRun, hub: Hub, mut g: Guarding, profile: str) -> bridge.goal.Observation needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let sight = run.look_well(hub, mut g.t, profile)?
     let v = sight.view.clone()
     if profile == "combat" || v.profile == "combat" { g.full_look_at = goal_wall() }
@@ -90,7 +90,7 @@ fn Guarding.calm_down(mut g: Guarding) {
     g.t.progress.drop("combat_recovery")
 }
 
-fn GoalRun.escort_on(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guarding, v: bridge.goal.Observation) needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.escort_on(mut run: GoalRun, hub: Hub, mut g: Guarding, v: bridge.goal.Observation) needs { std.sys.Clock } fails { bridge.goal.Fault } {
     g.t.progress.add("routine_decisions", 1.0)
     let order = bridge.goal.Order {
         action: "behavior"
@@ -106,7 +106,7 @@ fn Guarding.is_moving(g: Guarding, v: bridge.goal.Observation) -> bool {
 }
 
 /// Keeps the escort going, says how it goes and waits for news.
-fn GoalRun.keep_escort(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guarding, v: bridge.goal.Observation, watches: bool) needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.keep_escort(mut run: GoalRun, hub: Hub, mut g: Guarding, v: bridge.goal.Observation, watches: bool) needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let way = v.me.navigation.clone()
     let expires = if way is .Some(n) { n.expires_tick ?? 0.0 } else { 0.0 }
     if !g.is_moving(v) || expires - v.tick <= RENEW_ESCORT_TICKS { run.escort_on(hub, mut g, v)? }
@@ -124,7 +124,7 @@ fn Guarding.wants_chest(g: Guarding, v: bridge.goal.Observation, wall: f64) -> b
 }
 
 /// One step of protecting. Returns nothing while the goal goes on.
-fn GoalRun.guard_step(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut g: Guarding) -> Option<bridge.goal.GoalEnd>
+fn GoalRun.guard_step(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut g: Guarding) -> Option<bridge.goal.GoalEnd>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let v = run.guard_look(hub, mut g, if g.quiet { "escort" } else { "combat" })?
@@ -213,7 +213,7 @@ fn is_ward_in_danger(v: bridge.goal.Observation) -> bool {
 
 /// Looks for a ward that was attacked a moment ago. The pack turns the head by itself, so the player
 /// only walks now and then, to where the ward was last seen.
-fn GoalRun.seek_ward(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guarding, v: bridge.goal.Observation) -> Option<bridge.goal.GoalEnd> needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.seek_ward(mut run: GoalRun, hub: Hub, mut g: Guarding, v: bridge.goal.Observation) -> Option<bridge.goal.GoalEnd> needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let wall = goal_wall()
     if g.lost_at == 0.0 { g.lost_at = wall }
     g.t.report("search")
@@ -234,7 +234,7 @@ fn GoalRun.seek_ward(mut run: GoalRun, hub: Shared<Mutex<State>>, mut g: Guardin
 }
 
 /// Lets the service choose, looks again if that took long, and does what was chosen.
-fn GoalRun.guard_by_choice(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut g: Guarding, seen: bridge.goal.Observation, plan: bridge.goal.Plan, at: bridge.goal.Moment, check_in: bool) -> Option<bridge.goal.GoalEnd>
+fn GoalRun.guard_by_choice(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut g: Guarding, seen: bridge.goal.Observation, plan: bridge.goal.Plan, at: bridge.goal.Moment, check_in: bool) -> Option<bridge.goal.GoalEnd>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let v = seen.clone()
@@ -331,7 +331,7 @@ fn names_in(json: str) -> Vec<str> { std.json.decode<Vec<str>>(json) ?? [] }
 
 fn hunt_end(goal: bridge.goal.HuntGoal) -> str { if goal.until == "first_kill" { "FIRST_KILL" } else { "ALL_KILLED" } }
 
-fn GoalRun.hunt_session(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, goal: bridge.goal.HuntGoal, mut p: bridge.goal.Progress) -> bridge.goal.GoalEnd
+fn GoalRun.hunt_session(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, goal: bridge.goal.HuntGoal, mut p: bridge.goal.Progress) -> bridge.goal.GoalEnd
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let killed = names_in(p.get("killed") ?? "[]")
@@ -355,7 +355,7 @@ fn GoalRun.hunt_session(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Op
     end
 }
 
-fn GoalRun.hunt_look(mut run: GoalRun, hub: Shared<Mutex<State>>, mut h: Hunting) -> bridge.goal.Observation needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.hunt_look(mut run: GoalRun, hub: Hub, mut h: Hunting) -> bridge.goal.Observation needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let sight = run.look_well(hub, mut h.t, "combat")?
     let v = sight.view.clone()
     let .Some(now) = v.hunt else { fail goal_fault("HUNT_UNAVAILABLE") }
@@ -394,7 +394,7 @@ fn Hunting.pursued(mut h: Hunting, choice: bridge.goal.Choice, completed: bool) 
 }
 
 /// One step of hunting. Returns nothing while the goal goes on.
-fn GoalRun.hunt_step(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut h: Hunting) -> Option<bridge.goal.GoalEnd>
+fn GoalRun.hunt_step(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut h: Hunting) -> Option<bridge.goal.GoalEnd>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let v = run.hunt_look(hub, mut h)?
@@ -427,7 +427,7 @@ fn GoalRun.hunt_step(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Optio
 }
 
 /// Pursues, searches or heals as the rules say.
-fn GoalRun.hunt_by_rule(mut run: GoalRun, hub: Shared<Mutex<State>>, mut h: Hunting, choice: bridge.goal.Choice, v: bridge.goal.Observation) -> Option<bridge.goal.GoalEnd> needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn GoalRun.hunt_by_rule(mut run: GoalRun, hub: Hub, mut h: Hunting, choice: bridge.goal.Choice, v: bridge.goal.Observation) -> Option<bridge.goal.GoalEnd> needs { std.sys.Clock } fails { bridge.goal.Fault } {
     h.t.progress.drop("reassessment")
     h.t.progress.drop("combat_recovery")
     h.t.progress.set_text("decision_source", "routine")
@@ -455,7 +455,7 @@ fn GoalRun.hunt_by_rule(mut run: GoalRun, hub: Shared<Mutex<State>>, mut h: Hunt
 }
 
 /// Lets the service choose, looks again if that took long, and does what was chosen.
-fn GoalRun.hunt_by_choice(mut run: GoalRun, hub: Shared<Mutex<State>>, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut h: Hunting, seen: bridge.goal.Observation, plan: bridge.goal.Plan, at: bridge.goal.Moment) -> Option<bridge.goal.GoalEnd>
+fn GoalRun.hunt_by_choice(mut run: GoalRun, hub: Hub, service: Option<bridge.goal.Jev>, turns: Shared<Mutex<bridge.goal.DecisionScheduler>>, mut h: Hunting, seen: bridge.goal.Observation, plan: bridge.goal.Plan, at: bridge.goal.Moment) -> Option<bridge.goal.GoalEnd>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { bridge.goal.Fault }
 {
     let v = seen.clone()

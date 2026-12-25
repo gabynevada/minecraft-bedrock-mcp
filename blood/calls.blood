@@ -81,6 +81,7 @@ fn State.close_request(mut s: State, request: u64, refused: bool, now: u64) {
         let _ = s.answered.swap_remove(i) ?? 0
     } else if s.calls.find_index({ c => c.request == request }) is .Some(i) {
         s.calls[i].gone = true
+        s.signals.news.count += 1
         s.hang_up(request)
         s.touch(s.calls[i].caller.controller.clone(), now)
         if s.calls[i].reading > 0 { s.quit_read(s.calls[i].reading) }
@@ -139,10 +140,10 @@ fn State.is_elsewhere(s: State) -> bool {
 
 /// Starts something that must end even without the client, such as removing a ticking area. Always
 /// paired with [[lower_shield]].
-fn raise_shield(hub: Shared<Mutex<State>>) {
-    Shared.with_mutex(hub, { mut s => if s.this_call() is .Some(i) { s.calls[i].shields += 1 } })
+fn raise_shield(hub: Hub) {
+    Shared.with_mutex(hub.state, { mut s => if s.this_call() is .Some(i) { s.calls[i].shields += 1 } })
 }
 
-fn lower_shield(hub: Shared<Mutex<State>>) {
-    Shared.with_mutex(hub, { mut s => if s.this_call() is .Some(i) { s.calls[i].shields -= 1 } })
+fn lower_shield(hub: Hub) {
+    Shared.with_mutex(hub.state, { mut s => if s.this_call() is .Some(i) { s.calls[i].shields -= 1 } })
 }

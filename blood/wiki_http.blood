@@ -16,7 +16,7 @@ const MAX_WIKI_REDIRECTS: u64 = 20
 /// How many questions the bridge asks at once. More have to wait.
 const WIKI_THREADS: u64 = 32
 /// How often to look for new questions.
-const WIKI_CHECK_NS: u64 = 5_000_000
+const WIKI_CHECK_NS: u64 = 50_000_000
 /// The end of many of Bun's texts, which the TypeScript bridge passes on.
 const WIKI_MORE: str = "For more information, pass `verbose: true` in the second argument to fetch()"
 const WIKI_CLOSED: str = "ECONNRESET: The socket connection was closed unexpectedly. $WIKI_MORE"
@@ -44,26 +44,27 @@ struct WikiRoute {
 // ── The tool's side ────────────────────────────────────────────────────────
 
 /// Asks for `url`. The question outlives a client that hangs up, as in the TypeScript bridge.
-fn fetch_page(hub: Shared<Mutex<State>>, url: str) -> WikiReply needs { std.sys.Clock } {
+fn fetch_page(hub: Hub, url: str) -> WikiReply needs { std.sys.Clock } {
     let until = std.sys.Clock.now() + WIKI_NS
     // The checks of a sequence run the tool without a way to the wiki.
-    if !Shared.with_mutex(hub, { s => s.wiki_open }) { return .Broken("The bridge has no way to the wiki") }
-    let id = Shared.with_mutex(hub, { mut s =>
+    if !Shared.with_mutex(hub.state, { s => s.wiki_open }) { return .Broken("The bridge has no way to the wiki") }
+    let id = Shared.with_mutex(hub.state, { mut s =>
         s.next_id += 1
         s.wiki.push(WikiAsk { id: s.next_id, url: url.clone(), until })
+        s.signals.wiki.count += 1
         s.next_id
     })
-    defer Shared.with_mutex(hub, { mut s => s.wiki.retain({ a => a.id != id }) })
+    defer Shared.with_mutex(hub.state, { mut s => s.wiki.retain({ a => a.id != id }) })
     loop {
         let now = std.sys.Clock.now()
-        let (reply, stopping) = Shared.with_mutex(hub, { s =>
-            let i = s.wiki.find_index({ a => a.id == id }) ?? return (Option<WikiReply>.None, true)
-            (s.wiki[i].reply.clone(), s.stopping)
+        let (reply, stopping, seen) = Shared.with_mutex(hub.state, { s =>
+            let i = s.wiki.find_index({ a => a.id == id }) ?? return (Option<WikiReply>.None, true, 0u64)
+            (s.wiki[i].reply.clone(), s.stopping, s.signals.news.count)
         })
         if reply is .Some(found) { return found.clone() }
         if stopping { return .Broken("The bridge shuts down") }
         if now >= until { return .TimedOut }
-        std.sys.Clock.sleep(std.time.millis(2))
+        hub.nap(.News, seen, NAP_NS)
     }
 }
 
@@ -79,27 +80,28 @@ fn State.new_wiki_jobs(mut s: State) -> Vec<WikiJob> {
 
 fn State.file_page(mut s: State, id: u64, move reply: WikiReply) {
     if s.wiki.find_index({ a => a.id == id }) is .Some(i) { s.wiki[i].reply = .Some(move reply) }
+    s.signals.news.count += 1
 }
 
 // ── The threads ────────────────────────────────────────────────────────────
 
 /// Hands questions to threads, `threads` at most, until `stop` is set.
-fn serve_wiki(hub: Shared<Mutex<State>>, route: WikiRoute, threads: u64, stop: Atomic<bool>)
+fn serve_wiki(hub: Hub, route: WikiRoute, threads: u64, stop: Atomic<bool>)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
 {
     let jobs = std.sync.Channel.unbounded<WikiJob>()
-    Shared.with_mutex(hub, { mut s => s.wiki_open = true })
+    Shared.with_mutex(hub.state, { mut s => s.wiki_open = true })
     scope {
         let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while !stop.load(.Acquire) {
-            let (new, open) = Shared.with_mutex(hub, { mut s =>
+            let (new, open, seen) = Shared.with_mutex(hub.state, { mut s =>
                 let new = s.new_wiki_jobs()
-                (new, s.wiki.fold(0u64, { n, a => if a.taken && a.reply.is_none() { n + 1 } else { n } }))
+                (new, s.wiki.fold(0u64, { n, a => if a.taken && a.reply.is_none() { n + 1 } else { n } }), s.signals.wiki.count)
             })
             // Threads start when they are needed, and stay.
             while running.len() < std.num.min(open, threads) { running.push_linear(fork { read_pages(hub, route, jobs) }) }
             for job in new { if jobs.send(job.clone()) is .Err(_) { break } }
-            std.sys.Clock.sleep(std.time.nanos(WIKI_CHECK_NS))
+            hub.nap(.Wiki, seen, WIKI_CHECK_NS)
         }
         std.sync.Channel.close(jobs)
         for t in move running { std.tasks.Task.join_ok<()>(move t) }
@@ -107,13 +109,14 @@ fn serve_wiki(hub: Shared<Mutex<State>>, route: WikiRoute, threads: u64, stop: A
     std.sync.Channel.release(move jobs)
 }
 
-fn read_pages(hub: Shared<Mutex<State>>, route: WikiRoute, jobs: std.sync.Channel<WikiJob>)
+fn read_pages(hub: Hub, route: WikiRoute, jobs: std.sync.Channel<WikiJob>)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
-        let reply = if Shared.with_mutex(hub, { s => s.stopping }) { WikiReply.Broken(WIKI_CLOSED) } else { follow_page(hub, route, job) }
-        Shared.with_mutex(hub, { mut s => s.file_page(job.id, move reply) })
+        let reply = if Shared.with_mutex(hub.state, { s => s.stopping }) { WikiReply.Broken(WIKI_CLOSED) } else { follow_page(hub, route, job) }
+        Shared.with_mutex(hub.state, { mut s => s.file_page(job.id, move reply) })
+        hub.tell()
     }
 }
 
@@ -156,8 +159,8 @@ fn read_more_roots() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
 const WIKI_SLICE_NS: u64 = 100_000_000
 
 /// The part of a wait to do now. Fails when the bridge shuts down.
-fn wait_slice(hub: Shared<Mutex<State>>, until: Option<u64>) -> u64 needs { std.sys.Clock } fails { http.ClientError } {
-    if Shared.with_mutex(hub, { s => s.stopping }) {
+fn wait_slice(hub: Hub, until: Option<u64>) -> u64 needs { std.sys.Clock } fails { http.ClientError } {
+    if Shared.with_mutex(hub.state, { s => s.stopping }) {
         fail http.ClientError.Request { method: .Get, url: "", kind: http.RequestError.Cancelled }
     }
     let now = std.sys.Clock.now()
@@ -169,7 +172,7 @@ fn end_of(timeout_ns: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
 }
 
 /// TLS whose waits end when the bridge shuts down.
-layer PatientTls(hub: Shared<Mutex<State>>): http.Tls needs { http.Tls, std.sys.Clock } {
+layer PatientTls(hub: Hub): http.Tls needs { http.Tls, std.sys.Clock } {
     fn connect(fd: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } { http.Tls.connect(fd, config)? }
     fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } { http.Tls.connect_start(fd, config)? }
     fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
@@ -218,7 +221,7 @@ fn read_pem(text: str) -> Vec<Vec<u8>> {
 /// Why a step failed. `late` means that the time was over.
 struct WikiLost { why: str, late: bool = false }
 
-fn follow_page(hub: Shared<Mutex<State>>, route: WikiRoute, job: WikiJob) -> WikiReply
+fn follow_page(hub: Hub, route: WikiRoute, job: WikiJob) -> WikiReply
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
     let url = job.url.clone()
@@ -239,7 +242,7 @@ fn left_ms(until: u64) -> u64 needs { std.sys.Clock } fails { WikiLost } {
 }
 
 /// Reads one page. Returns where to go instead when it has moved.
-fn read_page(hub: Shared<Mutex<State>>, route: WikiRoute, url: str, until: u64) -> (WikiReply, Option<str>)
+fn read_page(hub: Hub, route: WikiRoute, url: str, until: u64) -> (WikiReply, Option<str>)
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { WikiLost }
 {
     let to = http.parse_url(url) catch { http.BadUrl { .. } => fail WikiLost { why: "Invalid URL" } }
@@ -330,7 +333,7 @@ fn explain(bad: http.ClientError, url: str, until: u64) -> WikiLost needs { std.
 }
 
 /// Connects to the host, or to the proxy and through it.
-fn dial(hub: Shared<Mutex<State>>, route: WikiRoute, to: http.Url, until: u64) -> std.os.Fd
+fn dial(hub: Hub, route: WikiRoute, to: http.Url, until: u64) -> std.os.Fd
     needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { WikiLost }
 {
     let direct = route.proxy.len() == 0 || route.direct.any({ name =>
@@ -377,7 +380,7 @@ fn dial_host(host: str, port: u16, until: u64) -> std.os.Fd
 }
 
 /// Asks the proxy for a connection. Returns the status line when it refuses, and nothing otherwise.
-fn open_tunnel(hub: Shared<Mutex<State>>, fd: std.os.Fd, route: WikiRoute, target: str, until: u64) -> str
+fn open_tunnel(hub: Hub, fd: std.os.Fd, route: WikiRoute, target: str, until: u64) -> str
     needs { std.sys.Net, std.sys.Clock } fails { WikiLost }
 {
     let login: str = if route.login.len() > 0 { "Proxy-Authorization: ${route.login}\r\n" } else { "" }
@@ -387,7 +390,7 @@ fn open_tunnel(hub: Shared<Mutex<State>>, fd: std.os.Fd, route: WikiRoute, targe
     let got = std.bytes.Bytes.new()
     loop {
         let _ = left_ms(until)?
-        if Shared.with_mutex(hub, { s => s.stopping }) { fail closed.clone() }
+        if Shared.with_mutex(hub.state, { s => s.stopping }) { fail closed.clone() }
         // Byte by byte, because what follows the head belongs to the host behind the proxy.
         let n = std.sys.Net.recv_upto(fd, mut got, 1) catch {
             std.sys.IoError { kind, .. } => {

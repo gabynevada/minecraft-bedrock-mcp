@@ -188,13 +188,13 @@ test "reports count once, for their controller only" {
 }
 
 test "a goal takes a player over, gives orders and waits" {
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
-        let hub = Shared.new_mutex<State>(owned_world())
-        defer Shared.release_mutex(move hub)
+    provide { std.sys.Clock.Fixed } {
+        let hub = Hub.without_bells(owned_world())
+        defer hub.release()
         let me = Caller { controller: "me" }
         let goal = Caller { controller: "goal" }
         // Nobody answers, and the clock stands still, so a cancelled ticket ends each call.
-        let ticket = Shared.with_mutex(hub, { mut s =>
+        let ticket = Shared.with_mutex(hub.state, { mut s =>
             s.open_controller(goal)
             let id = s.open_ticket(0)
             cancel_ticket(mut s, id)
@@ -206,13 +206,13 @@ test "a goal takes a player over, gives orders and waits" {
         let lost = try { let _ = agent_delegate(hub, me, selector_of("agent_id", "a1"), goal)?; "" } catch { AgentLost { code, .. } => code }
         assert lost == "REQUEST_CANCELLED"
         // Its lease is known even so, because the pack may have handed the player over.
-        assert Shared.with_mutex(hub, { s => s.leases_of("goal").len() }) == 1
-        let order = Shared.with_mutex(hub, { s => s.agent_task(goal, "protect", status_input(selector_of("agent_id", "a1")), ",\"protection\":null", 0) })
+        assert Shared.with_mutex(hub.state, { s => s.leases_of("goal").len() }) == 1
+        let order = Shared.with_mutex(hub.state, { s => s.agent_task(goal, "protect", status_input(selector_of("agent_id", "a1")), ",\"protection\":null", 0) })
         assert order.contains(r#""identity":"a1","owner":"goal""#) && order.ends_with(r#""op":"protect","profile":{"mode":"manual","name":"Agent","spawn":{"x":0,"y":64,"z":0},"dimension":"overworld","gamemode":"survival"},"input":{"action":"status","agent_id":"a1"},"protection":null"#)
         let assigned = try { let _ = agent_assign(hub, goal, "a1", "hunt", "{}")?; "" } catch { AgentLost { code, .. } => code }
         assert assigned == "REQUEST_CANCELLED"
         // A report that came before the wait ends it at once.
-        Shared.with_mutex(hub, { mut s => s.changes.note(player_key("a1", "goal", ""), true) })
+        Shared.with_mutex(hub.state, { mut s => s.changes.note(player_key("a1", "goal", ""), true) })
         wait_for_change(hub, goal, "a1", 0, 1000, "")
         assert last_change(hub, goal, "a1", true) == 1 && last_change(hub, me, "a2", false) == 0
         assert agent_observe(hub, goal, selector_of("agent_id", "a1"), "combat").message == REQUEST_CANCELLED

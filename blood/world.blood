@@ -19,8 +19,8 @@ fn part_of_day(ticks: f64) -> str {
 }
 
 /// Every online player, as `{"name":..,"isLocal":..}`.
-fn known_players(hub: Shared<Mutex<State>>) -> Vec<str> {
-    Shared.with_mutex(hub, { s =>
+fn known_players(hub: Hub) -> Vec<str> {
+    Shared.with_mutex(hub.state, { s =>
         let out: Vec<str> = []
         for p in s.players {
             let name: str = std.json.encode(p.name)
@@ -31,8 +31,8 @@ fn known_players(hub: Shared<Mutex<State>>) -> Vec<str> {
 }
 
 /// When the pack connected, as JSON: an ISO 8601 string in milliseconds, or `null`.
-fn connected_at(hub: Shared<Mutex<State>>) -> str {
-    match Shared.with_mutex(hub, { s => s.connected_at }) {
+fn connected_at(hub: Hub) -> str {
+    match Shared.with_mutex(hub.state, { s => s.connected_at }) {
         .Some(t) => std.json.encode(iso_time(t.ns / 1_000_000)),
         .None => "null",
     }
@@ -47,7 +47,7 @@ fn world_done(action: str, message: str, result: str, now: i64) -> Outcome {
     done(message, data)
 }
 
-fn world(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn world(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
     let actions = ["set_time", "get_time", "get_day", "set_weather", "get_weather", "get_players", "get_world_info", "send_message", "get_connection_info", "sequence"]
@@ -78,7 +78,7 @@ fn world(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
 }
 
 /// The actions that take no arguments.
-fn read_world(hub: Shared<Mutex<State>>, action: str) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+fn read_world(hub: Hub, action: str) -> Outcome needs { std.sys.Clock } fails { Outcome } {
     match action {
         "get_time" => time_outcome(world_clock(hub)?, wall_ms()),
         "get_day" => {
@@ -92,7 +92,7 @@ fn read_world(hub: Shared<Mutex<State>>, action: str) -> Outcome needs { std.sys
             world_done(action, "Found ${players.len()} players online", "[${std.text.join(players, ",")}]", wall_ms())
         },
         _ => {
-            let name = Shared.with_mutex(hub, { s => s.world.clone() })
+            let name = Shared.with_mutex(hub.state, { s => s.world.clone() })
             let info = Fields {}
             if action == "get_world_info" { info.set_str("name", name) }
             info.set("connectedAt", connected_at(hub))
@@ -106,7 +106,7 @@ fn read_world(hub: Shared<Mutex<State>>, action: str) -> Outcome needs { std.sys
 }
 
 /// The world's clock as the pack reports it: `absoluteTime`, `timeOfDay` and `day`.
-fn world_clock(hub: Shared<Mutex<State>>) -> str needs { std.sys.Clock } fails { Outcome } {
+fn world_clock(hub: Hub) -> str needs { std.sys.Clock } fails { Outcome } {
     need_data(ask_ok(hub, WORLD_ERROR, "\"type\":\"worldOp\",\"op\":\"getTime\"")?, WORLD_ERROR)?
 }
 
@@ -121,7 +121,7 @@ fn time_outcome(clock: str, now: i64) -> Outcome {
     world_done("get_time", "Current time: $time ticks ($label) on day $day", "{\"timeOfDay\":$time,\"day\":$day,\"totalTicks\":$total,\"description\":\"$label\"}", now)
 }
 
-fn set_time(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn set_time(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["action", "time"])?
     let time = need(args.number("time", 0.0, TICKS_PER_DAY.to_f64())?, "time")?
     need_world(hub, .None)?
@@ -130,7 +130,7 @@ fn set_time(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.
     world_done("set_time", "Time set to $ticks ticks (${part_of_day(time)})", "", wall_ms())
 }
 
-fn set_weather(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn set_weather(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["action", "weather", "duration"])?
     let weather = need(args.word("weather", ["clear", "rain", "thunder"])?, "weather")?
     let duration = args.number("duration", 0.0, std.f64.MAX)?
@@ -145,7 +145,7 @@ fn set_weather(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.s
     world_done("set_weather", message, "", wall_ms())
 }
 
-fn send_message(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn send_message(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["action", "message", "target"])?
     let message = args.filled("message")?
     let target = args.text("target")? ?? ""

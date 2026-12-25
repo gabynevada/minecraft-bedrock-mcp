@@ -82,20 +82,20 @@ fn State.embodied_at(s: State, agent: str) -> Option<u64> { s.embodied.entries.f
 /// The run with a number, if it still goes on.
 fn State.embodied_run(s: State, serial: u64) -> Option<u64> { s.embodied.entries.find_index({ e => e.serial == serial && e.works }) }
 
-fn embodied_status(hub: Shared<Mutex<State>>, agent: str) -> Outcome {
-    Shared.with_mutex(hub, { s => if s.embodied_at(agent) is .Some(i) { embodied_told(s.embodied.entries[i].json()) } else { agent_refused(NO_EMBODIED) } })
+fn embodied_status(hub: Hub, agent: str) -> Outcome {
+    Shared.with_mutex(hub.state, { s => if s.embodied_at(agent) is .Some(i) { embodied_told(s.embodied.entries[i].json()) } else { agent_refused(NO_EMBODIED) } })
 }
 
 // ── The tool ───────────────────────────────────────────────────────────────
 
 /// Only administrators get here, and never as a step of a sequence: a run that costs money begins with
 /// a call of its own.
-fn embodied_agent(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } fails { BadArgs } {
+fn embodied_agent(hub: Hub, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } fails { BadArgs } {
     let request = bridge.embodied.read_embodied_request(args.json())?
-    let (stopping, has_service) = Shared.with_mutex(hub, { s => (s.stopping, s.goals.has_service) })
+    let (stopping, has_service) = Shared.with_mutex(hub.state, { s => (s.stopping, s.goals.has_service) })
     if stopping { return agent_refused("SERVER_STOPPING") }
     let (id, plan) = match request {
-        .List => return embodied_told("{\"agents\":${Shared.with_mutex(hub, { s => json_list([e.json() for e in s.embodied.entries]) })}}"),
+        .List => return embodied_told("{\"agents\":${Shared.with_mutex(hub.state, { s => json_list([e.json() for e in s.embodied.entries]) })}}"),
         .About { action, agent_id } => {
             if action == "status" { return embodied_status(hub, agent_id) }
             // A slow look must hold up neither a stop nor any other change.
@@ -106,19 +106,19 @@ fn embodied_agent(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Ou
         .Begin { request_id, plan, .. } => (request_id.clone(), Option.Some(plan.clone())),
     }
     if plan is .Some(p) && p.max_model_calls > 0 && !has_service { return agent_refused("TYPESAFE_API_KEY_REQUIRED") }
-    let is_gone = if caller.link is .Some(link) { Shared.with_mutex(hub, { s => s.is_over(link.ticket) }) } else { false }
+    let is_gone = if caller.link is .Some(link) { Shared.with_mutex(hub.state, { s => s.is_over(link.ticket) }) } else { false }
     if is_gone { return agent_refused(REQUEST_CANCELLED) }
     if id.len() == 0 { return serve_embodied(hub, request, caller) }
     let print = embodied_print(request)
     let wall = goal_wall()
-    match Shared.with_mutex(hub, { mut s => s.embodied.claim(id, print, wall) }) {
+    match Shared.with_mutex(hub.state, { mut s => s.embodied.claim(id, print, wall) }) {
         .Refused(why) => return agent_refused(why),
         .Shared => return shared_embodied(hub, id),
         .Mine => {},
     }
     let result = serve_embodied(hub, request, caller)
     let done = goal_wall()
-    Shared.with_mutex(hub, { mut s => s.embodied.settle(id, result, done) })
+    Shared.with_mutex(hub.state, { mut s => s.embodied.settle(id, result, done) })
     result
 }
 
@@ -148,9 +148,9 @@ fn embodied_print(request: bridge.embodied.EmbodiedRequest) -> str {
 }
 
 /// Waits for the answer to the first request, and gives the same one.
-fn shared_embodied(hub: Shared<Mutex<State>>, id: str) -> Outcome needs { std.sys.Clock } {
+fn shared_embodied(hub: Hub, id: str) -> Outcome needs { std.sys.Clock } {
     loop {
-        let told = Shared.with_mutex(hub, { s =>
+        let told = Shared.with_mutex(hub.state, { s =>
             let i = s.embodied.asks.find_index({ a => a.id == id }) ?? return Option<Outcome>.Some(agent_refused("EMBODIED_OPERATION_UNAVAILABLE"))
             s.embodied.asks[i].result.clone()
         })
@@ -160,8 +160,8 @@ fn shared_embodied(hub: Shared<Mutex<State>>, id: str) -> Outcome needs { std.sy
 }
 
 /// What the player sees now, whether or not a run goes on.
-fn embodied_look(hub: Shared<Mutex<State>>, agent: str, caller: Caller) -> Outcome needs { std.sys.Clock } {
-    if !Shared.with_mutex(hub, { s => s.embodied_at(agent) is .Some(_) }) { return agent_refused(NO_EMBODIED) }
+fn embodied_look(hub: Hub, agent: str, caller: Caller) -> Outcome needs { std.sys.Clock } {
+    if !Shared.with_mutex(hub.state, { s => s.embodied_at(agent) is .Some(_) }) { return agent_refused(NO_EMBODIED) }
     let away = agent_refused("OBSERVATION_UNAVAILABLE")
     let player = bind_player(hub, caller, agent) catch { NotBound {} => return away }
     let seen = try { Option.Some(player.look(hub, if caller.link is .Some(link) { link.ticket } else { 0 })?.json()) } catch { bridge.goal.Fault { .. } => .None }
@@ -170,7 +170,7 @@ fn embodied_look(hub: Shared<Mutex<State>>, agent: str, caller: Caller) -> Outco
 }
 
 /// Carries a request out, even when its client hangs up.
-fn serve_embodied(hub: Shared<Mutex<State>>, request: bridge.embodied.EmbodiedRequest, caller: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
+fn serve_embodied(hub: Hub, request: bridge.embodied.EmbodiedRequest, caller: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
     let (who, ticket) = detached(hub, caller)
     let result = match request {
         .Create { name, plan, .. } => create_embodied(hub, name, plan, who),
@@ -184,19 +184,19 @@ fn serve_embodied(hub: Shared<Mutex<State>>, request: bridge.embodied.EmbodiedRe
 
 /// Makes a character and plays it. The controller that makes it is only for this, so that closing it
 /// cannot give away other players of the administrator.
-fn create_embodied(hub: Shared<Mutex<State>>, name: str, plan: bridge.embodied.Plan, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
-    let profile = Shared.with_mutex(hub, { s => s.settings.profile(who) })
-    let is_off = profile.mode == "off" || Shared.with_mutex(hub, { s => s.settings.usual.mode == "off" })
+fn create_embodied(hub: Hub, name: str, plan: bridge.embodied.Plan, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
+    let profile = Shared.with_mutex(hub.state, { s => s.settings.profile(who) })
+    let is_off = profile.mode == "off" || Shared.with_mutex(hub.state, { s => s.settings.usual.mode == "off" })
     if is_off { return agent_refused("AGENT_DISABLED") }
     if profile.gamemode != "survival" || profile.dimension != "overworld" { return agent_refused("PLAYER_MODE_UNAVAILABLE") }
     let maker = Caller { controller: uuid_from(fresh_bytes(hub)), ..who.clone() }
-    Shared.with_mutex(hub, { mut s => s.open_controller(maker) })
+    Shared.with_mutex(hub.state, { mut s => s.open_controller(maker) })
     let result = make_and_launch(hub, name, plan, maker)
     close_controller(hub, maker.controller)
     result
 }
 
-fn make_and_launch(hub: Shared<Mutex<State>>, name: str, plan: bridge.embodied.Plan, maker: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
+fn make_and_launch(hub: Hub, name: str, plan: bridge.embodied.Plan, maker: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
     let input = Fields {}
     input.set_str("action", "create")
     input.set_str("name", name)
@@ -212,20 +212,20 @@ fn make_and_launch(hub: Shared<Mutex<State>>, name: str, plan: bridge.embodied.P
 }
 
 /// Changes a player while no other call does.
-fn change_embodied(hub: Shared<Mutex<State>>, action: str, agent: str, plan: Option<bridge.embodied.Plan>, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
-    let is_free = Shared.with_mutex(hub, { mut s =>
+fn change_embodied(hub: Hub, action: str, agent: str, plan: Option<bridge.embodied.Plan>, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
+    let is_free = Shared.with_mutex(hub.state, { mut s =>
         if s.embodied.changing.contains(agent) { return false }
         s.embodied.changing.push(agent.clone())
         true
     })
     if !is_free { return agent_refused(EMBODIED_BUSY) }
     let result = settle_embodied(hub, action, agent, plan, who)
-    Shared.with_mutex(hub, { mut s => s.embodied.changing.retain({ a => a != agent }) })
+    Shared.with_mutex(hub.state, { mut s => s.embodied.changing.retain({ a => a != agent }) })
     result
 }
 
-fn settle_embodied(hub: Shared<Mutex<State>>, action: str, agent: str, plan: Option<bridge.embodied.Plan>, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
-    let (known, works) = Shared.with_mutex(hub, { s => if s.embodied_at(agent) is .Some(i) { (true, s.embodied.entries[i].works) } else { (false, false) } })
+fn settle_embodied(hub: Hub, action: str, agent: str, plan: Option<bridge.embodied.Plan>, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
+    let (known, works) = Shared.with_mutex(hub.state, { s => if s.embodied_at(agent) is .Some(i) { (true, s.embodied.entries[i].works) } else { (false, false) } })
     if action == "start" && works { return agent_refused("ALREADY_RUNNING") }
     if action != "start" {
         if !known { return agent_refused(NO_EMBODIED) }
@@ -242,12 +242,12 @@ fn settle_embodied(hub: Shared<Mutex<State>>, action: str, agent: str, plan: Opt
 }
 
 /// Waits until the run of a player is over and the player is free.
-fn wait_embodied(hub: Shared<Mutex<State>>, agent: str) needs { std.sys.Clock } {
-    while Shared.with_mutex(hub, { s => if s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].works } else { false } }) { std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS)) }
+fn wait_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
+    while Shared.with_mutex(hub.state, { s => if s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].works } else { false } }) { std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS)) }
 }
 
-fn stop_embodied(hub: Shared<Mutex<State>>, agent: str) needs { std.sys.Clock } {
-    Shared.with_mutex(hub, { mut s => if s.embodied_at(agent) is .Some(i) { s.stop_run(i) } })
+fn stop_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
+    Shared.with_mutex(hub.state, { mut s => if s.embodied_at(agent) is .Some(i) { s.stop_run(i) } })
     wait_embodied(hub, agent)
 }
 
@@ -263,11 +263,11 @@ fn State.has_parked(s: State, agent: str, id: u64) -> Option<bool> {
     if s.embodied.entries[i].progress.len() == 0 { .None } else { .Some(s.embodied.entries[i].pause.has_parked(id)) }
 }
 
-fn pause_embodied(hub: Shared<Mutex<State>>, agent: str) needs { std.sys.Clock } {
-    let id = Shared.with_mutex(hub, { mut s => if s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].pause.pause() } else { 0 } })
+fn pause_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
+    let id = Shared.with_mutex(hub.state, { mut s => if s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].pause.pause() } else { 0 } })
     loop {
         // In one step, because the run may end at any moment.
-        let parked = Shared.with_mutex(hub, { mut s =>
+        let parked = Shared.with_mutex(hub.state, { mut s =>
             let parked = s.has_parked(agent, id)
             if parked == .Some(true) && s.embodied_at(agent) is .Some(i) { s.embodied.entries[i].state = "paused" }
             parked
@@ -283,8 +283,8 @@ fn pause_embodied(hub: Shared<Mutex<State>>, agent: str) needs { std.sys.Clock }
     }
 }
 
-fn resume_embodied(hub: Shared<Mutex<State>>, agent: str) needs { std.sys.Clock } {
-    let is_going = Shared.with_mutex(hub, { mut s =>
+fn resume_embodied(hub: Hub, agent: str) needs { std.sys.Clock } {
+    let is_going = Shared.with_mutex(hub.state, { mut s =>
         let i = s.embodied_at(agent) ?? return true
         s.embodied.entries[i].pause.resume()
         let is_going = s.embodied.entries[i].progress.len() > 0
@@ -294,13 +294,13 @@ fn resume_embodied(hub: Shared<Mutex<State>>, agent: str) needs { std.sys.Clock 
     if !is_going { wait_embodied(hub, agent) }
 }
 
-fn remove_embodied(hub: Shared<Mutex<State>>, agent: str, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
+fn remove_embodied(hub: Hub, agent: str, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
     let input = Fields {}
     input.set_str("action", "remove")
     input.set_str("agent_id", agent)
     let removed = agent_execute(hub, who, input)
     if !removed.success { return removed }
-    let dir = Shared.with_mutex(hub, { mut s =>
+    let dir = Shared.with_mutex(hub.state, { mut s =>
         s.embodied.entries.retain({ e => e.agent != agent })
         s.embodied.dir.clone()
     })
@@ -311,7 +311,7 @@ fn remove_embodied(hub: Shared<Mutex<State>>, agent: str, who: Caller) -> Outcom
 // ── Starting ───────────────────────────────────────────────────────────────
 
 /// Takes a player and lists a run for it, which a thread then plays.
-fn launch_embodied(hub: Shared<Mutex<State>>, agent: str, plan: bridge.embodied.Plan, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
+fn launch_embodied(hub: Hub, agent: str, plan: bridge.embodied.Plan, who: Caller) -> Outcome needs { std.sys.Clock, std.sys.Fs } {
     let player = bind_player(hub, who, agent) catch { NotBound {} => return agent_refused(PLAYER_GONE) }
     let refusal = launch_bound(hub, mut player, agent, plan, who)
     if refusal is .Some(why) {
@@ -321,8 +321,8 @@ fn launch_embodied(hub: Shared<Mutex<State>>, agent: str, plan: bridge.embodied.
     embodied_status(hub, agent)
 }
 
-fn launch_bound(hub: Shared<Mutex<State>>, mut player: BoundPlayer, agent: str, plan: bridge.embodied.Plan, who: Caller) -> Option<Outcome> needs { std.sys.Clock, std.sys.Fs } {
-    let dir = Shared.with_mutex(hub, { s => s.embodied.dir.clone() })
+fn launch_bound(hub: Hub, mut player: BoundPlayer, agent: str, plan: bridge.embodied.Plan, who: Caller) -> Option<Outcome> needs { std.sys.Clock, std.sys.Fs } {
+    let dir = Shared.with_mutex(hub.state, { s => s.embodied.dir.clone() })
     if dir.len() > 0 {
         let memory = bridge.embodied.MemoryFile.hosted(dir, agent).load() catch { bridge.goal.Fault { reason } => return .Some(agent_refused(if reason == "PLAYER_MEMORY_UNREADABLE" { reason } else { PLAYER_GONE })) }
         if memory.is_unsure() { return .Some(agent_refused("RESULT_UNKNOWN")) }
@@ -339,7 +339,7 @@ fn launch_bound(hub: Shared<Mutex<State>>, mut player: BoundPlayer, agent: str, 
     let window = player.open_look(hub, ((begun.mono + plan.duration_ms) * 1.0e6).to_u64() + 1)
     let run = bridge.embodied.Run.new(plan, bridge.embodied.Gear {}, begun)
     let progress = run.progress_json()
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         s.next_id += 1
         s.list_run(EmbodiedEntry { serial: s.next_id, agent: agent.clone(), name: seen.name.clone(), run_id: run_id.clone(), begun, plan: plan.clone(), progress: progress.clone(), player: player.clone(), window, has_memory: dir.len() > 0 })
     })

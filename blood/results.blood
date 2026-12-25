@@ -149,7 +149,7 @@ fn inline_images(images: Vec<str>) -> u64 {
 }
 
 /// Splits a result into what the reply holds and what is kept for `owner` to read later.
-fn deliver(hub: Shared<Mutex<State>>, move o: Outcome, owner: str) -> Delivery needs { std.sys.Clock } {
+fn deliver(hub: Hub, move o: Outcome, owner: str) -> Delivery needs { std.sys.Clock } {
     let message: str = std.json.encode(o.message)
     let envelope = o.ordered(message, o.data, "")
     let total = o.images.len()
@@ -175,9 +175,9 @@ fn deliver(hub: Shared<Mutex<State>>, move o: Outcome, owner: str) -> Delivery n
     Delivery { envelope: short, images, uri }
 }
 
-fn file_result(hub: Shared<Mutex<State>>, move kept: KeptResult, now_ms: i64) {
+fn file_result(hub: Hub, move kept: KeptResult, now_ms: i64) {
     let slot: Option<KeptResult> = .Some(move kept)
-    Shared.with_mutex(hub, { mut s => if std.mem.take(mut slot) is .Some(r) { s.keep_result(r, now_ms) } })
+    Shared.with_mutex(hub.state, { mut s => if std.mem.take(mut slot) is .Some(r) { s.keep_result(r, now_ms) } })
 }
 
 /// The number after `name-` in the part of a kept result, if that is what the part is.

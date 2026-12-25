@@ -179,8 +179,8 @@ fn player_strings(args: Fields, name: str) fails { BadArgs } {
 }
 
 /// The named player, or the usual one when the name is absent or empty.
-fn player_find(hub: Shared<Mutex<State>>, wanted: str) -> Player fails { Outcome } {
-    let found = Shared.with_mutex(hub, { s =>
+fn player_find(hub: Hub, wanted: str) -> Player fails { Outcome } {
+    let found = Shared.with_mutex(hub.state, { s =>
         if wanted.len() == 0 { return s.local.clone() }
         for p in s.players { if p.name == wanted { return Option.Some(p.clone()) } }
         Option<Player>.None
@@ -206,8 +206,8 @@ fn player_facts(p: Player) -> Fields {
     facts
 }
 
-fn player_list(hub: Shared<Mutex<State>>, now: i64) -> Outcome {
-    let players = Shared.with_mutex(hub, { s => s.players.clone() })
+fn player_list(hub: Hub, now: i64) -> Outcome {
+    let players = Shared.with_mutex(hub.state, { s => s.players.clone() })
     let rows: Vec<str> = []
     for p in players {
         let facts = player_facts(p)
@@ -223,7 +223,7 @@ fn player_list(hub: Shared<Mutex<State>>, now: i64) -> Outcome {
 }
 
 /// Runs one read-only pack operation on a player.
-fn player_ask(hub: Shared<Mutex<State>>, name: str, op: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+fn player_ask(hub: Hub, name: str, op: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     let who: str = std.json.encode(name)
     ask_ok(hub, PLAYER_ERROR, "\"type\":\"playerOp\",\"op\":\"$op\",\"playerName\":$who")?
 }
@@ -258,7 +258,7 @@ fn player_ping(data: str) -> Option<str> {
 }
 
 /// Runs a sequence whose steps are for the player that the call names, unless they name another one.
-fn player_sequence(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome
+fn player_sequence(hub: Hub, args: Fields, caller: Caller) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
     let steps = own_steps("player", args, ["player_name", "agent", "agent_id"])?
@@ -274,16 +274,16 @@ fn player_sequence(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> O
 }
 
 /// The name of the player that a call is for, or empty for the usual one.
-fn wanted_player(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> str needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn wanted_player(hub: Hub, args: Fields, caller: Caller) -> str needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let managed = managed_selector(args, [])?
     if managed.names.len() > 0 { agent_state(hub, caller, managed)?.player.clone() } else { args.text("player_name")? ?? "" }
 }
 
-fn need_player_world(hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { Outcome } {
+fn need_player_world(hub: Hub) needs { std.sys.Clock } fails { Outcome } {
     if !is_online(hub) { fail Outcome { success: false, message: "World not available for player operations.", code: "TOOL_ERROR" } }
 }
 
-fn player(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome
+fn player(hub: Hub, args: Fields, caller: Caller) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
     let actions = [

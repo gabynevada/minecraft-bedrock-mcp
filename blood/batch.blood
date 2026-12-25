@@ -119,19 +119,19 @@ struct PackJob {
     reports: bool
 }
 
-fn PackJob.request(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str, operations: str) -> Outcome needs { std.sys.Clock } {
+fn PackJob.request(j: PackJob, hub: Hub, action: str, more: str, operations: str) -> Outcome needs { std.sys.Clock } {
     JobRequest { action: action.clone(), key: j.key.clone(), more: more.clone(), operations: operations.clone() }.send(hub, j.link)
 }
 
 /// Ends the job, even when the client has hung up. Whether that worked, the pack can still be asked.
-fn PackJob.cancel(j: PackJob, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+fn PackJob.cancel(j: PackJob, hub: Hub) needs { std.sys.Clock } {
     raise_shield(hub)
     defer lower_shield(hub)
     let _ = j.request(hub, "cancel", "", "")
 }
 
 /// Asks how the job stands, once it has probably ended or a second has passed.
-fn PackJob.look(j: PackJob, hub: Shared<Mutex<State>>, action: str, more: str) -> Outcome needs { std.sys.Clock } {
+fn PackJob.look(j: PackJob, hub: Hub, action: str, more: str) -> Outcome needs { std.sys.Clock } {
     await_job_end(hub, j.link, Caller {}.scope(), j.id, j.generation, JOB_WAIT_MS)
     j.request(hub, action, more, "")
 }
@@ -178,7 +178,7 @@ fn PackJob.interrupted(j: PackJob, why: Outcome) -> Outcome {
 }
 
 /// Runs the commands in order as one job and waits for its end.
-fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bool) -> Outcome needs { std.sys.Clock } {
+fn run_batch(hub: Hub, link: Link, commands: Vec<str>, stop: bool) -> Outcome needs { std.sys.Clock } {
     // Refused as a whole, before a running job has the first ones.
     if commands.any({ c => utf16_len(c) > MAX_COMMAND_CHARS }) {
         return Outcome { success: false, message: "Command exceeds $MAX_COMMAND_CHARS characters", code: "TOOL_ERROR" }
@@ -188,7 +188,7 @@ fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bo
     let generation = std.json.Cursor.new(able.detail("generation")).as_str() catch { std.json.Bad { .. } => return failed("$BAD_RESULT") }
     let time = std.json.Cursor.new(able.detail("server_time")).as_f64() catch { std.json.Bad { .. } => return failed("$BAD_RESULT") }
     let id = "${js_number(time)}_${uuid_from(fresh_bytes(hub))}"
-    let reports = Shared.with_mutex(hub, { s => s.features.job_events })
+    let reports = Shared.with_mutex(hub.state, { s => s.features.job_events })
     let j = PackJob { link, id, generation, key: "\"job_id\":\"$id\",\"generation\":${quoted(generation)}", reports }
     let pages = command_pages(commands)
     let whole = able.detail("submit_commands") == "true" && pages.len() == 1
@@ -215,7 +215,7 @@ fn run_batch(hub: Shared<Mutex<State>>, link: Link, commands: Vec<str>, stop: bo
 }
 
 /// Uploads the pages of a job, waits until it ends and reports it.
-fn PackJob.finish(j: PackJob, hub: Shared<Mutex<State>>, commands: Vec<str>, pages: Vec<str>, made: Outcome) -> Outcome
+fn PackJob.finish(j: PackJob, hub: Hub, commands: Vec<str>, pages: Vec<str>, made: Outcome) -> Outcome
     needs { std.sys.Clock } fails { Outcome }
 {
     let state = made.clone()
@@ -299,7 +299,7 @@ fn job_outcome(commands: Vec<str>, state: Outcome, details: Outcome) -> Outcome 
     result
 }
 
-fn batch(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn batch(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let commands = read_commands(args)?
     let stop = args.flag("stop_on_error")? ?? false
     need_world(hub, .None)?

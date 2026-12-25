@@ -63,7 +63,7 @@ fn Caller.may_use(c: Caller, tool: str) -> bool {
     }
 }
 
-fn Caller.own_link(c: Caller, hub: Shared<Mutex<State>>) -> Link needs { std.sys.Clock } {
+fn Caller.own_link(c: Caller, hub: Hub) -> Link needs { std.sys.Clock } {
     if c.link is .Some(link) { link } else { current_link(hub) }
 }
 

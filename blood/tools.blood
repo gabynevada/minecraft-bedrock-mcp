@@ -91,19 +91,19 @@ const BAD_RESULT: str = "The pack returned an invalid result"
 const RESULT_GONE: str = "Native operation responded, but its result exceeded retention capacity; request smaller reads or reconcile world state"
 const NO_WORLD: str = "World not available. Ensure Minecraft is connected."
 
-fn is_online(hub: Shared<Mutex<State>>) -> bool needs { std.sys.Clock } {
+fn is_online(hub: Hub) -> bool needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    Shared.with_mutex(hub, { s => s.alive(now) })
+    Shared.with_mutex(hub.state, { s => s.alive(now) })
 }
 
 /// Ends the call when no pack is connected.
-fn need_world(hub: Shared<Mutex<State>>, retryable: Option<bool>) needs { std.sys.Clock } fails { Outcome } {
+fn need_world(hub: Hub, retryable: Option<bool>) needs { std.sys.Clock } fails { Outcome } {
     if !is_online(hub) { fail Outcome { success: false, message: NO_WORLD, code: "TOOL_ERROR", retryable } }
 }
 
 /// Runs a task and returns the pack's reply, which may itself report a failure.
 /// `label` starts the message when no usable reply arrives.
-fn ask(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+fn ask(hub: Hub, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     let raw = try { run_task(hub, fields)? } catch {
         NotConnected {} => fail not_connected(label),
         Busy {} => fail too_busy(label),
@@ -113,12 +113,12 @@ fn ask(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std
 }
 
 /// [[ask]] for a call that must stay in one world.
-fn ask_on(hub: Shared<Mutex<State>>, link: Link, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+fn ask_on(hub: Hub, link: Link, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     ask_as(hub, .Some(link), "", label, fields)?
 }
 
 /// [[ask_on]] for a task that belongs to `owner`, or to the call of this thread when empty.
-fn ask_as(hub: Shared<Mutex<State>>, link: Option<Link>, owner: str, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+fn ask_as(hub: Hub, link: Option<Link>, owner: str, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     let raw = try { run_task_as(hub, link, owner, fields)? } catch {
         NotConnected {} => fail not_connected(label),
         WorldChanged {} => fail not_started("$label$WORLD_CHANGED", "WORLD_CHANGED", false),
@@ -170,7 +170,7 @@ fn read_answer(label: str, raw: str) -> Answer fails { Outcome } {
 }
 
 /// Like `ask`, but a failure that the pack reports also ends the call.
-fn ask_ok(hub: Shared<Mutex<State>>, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+fn ask_ok(hub: Hub, label: str, fields: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     let got = ask(hub, label, fields)?
     if got.failed { fail failed("$label${got.message}") }
     got
@@ -197,8 +197,8 @@ fn task_fields(f: Fields) -> str {
 }
 
 /// What a command reports while no pack is connected.
-fn no_pack(hub: Shared<Mutex<State>>) -> Outcome {
-    let port = Shared.with_mutex(hub, { s => s.pack_port })
+fn no_pack(hub: Hub) -> Outcome {
+    let port = Shared.with_mutex(hub.state, { s => s.pack_port })
     Outcome {
         success: false
         message: "Minecraft behavior pack is not connected. Deploy the behavior pack in BDS and ensure it can reach port $port."
@@ -207,7 +207,7 @@ fn no_pack(hub: Shared<Mutex<State>>) -> Outcome {
 }
 
 /// Runs one Minecraft command and reports it as `execute_command` does.
-fn run_command(hub: Shared<Mutex<State>>, command: str) -> Outcome needs { std.sys.Clock } {
+fn run_command(hub: Hub, command: str) -> Outcome needs { std.sys.Clock } {
     if !is_online(hub) { return no_pack(hub) }
     let text: str = std.json.encode(command)
     let got = ask(hub, "", command_task(command)) catch {
@@ -240,7 +240,7 @@ fn command_outcome(got: Answer, command: str) -> Outcome fails { std.json.Bad } 
     Outcome { success: false, message: "Command failed (status $status$counted): $why", data: data.json(), code: "TOOL_ERROR" }
 }
 
-fn execute_command(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn execute_command(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock } fails { BadArgs }
 {
     // Unlike the other tools, this one ignores members it does not know.
@@ -302,7 +302,7 @@ fn with_namespace(id: str) -> str { if id.contains(":") { id.clone() } else { "m
 
 const QUERY_ERROR: str = "Block query error: "
 
-fn block_query(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn block_query(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     match need(args.word("op", ["get", "get_many", "find", "read"])?, "op")? {
@@ -313,7 +313,7 @@ fn block_query(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
     }
 }
 
-fn get_block(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn get_block(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["op", "x", "y", "z"])?
     let at = read_cell(args, SAFE_INT)?
     need_world(hub, .Some(false))?
@@ -344,7 +344,7 @@ fn get_outcome(got: Answer, at: Cell, now: i64) -> Outcome fails { std.json.Bad 
 }
 
 /// Reads up to 512 places with one task, which names each place once.
-fn get_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn get_blocks(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["op", "locations"])?
     let wanted = read_locations(need(args.raw("locations"), "locations")?)?
     need_world(hub, .Some(false))?
@@ -365,7 +365,7 @@ fn get_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sy
 }
 
 /// Reads single places with one task. It counts as a scan, so that it takes turns with the others.
-fn read_places(hub: Shared<Mutex<State>>, count: u64, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+fn read_places(hub: Hub, count: u64, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     let lost = failed("$QUERY_ERROR$WORLD_CHANGED")
     let raw: Option<Landed> = .None
     try {
@@ -497,7 +497,7 @@ fn state_values(given: Fields, at: str) -> Fields fails { BadArgs } {
     states
 }
 
-fn find_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn find_blocks(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     args.only(["op", "from", "to", "blockType"])?
     let from = read_corner(args, "from")?
     let to = read_corner(args, "to")?
@@ -524,7 +524,7 @@ fn find_outcome(got: Answer, kind: str, now: i64) -> Outcome fails { std.json.Ba
 }
 
 /// Runs a tool for `caller`, or answers `None` when the caller has no tool of that name.
-pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor, caller: Caller) -> Option<Outcome>
+pub fn call_tool(hub: Hub, name: str, args: std.json.Cursor, caller: Caller) -> Option<Outcome>
     needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { BadArgs }
 {
     let raw = args.raw() catch { std.json.Bad { .. } => fail BadArgs { why: "arguments: Invalid JSON" } }
@@ -539,7 +539,7 @@ pub fn call_tool(hub: Shared<Mutex<State>>, name: str, args: std.json.Cursor, ca
 
 /// [[call_tool]] without the advice on failures. A tool checks its arguments before it looks for a
 /// pack, so on a hub without one this only checks them. Sequences rely on that.
-fn run_tool(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Caller) -> Option<Outcome>
+fn run_tool(hub: Hub, name: str, given: Fields, caller: Caller) -> Option<Outcome>
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     if !caller.may_use(name) { return .None }

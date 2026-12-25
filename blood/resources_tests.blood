@@ -44,8 +44,8 @@ test "old results make room for new ones" {
 
 test "a result that is too large to keep says so and has no address" {
     provide { std.sys.Clock.Fixed } {
-        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(State.new("secret", "run"))
+        defer hub.release()
         let d = deliver(hub, Outcome { success: true, message: "m", data: "\"${"x".repeat(KEPT_BYTES)}\"", outcome: "completed" }, ADMIN_OWNER)
         assert d.uri == "" && d.envelope.contains("\"delivery\":{\"data\":\"unavailable\",\"imagesReturned\":0,\"imagesTotal\":0,\"reason\":\"Result exceeds")
         assert d.envelope.starts_with(r#"{"success":true,"message":"m","outcome":"completed""#)

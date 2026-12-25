@@ -41,7 +41,7 @@ fn read_entity(e: std.json.Cursor, b: Bounds) -> Option<Entity> fails { std.json
 fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.raw()?) }
 
 /// Asks for the entities in and just around the box. After a failure there are none.
-fn read_scene(hub: Shared<Mutex<State>>, b: Bounds, player: Option<render.ScenePlayer>) -> Scene needs { std.sys.Clock } {
+fn read_scene(hub: Hub, b: Bounds, player: Option<render.ScenePlayer>) -> Scene needs { std.sys.Clock } {
     let size = b.size()
     let (w, h, d) = (size.x.to_f64(), size.y.to_f64(), size.z.to_f64())
     let center = "{\"x\":${b.min.x.to_f64() + w / 2.0},\"y\":${b.min.y.to_f64() + h / 2.0},\"z\":${b.min.z.to_f64() + d / 2.0}}"
@@ -284,7 +284,7 @@ fn ScanRender.check_cut(r: ScanRender, b: Bounds) fails { Halted } {
     }
 }
 
-fn show_blocks(hub: Shared<Mutex<State>>, label: SnapshotLabel, move seen: Observation, scene: Scene, shown: ScanRender, warnings: Vec<str>) -> Outcome
+fn show_blocks(hub: Hub, label: SnapshotLabel, move seen: Observation, scene: Scene, shown: ScanRender, warnings: Vec<str>) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { Halted }
 {
     let e = seen.evidence()
@@ -323,23 +323,23 @@ fn show_blocks(hub: Shared<Mutex<State>>, label: SnapshotLabel, move seen: Obser
 struct ScanCall { hub_epoch: u64, owner: str }
 
 /// Ends the call when the connection that it began with is over.
-fn ScanCall.stay(c: ScanCall, hub: Shared<Mutex<State>>) fails { Halted } {
-    if Shared.with_mutex(hub, { s => s.epoch }) != c.hub_epoch { fail Halted { why: WORLD_CHANGED } }
+fn ScanCall.stay(c: ScanCall, hub: Hub) fails { Halted } {
+    if Shared.with_mutex(hub.state, { s => s.epoch }) != c.hub_epoch { fail Halted { why: WORLD_CHANGED } }
 }
 
 /// Keeps what was seen, adds the entities that are there now, and returns both.
-fn ScanCall.keep(c: ScanCall, hub: Shared<Mutex<State>>, move seen: Seen, box: Bounds, player: Option<render.ScenePlayer>) -> (SnapshotLabel, ScanView)
+fn ScanCall.keep(c: ScanCall, hub: Hub, move seen: Seen, box: Bounds, player: Option<render.ScenePlayer>) -> (SnapshotLabel, ScanView)
     needs { std.sys.Clock } fails { Halted }
 {
     c.stay(hub)?
     let id = uuid_from(fresh_bytes(hub))
     let now_ms = wall_ms()
     let cells = seen.cells()
-    let label = Shared.with_mutex(hub, { mut s => s.open_snapshot(id.clone(), c.owner, cells, now_ms) })
+    let label = Shared.with_mutex(hub.state, { mut s => s.open_snapshot(id.clone(), c.owner, cells, now_ms) })
     let view = ScanView { seen, scene: read_scene(hub, box, player) }
     c.stay(hub)?
     let copy = view.clone()
-    Shared.with_mutex(hub, { mut s => s.fill_snapshot(label.id, copy.clone()) })
+    Shared.with_mutex(hub.state, { mut s => s.fill_snapshot(label.id, copy.clone()) })
     (label, view)
 }
 
@@ -359,8 +359,8 @@ fn square_around(x: f64, z: f64, radius: i64) -> Bounds fails { Halted } {
 }
 
 /// Where a player stands, if that is in the Overworld.
-fn find_survey_player(hub: Shared<Mutex<State>>, name: str) -> render.ScenePlayer needs { std.sys.Clock } fails { Halted } {
-    if !Shared.with_mutex(hub, { s => s.players.any({ p => p.name == name }) }) { fail Halted { why: "Player '$name' is not online." } }
+fn find_survey_player(hub: Hub, name: str) -> render.ScenePlayer needs { std.sys.Clock } fails { Halted } {
+    if !Shared.with_mutex(hub.state, { s => s.players.any({ p => p.name == name }) }) { fail Halted { why: "Player '$name' is not online." } }
     let quoted: str = std.json.encode(name)
     let data = try { need_data(ask_ok(hub, "", "\"type\":\"playerOp\",\"op\":\"query\",\"playerName\":$quoted")?, "")? } catch {
         Outcome { message, .. } => fail Halted { why: message },
@@ -387,7 +387,7 @@ fn Ground.entity_box(g: Ground) -> Bounds {
     Bounds { min: render.Cell { y: from, ..g.bounds.min }, max: render.Cell { y: to, ..g.bounds.max } }
 }
 
-fn ScanCall.survey(c: ScanCall, hub: Shared<Mutex<State>>, a: SurveyAsk) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Halted } {
+fn ScanCall.survey(c: ScanCall, hub: Hub, a: SurveyAsk) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Halted } {
     if (a.side.len() > 0 || a.setback is .Some(_)) && a.reference is .None { fail Halted { why: "side/setback require reference bounds." } }
     let player: Option<render.ScenePlayer> = .None
     let area = match a.place {
@@ -411,7 +411,7 @@ fn ScanCall.survey(c: ScanCall, hub: Shared<Mutex<State>>, a: SurveyAsk) -> Outc
     view.show(hub, label, a.render, [])?
 }
 
-fn ScanView.show(move v: ScanView, hub: Shared<Mutex<State>>, label: SnapshotLabel, shown: ScanRender, warnings: Vec<str>) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Halted } {
+fn ScanView.show(move v: ScanView, hub: Hub, label: SnapshotLabel, shown: ScanRender, warnings: Vec<str>) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { Halted } {
     let ScanView { seen, scene } = move v
     match move seen {
         .Terrain { ground, survey } => show_ground(label, ground, survey, scene, shown),
@@ -419,7 +419,7 @@ fn ScanView.show(move v: ScanView, hub: Shared<Mutex<State>>, label: SnapshotLab
     }
 }
 
-fn ScanCall.inspect(c: ScanCall, hub: Shared<Mutex<State>>, b: Bounds, shown: ScanRender, warnings: Vec<str>) -> Outcome
+fn ScanCall.inspect(c: ScanCall, hub: Hub, b: Bounds, shown: ScanRender, warnings: Vec<str>) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { Halted }
 {
     b.check_size()?
@@ -451,11 +451,11 @@ fn Ground.volume_of(g: Ground, b: Bounds) -> Bounds fails { Halted } {
 }
 
 /// Shows a snapshot again, or reads the volume of one of its candidates.
-fn ScanCall.look_back(c: ScanCall, hub: Shared<Mutex<State>>, snapshot: str, candidate: str, shown: ScanRender) -> Outcome
+fn ScanCall.look_back(c: ScanCall, hub: Hub, snapshot: str, candidate: str, shown: ScanRender) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { Halted }
 {
     let now_ms = wall_ms()
-    let kept = Shared.with_mutex(hub, { mut s => s.recall_snapshot(snapshot, c.owner, now_ms) })
+    let kept = Shared.with_mutex(hub.state, { mut s => s.recall_snapshot(snapshot, c.owner, now_ms) })
     let (label, view) = kept ?? fail Halted { why: NO_SNAPSHOT }
     if candidate.len() > 0 {
         let (box, clipped) = match view.seen {
@@ -481,7 +481,7 @@ fn ScanCall.look_back(c: ScanCall, hub: Shared<Mutex<State>>, snapshot: str, can
     out
 }
 
-fn ScanCall.validate(c: ScanCall, hub: Shared<Mutex<State>>, a: SiteAsk) -> Outcome needs { std.sys.Clock } fails { Halted } {
+fn ScanCall.validate(c: ScanCall, hub: Hub, a: SiteAsk) -> Outcome needs { std.sys.Clock } fails { Halted } {
     a.bounds.check_size()?
     let box = a.read_box()?
     let seen = observe(hub, box)?
@@ -497,7 +497,7 @@ fn ScanCall.validate(c: ScanCall, hub: Shared<Mutex<State>>, a: SiteAsk) -> Outc
 }
 
 /// Runs one call. `caller` names the controller that it comes from, which owns the snapshots it makes.
-fn scan(hub: Shared<Mutex<State>>, given: std.json.Cursor, caller: str) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
+fn scan(hub: Hub, given: std.json.Cursor, caller: str) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
     let ask = read_scan_args(given)?
     let link = current_link(hub)
     if !link.connected { return failed("Minecraft behavior pack is not connected.") }

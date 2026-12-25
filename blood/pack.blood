@@ -9,6 +9,8 @@ const POLL_HOLD_NS: u64 = 400_000_000
 const OFFER_WAIT_NS: u64 = 12_000_000
 /// After work arrives for a waiting pack, how long to gather more of the same burst.
 const BURST_MS: i64 = 4
+/// How long a held poll naps at most before it looks again, for cameras that are due.
+const POLL_NAP_NS: u64 = 20_000_000
 const REVISION: u64 = 2
 const LIMITS: str = r#"{"resultBytes":8388608,"results":512,"roster":256,"controlBytes":524288}"#
 
@@ -155,20 +157,21 @@ fn apply_metrics(mut s: State, body: [u8], now: u64) fails { std.json.Bad } {
     if member(metrics, "players") is .Some(list) { s.see_players(read_players(list)?, roster_of(metrics)) }
 }
 
-priv enum Turn { Stale, Wait, Body(str) }
+/// `Wait` says how much work the poll has seen.
+priv enum Turn { Stale, Wait(u64), Body(str) }
 
 /// The reply to one poll. A pack that sends its token understands held polls and offers; any
 /// other gets an immediate answer.
-fn poll(hub: Shared<Mutex<State>>, token: Option<str>, seen: str) -> str needs { std.sys.Clock } {
+fn poll(hub: Hub, token: Option<str>, seen: str) -> str needs { std.sys.Clock } {
     let started = std.sys.Clock.now()
     let waited = false
     loop {
         let now = std.sys.Clock.now()
         let hold = token is .Some(_) && now - started < POLL_HOLD_NS
-        if waited && hold && Shared.with_mutex(hub, { s => s.queued() > 0 }) {
+        if waited && hold && Shared.with_mutex(hub.state, { s => s.queued() > 0 }) {
             std.sys.Clock.sleep(std.time.millis(BURST_MS))
         }
-        let turn = Shared.with_mutex(hub, { mut s =>
+        let turn = Shared.with_mutex(hub.state, { mut s =>
             if !s.knows(token) { return Turn.Stale }
             s.last_poll_ns = now
             s.clear_due_cameras(now)
@@ -176,15 +179,15 @@ fn poll(hub: Shared<Mutex<State>>, token: Option<str>, seen: str) -> str needs {
             if s.open_offer() is .Some(repeat) {
                 return Turn.Body("{\"tasks\":[],\"connected\":true,\"dispatch\":$repeat}")
             }
-            if hold && s.queued() == 0 { return Turn.Wait }
+            if hold && s.queued() == 0 { return Turn.Wait(s.signals.work.count) }
             Turn.Body(s.answer_poll(now, token is .Some(_) && s.features.first_offer))
         })
         match turn {
             .Stale => return "{\"tasks\":[],\"connected\":false}",
             .Body(text) => return text.clone(),
-            .Wait => {
+            .Wait(known) => {
                 waited = true
-                std.sys.Clock.sleep(std.time.millis(1))
+                hub.nap(.Work, known, std.num.min(POLL_NAP_NS, started + POLL_HOLD_NS - now))
             },
         }
     }
@@ -192,35 +195,37 @@ fn poll(hub: Shared<Mutex<State>>, token: Option<str>, seen: str) -> str needs {
 
 /// Files results. When the pack asked for more work, the reply may carry the next reads, which
 /// saves a trip through the game loop.
-fn take_results(hub: Shared<Mutex<State>>, body: [u8], seen: str, wants_more: bool) -> str
+fn take_results(hub: Hub, body: [u8], seen: str, wants_more: bool) -> str
     needs { std.sys.Clock } fails { std.json.Bad }
 {
     let started = std.sys.Clock.now()
-    let filed = Shared.with_mutex(hub, { mut s =>
+    let filed = Shared.with_mutex(hub.state, { mut s =>
         s.last_poll_ns = started
         file_results(mut s, body, seen)?
     })
+    hub.tell()
     if !wants_more || filed.len() == 0 { return "{\"ok\":true}" }
     let parent = filed[filed.len() - 1].clone()
     let waiting = false
     loop {
         let waited = std.sys.Clock.now() - started
-        if waiting && Shared.with_mutex(hub, { s => s.queued() > 0 }) { std.sys.Clock.sleep(std.time.millis(BURST_MS)) }
-        let offer = Shared.with_mutex(hub, { mut s =>
+        if waiting && Shared.with_mutex(hub.state, { s => s.queued() > 0 }) { std.sys.Clock.sleep(std.time.millis(BURST_MS)) }
+        let (offer, known) = Shared.with_mutex(hub.state, { mut s =>
+            let known = s.signals.work.count
             if s.open_offer() is .Some(repeat) {
                 // Only a repeat of the same result may see an offer again.
                 let mine = filed.contains(s.offer_parent())
-                return if mine { Option.Some(repeat.clone()) } else { Option<str>.Some("") }
+                return (if mine { Option.Some(repeat.clone()) } else { Option<str>.Some("") }, known)
             }
-            if s.queued() > 0 { return Option.Some(s.make_offer(parent, started + waited) ?? "") }
-            Option<str>.None
+            if s.queued() > 0 { return (Option.Some(s.make_offer(parent, started + waited) ?? ""), known) }
+            (Option<str>.None, known)
         })
         if offer is .Some(text) {
             return if text.len() > 0 { "{\"ok\":true,\"dispatch\":$text}" } else { "{\"ok\":true}" }
         }
         if waited >= OFFER_WAIT_NS { return "{\"ok\":true}" }
         waiting = true
-        std.sys.Clock.sleep(std.time.millis(1))
+        hub.nap(.Work, known, OFFER_WAIT_NS - waited)
     }
 }
 
@@ -229,10 +234,10 @@ fn reply_json(status: u16, move body: str) -> http.Response {
 }
 
 /// Whether a request that changes state comes from the registered pack.
-fn from_pack(hub: Shared<Mutex<State>>, req: http.Request) -> bool {
+fn from_pack(hub: Hub, req: http.Request) -> bool {
     let token = req.bearer()
     let claimed = member(std.json.Cursor.new(req.body_bytes()), "generation")
-    Shared.with_mutex(hub, { s =>
+    Shared.with_mutex(hub.state, { s =>
         if !s.knows(token) { return false }
         match s.generation {
             .Some(current) => if claimed is .Some(given) { (given.as_str() ?? "") == current } else { false },
@@ -243,15 +248,16 @@ fn from_pack(hub: Shared<Mutex<State>>, req: http.Request) -> bool {
 
 /// Files what the pack reports about players and jobs. Unlike other requests, this one always needs
 /// the token.
-fn take_reports(hub: Shared<Mutex<State>>, req: http.Request) -> http.Response {
+fn take_reports(hub: Hub, req: http.Request) -> http.Response {
     let (body, token) = (req.body_bytes(), req.bearer())
     let world = text_member(std.json.Cursor.new(body), "generation")
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         if token is .None || !s.features.agent_events || !s.knows(token) { return reply_json(401, "{\"error\":\"unauthorized\"}") }
         if body.len() > REPORT_BYTES { return reply_json(500, "{\"error\":\"Error: Request body too large\"}") }
         if world is .None || world != s.receipt_world() { return reply_json(409, "{\"error\":\"stale generation\"}") }
         try {
             apply_agent_events(mut s, body)?
+            s.signals.news.count += 1
             reply_json(200, "{\"ok\":true}")
         } catch {
             std.json.Bad { .. } => reply_json(400, "{\"error\":\"invalid agent events\"}"),
@@ -285,14 +291,17 @@ layer PackRoutes: http.Exchange {
     }
 }
 
-layer PackWorker(hub: Shared<Mutex<State>>): http.WorkerHandler needs { std.sys.Clock } {
+layer PackWorker(hub: Hub): http.WorkerHandler needs { std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        http.Outcome.Reply(answer_pack(hub, meta.route_id, req))
+        let reply = answer_pack(hub, meta.route_id, req)
+        // A lost connection, a new world or a report may end what others wait for.
+        hub.tell()
+        http.Outcome.Reply(move reply)
     }
 }
 
 /// Answers one request of the pack.
-fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http.Response needs { std.sys.Clock } {
+fn answer_pack(hub: Hub, route: u32, req: http.Request) -> http.Response needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     match route {
         1 => {
@@ -304,7 +313,7 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
                 ",\"protocolRevision\":$REVISION,\"limits\":$LIMITS,\"capabilities\":{\"resultReceipts\":true,\"readDispatch\":true,\"initialReadDispatch\":${f.first_offer},\"regionReads\":${f.regions},\"regionRanges\":${f.ranges},\"uniformRegions\":${f.uniform},\"sparseRegions\":${f.sparse},\"regionReadiness\":${f.readiness},\"compactReads\":${f.compact},\"ownedEntityGroups\":${f.entity_groups},\"biomes\":${f.biomes},\"simulatedPlayer\":${r.job_world.len() > 0},\"agentEvents\":${f.agent_events},\"jobEvents\":${f.job_events}}"
             } else { "" }
             let wall = std.sys.Clock.wall()
-            let token = Shared.with_mutex(hub, { mut s =>
+            let token = Shared.with_mutex(hub.state, { mut s =>
                 s.register(r.clone(), now, wall)
                 s.token.clone()
             })
@@ -314,27 +323,27 @@ fn answer_pack(hub: Shared<Mutex<State>>, route: u32, req: http.Request) -> http
         3 => {
             if !from_pack(hub, req) { return stale_reply() }
             let next = req.header("x-mcp-next")
-            let current = if next is .Some(_) { Shared.with_mutex(hub, { s => s.knows(next) }) } else { false }
+            let current = if next is .Some(_) { Shared.with_mutex(hub.state, { s => s.knows(next) }) } else { false }
             let done = take_results(hub, req.body_bytes(), req.header("x-mcp-dispatch") ?? "", current) catch {
                 std.json.Bad { .. } => return reply_json(400, "{\"error\":\"invalid results\"}"),
             }
             reply_json(200, move done)
         },
-        4 => Shared.with_mutex(hub, { mut s =>
+        4 => Shared.with_mutex(hub.state, { mut s =>
             let world: str = std.json.encode(s.world)
             reply_json(200, "{\"connected\":${s.alive(now)},\"worldName\":$world,\"playerCount\":${s.players.len()},\"queueDepth\":${s.queued()},\"pendingCount\":${s.waiting()},\"pendingBytes\":${s.waiting_bytes()},\"performance\":${s.performance_json(now)}}")
         }),
         5 => {
             // A world that already has a successor must not disconnect it.
             if !from_pack(hub, req) { return stale_reply() }
-            Shared.with_mutex(hub, { mut s => s.disconnect("pack signalled disconnect") })
+            Shared.with_mutex(hub.state, { mut s => s.disconnect("pack signalled disconnect") })
             reply_json(200, "{\"ok\":true}")
         },
         8 => take_reports(hub, req),
         6 | 7 => {
             if !from_pack(hub, req) { return stale_reply() }
             try {
-                Shared.with_mutex(hub, { mut s =>
+                Shared.with_mutex(hub.state, { mut s =>
                     if route == 7 { s.last_poll_ns = now }
                     match route {
                         6 => apply_event(mut s, req.body_bytes(), now)?,

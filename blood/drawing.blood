@@ -27,8 +27,8 @@ fn State.next_drawings(mut s: State) {
 }
 
 /// Waits for the turn to draw the picture `key`, and returns a ticket for [[leave_drawing]].
-fn enter_drawing(hub: Shared<Mutex<State>>, key: str) -> u64 needs { std.sys.Clock } fails { Halted } {
-    let ticket = Shared.with_mutex(hub, { mut s =>
+fn enter_drawing(hub: Hub, key: str) -> u64 needs { std.sys.Clock } fails { Halted } {
+    let ticket = Shared.with_mutex(hub.state, { mut s =>
         let twin = s.drawings.find_index({ d => d.key == key })
         if twin is .None && count_pictures(s.drawings, false) >= WAITING_DRAWINGS { fail Halted { why: "Render queue full. Retry the scan after another render finishes." } }
         s.next_id += 1
@@ -39,16 +39,18 @@ fn enter_drawing(hub: Shared<Mutex<State>>, key: str) -> u64 needs { std.sys.Clo
     })
     errdefer leave_drawing(hub, ticket)
     loop {
-        let (runs, ends) = Shared.with_mutex(hub, { s => (s.drawings.any({ d => d.ticket == ticket && d.runs }), s.stopping || s.is_abandoned()) })
+        let (runs, ends, seen) = Shared.with_mutex(hub.state, { s => (s.drawings.any({ d => d.ticket == ticket && d.runs }), s.stopping || s.is_abandoned(), s.signals.news.count) })
         if runs { return ticket }
         if ends { fail Halted { why: CALLER_GONE } }
-        std.sys.Clock.sleep(std.time.millis(1))
+        hub.nap(.News, seen, NAP_NS)
     }
 }
 
-fn leave_drawing(hub: Shared<Mutex<State>>, ticket: u64) {
-    Shared.with_mutex(hub, { mut s =>
+fn leave_drawing(hub: Hub, ticket: u64) {
+    Shared.with_mutex(hub.state, { mut s =>
         s.drawings.retain({ d => d.ticket != ticket })
         s.next_drawings()
+        s.signals.news.count += 1
     })
+    hub.tell()
 }

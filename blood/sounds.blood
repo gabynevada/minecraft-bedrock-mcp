@@ -47,7 +47,7 @@ fn SoundCall.outcome(c: SoundCall, got: Answer, now: i64) -> Outcome {
     done(c.message, data)
 }
 
-fn sounds(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn sounds(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     let c = SoundCall.read(args)?

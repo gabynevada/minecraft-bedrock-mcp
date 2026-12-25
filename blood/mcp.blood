@@ -92,7 +92,7 @@ fn tool_reply(d: Delivery, failing: bool) -> str {
     "\"content\":[{\"type\":\"text\",\"text\":$text}$more],\"structuredContent\":${d.envelope},\"isError\":$failing"
 }
 
-fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: Caller) -> Reply
+fn call(hub: Hub, id: str, params: std.json.Cursor, caller: Caller) -> Reply
     needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad }
 {
     let started = std.sys.Clock.now()
@@ -110,7 +110,7 @@ fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: Cal
     let fields = tool_reply(deliver(hub, move outcome, caller.owner()), failing)
     let label = action_label(args)
     let ms = (std.sys.Clock.now() - started).to_f64() / 1.0e6
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         s.free_bytes(caller.owner(), held)
         // With the braces around them.
         s.time_tool("$name.$label", ms, fields.len() + 2, failing)
@@ -119,7 +119,7 @@ fn call(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: Cal
 }
 
 /// Answers `resources/read`.
-fn read_answer_for(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, caller: Caller) -> Reply needs { std.sys.Clock } {
+fn read_answer_for(hub: Hub, id: str, params: std.json.Cursor, caller: Caller) -> Reply needs { std.sys.Clock } {
     let uri = text_member(params, "uri") ?? return rpc_error(200, id, -32602, "Invalid params for resources/read: uri: Invalid input: expected string")
     let quoted: str = std.json.encode(uri)
     try {
@@ -132,12 +132,12 @@ fn read_answer_for(hub: Shared<Mutex<State>>, id: str, params: std.json.Cursor, 
 }
 
 /// Answers one JSON-RPC request body. `caller` sent it.
-pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: Caller, head: RpcHead = RpcHead {}) -> Reply needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+pub fn answer(hub: Hub, body: [u8], caller: Caller, head: RpcHead = RpcHead {}) -> Reply needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let asked = match read_message(head, body) {
         .Refused(reply) => return reply.clone(),
         .Call(asked) => asked.clone(),
     }
-    Shared.with_mutex(hub, { mut s => s.mark_used(caller.controller) })
+    Shared.with_mutex(hub.state, { mut s => s.mark_used(caller.controller) })
     let id = asked.id.clone()
     let params = std.json.Cursor.new(asked.params.text(body))
     let problems = param_problems(asked.method, asked.params.text(body))
@@ -162,7 +162,7 @@ pub fn answer(hub: Shared<Mutex<State>>, body: [u8], caller: Caller, head: RpcHe
 }
 
 /// Sends every MCP request to a worker, because a tool call waits for the game.
-layer McpRoutes(hub: Shared<Mutex<State>>, access: Access): http.Exchange needs { std.sys.Clock } {
+layer McpRoutes(hub: Hub, access: Access): http.Exchange needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "/mcp", 1, http.BodyPlan.Worker {})?
         b.add_with_plan(.Post, "/mcp/agent", 2, http.BodyPlan.Worker {})?
@@ -178,14 +178,14 @@ layer McpRoutes(hub: Shared<Mutex<State>>, access: Access): http.Exchange needs 
             refusal_json(reply.status, reply.body)
         }
         // The end of this request says nothing about a worker.
-        Shared.with_mutex(hub, { mut s => s.answered.push(meta.request_id) })
+        Shared.with_mutex(hub.state, { mut s => s.answered.push(meta.request_id) })
         .Reply(refused)
     }
 
     /// Writes the events of a `subscriptions/listen` stream.
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let now = std.sys.Clock.now()
-        Shared.with_mutex(hub, { mut s => s.speak(meta.request_id, now, mut out) })
+        Shared.with_mutex(hub.state, { mut s => s.speak(meta.request_id, now, mut out) })
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -195,7 +195,8 @@ layer McpRoutes(hub: Shared<Mutex<State>>, access: Access): http.Exchange needs 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         if !(meta.body_plan is .Worker { .. }) { return }
         let now = std.sys.Clock.now()
-        Shared.with_mutex(hub, { mut s => s.close_request(meta.request_id, reason is .Overflow, now) })
+        Shared.with_mutex(hub.state, { mut s => s.close_request(meta.request_id, reason is .Overflow, now) })
+        hub.tell()
     }
 }
 
@@ -204,7 +205,7 @@ fn wrong_method(access: Access, req: http.Request) -> http.Response {
     access.refusal(req) ?? refusal_json(405, "{\"error\":\"MCP 2026-07-28 accepts POST; protocol sessions are not supported\"}").with_header("Allow", "POST")
 }
 
-layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+layer McpWorker(hub: Hub, access: Access): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let who = access.check(req) catch { refused => return end_early(hub, meta.request_id, refused) }
         let name = req.header("x-mcp-controller-id") ?? "default"
@@ -215,14 +216,14 @@ layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler n
         }
         let now = std.sys.Clock.now()
         let fresh = uuid_from(fresh_bytes(hub))
-        let caller = try { Shared.with_mutex(hub, { mut s => s.begin_call(meta.request_id, who, name, profile, fresh, now)? }) } catch {
+        let caller = try { Shared.with_mutex(hub.state, { mut s => s.begin_call(meta.request_id, who, name, profile, fresh, now)? }) } catch {
             Unadmitted.Gone => return http.Outcome.Abort,
             Unadmitted.Full => return http.Outcome.Reply(refusal_json(503, "{\"error\":\"MCP capacity reached; retry later\"}").with_header("Retry-After", "5")),
             Unadmitted.ProfileChanged => return http.Outcome.Reply(refusal_json(409, "{\"error\":\"Controller profile cannot change while active\"}")),
         }
         let done = answer(hub, req.body_bytes(), caller, RpcHead.of(req))
         let ended = std.sys.Clock.now()
-        Shared.with_mutex(hub, { mut s => s.end_call(meta.request_id, done, ended) })
+        Shared.with_mutex(hub.state, { mut s => s.end_call(meta.request_id, done, ended) })
         match done.stream {
             .No => http.Outcome.Reply(if done.status == 202 { http.Response.empty(202) } else { reply_json(done.status, done.body.clone()).with_content_type(done.type_name) }),
             .Ended => http.Outcome.Reply(http.Response.text(200, done.body.clone()).with_content_type("text/event-stream").with_header("Cache-Control", "no-cache, no-transform")),
@@ -232,8 +233,8 @@ layer McpWorker(hub: Shared<Mutex<State>>, access: Access): http.WorkerHandler n
 }
 
 /// Replies to a request that never counted as a call.
-fn end_early(hub: Shared<Mutex<State>>, request: u64, reply: http.Response) -> http.Outcome {
-    Shared.with_mutex(hub, { mut s =>
+fn end_early(hub: Hub, request: u64, reply: http.Response) -> http.Outcome {
+    Shared.with_mutex(hub.state, { mut s =>
         if s.early_hang_ups.contains(request) { s.early_hang_ups.retain({ r => r != request }) } else { s.answered.push(request) }
     })
     http.Outcome.Reply(reply.clone())
