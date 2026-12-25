@@ -37,7 +37,7 @@ const SCRIPTS: Record<string, number> = {
   tools: 25,
   resources: 25,
   "first-person": 20,
-  "command-line": 15,
+  "command-line": 45,
   foundation: 10,
 };
 /** These build what they need themselves, and take no bridge. */

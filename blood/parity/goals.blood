@@ -4,7 +4,7 @@
 /// `PARITY_JEV_URL` names the service. Everything else is as in `main.blood`.
 namespace bridge.parity.goals
 
-pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn main() -> u8 needs { std.sys.Host } {
     let token = std.sys.Env.var("MCP_BRIDGE_TOKEN") ?? ""
     let service: Option<bridge.goal.Jev> = .None
     if bridge.goal.Jev.configured(std.sys.Env.var("TYPESAFE_API_KEY"), std.sys.Env.var("TYPESAFE_MODEL")) is .Some(real) {
@@ -13,7 +13,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         service = .Some(fake)
     }
     let near = http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)
-    provide { bridge.KnownRoots(""), http.DnsLookup } {
+    provide { std.tasks.PoolTasks, bridge.KnownRoots(""), http.DnsLookup } {
         provide { http.tls.Live, http.Client.Reactor(near) } { bridge.serve(token, service) }
     }
 }

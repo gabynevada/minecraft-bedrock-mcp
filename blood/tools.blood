@@ -409,7 +409,8 @@ fn locations_outcome(wanted: Vec<Cell>, once: Vec<Cell>, data: str) -> Outcome f
     let seen: Vec<str> = []
     for _ in once { seen.push("") }
     let blocks = member(std.json.Cursor.new(data), "blocks")
-    if blocks is .Some(list) && list.kind()? is .Array {
+    if blocks is .Some(found) && found.kind()? is .Array {
+        let list = found
         while list.next_elem()? is .Some(item) {
             if item.kind()? != .Object { continue }
             let record = Fields {}

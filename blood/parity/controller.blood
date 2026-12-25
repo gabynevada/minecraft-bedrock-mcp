@@ -17,7 +17,7 @@ fn judge_addresses() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.B
     std.sys.Stdio.write_out(std.bytes.of_str(bridge.json_list([bridge.quoted(judge(a)) for a in list])))?
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "addresses" { 
         judge_addresses() catch { _ => return 1 }
@@ -32,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
     defer signals.close() ?? ()
     let near = http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)
-    provide { bridge.KnownRoots(""), http.DnsLookup } {
+    provide { std.tasks.PoolTasks, bridge.KnownRoots(""), http.DnsLookup } {
         provide { http.tls.Live, http.Client.Reactor(near) } { if args[0] == "embodied" { bridge.run_embodied(args[1..], service, signals) } else { bridge.run_controller(args[1..], service, signals) } }
     }
 }

@@ -127,8 +127,8 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.js
     std.sys.Stdio.write_out(out)?
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
-    try { run()? } catch {
+pub fn main() -> u8 needs { std.sys.Host } {
+    try { provide { std.tasks.PoolTasks } { run()? } } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("parity: $kind $path")
             return 1

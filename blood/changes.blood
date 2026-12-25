@@ -90,8 +90,9 @@ fn apply_agent_events(mut s: State, body: [u8]) fails { std.json.Bad, BadReport 
     let list = given.field("changes")?
     while list.next_elem()? is .Some(item) { changes.push(read_change(item)?) }
     let ended: Vec<str> = []
-    if member(given, "jobs") is .Some(jobs) {
+    if member(given, "jobs") is .Some(found) {
         if !s.features.job_events { fail BadReport {} }
+        let jobs = found
         while jobs.next_elem()? is .Some(job) { ended.push(job_key(report_text(job, "id", 96)?, report_text(job, "scope", 256)?)) }
     }
     if changes.len() > MAX_REPORTS || ended.len() > MAX_JOB_REPORTS { fail BadReport {} }

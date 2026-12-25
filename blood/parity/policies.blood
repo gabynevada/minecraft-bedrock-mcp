@@ -59,7 +59,8 @@ fn batch_of(c: std.json.Cursor) -> bridge.goal.Batch fails { std.json.Bad } {
     let answers = c.field("answers")?
     while answers.next_field()? is .Some(f) {
         let d = bridge.goal.Decision { choice: f.value.field("choice")?.as_str()?, confidence: f.value.field("confidence")?.as_f64()? }
-        if f.value.opt_field("probabilities")? is .Some(shares) {
+        if f.value.opt_field("probabilities")? is .Some(found) {
+            let shares = found
             let list: Vec<(str, f64)> = []
             while shares.next_field()? is .Some(p) { list.push((p.key_str()?, p.value.as_f64()?)) }
             d.probabilities = .Some(list)

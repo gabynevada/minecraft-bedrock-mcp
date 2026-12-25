@@ -72,7 +72,11 @@ fn play_both(hub: Shared<Mutex<bridge.State>>, agent: str, first: Vec<str>, seco
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } { play_script() }
+}
+
+fn play_script() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     try {
         let text: str = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1_000_000)?)
         let given = bridge.read_args(text, "script")?

@@ -114,9 +114,10 @@ fn RunningTask.measure(mut t: RunningTask, task: std.json.Cursor, op: str) {
     match op {
         "scan_region" => {
             t.units = count
-            if member(task, "ranges") is .Some(ranges) {
+            if member(task, "ranges") is .Some(found) {
                 t.units = 0.0
-                try { while ranges.next_elem()? is .Some(range) { let _ = range.next_elem()?; if range.next_elem()? is .Some(length) { t.units += length.as_f64()? } } } catch { std.json.Bad { .. } => return }
+                let ranges = found
+                try { while ranges.next_elem()? is .Some(one) { let range = one; let _ = range.next_elem()?; if range.next_elem()? is .Some(length) { t.units += length.as_f64()? } } } catch { std.json.Bad { .. } => return }
             }
             if is_set(task, "probeUniform") { t.whole = box_cells(task) ?? 0.0 }
             t.sparse = is_set(task, "probeSparse")
@@ -153,7 +154,8 @@ fn Meter.answered(mut m: Meter, id: str, answer: str) {
     m.running[i].settle(c)
     let fails = !succeeded(answer)
     // A batch of writes counts as failed when one of them did.
-    if !fails && m.running[i].kind == "blockWriteBatchOp" && member(c, "data") is .Some(data) && member(data, "receipts") is .Some(receipts) {
+    if !fails && m.running[i].kind == "blockWriteBatchOp" && member(c, "data") is .Some(data) && member(data, "receipts") is .Some(found) {
+        let receipts = found
         try { while receipts.next_elem()? is .Some(one) { if !is_true(one, "success") { fails = true } } } catch { std.json.Bad { .. } => fails = false }
     }
     m.end(i, if fails { .Failed } else { .Completed }, number_at(c, "executionMs"))

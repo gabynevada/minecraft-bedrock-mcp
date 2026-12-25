@@ -6,9 +6,9 @@ cd "$(dirname "$0")/.."
 version="$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' blood/package.blood)"
 # From SHA256SUMS.txt of the release. Change these together with the version.
 case "$version $(uname -sm)" in
-  "0.0.20 Linux x86_64") name=linux-x86_64 sum=84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7 ;;
-  "0.0.20 Linux aarch64") name=linux-arm64 sum=0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c ;;
-  "0.0.20 Darwin arm64") name=macos-arm64 sum=37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92 ;;
+  "0.0.22 Linux x86_64") name=linux-x86_64 sum=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
+  "0.0.22 Linux aarch64") name=linux-arm64 sum=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;;
+  "0.0.22 Darwin arm64") name=macos-arm64 sum=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 ;;
   *) echo "No checksum for Blood $version on $(uname -sm)." >&2; exit 1 ;;
 esac
 target="$HOME/.blood/toolchains/v$version"
