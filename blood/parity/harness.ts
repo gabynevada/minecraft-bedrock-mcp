@@ -322,7 +322,7 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
  * Builds a package from the renderer, the geometry and some files of `parity/` outside the
  * checkout, and gives the path of its executable to `use`. `entry` is the function to run. With
  * `whole`, the package has the rest of the bridge too.
- * Blood 0.0.20 only builds the entry point that the manifest names.
+ * Blood 0.0.22 only builds the entry point that the manifest names.
  */
 export async function withExecutable<T>(
   entry: string,
@@ -345,19 +345,14 @@ export async function withExecutable<T>(
         join(PROJECT, "parity", `${file}.blood`),
         join(dir, `parity_${file}.blood`)
       );
-    // Only the entry point may bring in threads.
-    writeFileSync(
-      join(dir, "root.blood"),
-      `namespace bridge.root\n\npub fn main() -> u8 needs { std.sys.Host } {\n    provide { std.tasks.PoolTasks } { ${entry}() }\n}\n`
-    );
     const manifest = await Bun.file(join(PROJECT, "package.blood")).text();
     if (whole)
       await copyFile(join(PROJECT, "package.lock"), join(dir, "package.lock"));
     writeFileSync(
       join(dir, "package.blood"),
       whole
-        ? manifest.replace('"bridge.main"', '"bridge.root.main"')
-        : 'Package {\n    name: "bridge"\n    entry: "bridge.root.main"\n    toolchain: "0.0.20"\n}\n'
+        ? manifest.replace('"bridge.main"', `"${entry}"`)
+        : `Package {\n    name: "bridge"\n    entry: "${entry}"\n    toolchain: "0.0.22"\n}\n`
     );
     await run(["blood", "build", "-o", join(dir, "driver")], dir);
     return await use(join(dir, "driver"), dir);
