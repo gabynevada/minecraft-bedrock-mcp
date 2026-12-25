@@ -42,12 +42,9 @@ attachments, the contents of forks, or expired/unavailable GitHub logs.
 - The repository has no Actions secrets and no self-hosted runners. Workflows
   for pull requests get a read-only token. Only the release job can write.
 
-## Final publication steps
+## Publication
 
-1. Make the repository public.
-2. Enable GitHub private vulnerability reporting, which `SECURITY.md` relies on,
-   and secret scanning with push protection.
-3. Check the protection of `main`.
-4. Merge a version bump. The release workflow then tests, tags and publishes it.
-   See [releases](releases.md).
-5. Make the GHCR package public when you want to announce it.
+The repository became public on 2026-12-25. Private vulnerability reporting, which
+`SECURITY.md` relies on, and secret scanning with push protection are enabled, and
+`main` requires the `check` job. Releases follow [the release guide](releases.md).
+The visibility of the GHCR package is a separate setting.
