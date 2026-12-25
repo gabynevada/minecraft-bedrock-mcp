@@ -9,7 +9,7 @@ on the administrator endpoint. A standalone worker can also use
 [Player Mode](player-mode.md).
 
 The pack uses the experimental `@minecraft/server-gametest` module, tested on
-BDS 1.26.70.3 with Beta APIs enabled. Deploy all compiled files in
+BDS 1.26.71.1 with Beta APIs enabled. Deploy all compiled files in
 `behavior-pack/scripts`, the updated manifest and permissions. Ensure BDS script
 module permissions allow GameTest alongside server/server-net. A server that
 cannot load this manifest dependency cannot start the pack; setting `MCP_AGENT_MODE=off` does not remove the dependency. These players are server-controlled

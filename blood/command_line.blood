@@ -12,7 +12,7 @@ const BASE64_END: str = "?="
 const USUAL_URL: str = "http://localhost:8060/mcp"
 const PLAYER_PATH: str = "/mcp/player"
 /// What every message of a client says about itself.
-const CLIENT_META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"minecraft-bedrock-client","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}"#
+const CLIENT_META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"minecraft-bedrock-client","version":"0.2.0"},"io.modelcontextprotocol/clientCapabilities":{}}"#
 /// How long the bridge may take for one answer, as in the MCP library of TypeScript.
 const CALL_LIMIT_MS: u64 = 60_000
 const MAX_CALL_ANSWER: u64 = 268_435_456

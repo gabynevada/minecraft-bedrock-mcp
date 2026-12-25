@@ -2,7 +2,7 @@
 
 Bedrock MCP Bridge is experimental. Release notes must state the bridge version,
 behavior-pack version, tested BDS version, required MCP protocol, and known
-limitations. Public versioning starts at **0.1.0**. Versions below 1.0 are
+limitations. The first public release is **0.2.0**. Versions below 1.0 are
 experimental and may introduce breaking changes. The behavior pack has its own
 manifest version; it is not downgraded when resetting the project release version.
 
@@ -63,9 +63,9 @@ version tag. If the version tag already exists, the workflow requires it to
 point to the exact commit being built. It never moves a tag. Bump the version
 when releasing different code. A matching tag pushed manually is also supported.
 
-Changing repository visibility alone does not publish an existing draft.
-For the first public release, make the repository public and then merge a version
-bump. The tag `v0.1.0` marks a draft that was never published; do not reuse it.
+The tag `v0.1.0` marks a draft that was never published; do not reuse it. The Blood
+bridge is not released, but reports the same version: change it in
+`blood/package.blood`, `blood/mcp.blood` and `blood/command_line.blood` too.
 
 Before merging a version bump, document compatibility, migration steps, and
 known limitations in the PR; GitHub generates notes from the merged changes.
