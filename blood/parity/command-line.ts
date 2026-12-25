@@ -4,7 +4,8 @@
  *     blood build -o bridge && bun parity/command-line.ts [path/to/bridge]
  *
  * Both clients ask both bridges, each through a proxy that writes down what they send. What they
- * send, print and return must be equal. Servers that answer badly come last.
+ * send, print and return must be equal. Servers that answer badly come last, and then bridges that are
+ * told to stop again and again.
  */
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
@@ -407,6 +408,48 @@ const ODD: Array<[string, Odd, number]> = [
   ],
 ];
 
+/** Signals that come while a bridge already stops change nothing, up to its last moment. */
+async function stopRepeatedly(): Promise<void> {
+  const commands = [[process.execPath, CLI], [executable]];
+  await Promise.all(
+    commands.map(async (command, i) => {
+      // The moment that matters is short, so Blood gets many tries.
+      for (let n = 0; n < (i ? 60 : 5); n++) {
+        const [pack, mcp] = await freePorts(2);
+        const bridge = Bun.spawn(
+          [...command, `--port=${pack}`, `--mcp-port=${mcp}`],
+          {
+            env: {
+              ...process.env,
+              MCP_BRIDGE_TOKEN: ADMIN.token,
+              TYPESAFE_API_KEY: "",
+            },
+            stdout: "ignore",
+            stderr: "ignore",
+          }
+        );
+        const url = `http://127.0.0.1:${mcp}/health`;
+        while (bridge.exitCode === null && !(await answers(url)))
+          await Bun.sleep(5);
+        const signal = n % 2 ? "SIGINT" : "SIGTERM";
+        while (bridge.exitCode === null && bridge.signalCode === null) {
+          bridge.kill(signal);
+          await Bun.sleep(1);
+        }
+        checks++;
+        const status = await bridge.exited;
+        if (status !== 0)
+          fail(`${command.at(-1)} ended with ${status} on many ${signal}`);
+      }
+    })
+  );
+}
+const answers = (url: string) =>
+  fetch(url).then(
+    () => true,
+    () => false
+  );
+
 // ── Running ────────────────────────────────────────────────────────────────
 
 console.log = console.error = () => {};
@@ -460,6 +503,7 @@ await Promise.all([
   })(),
 ]);
 await pair.stop();
+await stopRepeatedly();
 console.log = log;
 if (stackTraces) log(`known difference (${stackTraces}): ${STACK_TRACES}`);
 else fail("the known difference no longer occurs");

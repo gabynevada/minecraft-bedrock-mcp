@@ -47,11 +47,6 @@ const KNOWN: Record<string, { part: Part; reason: string }> = {
     reason:
       "Both refuse a Host header with a slash, TypeScript with 403 and the HTTP library of Blood with 400.",
   },
-  emptyType: {
-    part: "requests",
-    reason:
-      "A reply without a body, to a message that wants no answer, names a media type on Blood. Its HTTP library always writes one into a plain reply, and closes the connection after a streamed one.",
-  },
 };
 const seen = new Set<string>();
 
@@ -150,7 +145,6 @@ async function post(
   );
 }
 
-const EMPTY_TYPE = "text/plain; charset=utf-8";
 const base64 = (text: string) =>
   `=?base64?${Buffer.from(text).toString("base64")}?=`;
 
@@ -415,11 +409,6 @@ async function requests(pair: Pair): Promise<void> {
         const { result } = (got.body ?? {}) as { result?: JsonObject };
         for (const key of ["tools", "resources"])
           if (result?.[key]) result[key] = [];
-        if (got.status === 202 && side.name === "Blood") {
-          assert.deepEqual([got.type, got.body], [EMPTY_TYPE, ""]);
-          got.type = null;
-          seen.add("emptyType");
-        }
         const text = JSON.stringify(got);
         return JSON.parse(text.replace(/("timestamp\\*":)\d+/g, "$10")) as Json;
       } catch (error) {

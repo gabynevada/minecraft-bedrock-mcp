@@ -150,9 +150,9 @@ fn read_roots(needed: bool) needs { std.sys.TlsRoots } {
     if needed { let _ = try { std.sys.TlsRoots.system_roots()?; true } catch { std.sys.IoError { .. } => false } }
 }
 
-/// Serves until SIGINT or SIGTERM. `service` decides for goals, if there is one. Returns why serving
+/// Serves until one of `signals`. `service` decides for goals, if there is one. Returns why serving
 /// stopped early, or nothing.
-fn run(token: str, route: WikiRoute, service: Option<bridge.goal.Jev>) -> str
+fn run(token: str, route: WikiRoute, service: Option<bridge.goal.Jev>, signals: std.sys.SignalWatcher) -> str
     needs { http.Tls, http.Client, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, http.WorkerLimitExceeded, BadSetting }
 {
     let pack_port = port_arg("--port=", 8059)
@@ -186,8 +186,6 @@ fn run(token: str, route: WikiRoute, service: Option<bridge.goal.Jev>) -> str
     defer pack_pool.release()
     let listener = http.listen_on(pack_address, pack_port)?
     defer { std.sys.Net.close(move listener) ?? () }
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer signals.close() ?? ()
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: mcp_port, config: http.Config { max_body: MCP_BODY_LIMIT }, tick_ms: .Some(STREAM_TICK_MS) })?
     defer handle.release()
     let stop: Atomic<bool> = Atomic.new<bool>(false)
@@ -260,13 +258,16 @@ fn serve(token: str, service: Option<bridge.goal.Jev>) -> u8 needs { http.Tls, h
         .Ok(route) => route,
         .Err(why) => return refuse_start(why),
     }
-    let fault = try { run(token, route, service)? } catch {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { kind, .. } => return refuse_start("cannot hear signals: $kind") }
+    defer signals.close() ?? ()
+    let fault = try { run(token, route, service, signals)? } catch {
         std.sys.IoError { path, kind } => "$kind $path",
         std.os.Errno { .. } => "the system gave no random bytes",
         BadSetting { name, why } => "$name $why",
         http.WorkerLimitExceeded { limit, .. } => "this machine runs at most $limit workers",
     }
-    if fault.len() == 0 { return 0 }
-    std.sys.Stdio.eprintln("Blood bridge: $fault")
+    if fault.len() > 0 { std.sys.Stdio.eprintln("Blood bridge: $fault") }
+    // Ends here, so that `signals` never closes. Another SIGTERM would then kill the program.
+    std.sys.Process.exit(if fault.len() == 0 { 0 } else { 1 })
     1
 }

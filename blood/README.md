@@ -293,7 +293,8 @@ server. Its first lines show how to start it.
 `bun parity/player-binding.ts` plays 13 scripts through `bindPlayer` and through `player_binding.blood`:
 claims, cancelled looks, closing at bad moments and lost worlds. It needs `blood` in the `PATH`.
 `bun parity/command-line.ts` runs both clients against both bridges and against servers that answer
-badly, 77 calls in 6 seconds, and compares what they send, print and return.
+badly, and compares what they send, print and return. Then it stops bridges with one signal after another:
+65 bridges and 77 calls in 19 seconds.
 
 `bun parity/controller.ts` runs `bridge controller` and `src/controller/cli.ts` against the same bridges
 with a fake decision service: 294 runs of both in 75 seconds. A proxy between them sends signals,
@@ -581,8 +582,6 @@ service.
 - JSON may have 128 levels. TypeScript reads deeper requests, which matters only for a value that
   `persistent_data` stores. `std.json.Cursor`, which reads all JSON here, has this limit built in. Only
   `std.json.Doc` can be told another one.
-- A reply without a body names a media type. The HTTP library always writes one into a plain reply. A
-  streamed reply has none, but the library then closes the connection, which costs more.
 - The decision service must speak TLS 1.3 and answer with at most 8 MiB. A name lookup cannot be
   interrupted, and neither can the reading of the certificates in the first second.
 - State names that are not ASCII may come in another order. Minecraft has none.
