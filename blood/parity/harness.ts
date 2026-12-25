@@ -217,7 +217,7 @@ export interface Picture {
   pixels: Uint8Array;
 }
 
-/** Reads the 8-bit RGB files with Sub-filtered rows that both encoders write. */
+/** Reads the 8-bit RGB files with Up-filtered rows that both encoders write. */
 export function decodePng(file: Uint8Array): Picture {
   const view = new DataView(file.buffer, file.byteOffset, file.length);
   if (view.getUint32(0) !== 0x89504e47) throw new Error("not a PNG");
@@ -246,10 +246,10 @@ export function decodePng(file: Uint8Array): Picture {
     throw new Error("wrong amount of image data");
   const pixels = new Uint8Array(stride * height);
   for (let y = 0; y < height; y++) {
-    if (rows[y * (stride + 1)] !== 1) throw new Error("not a Sub filter");
+    if (rows[y * (stride + 1)] !== 2) throw new Error("not an Up filter");
     for (let i = 0; i < stride; i++) {
-      const left = i >= 3 ? pixels[y * stride + i - 3]! : 0;
-      pixels[y * stride + i] = rows[y * (stride + 1) + 1 + i]! + left;
+      const above = y ? pixels[(y - 1) * stride + i]! : 0;
+      pixels[y * stride + i] = rows[y * (stride + 1) + 1 + i]! + above;
     }
   }
   return { width, height, pixels };

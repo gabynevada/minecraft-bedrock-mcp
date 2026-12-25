@@ -91,7 +91,7 @@ test "a PNG holds its header, the filtered rows and correct checksums" {
     let size = header.u32_be() ?? 0
     let end = 41 + size.to_u64()
     let rows = std.compress.deflate.inflate_zlib(d[41..end], std.compress.deflate.Options.default())?
-    assert rows == [1, 1, 2, 3, 3, 4, 5, 1, 9, 9, 9, 247, 247, 247]
+    assert rows == [2, 1, 2, 3, 4, 6, 8, 2, 8, 7, 6, 252, 250, 248]
     let body = std.bytes.Reader.new(d[end..])
     assert body.u32_be() == .Some(std.hash.crc32(d[37..end]))
     assert d[end + 4..] == [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]

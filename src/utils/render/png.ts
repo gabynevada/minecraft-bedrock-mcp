@@ -3,9 +3,8 @@
  *
  * Just enough to hand rendered views back to the model as MCP image content
  * without pulling in an image library: signature + IHDR + one zlib IDAT +
- * IEND. Every scanline uses filter 1 (Sub), which turns the long flat runs
- * these renders are made of into zeros that deflate squeezes to almost
- * nothing.
+ * IEND. Every scanline uses filter 2 (Up): these renders repeat most of the
+ * row above, which leaves zeros that deflate squeezes to almost nothing.
  */
 
 import { deflateSync } from "node:zlib";
@@ -71,10 +70,10 @@ export function encodePng(
   for (let y = 0; y < height; y++) {
     const src = y * stride;
     const dst = y * (stride + 1);
-    raw[dst] = 1; // Sub filter
+    raw[dst] = 2; // Up filter
     for (let i = 0; i < stride; i++) {
-      const left = i >= 3 ? rgb[src + i - 3]! : 0;
-      raw[dst + 1 + i] = (rgb[src + i]! - left) & 0xff;
+      const above = y ? rgb[src + i - stride]! : 0;
+      raw[dst + 1 + i] = (rgb[src + i]! - above) & 0xff;
     }
   }
 

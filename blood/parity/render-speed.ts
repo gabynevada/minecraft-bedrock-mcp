@@ -187,10 +187,10 @@ await withDriver(
       const original = want.reduce((n, { png }) => n + png.length, 0);
       const [normal, larger] = [out.count(), out.count()];
       console.log(
-        `  level 3 encode                  Blood ${fast.toFixed(2).padStart(7)} ms`
+        `  level 6 encode                  Blood ${fast.toFixed(2).padStart(7)} ms`
       );
       console.log(
-        `  files   TypeScript ${kilobytes(original)}, Blood ${kilobytes(normal)}, at level 3 ${kilobytes(larger)}`
+        `  files   TypeScript ${kilobytes(original)}, Blood ${kilobytes(normal)}, at level 6 ${kilobytes(larger)}`
       );
       if (scene.views.length > 1)
         console.log(

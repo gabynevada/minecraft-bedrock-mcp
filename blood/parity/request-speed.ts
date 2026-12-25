@@ -2,12 +2,13 @@
  * Times whole requests in native bridges, from the request to its result, with a fake game: how long
  * they take, how much processor time the bridge needs for them, its start and its memory.
  *
- *     bun parity/request-speed.ts BLOOD_BRIDGE TYPESCRIPT_BRIDGE [MORE...] [--rounds=7] [--scale=1]
+ *     bun parity/request-speed.ts BLOOD_BRIDGE TYPESCRIPT_BRIDGE [MORE...] [--rounds=7] [--scale=1] [--only=TEXT]
  *
  * Rounds alternate between the bridges, and times are medians over the rounds. The processor time
  * is the steadier number, because the fake game takes no part in it.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import type { Block } from "./scan-bridges.js";
 import { option } from "./harness.js";
@@ -33,7 +34,7 @@ function usage(pid: number): { cpu: number; memory: number } {
   let seconds = time.split(":").reduce((all, part) => all * 60 + +part, 0);
   if (process.platform === "linux") {
     // The standard clock of Linux has 100 ticks a second.
-    const stat = require("node:fs").readFileSync(`/proc/${pid}/stat`, "utf8");
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
     seconds = (Number(fields[11]) + Number(fields[12])) / 100;
   }
@@ -88,25 +89,23 @@ const WORK: [string, readonly [string, string], number, number][] = [
   ["The same, 16 at once", tool("world", { action: "get_time" }), 800, 16],
   ["Players", tool("player", { action: "list_all_players" }), 200, 1],
   [
-    "Scan of 32x16x32",
+    "Scan of 32x16x32, text",
     tool("scan", {
       action: "inspect",
       bounds: BOX,
+      render: { format: "text" },
     }),
     10,
     1,
   ],
   [
-    "Its picture",
-    tool("scan", {
-      action: "inspect",
-      bounds: BOX,
-      render: {},
-    }),
-    6,
+    "The same with a picture",
+    tool("scan", { action: "inspect", bounds: BOX }),
+    10,
     1,
   ],
 ];
+
 const median = (values: number[]) =>
   values.toSorted((a, b) => a - b)[values.length >> 1]!;
 
@@ -155,7 +154,9 @@ row(
   "Memory at rest, MB",
   bridges.map(({ server }) => usage(server.pid).memory.toFixed(1))
 );
+const only = process.argv.find((a) => a.startsWith("--only="))?.slice(7);
 for (const [name, [method, params], times, atOnce] of WORK) {
+  if (only && !name.includes(only)) continue;
   const wall = bridges.map((): number[] => []);
   const cpu = bridges.map((): number[] => []);
   const count = Math.max(atOnce, Math.round(times * SCALE));

@@ -97,7 +97,7 @@ test "tasks and other PNG levels give the same pictures" {
     let cells: Vec<u16> = []
     for i in 0u64..125 { cells.push((i * 7 % 4).to_u16()) }
     let views: Vec<ViewName> = [.IsoNe, .Top, .West, .Iso]
-    let input = VoxelViewInput { volume: blocks(5, 5, 5, ids, cells), views, png_level: 3 }
+    let input = VoxelViewInput { volume: blocks(5, 5, 5, ids, cells), views, png_level: 1 }
     let alone = render_voxel_views(input)
     let columns: Vec<TerrainColumn> = [TerrainColumn { x: 0, z: 0, y: .Some(5), block: .Some("minecraft:stone") }]
     let bounds = TerrainBounds { x: 0, z: 0, x2: 3, z2: 1 }

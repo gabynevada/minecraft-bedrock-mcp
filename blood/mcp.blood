@@ -31,10 +31,22 @@ fn tool_entry(name: str, description: str, schema: str, read_only: bool) -> str 
     "{\"name\":\"$name\",\"title\":\"$name\",\"description\":$about,\"inputSchema\":$schema,\"annotations\":{\"readOnlyHint\":$read_only,\"destructiveHint\":${!read_only},\"idempotentHint\":$read_only,\"openWorldHint\":$open_world},\"outputSchema\":$OUTPUT_SCHEMA}"
 }
 
+/// The lists never change, so the compiler makes them.
+const ADMIN_TOOLS: str = agent_tool_list(false)
+const AGENT_TOOLS: str = agent_tool_list(true)
+const OWN_PLAYER_TOOLS: str = player_tool_list()
+
 /// The tools of a caller.
 fn tool_list(caller: Caller) -> str {
-    if caller.role == .Player { return player_tool_list() }
-    let restricted = caller.role != .Admin
+    match caller.role {
+        .Admin => ADMIN_TOOLS,
+        .Agent => AGENT_TOOLS,
+        .Player => OWN_PLAYER_TOOLS,
+    }
+}
+
+/// The tools of administrators, or of `restricted` callers who are no players themselves.
+fn agent_tool_list(restricted: bool) -> str {
     let own: Vec<str> = [
         tool_entry("agent", if restricted { GAMEPLAY_DESCRIPTION } else { AGENT_DESCRIPTION }, agent_schema(restricted), false)
         tool_entry("jobs", if restricted { GAMEPLAY_JOBS_DESCRIPTION } else { JOBS_DESCRIPTION }, jobs_schema(restricted), false)

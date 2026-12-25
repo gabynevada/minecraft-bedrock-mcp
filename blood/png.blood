@@ -5,8 +5,8 @@ const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
 /// Bit depth 8, truecolour, deflate, standard filters, no interlace.
 const PNG_FORMAT: [u8; 5] = [8, 2, 0, 0, 0]
 
-/// The deflate level of the TypeScript encoder.
-pub const PNG_LEVEL: u8 = 6
+/// Level 6, which the TypeScript encoder uses, takes three times as long here and saves a tenth.
+pub const PNG_LEVEL: u8 = 3
 
 /// Starts a chunk and returns where it begins. `close_chunk` fills in its length.
 fn open_chunk(mut out: Vec<u8>, kind: [u8]) -> u64 {
@@ -23,7 +23,7 @@ fn close_chunk(mut out: Vec<u8>, at: u64) {
 }
 
 /// Encodes `width * height * 3` bytes of packed RGB, top row first, as a PNG file.
-/// Each row uses the Sub filter, which turns flat runs into zeros.
+/// Each row uses the Up filter: most of a row repeats the one above, which leaves zeros.
 pub fn encode_png(width: i64, height: i64, rgb: [u8]) -> Vec<u8>
     requires width >= 0 && height >= 0
 {
@@ -40,8 +40,8 @@ pub fn encode_png_at(width: i64, height: i64, rgb: [u8], level: u8) -> Vec<u8>
     let raw: Vec<u8> = Vec.filled<u8>((stride + 1) * rows, 0)
     for y in 0..rows {
         let line = raw.slice_mut(y * (stride + 1), (y + 1) * (stride + 1))
-        line[0] = 1
-        filter_sub(rgb[y * stride..(y + 1) * stride], mut line[1..])
+        line[0] = 2
+        if y == 0 { let _ = std.slice.copy_bytes(mut line[1..], rgb[..stride]) } else { filter_up(rgb[y * stride..(y + 1) * stride], rgb[(y - 1) * stride..y * stride], mut line[1..]) }
     }
     let out: Vec<u8> = Vec.with_capacity(raw.len() / 8 + 1024)
     out.push_bytes(PNG_SIGNATURE)
@@ -58,13 +58,9 @@ pub fn encode_png_at(width: i64, height: i64, rgb: [u8], level: u8) -> Vec<u8>
     out
 }
 
-/// Writes each byte of `row` minus the same channel of the pixel to its left.
+/// Writes each byte of `row` minus the one above it.
 @overflow(wrap)
-fn filter_sub(row: [u8], mut out: [u8]) {
-    let first = std.num.min(3, row.len())
-    for i in 0..first { out[i] = row[i] }
-    for i in 3..row.len() { out[i] = row[i] - row[i - 3] }
-}
+fn filter_up(row: [u8], above: [u8], mut out: [u8]) { for i in 0..row.len() { out[i] = row[i] - above[i] } }
 
 /// Standard base64, the form MCP uses for images.
 pub fn to_base64(bytes: [u8]) -> str {
