@@ -16,6 +16,7 @@ import {
   type FirstPersonInput,
   type Vec3,
 } from "../../src/utils/render/first-person.js";
+import { buildCommand } from "./harness.js";
 import type { SceneEntity } from "../../src/utils/render/views.js";
 
 const PROJECT = join(import.meta.dir, "..");
@@ -266,9 +267,9 @@ try {
     );
   writeFileSync(
     join(dir, "package.blood"),
-    'Package {\n    name: "bridge"\n    entry: "bridge.parity.view.main"\n    toolchain: "0.0.22"\n}\n'
+    'Package {\n    name: "bridge"\n    entry: "bridge.parity.view.main"\n    toolchain: "0.0.23"\n}\n'
   );
-  const build = Bun.spawnSync(["blood", "build", "-o", "driver"], { cwd: dir });
+  const build = Bun.spawnSync(buildCommand(dir), { cwd: dir });
   if (!build.success)
     throw new Error(build.stdout.toString() + build.stderr.toString());
   const request = inputs

@@ -299,6 +299,19 @@ export function bridgeWithFakeService(path: string): string {
   process.exit(1);
 }
 
+/**
+ * Builds the package in a throwaway directory. Its store goes there too. Otherwise Blood puts one into
+ * the cache of the user for every such directory, and never removes it.
+ */
+export const buildCommand = (dir: string): string[] => [
+  "blood",
+  "--db",
+  join(dir, "store"),
+  "build",
+  "-o",
+  join(dir, "driver"),
+];
+
 async function run(command: string[], cwd: string, input?: Uint8Array) {
   const child = Bun.spawn(command, {
     cwd,
@@ -322,7 +335,7 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
  * Builds a package from the renderer, the geometry and some files of `parity/` outside the
  * checkout, and gives the path of its executable to `use`. `entry` is the function to run. With
  * `whole`, the package has the rest of the bridge too.
- * Blood 0.0.22 only builds the entry point that the manifest names.
+ * Blood 0.0.23 only builds the entry point that the manifest names.
  */
 export async function withExecutable<T>(
   entry: string,
@@ -352,9 +365,9 @@ export async function withExecutable<T>(
       join(dir, "package.blood"),
       whole
         ? manifest.replace('"bridge.main"', `"${entry}"`)
-        : `Package {\n    name: "bridge"\n    entry: "${entry}"\n    toolchain: "0.0.22"\n}\n`
+        : `Package {\n    name: "bridge"\n    entry: "${entry}"\n    toolchain: "0.0.23"\n}\n`
     );
-    await run(["blood", "build", "-o", join(dir, "driver")], dir);
+    await run(buildCommand(dir), dir);
     return await use(join(dir, "driver"), dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
