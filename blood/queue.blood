@@ -4,9 +4,11 @@ namespace bridge
 
 /// The most tasks one poll or offer hands out.
 const MAX_TASKS_PER_POLL: u64 = 20
-/// How much work one poll or offer hands out: two full region slices. The pack runs a batch in
-/// one go, so more would hold up the game.
-const POLL_BUDGET: u64 = 80
+/// How much work one poll or offer hands out: sixteen full region slices. The pack spreads a batch
+/// over ticks, so more would only keep others waiting.
+const POLL_BUDGET: u64 = 640
+/// One full region slice, for a game that cannot keep up.
+const REDUCED_BUDGET: u64 = 40
 /// A read that has waited so long goes before all others.
 const AGED_NS: u64 = 1_000_000_000
 /// The most bytes of tasks that may wait, and of one task.
@@ -86,14 +88,14 @@ const PACE_NS: u64 = 20_000_000_000
 /// A tick that took longer than this, in milliseconds, was slow.
 const SLOW_TICK: f64 = 75.0
 
-/// Whether the game keeps up. It gets half as much at once after two reports in a row with many slow
+/// Whether the game keeps up. It gets [[REDUCED_BUDGET]] at once after two reports in a row with many slow
 /// ticks, until two in a row have few. One hitch changes nothing.
 @derive(Copy)
 struct Pace { slow: u64 = 0, healthy: u64 = 0, reduced: bool = false, seen_ns: u64 = 0 }
 
 fn Pace.budget(mut p: Pace, now: u64) -> u64 {
     p.expire(now)
-    if p.reduced { POLL_BUDGET / 2 } else { POLL_BUDGET }
+    if p.reduced { REDUCED_BUDGET } else { POLL_BUDGET }
 }
 
 fn Pace.expire(mut p: Pace, now: u64) { if now > p.seen_ns + PACE_NS { p = Pace { seen_ns: p.seen_ns } } }

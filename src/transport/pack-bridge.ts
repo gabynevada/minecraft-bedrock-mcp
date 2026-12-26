@@ -155,6 +155,16 @@ export class PackBridge {
   private pending = new Map<string, Pending>();
   private pendingBytes = 0;
   private readonly budget = new DispatchBudget();
+  private lastAgentTaskAt = -Infinity;
+  /** Whether scans should leave room for others: agents act, or the game is
+   * slow. */
+  get gentleReads(): boolean {
+    const now = Date.now();
+    return (
+      now - this.lastAgentTaskAt < WORK_POLICY.agentQuietMs ||
+      this.budget.isReduced(now)
+    );
+  }
   private readonly performance = new TaskPerformance();
 
   get supportsAgentEvents() {
@@ -403,6 +413,7 @@ export class PackBridge {
         this.readEpoch++;
         this.mutationEpoch++;
       }
+      if (task.type === "agentOp") this.lastAgentTaskAt = Date.now();
       this.taskQueue.push(task);
       this.waitingPoll?.wake();
     });
@@ -980,6 +991,7 @@ export class PackBridge {
     this.readEpoch++;
     this.agentEvents.reset();
     this.budget.reset();
+    this.lastAgentTaskAt = -Infinity;
     delete this.dispatchState.lastOwner;
     if (!this.session.connected) return;
     if (process.stdin.isTTY !== false) {

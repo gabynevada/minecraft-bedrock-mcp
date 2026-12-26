@@ -145,7 +145,7 @@ test "tasks that are too large, or too many bytes together, are refused" {
     assert full && s.waiting_bytes() == MAX_PENDING_BYTES
 }
 
-test "a slow game gets half as much, after two reports" {
+test "a slow game gets less, after two reports" {
     let p = Pace {}
     let slow: Vec<f64> = []
     let quick: Vec<f64> = []
@@ -156,15 +156,15 @@ test "a slow game gets half as much, after two reports" {
     p.observe(slow, 0)
     assert p.budget(0) == POLL_BUDGET
     p.observe(slow, 1)
-    assert p.budget(1) == POLL_BUDGET / 2
+    assert p.budget(1) == REDUCED_BUDGET
     p.observe(quick, 2)
-    assert p.budget(2) == POLL_BUDGET / 2
+    assert p.budget(2) == REDUCED_BUDGET
     p.observe(quick, 3)
     assert p.budget(3) == POLL_BUDGET
     // A report counts for a while only.
     p.observe(slow, 4)
     p.observe(slow, 5)
-    assert p.budget(5) == POLL_BUDGET / 2 && p.budget(6 + PACE_NS) == POLL_BUDGET
+    assert p.budget(5) == REDUCED_BUDGET && p.budget(6 + PACE_NS) == POLL_BUDGET
 }
 
 test "room for reads goes round between controllers" {
@@ -180,6 +180,24 @@ test "room for reads goes round between controllers" {
     p.leave(2)
     p.leave(4)
     assert p.free == 4 && p.waiting.len() == 0 && p.turns.len() == 0
+}
+
+test "scans cost more while agents act, even those that wait already, and views never do" {
+    let s = connected()
+    let slice = Request { task: BLOCK_READ, permits: 4 }
+    let _ = s.start(1, "a", "", 0)
+    let tickets: Vec<u64> = []
+    for _ in 0..20 { tickets.push(s.request_read(slice, 0)) }
+    assert s.permits.held.len() == 16 && s.permits.waiting.len() == 4
+    let _ = s.enqueue("\"type\":\"agentOp\"", 1)?
+    s.release_permits(tickets.filter({ t => s.permits.has(t) }), 2)
+    assert s.permits.held.len() == 2 && s.permits.free == 0
+    s.release_permits(tickets, AGENT_QUIET_NS)
+    let view = s.request_read(Request { task: BLOCK_READ, permits: 15, steady: true }, AGENT_QUIET_NS)
+    assert s.permits.free == PERMITS - 15
+    s.release_permits([view], AGENT_QUIET_NS + 1)
+    let _ = s.request_read(slice, AGENT_QUIET_NS + 1)
+    assert s.permits.free == PERMITS - 4
 }
 
 test "a call that ends leaves the line before it gives its permits back" {

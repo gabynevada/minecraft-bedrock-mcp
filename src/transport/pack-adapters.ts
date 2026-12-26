@@ -366,6 +366,9 @@ export class PackWorldAdapter implements World {
   get supportsUniformRegions(): boolean {
     return this.bridge.supportsUniformRegions;
   }
+  get gentleReads(): boolean {
+    return this.bridge.gentleReads;
+  }
   get supportsGuardedViews(): boolean {
     return this.bridge.supportsGuardedViews;
   }

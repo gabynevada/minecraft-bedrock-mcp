@@ -4,8 +4,9 @@ import { WORK_POLICY } from "../transport/work-policy.js";
 import { Samples } from "./samples.js";
 
 interface WaitingRead {
-  cost: number;
-  admit: () => void;
+  /** Asked when the read has its turn, since it can change while it waits. */
+  cost: () => number;
+  admit: (cost: number) => void;
 }
 
 /** Weighted capacity with round-robin admission by controller. */
@@ -32,11 +33,12 @@ class ReadPool {
 
   acquire(
     owner: string | symbol,
-    cost: number,
+    cost: () => number,
     signal?: AbortSignal
   ): Promise<() => void> {
     signal?.throwIfAborted();
-    if (!Number.isSafeInteger(cost) || cost < 1 || cost > this.capacity)
+    const units = cost();
+    if (!Number.isSafeInteger(units) || units < 1 || units > this.capacity)
       throw new Error("Invalid read admission cost");
     const started = performance.now();
     this.waiting++;
@@ -56,7 +58,7 @@ class ReadPool {
       };
       const waiter: WaitingRead = {
         cost,
-        admit: () => {
+        admit: (taken) => {
           this.waiting--;
           this.waitMs.add(performance.now() - started);
           signal?.removeEventListener("abort", cancel);
@@ -64,7 +66,7 @@ class ReadPool {
           resolve(() => {
             if (released) return;
             released = true;
-            this.available += cost;
+            this.available += taken;
             this.drain();
           });
         },
@@ -83,19 +85,20 @@ class ReadPool {
       const next = queue[0]!;
       // Reserve the next turn for a heavy request rather than starving it
       // with an endless stream of smaller admissions.
-      if (next.cost > this.available) return;
+      const cost = next.cost();
+      if (cost > this.available) return;
       queue.shift();
       this.owners.delete(owner);
       if (queue.length > 0) this.owners.set(owner, queue);
-      this.available -= next.cost;
-      next.admit();
+      this.available -= cost;
+      next.admit(cost);
     }
   }
 }
 
 // Reserve independent space for small scans so a backlog of maximum-size
 // volumes cannot monopolize all available cell storage. Dispatch permits
-// remain shared: one permit per 512 cells, 256 columns, or 2048 rays.
+// remain shared: one permit per 512 cells, 256 columns, or 256 rays.
 const SMALL_SCAN = SCAN_LIMITS.MAX_HEIGHTMAP_COLUMNS;
 const PERMITS = WORK_POLICY.permits;
 
@@ -149,7 +152,7 @@ export async function withScanCapacity<T>(
   const check = () => signal?.throwIfAborted();
   const release = await pool.acquire(
     context?.controllerKey ?? Symbol("scan"),
-    cells,
+    () => cells,
     signal
   );
   try {
@@ -169,7 +172,13 @@ export async function readBatches<T>(
   items: readonly T[],
   batchSize: number,
   read: (batch: T[]) => Promise<boolean>,
-  options?: { scope: object; cost?: (batch: T[]) => number; rolling?: boolean }
+  options?: {
+    scope: object & { readonly gentleReads?: boolean };
+    cost?: (batch: T[]) => number;
+    rolling?: boolean;
+    /** The cost already keeps others going, so it never rises. */
+    alwaysGentle?: boolean;
+  }
 ): Promise<void> {
   if (!Number.isSafeInteger(batchSize) || batchSize <= 0)
     throw new Error("Read batch size must be a positive integer");
@@ -192,9 +201,14 @@ export async function readBatches<T>(
           const batch = items.slice(next, next + batchSize);
           next += batchSize;
           const estimate = options?.cost?.(batch) ?? 1;
-          const cost = Number.isFinite(estimate)
-            ? Math.max(1, Math.min(PERMITS, Math.ceil(estimate)))
-            : PERMITS;
+          const cost = () => {
+            if (!Number.isFinite(estimate)) return PERMITS;
+            const factor =
+              options?.scope.gentleReads && !options.alwaysGentle
+                ? WORK_POLICY.gentleFactor
+                : 1;
+            return Math.max(1, Math.min(PERMITS, Math.ceil(estimate) * factor));
+          };
           const release = await pool?.acquire(owner, cost, context?.signal);
           try {
             check();

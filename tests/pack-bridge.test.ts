@@ -14,11 +14,18 @@ import {
  * No Minecraft installation required.
  */
 
-import { describe, test, expect, beforeAll, afterAll } from "bun:test";
+import {
+  describe,
+  test,
+  expect,
+  beforeAll,
+  afterAll,
+  setSystemTime,
+} from "bun:test";
 import { readVolume } from "../src/scan/reader.js";
 import { PackBridge } from "../src/transport/pack-bridge.js";
 import { agentContext } from "../src/agent/context.js";
-import type { PackPlayer } from "../src/transport/pack-bridge.js";
+import type { PackPlayer, Task } from "../src/transport/pack-bridge.js";
 
 // Use a port that won't collide with a running server
 const TEST_PORT = 9923;
@@ -638,16 +645,15 @@ describe("PackBridge HTTP transport", () => {
           closed: false,
         },
         () =>
+          // Eighty points each, so that all eight fill one poll.
           Array.from({ length: 4 }, (_, i) =>
             bridge.enqueueTask({
               type: "blockQueryOp",
               id: `fair-${owner}-${i}`,
-              op: "scan",
-              locations: Array.from({ length: 512 }, () => ({
-                x: 0,
-                y: 0,
-                z: 0,
-              })),
+              op: "scan_region",
+              from: { x: 0, y: 0, z: 0 },
+              to: { x: 15, y: 15, z: 15 },
+              count: 4096,
             })
           )
       )
@@ -863,6 +869,30 @@ test("bridge bounds queued bytes and releases capacity when requests cancel", as
   }
 });
 
+test("scans leave room for others for ten seconds after an agent's task", async () => {
+  await packHello();
+  const start = Date.now();
+  try {
+    expect(bridge.world.gentleReads).toBe(false);
+    const jump = bridge
+      .enqueueTask({
+        type: "agentOp",
+        id: "agent-task",
+        input: { action: "jump" },
+      } as unknown as Task)
+      .catch(() => undefined);
+    expect(bridge.world.gentleReads).toBe(true);
+    setSystemTime(start + 9000);
+    expect(bridge.world.gentleReads).toBe(true);
+    setSystemTime(start + 11_000);
+    expect(bridge.world.gentleReads).toBe(false);
+    await fetch(BASE + "/api/disconnect", { method: "POST" });
+    await jump;
+  } finally {
+    setSystemTime();
+  }
+});
+
 test("only current pack telemetry can change dispatch and it resets at disconnect", async () => {
   const registration = (await (await packHello()).json()) as {
     agentEventToken: string;
@@ -891,9 +921,11 @@ test("only current pack telemetry can change dispatch and it resets at disconnec
       }
     ).performance.dispatch;
   await sample("old");
-  expect((await status()).budget).toBe(80);
+  expect((await status()).budget).toBe(640);
+  expect(bridge.world.gentleReads).toBe(false);
   await sample(registration.agentEventToken);
   expect((await status()).budget).toBe(40);
+  expect(bridge.world.gentleReads).toBe(true);
   expect((await status()).pack).toEqual({
     activeJobs: 2,
     bufferedOperations: 12,
@@ -903,7 +935,7 @@ test("only current pack telemetry can change dispatch and it resets at disconnec
   await fetch(BASE + "/api/disconnect", { method: "POST" });
   await packHello();
   await sample(registration.agentEventToken);
-  expect(await status()).toMatchObject({ budget: 80, pack: null });
+  expect(await status()).toMatchObject({ budget: 640, pack: null });
 });
 
 test("a replacement world cannot finish a scan, retry a lease or receive stale cleanup", async () => {

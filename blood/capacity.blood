@@ -8,16 +8,26 @@ const SMALL_SCAN: u64 = 4096
 const SMALL_SCANS: u64 = SMALL_SCAN * 4
 const LARGE_SCANS: u64 = MAX_VOLUME_CELLS * 4
 /// The most reads that one scan has under way, and the most units of [[CELL_BATCH]] that all have.
-const WINDOW: u64 = 4
-const PERMITS: u64 = 8
+/// All slices of the largest region fit at once, because every exchange with the pack takes about two
+/// ticks whatever it carries. The pack spreads the work over ticks itself.
+const WINDOW: u64 = 16
+const PERMITS: u64 = 64
+/// An agent's next action would wait behind all of that. While agents act, or the game cannot keep up,
+/// scans count for more, so that two slices are under way at a time.
+const GENTLE_FACTOR: u64 = 8
+/// How long an agent's task keeps scans gentle.
+const AGENT_QUIET_NS: u64 = 10_000_000_000
 
-struct PoolWaiter { ticket: u64, owner: str, cost: u64, since_ns: u64 = 0 }
+/// `steady` work never costs more than it says.
+struct PoolWaiter { ticket: u64, owner: str, cost: u64, steady: bool = false, since_ns: u64 = 0 }
 
 /// Room for work of different sizes. Controllers take turns, and one that needs much keeps its turn
 /// until there is enough.
 struct ReadPool {
     capacity: u64
     free: u64
+    /// How often the cost of work counts, unless it is steady. Holds for work that waits, too.
+    factor: u64 = 1
     /// Oldest first.
     waiting: Vec<PoolWaiter> = []
     /// The controllers that wait, the next one first.
@@ -29,21 +39,26 @@ struct ReadPool {
     cancelled: u64 = 0
 }
 
-fn ReadPool.enter(mut p: ReadPool, ticket: u64, owner: str, cost: u64) {
+fn ReadPool.enter(mut p: ReadPool, ticket: u64, owner: str, cost: u64) { p.line_up(ticket, owner, cost, false) }
+
+fn ReadPool.line_up(mut p: ReadPool, ticket: u64, owner: str, cost: u64, steady: bool) {
     if !p.turns.contains(owner) { p.turns.push(owner.clone()) }
-    p.waiting.push(PoolWaiter { ticket, owner: owner.clone(), cost, since_ns: measured_ns() })
+    p.waiting.push(PoolWaiter { ticket, owner: owner.clone(), cost, steady, since_ns: measured_ns() })
     p.admit()
 }
+
+fn ReadPool.price(p: ReadPool, w: PoolWaiter) -> u64 { if w.steady { w.cost } else { std.num.min(p.capacity, w.cost * p.factor) } }
 
 fn ReadPool.admit(mut p: ReadPool) {
     while p.turns.len() > 0 {
         let owner = p.turns[0].clone()
         let i = p.waiting.find_index({ w => w.owner == owner }) ?? return
-        if p.waiting[i].cost > p.free { return }
+        let cost = p.price(p.waiting[i])
+        if cost > p.free { return }
         let .Some(next) = p.waiting.try_remove(i) else { return }
-        p.free -= next.cost
+        p.free -= cost
         p.wait_ms.add((measured_ns() - next.since_ns).to_f64() / 1.0e6)
-        p.held.push((next.ticket, next.cost))
+        p.held.push((next.ticket, cost))
         p.turns.drop_front(1)
         if p.waiting.any({ w => w.owner == owner }) { p.turns.push(owner) }
     }
@@ -104,7 +119,8 @@ fn ScanRoom.leave(r: ScanRoom, hub: Hub) {
 // ── Sending ────────────────────────────────────────────────────────────────
 
 /// A read that is ready to send, and how many units of [[CELL_BATCH]] it counts for.
-struct Request { task: str, permits: u64 }
+/// A `steady` one leaves enough room for others in any case.
+struct Request { task: str, permits: u64, steady: bool = false }
 
 /// How a read ended.
 enum Landed { Answer(str), Failure(NoAnswer) }
@@ -139,10 +155,19 @@ fn State.request_read(mut s: State, request: Request, now: u64) -> u64 {
     let ticket = s.next_id
     s.permit_reads.push(PermitRead { ticket, thread: std.perf.thread_id(), request: request.clone() })
     let owner = s.this_controller()
-    s.permits.enter(ticket, owner, std.num.min(PERMITS, std.num.max(1u64, request.permits)))
+    s.set_factor(now)
+    s.permits.line_up(ticket, owner, std.num.min(PERMITS, std.num.max(1u64, request.permits)), request.steady)
     s.send_admitted(now)
     ticket
 }
+
+/// Whether scans should leave room for others: agents act, or the game is slow.
+fn State.is_gentle(mut s: State, now: u64) -> bool {
+    let acts = if s.last_agent_ns is .Some(at) { now < at + AGENT_QUIET_NS } else { false }
+    acts || s.pace.budget(now) != POLL_BUDGET
+}
+
+fn State.set_factor(mut s: State, now: u64) { s.permits.factor = if s.is_gentle(now) { GENTLE_FACTOR } else { 1 } }
 
 /// Queues the reads that have just got their permit, in that order.
 fn State.send_admitted(mut s: State, now: u64) {
@@ -184,6 +209,7 @@ fn State.give_up_waiting(mut s: State, flights: Vec<Flight>) {
 /// Gives permits back, or stops waiting for them. The line comes first: otherwise a read that nobody
 /// wants any more could get a permit from its neighbor, and use up the turn of its controller.
 fn State.release_permits(mut s: State, tickets: Vec<u64>, now: u64) {
+    s.set_factor(now)
     s.permit_reads.retain({ r => !tickets.contains(r.ticket) })
     let held = tickets.filter({ t => s.permits.has(t) })
     for ticket in tickets { if !held.contains(ticket) { s.permits.leave(ticket) } }

@@ -3,8 +3,9 @@ namespace bridge
 
 /// The most rays one task may cast.
 const RAYS_PER_TASK: i64 = 4096
-/// How many rays count for as much as [[CELL_BATCH]] cells.
-const RAYS_PER_PERMIT: i64 = 2048
+/// How many rays count for as much as [[CELL_BATCH]] cells. A usual band has 3,840 rays, so four are
+/// under way at a time. More would hold up others for over a second and hardly make a picture faster.
+const RAYS_PER_PERMIT: i64 = 256
 
 /// What the camera asks of the pack.
 pub struct Camera {
@@ -148,5 +149,5 @@ pub fn cast_view(hub: Hub, camera: Camera) -> CastView
 }
 
 fn Camera.request(c: Camera, basis: bridge.render.Basis, band: Band) -> Request {
-    Request { task: c.task(basis, band.from, band.to), permits: ((c.width * (band.to - band.from) + RAYS_PER_PERMIT - 1) / RAYS_PER_PERMIT).to_u64() }
+    Request { task: c.task(basis, band.from, band.to), permits: ((c.width * (band.to - band.from) + RAYS_PER_PERMIT - 1) / RAYS_PER_PERMIT).to_u64(), steady: true }
 }

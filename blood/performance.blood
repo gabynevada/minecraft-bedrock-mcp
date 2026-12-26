@@ -8,7 +8,7 @@ const SAMPLE_WINDOW: u64 = 256
 /// How many kinds of tasks are told apart.
 const MAX_TASK_KINDS: u64 = 64
 /// The limits of this bridge, as the TypeScript bridge names them.
-const WORK_LIMITS: str = r#"{"permits":8,"concurrentBatches":4,"scansPerPool":4,"costPerPermit":10,"groupedWriteCost":40,"maxTasksPerPoll":20,"maxPending":512,"maxTaskBytes":2097152,"maxPendingBytes":8388608,"agePriorityMs":1000}"#
+const WORK_LIMITS: str = r#"{"permits":64,"concurrentBatches":16,"gentleFactor":8,"agentQuietMs":10000,"scansPerPool":4,"costPerPermit":10,"groupedWriteCost":320,"maxTasksPerPoll":20,"maxPending":512,"maxTaskBytes":2097152,"maxPendingBytes":8388608,"agePriorityMs":1000}"#
 /// The limits of the pack's jobs.
 const PACK_JOB_LIMITS: str = r#"{"active":8,"perTick":64,"tickBudgetMs":3}"#
 

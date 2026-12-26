@@ -443,6 +443,7 @@ export class LookTool extends BaseTool {
           {
             scope: this.world!,
             rolling: true,
+            alwaysGentle: true,
             cost: ([rowStart = 0]) =>
               readPermits("rays", width * Math.min(rows, height - rowStart)),
           }

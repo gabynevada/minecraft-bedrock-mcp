@@ -61,8 +61,7 @@ export function takeTasks(
 ): Task[] {
   const result: Task[] = [];
   const state = options.state ?? {};
-  // Two full region slices, four view batches or two extended write groups
-  // fit. Grouped writes still form ordering barriers, just like other mutations.
+  // Sixteen full region slices or two extended write groups fit. Grouped writes still form ordering barriers, just like other mutations.
   const budget = options.budget ?? NORMAL_BUDGET;
   const ownerOf = options.ownerOf ?? (() => "");
   let spent = 0;

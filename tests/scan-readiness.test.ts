@@ -218,6 +218,7 @@ test("cancelling compact slices drops queued permits and drains started reads be
   });
   const world = {
     supportsRegionReads: true,
+    gentleReads: true,
     blockQueryOp: async () => {
       if (++started === 2) bothStarted();
       await pending;
@@ -232,12 +233,12 @@ test("cancelling compact slices drops queued permits and drains started reads be
   );
   await active;
   expect(readAdmissionSnapshot(world).permits).toMatchObject({
-    inUse: 8,
-    waiting: 2,
+    inUse: 64,
+    waiting: 14,
   });
   abort.abort(new Error("stop active scan"));
   expect(readAdmissionSnapshot(world)).toMatchObject({
-    permits: { inUse: 8, waiting: 0, cancelled: 2 },
+    permits: { inUse: 64, waiting: 0, cancelled: 14 },
     largeScans: { inUse: 32768 },
   });
   finish();
