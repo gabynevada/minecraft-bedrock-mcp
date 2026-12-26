@@ -368,6 +368,9 @@ wiki adds some 15 MB and takes a quarter of a second longer, because it reads th
 Later ones take 5.6 ms on this machine, against 2.8 ms for TypeScript,
 plus the time of the wiki.
 
+Since 2026-12-26 both bridges ask for a whole scan at once, and the largest one takes 1.0 s
+([measurements](../docs/tool-performance.md#sixteen-slices-at-a-time), `parity/load-real.ts`).
+
 The scans are medians of a noisy, shared machine; the large ones varied by 0.5 s on both
 sides. The game's 50 ms ticks and its block reads set the last six rows, not the language. Repeat them with:
 

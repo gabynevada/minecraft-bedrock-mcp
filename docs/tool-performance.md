@@ -348,9 +348,10 @@ retention limits for snapshots and checkpoints. These budgets govern
 in-progress cells, so actual memory also depends on the block states, other
 tools and retained results.
 
-All admitted scans and views still share eight weighted dispatch permits.
+All admitted scans and views share 64 weighted dispatch permits (eight until
+[December 2026](#sixteen-slices-at-a-time)).
 Region reads, surveys and camera views refill slots as batches complete,
-up to four outstanding batches per invocation. A transport failure stops
+up to sixteen outstanding batches per invocation. A transport failure stops
 refills and skips pending slices that have yet to start. Running reads drain
 before recovery. Packs advertising `compactReads` accept 512-column
 heightmap slices with a palette and x-fastest offsets. Each costs two
@@ -385,7 +386,7 @@ world coordinates. After a transform or checkpoint material lookup, the planner
 merges boxes again in destination axis order. Voxel inputs with more than one
 run per four cells still use individual points. The schematic tool caches up to
 512 successful runtime default lookups per connected world. Disconnects and
-world changes clear the cache. Misses run up to four at a time under the
+world changes clear the cache. Misses run up to sixteen at a time under the
 shared permit budget.
 
 Both exact read tools support [RLE-only export](tools.md) and keep the full
@@ -561,6 +562,35 @@ partial evidence remains in `/tmp/mc-shared-team-candidate/results.json`.
 Exploratory reports are `/tmp/mc-perf-team-budget40/results.json` and
 `/tmp/mc-perf-team-candidate/results.json`. Final measurements below use a reset
 flat scene and the final bridge/pack configuration.
+
+### Sixteen slices at a time
+
+On 2026-12-26 the limits rose from two full region slices per poll to sixteen,
+which is a whole maximum-size scan. About 90% of a large scan was waiting:
+every exchange with the pack takes about two ticks whatever it carries, while
+reading a block takes 5 to 10 µs. Bedrock 1.26.71.1 ran without players under
+amd64 emulation on macOS ARM64. Loads ran back to back for nine seconds each
+while another client sent single-block queries. Those take about 160 ms
+without a load. Times are medians, and those of small calls median / 95%:
+
+| Load                    |   Before |    After | Small calls before | Small calls after |
+| ----------------------- | -------: | -------: | -----------------: | ----------------: |
+| One scan of 32x32x32    | 4,059 ms |   987 ms |       252 / 420 ms |      876 / 960 ms |
+| Four such scans at once |   14.9 s |    3.6 s |       264 / 306 ms |      760 / 921 ms |
+| Survey of 64x64         | 1,355 ms |   753 ms |       379 / 599 ms |      730 / 853 ms |
+| High-quality picture    | 2,661 ms | 2,532 ms |       184 / 837 ms |      183 / 791 ms |
+
+Tick intervals did not change (95% within 72 to 77 ms), because the pack limits
+its own work per tick. The price is that others wait longer during a scan.
+
+- Pictures keep their old share. With the higher one they were 9% faster, and
+  the slowest small calls took 1.4 s.
+- While agents act, scans keep to two slices. Without that, a hunter whose
+  decisions take 300 ms needed 9.9 s instead of 6.6 s to its first hit during
+  four scans, and 6.8 s instead of 6.4 s during one. With it, the times are the
+  old ones or better.
+
+`blood/parity/load-real.ts` repeats this. These are short runs on one machine.
 
 ### Shared-agent measurements
 

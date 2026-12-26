@@ -29,15 +29,15 @@ test "a poll that another thread records later does not make the clock run backw
     assert s.alive(999) && s.alive(PACK_SILENCE_NS) && !s.alive(1000 + PACK_SILENCE_NS)
 }
 
-test "one poll takes two full slices, and always at least one task" {
+test "one poll takes sixteen full slices, and always at least one task" {
     let s = State.new("secret", "run")
     s.register(world_named(.None), 0, std.time.Timestamp { ns: 0 })
     s.queue.retain({ t => !t.json.contains("say §") })
-    for _ in 0..3 { let _ = s.enqueue_sized("\"type\":\"blockQueryOp\"", 40, 0)? }
-    let _ = s.enqueue_sized("\"type\":\"cmd\"", 500, 0)?
+    for _ in 0..17 { let _ = s.enqueue_sized("\"type\":\"blockQueryOp\"", 40, 0)? }
+    let _ = s.enqueue_sized("\"type\":\"cmd\"", 700, 0)?
     let taken: Vec<u64> = []
     for _ in 0..4 { taken.push(std.json.Value.parse(task_array(s.take(0)))?.len()) }
-    assert taken == [2, 1, 1, 0]
+    assert taken == [16, 1, 1, 0]
 }
 
 test "a lost connection fails its tasks, and the same world later removes its ticking areas" {

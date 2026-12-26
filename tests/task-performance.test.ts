@@ -214,7 +214,7 @@ test("extended write groups consume dispatch budget without crossing barriers", 
   expect(queue.map((t) => t.id)).toEqual(["2", "after"]);
 });
 
-test("view dispatch uses 2048-ray units and preserves actual ray telemetry", () => {
+test("view dispatch uses 256-ray units and preserves actual ray telemetry", () => {
   const view: Task = {
     type: "blockQueryOp",
     id: "view",
@@ -223,10 +223,10 @@ test("view dispatch uses 2048-ray units and preserves actual ray telemetry", () 
     rowStart: 0,
     rowEnd: 16,
   };
-  expect(readCost(view)).toBe(20);
+  expect(readCost(view)).toBe(150);
   const queue = [view, { ...view, id: "second" }, read("after", true)];
   expect(
-    takeTasks(queue, () => 0, 100, 20, { budget: 40 }).map((t) => t.id)
+    takeTasks(queue, () => 0, 100, 20, { budget: 160 }).map((t) => t.id)
   ).toEqual(["after", "view"]);
   const views = Array.from({ length: 5 }, (_, i) => ({
     ...view,
@@ -249,23 +249,22 @@ test("view dispatch uses 2048-ray units and preserves actual ray telemetry", () 
   expect(metrics.snapshot().tasks["blockQueryOp.view"]!.workUnits).toBe(3840);
 });
 
-test("the default budget admits eight sparse reads or two full region slices", () => {
-  const sparse = Array.from({ length: 10 }, (_, i) => read(`scan-${i}`, true));
+test("the default budget admits twenty sparse reads or sixteen full region slices", () => {
+  const sparse = Array.from({ length: 22 }, (_, i) => read(`scan-${i}`, true));
   expect(takeTasks(sparse, () => 0, 100).map((task) => task.id)).toEqual(
-    Array.from({ length: 8 }, (_, i) => `scan-${i}`)
+    Array.from({ length: 20 }, (_, i) => `scan-${i}`)
   );
-  expect(sparse.map((task) => task.id)).toEqual(["scan-8", "scan-9"]);
-  const regions: Task[] = Array.from({ length: 3 }, (_, i) => ({
+  expect(sparse.map((task) => task.id)).toEqual(["scan-20", "scan-21"]);
+  const regions: Task[] = Array.from({ length: 17 }, (_, i) => ({
     type: "blockQueryOp",
     id: `region-${i}`,
     op: "scan_region",
     count: 2048,
   }));
-  expect(takeTasks(regions, () => 0, 100).map((task) => task.id)).toEqual([
-    "region-0",
-    "region-1",
-  ]);
-  expect(regions.map((task) => task.id)).toEqual(["region-2"]);
+  expect(takeTasks(regions, () => 0, 100).map((task) => task.id)).toEqual(
+    Array.from({ length: 16 }, (_, i) => `region-${i}`)
+  );
+  expect(regions.map((task) => task.id)).toEqual(["region-16"]);
 });
 
 test("two large native mutations share a dispatch while later reads stay after them", () => {
@@ -300,20 +299,20 @@ test("dispatch backs off only after sustained slow ticks and recovers with hyste
       now
     );
   sample(100, 5000);
-  expect(budget.current(5000)).toBe(80);
+  expect(budget.current(5000)).toBe(640);
   sample(12, 10000);
   sample(20, 15000);
-  expect(budget.current(15000)).toBe(80);
+  expect(budget.current(15000)).toBe(640);
   sample(20, 20000);
   expect(budget.current(20000)).toBe(40);
   sample(5, 25000);
   expect(budget.current(25000)).toBe(40);
   sample(0, 30000);
-  expect(budget.current(30000)).toBe(80);
+  expect(budget.current(30000)).toBe(640);
   sample(50, 35000);
   sample(50, 40000);
   expect(budget.current(40000)).toBe(40);
-  expect(budget.current(61000)).toBe(80);
+  expect(budget.current(61000)).toBe(640);
 });
 
 test("invalid or short samples cannot throttle dispatch", () => {
@@ -326,7 +325,7 @@ test("invalid or short samples cannot throttle dispatch", () => {
     );
     budget.observe({ tickIntervalsMs: Array<number>(300).fill(100) }, i);
   }
-  expect(budget.current(5)).toBe(80);
+  expect(budget.current(5)).toBe(640);
 });
 
 test("metrics count complete uniform proofs, ordinary first slices and refused views separately", () => {

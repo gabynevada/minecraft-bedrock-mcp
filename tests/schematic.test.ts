@@ -489,7 +489,7 @@ describe("stateful schematic capture and placement", () => {
       });
       expect(result.success).toBe(true);
     }
-    expect(peak).toBe(4);
+    expect(peak).toBe(6);
     expect(calls).toHaveLength(6);
     f.schematic.setWorld(null);
     f.schematic.setWorld(f.world);

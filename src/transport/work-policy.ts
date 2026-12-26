@@ -1,12 +1,21 @@
 import { SCAN_LIMITS } from "../utils/constants/scan-limits.js";
 import type { PackMetrics } from "./task-protocol.js";
 
+/** Every exchange with the pack takes about two ticks whatever it carries, so
+ * the permits fit all 16 slices of a maximum-size region at once. The pack
+ * spreads the work over ticks itself (`WORK_LIMITS` in its work-budget.ts). */
 export const WORK_POLICY = {
-  permits: 8,
-  concurrentBatches: 4,
+  permits: 64,
+  concurrentBatches: 16,
+  // An agent's next action would wait behind all of that. While agents act, or
+  // the game cannot keep up, scans count for more, so that two slices are under
+  // way at a time.
+  gentleFactor: 8,
+  agentQuietMs: 10_000,
   scansPerPool: 4,
   costPerPermit: 10,
-  groupedWriteCost: 40,
+  // Two extended write groups fit into one poll.
+  groupedWriteCost: 320,
   maxTasksPerPoll: 20,
   maxPending: 512,
   maxTaskBytes: 2_097_152,
@@ -17,13 +26,17 @@ export const WORK_POLICY = {
 const units = {
   cells: SCAN_LIMITS.VOLUME_BATCH,
   columns: SCAN_LIMITS.SURFACE_BATCH,
-  rays: 2048,
+  // A normal view batch has 3,840 rays, so four are under way at a time. More
+  // would hold up others for over a second and hardly make a picture faster.
+  rays: 256,
   materials: SCAN_LIMITS.MATERIAL_BATCH,
 };
 export function readPermits(kind: keyof typeof units, count: number) {
   return Math.max(1, Math.ceil(count / units[kind]));
 }
 export const NORMAL_BUDGET = WORK_POLICY.permits * WORK_POLICY.costPerPermit;
+/** One full region slice, for a game that cannot keep up. */
+export const REDUCED_BUDGET = 40;
 
 /** Two consecutive ~5s windows prevent a single hitch or GC pause from
  * changing dispatch. A missed heartbeat must not throttle a future world. */
@@ -74,9 +87,12 @@ export class DispatchBudget {
       }
     }
   }
-  current(now: number) {
+  isReduced(now: number) {
     this.expire(now);
-    return this.reduced ? NORMAL_BUDGET / 2 : NORMAL_BUDGET;
+    return this.reduced;
+  }
+  current(now: number) {
+    return this.isReduced(now) ? REDUCED_BUDGET : NORMAL_BUDGET;
   }
   snapshot(now: number) {
     return {

@@ -351,6 +351,8 @@ export interface World {
   readonly supportsMaterialDefaults?: boolean;
   readonly supportsUniformRegions?: boolean;
   readonly supportsSparseRegions?: boolean;
+  /** Scans should leave room for others. See `WORK_POLICY.gentleFactor`. */
+  readonly gentleReads?: boolean;
   readonly supportsGuardedViews?: boolean;
   readonly supportsCompactReads?: boolean;
   blockQueryOp(args: BlockQueryOpArgs): Promise<PackOpResult>;

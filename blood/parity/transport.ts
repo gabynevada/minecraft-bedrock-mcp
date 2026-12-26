@@ -1406,6 +1406,13 @@ const WRITTEN: Record<string, Act[]> = {
     poll,
     poll,
   ],
+  "the largest scan leaves at once": [
+    ...by("a", inspect(32)),
+    ...by("b", inspect(32, 100)),
+    poll,
+    answer,
+    poll,
+  ],
   "a slow game gets less": [
     { do: "ticks", ms: 90 },
     ...by("a", inspect(24)),
@@ -1538,6 +1545,19 @@ function randomActs(next: () => number): Act[] {
 async function turns(pair: Pair): Promise<void> {
   for (const [what, acts] of Object.entries(WRITTEN))
     await play(pair, what, acts);
+  // Last, because the agent's task still counts ten seconds later.
+  await play(pair, "scans leave room for agents", [
+    ...by("a", { tool: "agent", args: { action: "list" } }),
+    poll,
+    answer,
+    ...by("b", inspect(32), inspect(24, 100)),
+    ...by("c", CALLS["eyes"]!, CALLS["survey"]!),
+    poll,
+    answer,
+    poll,
+    answer,
+    poll,
+  ]);
   if (replays) console.log(`played again: ${replays}`);
 }
 
