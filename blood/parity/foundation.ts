@@ -22,6 +22,7 @@ import {
   isWater,
   terrainSideColor,
 } from "../../src/utils/render/block-style.js";
+import { buildCommand } from "./harness.js";
 import type { BlockShape } from "../../src/utils/render/block-style.js";
 import { Canvas, mix, shade } from "../../src/utils/render/canvas.js";
 import type { RGB } from "../../src/utils/render/canvas.js";
@@ -695,7 +696,7 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
   return new Uint8Array(stdout);
 }
 
-/** Blood 0.0.22 only builds the entry point that the manifest names. */
+/** Blood 0.0.23 only builds the entry point that the manifest names. */
 async function buildDriver(dir: string): Promise<string> {
   for (const file of ["canvas", "png", "style", "parity/foundation"])
     await copyFile(
@@ -704,9 +705,9 @@ async function buildDriver(dir: string): Promise<string> {
     );
   writeFileSync(
     join(dir, "package.blood"),
-    'Package {\n    name: "bridge"\n    entry: "bridge.parity.main"\n    toolchain: "0.0.22"\n}\n'
+    'Package {\n    name: "bridge"\n    entry: "bridge.parity.main"\n    toolchain: "0.0.23"\n}\n'
   );
-  await run(["blood", "build", "-o", join(dir, "driver")], dir);
+  await run(buildCommand(dir), dir);
   return join(dir, "driver");
 }
 
