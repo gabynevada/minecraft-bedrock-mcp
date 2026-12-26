@@ -104,13 +104,13 @@ fn JobRequest.task(r: JobRequest) -> str {
     "$task,\"operations\":${r.operations}},\"hash\":\"$hash\""
 }
 
-fn JobRequest.send(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outcome needs { std.sys.Clock } {
+fn JobRequest.send(r: JobRequest, hub: Hub, link: Link) -> Outcome needs { std.sys.Clock } {
     let task = r.task()
     let before: Vec<Lease> = []
     if r.actor is .Some(selector) {
         let now = std.sys.Clock.now()
         // The pack takes the player over from this caller in the same step.
-        let actor = Shared.with_mutex(hub, { s =>
+        let actor = Shared.with_mutex(hub.state, { s =>
             before = s.leases_of(r.caller.controller)
             s.agent_task(r.caller, "command", status_input(selector), "", now)
         })
@@ -133,7 +133,7 @@ fn JobRequest.send(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outc
             return told
         },
     }
-    let reports = Shared.with_mutex(hub, { s => s.features.job_events })
+    let reports = Shared.with_mutex(hub.state, { s => s.features.job_events })
     if r.actor is .Some(_) { got.data = r.take_over(hub, got, before) catch { std.json.Bad { .. } => return failed(BAD_RESULT) } }
     let data = r.told_data(got, reports) catch { std.json.Bad { .. } => return failed(BAD_RESULT) }
     Outcome { success: !got.failed, message: got.message.clone(), data, code: if got.failed { "TOOL_ERROR" } else { "" } }
@@ -151,7 +151,7 @@ fn JobRequest.told_data(r: JobRequest, got: Answer, reports: bool) -> str fails 
 
 /// The data of a new job of kind `agent`, without the note that only the bridge needs: which player it
 /// took over. The caller no longer has a lease on it.
-fn JobRequest.take_over(r: JobRequest, hub: Shared<Mutex<State>>, got: Answer, before: Vec<Lease>) -> str fails { std.json.Bad } {
+fn JobRequest.take_over(r: JobRequest, hub: Hub, got: Answer, before: Vec<Lease>) -> str fails { std.json.Bad } {
     if got.failed || got.data == "null" { return got.data.clone() }
     let summary = got.fields()?
     let agent = text_of_member(summary, "transferred_agent_id")
@@ -160,7 +160,7 @@ fn JobRequest.take_over(r: JobRequest, hub: Shared<Mutex<State>>, got: Answer, b
     let key = std.json.Cursor.new("{${r.key}}")
     let generation = text_member(key, "generation") ?? ""
     if agent.len() > 0 && kept.text_is("generation", generation) && kept.text_is("job_id", text_member(key, "job_id") ?? "") {
-        Shared.with_mutex(hub, { mut s => s.hand_over(r.caller.controller, before, agent, generation) })
+        Shared.with_mutex(hub.state, { mut s => s.hand_over(r.caller.controller, before, agent, generation) })
     }
     kept.json()
 }
@@ -168,12 +168,16 @@ fn JobRequest.take_over(r: JobRequest, hub: Shared<Mutex<State>>, got: Answer, b
 /// Waits until the pack reports the end of a job of `scope`, the time is over or the connection is. It only
 /// saves needless requests: the caller must still ask how the job stands. A pack that does not report
 /// ends, or another world's job, is not waited for.
-fn await_job_end(hub: Shared<Mutex<State>>, link: Link, scope: str, id: str, generation: str, ms: u64) needs { std.sys.Clock } {
+fn await_job_end(hub: Hub, link: Link, scope: str, id: str, generation: str, ms: u64) needs { std.sys.Clock } {
     let key = job_key(id, scope)
-    if !Shared.with_mutex(hub, { s => s.connected && s.features.job_events && s.job_world == generation }) { return }
+    if !Shared.with_mutex(hub.state, { s => s.connected && s.features.job_events && s.job_world == generation }) { return }
     let until = std.sys.Clock.now() + ms * 1_000_000
-    while std.sys.Clock.now() < until && !link.is_over(hub) && !Shared.with_mutex(hub, { s => s.changes.last(key) > 0 }) {
-        std.sys.Clock.sleep(std.time.millis(1))
+    loop {
+        // Before the other questions, so that nothing goes unseen.
+        let (ended, seen) = Shared.with_mutex(hub.state, { s => (s.changes.last(key) > 0, s.signals.news.count) })
+        let now = std.sys.Clock.now()
+        if ended || now >= until || link.is_over(hub) { return }
+        hub.nap(.News, seen, std.num.min(until - now, NAP_NS))
     }
 }
 
@@ -399,7 +403,7 @@ fn read_job_request(args: Fields, caller: Caller) -> JobRequest fails { BadArgs,
     request
 }
 
-fn jobs(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn jobs(hub: Hub, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let request = read_job_request(args, caller)?
     let link = caller.own_link(hub)
     if request.action == "blueprint" { return request.build(hub, link) }
@@ -409,7 +413,7 @@ fn jobs(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome need
 }
 
 /// Starts a blueprint, and waits for its end if the pack reports it.
-fn JobRequest.build(r: JobRequest, hub: Shared<Mutex<State>>, link: Link) -> Outcome needs { std.sys.Clock } {
+fn JobRequest.build(r: JobRequest, hub: Hub, link: Link) -> Outcome needs { std.sys.Clock } {
     let accepted = r.send(hub, link)
     let state = job_state(accepted)
     if !accepted.success || accepted.detail("completion_events") != "true" || r.wait_ms == 0 || (state != "open" && state != "running") { return accepted }

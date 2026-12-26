@@ -111,7 +111,7 @@ fn step_list(args: Fields) -> Vec<Fields> fails { BadArgs } {
 }
 
 /// Refuses arguments that the tool would refuse, without a pack that could run anything.
-fn check_call(blank: Shared<Mutex<State>>, tool: str, args: Fields) needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
+fn check_call(blank: Hub, tool: str, args: Fields) needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs } {
     let _ = run_tool(blank, tool, args, Caller {})?
 }
 
@@ -123,8 +123,8 @@ fn own_steps(tool: str, args: Fields, common: [str]) -> Vec<Step> needs { std.sy
     let known: Vec<str> = ["action", "steps"]
     if tool == "system" { known.push("category") }
     own.only(known)?
-    let blank = Shared.new_mutex<State>(State.new("", ""))
-    defer Shared.release_mutex(move blank)
+    let blank = Hub.without_bells(State.new("", ""))
+    defer blank.release()
     let out: Vec<Step> = []
     for given in step_list(args)? {
         let step = try { read_own_step(tool, given)? } catch { BadArgs { why } => fail BadArgs { why: "steps.${out.len()}.$why" } }
@@ -188,7 +188,7 @@ fn read_named_step(given: Fields) -> Step fails { BadArgs } {
 
 /// Checks a named step against its tool. An inline step for a tool without a known type member may
 /// mean its type as `action` or as `op`.
-fn Step.check(mut s: Step, blank: Shared<Mutex<State>>) needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome } {
+fn Step.check(mut s: Step, blank: Hub) needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome } {
     if !has_tool(blank, s.tool) {
         fail failed("Tool '${s.tool}' not found in registry")
     }
@@ -215,11 +215,11 @@ fn is_text_member(args: Fields, name: str, value: str) -> bool {
     if given is .Some(text) { text == value } else { false }
 }
 
-fn has_tool(blank: Shared<Mutex<State>>, tool: str) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+fn has_tool(blank: Hub, tool: str) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     (run_tool(blank, tool, Fields {}, Caller {}) catch { BadArgs { .. } => return true }) is .Some(_)
 }
 
-fn sequence(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome
+fn sequence(hub: Hub, args: Fields, caller: Caller) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
     args.only(["steps", "description"])?
@@ -228,8 +228,8 @@ fn sequence(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome
     for given in step_list(args)? {
         steps.push(read_named_step(given) catch { BadArgs { why } => fail BadArgs { why: "steps.${steps.len()}.$why" } })
     }
-    let blank = Shared.new_mutex<State>(State.new("", ""))
-    defer Shared.release_mutex(move blank)
+    let blank = Hub.without_bells(State.new("", ""))
+    defer blank.release()
     for step in mut steps {
         if step.tool.len() == 0 { continue }
         try { step.check(blank)? } catch {
@@ -269,7 +269,7 @@ fn Outcome.may_repeat(o: Outcome) -> bool {
         && (o.retryable == .Some(true) || o.outcome == "not_started")
 }
 
-fn Step.attempt(s: Step, hub: Shared<Mutex<State>>, link: Link, caller: Caller) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
+fn Step.attempt(s: Step, hub: Hub, link: Link, caller: Caller) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
     if s.tool.len() == 0 {
         let seconds = s.pause ?? 1.0
         if !link.sleep(hub, seconds) { return sequence_cancelled() }
@@ -283,7 +283,7 @@ fn Step.attempt(s: Step, hub: Shared<Mutex<State>>, link: Link, caller: Caller) 
 }
 
 /// Runs a step, again if it may. Returns the last result and the number of attempts.
-fn Step.perform(s: Step, hub: Shared<Mutex<State>>, link: Link, caller: Caller) -> (Outcome, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+fn Step.perform(s: Step, hub: Hub, link: Link, caller: Caller) -> (Outcome, u64) needs { std.sys.Clock, std.tasks.Tasks } {
     let result = s.attempt(hub, link, caller)
     let attempts: u64 = 1
     if s.on_error == "retry" {
@@ -330,7 +330,7 @@ struct StepLog {
 }
 
 /// Adds a step. Once the results are too large together, only the outcome of a step is kept.
-fn StepLog.add(mut log: StepLog, hub: Shared<Mutex<State>>, s: Step, attempts: u64, result: Outcome) {
+fn StepLog.add(mut log: StepLog, hub: Hub, s: Step, attempts: u64, result: Outcome) {
     let index = log.records.len()
     if result.outcome == "unknown" { log.unknown = true }
     if log.summary_units < SUMMARY_UNITS {
@@ -352,7 +352,7 @@ fn StepLog.add(mut log: StepLog, hub: Shared<Mutex<State>>, s: Step, attempts: u
     let bytes = record.len()
     for image in result.images { bytes += image.len() }
     let fits = log.bytes + bytes <= DETAIL_BYTES && first + count <= MAX_STEP_IMAGES
-    if fits && Shared.with_mutex(hub, { mut h => h.hold_bytes(bytes) }) {
+    if fits && Shared.with_mutex(hub.state, { mut h => h.hold_bytes(bytes) }) {
         log.bytes += bytes
         log.records.push(move record)
         for image in result.images { log.images.push(image.clone()) }
@@ -390,7 +390,7 @@ fn State.free_bytes(mut s: State, owner: str, bytes: u64) {
 
 /// Runs checked steps in order, until one fails, the connection that the first one had is over or the
 /// caller hangs up.
-fn run_steps(hub: Shared<Mutex<State>>, steps: Vec<Step>, caller: Caller) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
+fn run_steps(hub: Hub, steps: Vec<Step>, caller: Caller) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
     let link = caller.own_link(hub)
     let started = std.sys.Clock.now()
     let log = StepLog {}

@@ -24,7 +24,7 @@ fn observe_schema() -> str {
     "{\"type\":\"object\",\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"anyOf\":[${std.text.join(branches, ",")}],\"$$defs\":{\"name\":$NAME_SCHEMA,\"agentId\":$AGENT_ID_SCHEMA}}"
 }
 
-fn observe_player(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
+fn observe_player(hub: Hub, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
     let r = ArgReader { given: args.clone() }
     let pictured = args.flag("image")? ?? true
     let quality = args.word("quality", ["glance", "low", "medium", "high"])? ?? "low"
@@ -77,7 +77,7 @@ fn with_render(data: str, render: Fields) -> str {
 }
 
 /// One request for a snapshot and a small picture of the same moment.
-fn glance(hub: Shared<Mutex<State>>, caller: Caller, target: Fields) -> Outcome needs { std.sys.Clock } {
+fn glance(hub: Hub, caller: Caller, target: Fields) -> Outcome needs { std.sys.Clock } {
     let started = wall_ms()
     let snapshot = agent_observe(hub, caller, target, "glance")
     if !snapshot.success { return snapshot }

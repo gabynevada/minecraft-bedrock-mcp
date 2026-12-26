@@ -59,8 +59,8 @@ test "a player learns the code of a failure and no more" {
 
 test "the bridge's own player needs an administrator, a claim and a world" {
     provide { std.sys.Clock.Fixed } {
-        let hub = Shared.new_mutex<State>(State.new("a", "b"))
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(State.new("a", "b"))
+        defer hub.release()
         assert (try { let _ = bind_player(hub, Caller {}, "")?; false } catch { NotBound {} => true })
         let bound = bind_player(hub, Caller {}, "agent_a_b")?
         assert bound.me.owner() == "[\"agent\",\"player:agent_a_b\"]"
@@ -72,7 +72,7 @@ test "the bridge's own player needs an administrator, a claim and a world" {
         let look = bound.open_look(hub, std.u64.MAX)
         bound.close(hub)
         bound.close(hub)
-        assert Shared.with_mutex(hub, { s => s.is_over(look) && s.controllers.len() == 0 && s.calls.len() == 0 })
+        assert Shared.with_mutex(hub.state, { s => s.is_over(look) && s.controllers.len() == 0 && s.calls.len() == 0 })
         assert bound.claim(hub, Caller {}).message == "SESSION_CLOSED"
         assert (try { let _ = bound.call(hub, "observe", Fields {}, 0)?; false } catch { NotBound {} => true })
     }

@@ -10,8 +10,8 @@ priv fn reply(data: str) -> Answer { Answer { failed: false, message: "", data: 
 /// valid calls stop right after their checks.
 priv fn refusal(tool: str, text: str) -> str {
     provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks.Deterministic } {
-        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(State.new("secret", "run"))
+        defer hub.release()
         try { let _ = call_tool(hub, tool, std.json.Cursor.new(text), Caller {})?; "" } catch { BadArgs { why } => why }
     }
 }
@@ -122,8 +122,8 @@ test "a fill orders its corners and reports the cells it placed" {
 
 test "every ticking area gets its own name" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
-        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(State.new("secret", "run"))
+        defer hub.release()
         assert area_name(hub) != area_name(hub)
     }
     assert base36(0) == "0" && base36(35) == "z" && base36(1296) == "100"

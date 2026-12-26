@@ -76,8 +76,8 @@ test "registration reads the world and its players" {
 
 test "MCP answers discovery, lists tools and refuses what it does not know" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Fs.Empty } {
-        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(State.new("secret", "run"))
+        defer hub.release()
         let found = answer(hub, rpc("server/discover", ""), Caller {})
         assert found.status == 200 && found.body.contains(r#""supportedVersions":["2026-07-28"]"#) && found.body.ends_with(r#""id":7}"#)
         let listed = std.json.Cursor.new(answer(hub, rpc("tools/list", ""), Caller {}).body.clone())
@@ -94,8 +94,8 @@ test "MCP answers discovery, lists tools and refuses what it does not know" {
 
 test "tools check their arguments and report a missing pack" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Fs.Empty } {
-        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(State.new("secret", "run"))
+        defer hub.release()
         let wrong = answer(hub, rpc("tools/call", r#""name":"execute_command","arguments":{"command":5},"#), Caller {})
         assert wrong.body.contains("command: Invalid input: expected string") && wrong.body.contains(r#""isError":true"#)
         let high = answer(hub, rpc("tools/call", r#""name":"block_query","arguments":{"op":"get","x":0,"y":320,"z":0},"#), Caller {})
@@ -126,15 +126,15 @@ test "the operator can allow more hosts and name the origins" {
 }
 
 test "a poll needs the current token, and one without a token never waits" {
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
-        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-        defer Shared.release_mutex(move hub)
+    provide { std.sys.Clock.Fixed } {
+        let hub = Hub.without_bells(State.new("secret", "run"))
+        defer hub.release()
         let gone: str = r#"{"tasks":[],"connected":false}"#
         assert poll(hub, .None, "") == gone
-        Shared.with_mutex(hub, { mut s => s.connected = true })
+        Shared.with_mutex(hub.state, { mut s => s.connected = true })
         assert poll(hub, .Some("old"), "") == gone
         assert poll(hub, .None, "") == r#"{"tasks":[],"connected":true}"#
-        Shared.with_mutex(hub, { mut s => { let _ = s.enqueue("\"n\":1", 0) ?? "" } })
+        Shared.with_mutex(hub.state, { mut s => { let _ = s.enqueue("\"n\":1", 0) ?? "" } })
         assert poll(hub, .Some("secret"), "") == "{\"tasks\":[{\"id\":\"${task(1)}\",\"n\":1}],\"connected\":true}"
     }
 }
@@ -162,13 +162,13 @@ test "an offer holds the leading reads, repeats until confirmed and then is gone
 }
 
 test "a result reply carries the next read only when the pack asks" {
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
-        let hub = Shared.new_mutex<State>(modern())
-        defer Shared.release_mutex(move hub)
-        Shared.with_mutex(hub, { mut s => for _ in 0..2 { let _ = s.enqueue(READ, 0) ?? "" } })
+    provide { std.sys.Clock.Fixed } {
+        let hub = Hub.without_bells(modern())
+        defer hub.release()
+        Shared.with_mutex(hub.state, { mut s => for _ in 0..2 { let _ = s.enqueue(READ, 0) ?? "" } })
         let first = poll(hub, .Some("secret"), "")
         assert first.contains("${task(1)}\"") && first.contains("${task(2)}\"") && first.contains("run-offer-3")
-        Shared.with_mutex(hub, { mut s => { let _ = s.enqueue(READ, 0) ?? "" } })
+        Shared.with_mutex(hub.state, { mut s => { let _ = s.enqueue(READ, 0) ?? "" } })
         let body: str = "{\"generation\":\"g\",\"results\":[{\"id\":\"${task(1)}\"}]}"
         let reply = take_results(hub, body, "run-offer-3", true)?
         assert reply.contains("${task(4)}\"")
@@ -213,12 +213,12 @@ test "the usual player stays until they leave, even outside the list" {
 
 test "an old pack is refused before it gets a task that it does not know" {
     provide { std.sys.Clock.Fixed } {
-        let hub = Shared.new_mutex<State>(connected())
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(connected())
+        defer hub.release()
         let code = try { need_owned_groups(hub, "")?; "" } catch { Outcome { code, outcome, .. } => "$code $outcome" }
         assert code == "ENTITY_GROUPS_UNSUPPORTED not_started"
         assert (biome_ask(hub, "")?).failed
-        assert Shared.with_mutex(hub, { s => s.queued() }) == 0
+        assert Shared.with_mutex(hub.state, { s => s.queued() }) == 0
     }
 }
 

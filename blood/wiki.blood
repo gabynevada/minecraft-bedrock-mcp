@@ -81,7 +81,7 @@ fn WikiCall.read(args: Fields) -> WikiCall fails { BadArgs } {
 /// Why there is no result.
 enum WikiTrouble { Api(str), Shape, NotFound, Told(str) }
 
-fn minecraft_wiki(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome
+fn minecraft_wiki(hub: Hub, args: Fields, caller: Caller) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs }
 {
     if is_text_member(args, "action", "sequence") {
@@ -113,7 +113,7 @@ fn wiki_error(why: str) -> Outcome {
     Outcome { success: false, message: "Minecraft Wiki search error: $why", code: "TOOL_ERROR" }
 }
 
-fn WikiCall.look_up(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+fn WikiCall.look_up(c: WikiCall, hub: Hub) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
     match c.action {
         "search" => c.search(hub)?,
         "get_section" => c.get_section(hub)?,
@@ -122,7 +122,7 @@ fn WikiCall.look_up(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { st
 }
 
 /// Asks the wiki's API, and returns the members of its answer.
-fn ask_wiki(hub: Shared<Mutex<State>>, params: [(str, str)]) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+fn ask_wiki(hub: Hub, params: [(str, str)]) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
     let url: str = WIKI_API
     for p in params {
         url.push("&${p.0}=")
@@ -244,7 +244,7 @@ fn need_list(raw: str) -> Vec<str> fails { WikiTrouble } {
 
 // ── Questions ──────────────────────────────────────────────────────────────
 
-fn WikiCall.search(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+fn WikiCall.search(c: WikiCall, hub: Hub) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
     let more = match c.focus {
         "bedrock_edition" | "commands" => " bedrock edition OR education edition",
         "education_edition" => " education edition OR classroom mode",
@@ -287,7 +287,7 @@ fn found_pages(data: Fields) -> Fields fails { WikiTrouble } {
     out
 }
 
-fn WikiCall.get_page(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+fn WikiCall.get_page(c: WikiCall, hub: Hub) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
     let brief = c.action == "get_page_summary"
     let params: Vec<(str, str)> = [("action", "query"), ("prop", "extracts|info"), ("titles", c.page.clone())]
     if brief { params.push(("exintro", "true")) }
@@ -323,7 +323,7 @@ fn page_content(data: Fields, title: str, brief: bool) -> Fields fails { WikiTro
     out
 }
 
-fn WikiCall.get_section(c: WikiCall, hub: Shared<Mutex<State>>) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
+fn WikiCall.get_section(c: WikiCall, hub: Hub) -> Fields needs { std.sys.Clock } fails { WikiTrouble } {
     let data = ask_wiki(hub, [("action", "parse"), ("page", c.page.clone()), ("prop", "sections")])?
     let list: str = members_of(data.raw("parse") ?? "").raw("sections") ?? ""
     if !is_wiki_truthy(list) { fail WikiTrouble.NotFound }

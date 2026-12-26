@@ -32,20 +32,20 @@ test "tasks are counted by kind, by how they ended and by their work" {
 
 test "eight large pictures wait, and equal ones share a turn" {
     provide { std.sys.Clock.Fixed } {
-        let hub = Shared.new_mutex<State>(State.new("a", "b"))
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(State.new("a", "b"))
+        defer hub.release()
         let (first, second) = (enter_drawing(hub, "1")?, enter_drawing(hub, "2")?)
         assert enter_drawing(hub, "1")? > second
-        Shared.with_mutex(hub, { mut s =>
+        Shared.with_mutex(hub.state, { mut s =>
             for i in 0..8 { s.drawings.push(Drawing { ticket: 100 + i, key: "w$i" }) }
             s.next_drawings()
         })
         assert (try { let _ = enter_drawing(hub, "9")?; false } catch { Halted { why } => why.starts_with("Render queue full") })
         // The first picture still has a caller, so its turn goes on.
         leave_drawing(hub, first)
-        assert !Shared.with_mutex(hub, { s => s.drawings.any({ d => d.key == "w0" && d.runs }) })
+        assert !Shared.with_mutex(hub.state, { s => s.drawings.any({ d => d.key == "w0" && d.runs }) })
         leave_drawing(hub, second)
-        assert Shared.with_mutex(hub, { s => s.drawings.any({ d => d.key == "w0" && d.runs }) && !s.drawings.any({ d => d.key == "w1" && d.runs }) })
+        assert Shared.with_mutex(hub.state, { s => s.drawings.any({ d => d.key == "w0" && d.runs }) && !s.drawings.any({ d => d.key == "w1" && d.runs }) })
     }
 }
 

@@ -698,7 +698,9 @@ checkpoints and removed their leases.
   partial failure and only missing cells are retried. Later windows stop on a
   transport failure. This bounds concurrency while reducing serial round trips.
 - **PNG output:** compression uses level 6, preserving decoded pixels while
-  spending less time synchronously compressing on the bridge event loop.
+  spending less time synchronously compressing on the bridge event loop. Since
+  2026-12-25 rows use the Up filter instead of Sub, which makes the files of 3D
+  views 7–17% and those of maps and faces 20–40% smaller.
 
 The final run used one warmup and five measured calls for each of the same 17
 workloads. All 102 calls succeeded with complete volume/surface coverage.

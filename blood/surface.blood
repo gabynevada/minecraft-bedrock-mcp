@@ -172,7 +172,7 @@ fn SurfaceScan.take(mut s: SurfaceScan, b: SurfaceBatch, answer: str) -> bool {
     }
 }
 
-fn SurfaceScan.send(mut s: SurfaceScan, hub: Shared<Mutex<State>>, batches: Vec<SurfaceBatch>) needs { std.sys.Clock } fails { WorldChanged } {
+fn SurfaceScan.send(mut s: SurfaceScan, hub: Hub, batches: Vec<SurfaceBatch>) needs { std.sys.Clock } fails { WorldChanged } {
     if batches.len() == 0 { return }
     let requests: Vec<Request> = batches.map({ b =>
         let columns = match b {
@@ -188,7 +188,7 @@ fn SurfaceScan.send(mut s: SurfaceScan, hub: Shared<Mutex<State>>, batches: Vec<
 
 /// Reads the columns that are still unknown, once. Untouched slices are read as a whole, and gaps
 /// in the others column by column. A slice that a later sweep does not get counts as such a gap.
-fn SurfaceScan.sweep(mut s: SurfaceScan, hub: Shared<Mutex<State>>, first: bool) needs { std.sys.Clock } fails { WorldChanged } {
+fn SurfaceScan.sweep(mut s: SurfaceScan, hub: Hub, first: bool) needs { std.sys.Clock } fails { WorldChanged } {
     let total = s.grid.columns.len()
     let whole: Vec<SurfaceBatch> = []
     let single: Vec<SurfaceBatch> = []
@@ -224,7 +224,7 @@ struct Ground {
 }
 
 /// Reads the surface within `bounds`, whose heights do not matter.
-fn read_ground(hub: Shared<Mutex<State>>, bounds: Bounds) -> Ground needs { std.sys.Clock } fails { NotConnected, WorldChanged } {
+fn read_ground(hub: Hub, bounds: Bounds) -> Ground needs { std.sys.Clock } fails { NotConnected, WorldChanged } {
     let epoch = connected_epoch(hub)?
     let size = bounds.size()
     let room = enter_scan(hub, epoch, (size.x * size.z).to_u64())?
@@ -232,9 +232,9 @@ fn read_ground(hub: Shared<Mutex<State>>, bounds: Bounds) -> Ground needs { std.
     scan_ground(hub, epoch, bounds)?
 }
 
-fn scan_ground(hub: Shared<Mutex<State>>, epoch: u64, bounds: Bounds) -> Ground needs { std.sys.Clock } fails { WorldChanged } {
+fn scan_ground(hub: Hub, epoch: u64, bounds: Bounds) -> Ground needs { std.sys.Clock } fails { WorldChanged } {
     let started_ms = wall_ms()
-    let features = Shared.with_mutex(hub, { h => h.features })
+    let features = Shared.with_mutex(hub.state, { h => h.features })
     let box = Bounds { min: render.Cell { y: MIN_Y, ..bounds.min }, max: render.Cell { y: MAX_Y, ..bounds.max } }
     let corners = "\"from\":${tall_corner(box.min, MIN_Y)},\"to\":${tall_corner(box.max, MAX_Y)}"
     let on = Reading { epoch, features, box, corners }

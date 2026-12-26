@@ -53,13 +53,13 @@ fn selector_of(name: str, value: str) -> Fields {
 
 /// Sends a task about a player and returns the pack's answer. It is refused here when the pack could
 /// not take it or the caller may not send it.
-fn agent_send(hub: Shared<Mutex<State>>, caller: Caller, op: str, input: Fields, more: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+fn agent_send(hub: Hub, caller: Caller, op: str, input: Fields, more: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
     if caller.role == .Player {
         let why = player_refusal(input, caller.player, op)
         if why.len() > 0 { return agent_refused(why) }
     }
     let now = std.sys.Clock.now()
-    let task = Shared.with_mutex(hub, { mut s =>
+    let task = Shared.with_mutex(hub.state, { mut s =>
         s.expire(now)
         if !s.connected { return Result<str, str>.Err("WORLD_UNAVAILABLE") }
         if s.job_world.len() == 0 { return Result<str, str>.Err("UNSUPPORTED_AGENT_API") }
@@ -72,7 +72,7 @@ fn agent_send(hub: Shared<Mutex<State>>, caller: Caller, op: str, input: Fields,
 }
 
 /// Sends a finished task about a player.
-fn agent_ask(hub: Shared<Mutex<State>>, caller: Caller, fields: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+fn agent_ask(hub: Hub, caller: Caller, fields: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
     if fields.len() + TASK_ID_BYTES > MAX_TASK_BYTES { fail AgentLost { error: "Error: TASK_BYTES_LIMIT", code: "TASK_BYTES_LIMIT" } }
     let got = ask_as(hub, caller.link, caller.owner(), "", fields) catch { lost => fail agent_lost(lost) }
     let has_data = member(std.json.Cursor.new(got.raw), "data") is .Some(_)
@@ -108,15 +108,15 @@ fn AgentView.is_busy(v: AgentView) -> bool { v.state == "queued" || v.state == "
 // ── Actions ────────────────────────────────────────────────────────────────
 
 /// Whether a controller may still act, and whether its call goes on.
-fn is_open(hub: Shared<Mutex<State>>, caller: Caller) -> bool { Shared.with_mutex(hub, { s => s.has_controller(caller) }) }
+fn is_open(hub: Hub, caller: Caller) -> bool { Shared.with_mutex(hub.state, { s => s.has_controller(caller) }) }
 
-fn has_stopped(hub: Shared<Mutex<State>>, caller: Caller) -> bool needs { std.sys.Clock } {
+fn has_stopped(hub: Hub, caller: Caller) -> bool needs { std.sys.Clock } {
     if caller.link is .Some(link) { link.is_over(hub) } else { false }
 }
 
 /// Runs an action of a player and waits for its end, for as long as `wait_ms` allows. `input` has
 /// passed [[read_agent_args]], or comes from the bridge itself.
-fn agent_execute(hub: Shared<Mutex<State>>, caller: Caller, input: Fields) -> Outcome needs { std.sys.Clock } {
+fn agent_execute(hub: Hub, caller: Caller, input: Fields) -> Outcome needs { std.sys.Clock } {
     let sent_ms: u64 = 0
     agent_execute_looking(hub, caller, input, "", mut sent_ms)
 }
@@ -124,7 +124,7 @@ fn agent_execute(hub: Shared<Mutex<State>>, caller: Caller, input: Fields) -> Ou
 /// [[agent_execute]] whose answers also hold what the player sees, if `profile` is not empty. The pack
 /// adds that at the end of a turn, a move or a wait. `sent_ms` gets the time from the start to the
 /// last question: the view is not older.
-fn agent_execute_looking(hub: Shared<Mutex<State>>, caller: Caller, input: Fields, profile: str, mut sent_ms: u64) -> Outcome needs { std.sys.Clock } {
+fn agent_execute_looking(hub: Hub, caller: Caller, input: Fields, profile: str, mut sent_ms: u64) -> Outcome needs { std.sys.Clock } {
     if !is_open(hub, caller) { return agent_refused(NO_SESSION) }
     let why: str = match caller.role {
         .Admin => "",
@@ -137,11 +137,11 @@ fn agent_execute_looking(hub: Shared<Mutex<State>>, caller: Caller, input: Field
         release_controller(hub, caller)
         return Outcome { success: true, message: "Controller released its players" }
     }
-    let (is_off, generation) = Shared.with_mutex(hub, { s => (s.settings.profile(caller).mode == "off", s.job_world.clone()) })
+    let (is_off, generation) = Shared.with_mutex(hub.state, { s => (s.settings.profile(caller).mode == "off", s.job_world.clone()) })
     if is_off { return agent_refused("AGENT_DISABLED: configure MCP_AGENT_MODE=manual") }
     let request = input.clone()
     if !is_among(READING_ACTIONS, action) && request.raw("request_id") is .None { request.set_str("request_id", uuid_from(fresh_bytes(hub))) }
-    let is_noted = Shared.with_mutex(hub, { mut s =>
+    let is_noted = Shared.with_mutex(hub.state, { mut s =>
         let i = s.this_call() ?? return false
         s.calls[i].acting = .Some(Acting { caller: caller.clone(), request: request.clone() })
         true
@@ -156,7 +156,7 @@ fn agent_execute_looking(hub: Shared<Mutex<State>>, caller: Caller, input: Field
         },
     }
     let now = std.sys.Clock.now()
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         let is_over = if caller.link is .Some(link) { s.is_over(link.ticket) } else { false }
         if is_noted && s.this_call() is .Some(i) {
             // Nothing is left to do if the end of the connection has done it. See [[State.close_request]].
@@ -178,7 +178,7 @@ fn State.cancel_action(mut s: State, caller: Caller, request: Fields, now: u64) 
     let _ = s.send_errand_with(caller, "cancel", input, "", now)
 }
 
-fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action: str, generation: str, profile: str, mut sent_ms: u64) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+fn agent_run(hub: Hub, caller: Caller, request: Fields, action: str, generation: str, profile: str, mut sent_ms: u64) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
     // Not a part of the action, which must stay the same when it is sent again.
     let sensing = if profile.len() > 0 && is_among(["turn", "move", "wait"], action) { ",\"observation_profile\":\"$profile\"" } else { "" }
     let started = std.sys.Clock.now()
@@ -187,13 +187,13 @@ fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action:
     let action_id = text_of_member(request, "request_id")
     // Read first: a short action can end before the answer that says that it began.
     let first = player_key(text_of_member(request, "agent_id"), controller, action_id)
-    let seen = Shared.with_mutex(hub, { s => s.changes.last(first) })
+    let seen = Shared.with_mutex(hub.state, { s => s.changes.last(first) })
     let result = agent_send(hub, caller, "command", request, sensing)?
     let view = AgentView.of(result.data)
     // The pack answers with a snapshot only once the caller has control. An action that then fails
     // keeps it, so the lease must be tracked too.
     if changes && view.agent.len() > 0 && (result.success || action != "create") {
-        Shared.with_mutex(hub, { mut s => if result.success && action == "remove" { s.drop_lease(controller, view.agent) } else { s.track_lease(controller, view.agent, generation) } })
+        Shared.with_mutex(hub.state, { mut s => if result.success && action == "remove" { s.drop_lease(controller, view.agent) } else { s.track_lease(controller, view.agent, generation) } })
     }
     if !is_open(hub, caller) {
         if view.agent.len() > 0 { let _ = agent_send(hub, caller, "release", status_input(selector_of("agent_id", view.agent)), "")? }
@@ -201,7 +201,7 @@ fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action:
     }
     if !changes { return result }
     let wait_ms: u64 = if caller.step.len() > 0 { STEP_WAIT_MS } else { std.json.Cursor.new(request.raw("wait_ms") ?? "").as_u64() ?? ACTION_WAIT_MS }
-    let reports = Shared.with_mutex(hub, { s => s.features.agent_events })
+    let reports = Shared.with_mutex(hub.state, { s => s.features.agent_events })
     let until = std.sys.Clock.now() + wait_ms * 1_000_000
     while view.is_busy() {
         let now = std.sys.Clock.now()
@@ -209,7 +209,7 @@ fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action:
         let left_ms = (until - now + 999_999) / 1_000_000
         wait_for_change(hub, caller, view.agent, seen, std.num.min(if reports { REPORT_WAIT_MS } else { ASK_AGAIN_MS }, left_ms), view.action)
         let key = player_key(view.agent, controller, view.action)
-        let world = Shared.with_mutex(hub, { s =>
+        let world = Shared.with_mutex(hub.state, { s =>
             seen = s.changes.last(key)
             s.job_world.clone()
         })
@@ -231,31 +231,32 @@ fn agent_run(hub: Shared<Mutex<State>>, caller: Caller, request: Fields, action:
 /// Waits until the pack reports something new about a player that the caller owns: about one action,
 /// or about anything when `action` is empty. `after` is the number of the last report that the caller
 /// knows. It only saves needless requests, so the caller must still ask how things stand.
-fn wait_for_change(hub: Shared<Mutex<State>>, caller: Caller, agent: str, after: u64, ms: u64, action: str) needs { std.sys.Clock } {
+fn wait_for_change(hub: Hub, caller: Caller, agent: str, after: u64, ms: u64, action: str) needs { std.sys.Clock } {
     let key = player_key(agent, caller.controller, action)
     let until = std.sys.Clock.now() + std.num.min(ms, REPORT_WAIT_MS) * 1_000_000
     loop {
         let now = std.sys.Clock.now()
         if now >= until { return }
-        let waits = Shared.with_mutex(hub, { s =>
+        let (waits, seen) = Shared.with_mutex(hub.state, { s =>
+            let seen = s.signals.news.count
             let drains = if caller.link is .Some(l) { l.drains } else { false }
-            if (s.stopping && !drains) || (caller.link is .Some(l) && (!l.is_same(s) || s.is_over(l.ticket))) { return false }
-            let i = s.find_controller(caller.controller) ?? return false
-            if !s.controllers[i].leases.any({ l => l.agent == agent }) { return false }
+            if (s.stopping && !drains) || (caller.link is .Some(l) && (!l.is_same(s) || s.is_over(l.ticket))) { return (false, seen) }
+            let i = s.find_controller(caller.controller) ?? return (false, seen)
+            if !s.controllers[i].leases.any({ l => l.agent == agent }) { return (false, seen) }
             // Without reports, only the time can tell.
-            !s.features.agent_events || (s.connected && s.changes.last(key) == after)
+            (!s.features.agent_events || (s.connected && s.changes.last(key) == after), seen)
         })
         if !waits { return }
         // Never past the end, because a player's action may end a moment later.
-        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, LOOK_AGAIN_NS)))
+        hub.nap(.News, seen, std.num.min(until - now, LOOK_AGAIN_NS))
     }
 }
 
 /// The number of the last report about a player that the caller owns, or 0. `fight` asks for damage and
 /// threats only.
-fn last_change(hub: Shared<Mutex<State>>, caller: Caller, agent: str, fight: bool) -> u64 {
+fn last_change(hub: Hub, caller: Caller, agent: str, fight: bool) -> u64 {
     let key = player_key(agent, caller.controller, "")
-    Shared.with_mutex(hub, { s =>
+    Shared.with_mutex(hub.state, { s =>
         let i = s.find_controller(caller.controller) ?? return 0
         if !s.controllers[i].leases.any({ l => l.agent == agent }) { return 0 }
         if fight { s.changes.fights.get_cloned(key) ?? 0 } else { s.changes.last(key) }
@@ -280,7 +281,7 @@ fn observation_failure(code: str, message: str) -> str {
 }
 
 /// What a player sees and has. `profile` asks for less than everything, or is empty.
-fn agent_observe(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields, profile: str) -> Outcome needs { std.sys.Clock } {
+fn agent_observe(hub: Hub, caller: Caller, selector: Fields, profile: str) -> Outcome needs { std.sys.Clock } {
     if !is_open(hub, caller) { return agent_refused(NO_SESSION) }
     if has_stopped(hub, caller) { return agent_refused(REQUEST_CANCELLED) }
     let more: str = if profile.len() > 0 { ",\"observation_profile\":\"$profile\"" } else { "" }
@@ -295,9 +296,9 @@ fn agent_observe(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields, pr
 }
 
 /// The entities in a player's sight, as the pack sees them. The pack checks the caller's rights again.
-fn agent_crowd(hub: Shared<Mutex<State>>, caller: Caller, state: AgentState) -> Crowd needs { std.sys.Clock } fails { Outcome } {
+fn agent_crowd(hub: Hub, caller: Caller, state: AgentState) -> Crowd needs { std.sys.Clock } fails { Outcome } {
     let found = Crowd { entities: [], visuals: [] }
-    let world = Shared.with_mutex(hub, { s => s.job_world.clone() })
+    let world = Shared.with_mutex(hub.state, { s => s.job_world.clone() })
     if state.generation != world { fail look_failed("WORLD_RESTARTED") }
     let got = agent_send(hub, caller, "perception", status_input(selector_of("agent_id", state.agent)), "") catch { AgentLost { error, .. } => fail look_failed(error) }
     if !got.success { fail look_failed(got.message) }
@@ -334,7 +335,7 @@ struct AgentState {
 fn js_error(why: str) -> str { if why.len() > 0 { "Error: $why" } else { "Error" } }
 
 /// The state of the player that `selector` names. Fails with the text of a JavaScript error.
-fn agent_state(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields) -> AgentState needs { std.sys.Clock } fails { Outcome } {
+fn agent_state(hub: Hub, caller: Caller, selector: Fields) -> AgentState needs { std.sys.Clock } fails { Outcome } {
     let result = agent_execute(hub, caller, status_input(selector))
     let c = std.json.Cursor.new(result.data)
     let player = text_member(c, "player_name") ?? ""
@@ -358,10 +359,10 @@ fn read_vec(c: std.json.Cursor) -> Option<bridge.render.Vec3> {
 
 /// Hands a player that the caller owns, or that nobody does, to another open controller. The pack does
 /// so in one step, so that no third one can take it in between.
-fn agent_delegate(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields, to: Caller) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+fn agent_delegate(hub: Hub, caller: Caller, selector: Fields, to: Caller) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
     if !is_open(hub, caller) { return agent_refused(NO_SESSION) }
     let now = std.sys.Clock.now()
-    let ready = Shared.with_mutex(hub, { mut s =>
+    let ready = Shared.with_mutex(hub.state, { mut s =>
         s.expire(now)
         if s.settings.profile(caller).mode == "off" { return Result<(str, str, Vec<Lease>), str>.Err("AGENT_DISABLED") }
         if !s.connected || s.job_world.len() == 0 { return Result<(str, str, Vec<Lease>), str>.Err("WORLD_UNAVAILABLE") }
@@ -377,7 +378,7 @@ fn agent_delegate(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields, t
             let result = agent_ask(hub, caller, task)?
             let agent = AgentView.of(result.data).agent
             if result.success && agent.len() > 0 {
-                Shared.with_mutex(hub, { mut s =>
+                Shared.with_mutex(hub.state, { mut s =>
                     s.hand_over(caller.controller, before, agent, world)
                     s.track_lease(to.controller, agent, world)
                 })
@@ -389,17 +390,17 @@ fn agent_delegate(hub: Shared<Mutex<State>>, caller: Caller, selector: Fields, t
 
 /// Tells the pack whom a player protects or hunts, so that it reacts without the bridge. `op` is
 /// `protect` or `hunt`, and `config` its settings as JSON text or `null`, which ends the order.
-fn agent_assign(hub: Shared<Mutex<State>>, caller: Caller, agent: str, op: str, config: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
+fn agent_assign(hub: Hub, caller: Caller, agent: str, op: str, config: str) -> Outcome needs { std.sys.Clock } fails { AgentLost } {
     if !is_open(hub, caller) { return agent_refused(NO_SESSION) }
     let name = if op == "protect" { "protection" } else { "hunt" }
     let now = std.sys.Clock.now()
-    let task = Shared.with_mutex(hub, { s => s.agent_task(caller, op, status_input(selector_of("agent_id", agent)), ",\"$name\":$config", now) })
+    let task = Shared.with_mutex(hub.state, { s => s.agent_task(caller, op, status_input(selector_of("agent_id", agent)), ",\"$name\":$config", now) })
     agent_ask(hub, caller, task)?
 }
 
 // ── The tool ───────────────────────────────────────────────────────────────
 
-fn agent(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
+fn agent(hub: Hub, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
     let input = read_agent_args(args, caller.role != .Admin)?
     // Every attempt at a step of a sequence is the same request.
     if caller.step.len() > 0 && !is_among(["status"], text_of_member(input, "action")) && input.raw("request_id") is .None {

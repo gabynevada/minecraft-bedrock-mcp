@@ -1,0 +1,47 @@
+/// Tests of how threads wake each other, with real threads and time.
+namespace bridge
+
+fn wait_for_work(hub: Hub, count: u64) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let seen = Shared.with_mutex(hub.state, { s => s.signals.work.count })
+        if seen >= count { return true }
+        // Far longer than a nap may take when it is told.
+        if std.sys.Clock.now() - start > 5_000_000_000 { return false }
+        hub.nap(.Work, seen, 10_000_000_000)
+    }
+}
+
+test "a nap ends when another thread tells of news" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let hub = Hub.new(State.new("secret", "run"))
+        defer hub.release()
+        let woke = scope {
+            let waiter = fork { wait_for_work(hub, 1) }
+            // Not before the other thread naps, so that only the bell can wake it.
+            while Shared.with_mutex(hub.state, { s => s.signals.work.asleep.len() == 0 }) {}
+            Shared.with_mutex(hub.state, { mut s => s.signals.work.count += 1 })
+            hub.tell()
+            waiter.join_ok()
+        }
+        assert woke
+        // Every bell is free again.
+        assert Shared.with_mutex(hub.state, { s => s.signals.free.len() == BELLS && s.signals.work.asleep.len() == 0 })
+    }
+}
+
+test "news since the last look allow no nap, and a nap wakes others first" {
+    let s = Signals { free: [0, 1, 2] }
+    let seen = s.count(.News)
+    assert s.lie_down(.News, seen) == .Some(2)
+    assert s.to_wake().len() == 0
+    s.news.count += 1
+    assert s.lie_down(.News, seen).is_none()
+    assert s.lie_down(.Work, 0) == .Some(1)
+    // Only those who wait for news.
+    assert s.to_wake() == [2]
+    assert s.to_wake().len() == 0
+    s.get_up(.News, 2)
+    s.get_up(.Work, 1)
+    assert s.free == [0, 2, 1] && s.work.asleep.len() == 0
+}

@@ -402,7 +402,7 @@ struct Reading { epoch: u64, features: Features, box: Bounds, corners: str }
 
 /// Sends reads and hands each answer to `take`, which says whether to send more. A read without an
 /// answer stops the rest.
-fn Reading.send(r: Reading, hub: Shared<Mutex<State>>, reads: [Request], rolling: bool, take: (u64, str) -> bool) -> (u64, bool)
+fn Reading.send(r: Reading, hub: Hub, reads: [Request], rolling: bool, take: (u64, str) -> bool) -> (u64, bool)
     needs { std.sys.Clock } fails { WorldChanged }
 {
     send_reads(hub, r.epoch, reads, rolling, { i, _slot, end =>
@@ -412,7 +412,7 @@ fn Reading.send(r: Reading, hub: Shared<Mutex<State>>, reads: [Request], rolling
 
 /// Runs a command for the scan, even when its client has hung up. `None` means that the pack did not
 /// say what happened.
-fn Reading.command(r: Reading, hub: Shared<Mutex<State>>, command: str) -> Option<bool>
+fn Reading.command(r: Reading, hub: Hub, command: str) -> Option<bool>
     needs { std.sys.Clock } fails { WorldChanged }
 {
     raise_shield(hub)
@@ -424,17 +424,17 @@ fn Reading.command(r: Reading, hub: Shared<Mutex<State>>, command: str) -> Optio
     if answer is .Some(text) { .Some(succeeded(text)) } else { .None }
 }
 
-fn Reading.same_world(r: Reading, hub: Shared<Mutex<State>>) fails { WorldChanged } {
-    if Shared.with_mutex(hub, { h => h.epoch }) != r.epoch { fail WorldChanged {} }
+fn Reading.same_world(r: Reading, hub: Hub) fails { WorldChanged } {
+    if Shared.with_mutex(hub.state, { h => h.epoch }) != r.epoch { fail WorldChanged {} }
 }
 
 /// Ends the scan when its connection is over or its client has hung up.
-fn Reading.go_on(r: Reading, hub: Shared<Mutex<State>>) fails { WorldChanged } {
-    if Shared.with_mutex(hub, { h => h.epoch != r.epoch || h.is_abandoned() }) { fail WorldChanged {} }
+fn Reading.go_on(r: Reading, hub: Hub) fails { WorldChanged } {
+    if Shared.with_mutex(hub.state, { h => h.epoch != r.epoch || h.is_abandoned() }) { fail WorldChanged {} }
 }
 
 /// Waits until the box's chunks are loaded, or long enough that they should be.
-fn Reading.settle(r: Reading, hub: Shared<Mutex<State>>) needs { std.sys.Clock } fails { WorldChanged } {
+fn Reading.settle(r: Reading, hub: Hub) needs { std.sys.Clock } fails { WorldChanged } {
     let until = std.sys.Clock.now() + SETTLE_NS
     let ready = false
     if r.features.readiness {
@@ -458,15 +458,15 @@ fn Reading.settle(r: Reading, hub: Shared<Mutex<State>>) needs { std.sys.Clock }
 /// nothing is missing any more, or `None` when the scan has to end. When that is because the
 /// connection was lost, the area stays listed in [[State]], which removes it when the same world
 /// comes back.
-fn Reading.load_and_retry(r: Reading, hub: Shared<Mutex<State>>, again: () -> Option<bool>)
+fn Reading.load_and_retry(r: Reading, hub: Hub, again: () -> Option<bool>)
     needs { std.sys.Clock } fails { WorldChanged }
 {
     r.go_on(hub)?
     let now_ms = wall_ms()
-    let area = Shared.with_mutex(hub, { mut h => h.claim_area(now_ms) })
+    let area = Shared.with_mutex(hub.state, { mut h => h.claim_area(now_ms) })
     let b = r.box
     let added = r.command(hub, "tickingarea add ${b.min.x} ${b.min.y} ${b.min.z} ${b.max.x} ${b.max.y} ${b.max.z} $area")?
-    if added == .Some(false) { Shared.with_mutex(hub, { mut h => h.forget_area(area) }) }
+    if added == .Some(false) { Shared.with_mutex(hub.state, { mut h => h.forget_area(area) }) }
     let ended = false
     // Even without the area, another try can make up for a read that failed.
     for _ in 0..(if added == .Some(true) { 2u64 } else { 1u64 }) {
@@ -481,13 +481,13 @@ fn Reading.load_and_retry(r: Reading, hub: Shared<Mutex<State>>, again: () -> Op
     r.same_world(hub)?
     // A command without an answer may still have run.
     if added != .Some(false) {
-        if r.command(hub, "tickingarea remove $area")? == .Some(true) { Shared.with_mutex(hub, { mut h => h.forget_area(area) }) }
+        if r.command(hub, "tickingarea remove $area")? == .Some(true) { Shared.with_mutex(hub.state, { mut h => h.forget_area(area) }) }
     }
     if ended { fail WorldChanged {} }
 }
 
 /// Sends reads of blocks and stores each answer. Returns whether every answer allowed more reads.
-fn Scan.send(mut s: Scan, hub: Shared<Mutex<State>>, reads: [Read], rolling: bool) -> bool
+fn Scan.send(mut s: Scan, hub: Hub, reads: [Read], rolling: bool) -> bool
     needs { std.sys.Clock } fails { WorldChanged }
 {
     let requests: Vec<Request> = []
@@ -504,7 +504,7 @@ fn Scan.reading(s: Scan) -> Reading {
 }
 
 /// Reads what is still unknown, once.
-fn Scan.sweep(mut s: Scan, hub: Shared<Mutex<State>>, expect_mixed: bool) needs { std.sys.Clock } fails { WorldChanged } {
+fn Scan.sweep(mut s: Scan, hub: Hub, expect_mixed: bool) needs { std.sys.Clock } fails { WorldChanged } {
     let plan = s.plan()
     s.untouched.clear()
     s.slices = plan.slices.len()
@@ -523,7 +523,7 @@ fn Scan.sweep(mut s: Scan, hub: Shared<Mutex<State>>, expect_mixed: bool) needs 
 }
 
 /// Reads every block in `bounds`, which must hold at most [[MAX_VOLUME_CELLS]].
-pub fn read_volume(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation
+pub fn read_volume(hub: Hub, bounds: Bounds) -> Observation
     needs { std.sys.Clock } fails { NotConnected, WorldChanged }
 {
     let epoch = connected_epoch(hub)?
@@ -533,9 +533,9 @@ pub fn read_volume(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation
 }
 
 /// Which connection a scan reads from.
-fn connected_epoch(hub: Shared<Mutex<State>>) -> u64 needs { std.sys.Clock } fails { NotConnected, WorldChanged } {
+fn connected_epoch(hub: Hub) -> u64 needs { std.sys.Clock } fails { NotConnected, WorldChanged } {
     let now = std.sys.Clock.now()
-    Shared.with_mutex(hub, { mut h =>
+    Shared.with_mutex(hub.state, { mut h =>
         h.expire(now)
         if !h.connected { fail NotConnected {} }
         if h.is_elsewhere() { fail WorldChanged {} }
@@ -543,10 +543,10 @@ fn connected_epoch(hub: Shared<Mutex<State>>) -> u64 needs { std.sys.Clock } fai
     })
 }
 
-fn scan_volume(hub: Shared<Mutex<State>>, epoch: u64, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { WorldChanged } {
+fn scan_volume(hub: Hub, epoch: u64, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { WorldChanged } {
     let started_ms = wall_ms()
     let now = std.sys.Clock.now()
-    let (features, writes) = Shared.with_mutex(hub, { mut h =>
+    let (features, writes) = Shared.with_mutex(hub.state, { mut h =>
         if h.epoch != epoch { fail WorldChanged {} }
         (h.features, h.writes)
     })
@@ -557,11 +557,11 @@ fn scan_volume(hub: Shared<Mutex<State>>, epoch: u64, bounds: Bounds) -> Observa
         slots: Map.new<str, u16>()
     }
     let asks = features.regions && features.uniform && bounds.may_be_uniform()
-    let expect_mixed = asks && Shared.with_mutex(hub, { mut h => h.expects_mixed(bounds, now) })
+    let expect_mixed = asks && Shared.with_mutex(hub.state, { mut h => h.expects_mixed(bounds, now) })
     s.sweep(hub, expect_mixed)?
     if s.complete() {
         let mixed = s.read_calls > 1 && s.volume.palette.len() > 1
-        if asks { Shared.with_mutex(hub, { mut h => h.saw_mixed(bounds, mixed, writes, now) }) }
+        if asks { Shared.with_mutex(hub.state, { mut h => h.saw_mixed(bounds, mixed, writes, now) }) }
     } else {
         s.first = false
         s.reading().load_and_retry(hub, { =>

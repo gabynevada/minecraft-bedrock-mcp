@@ -432,7 +432,7 @@ fn player_failure(o: Outcome) -> Outcome {
 }
 
 /// Runs a tool of the player that `caller` is bound to.
-fn player_mode(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
+fn player_mode(hub: Hub, name: str, given: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
     let args = PlayerArgs.read(name, given)?
     if name == "release" {
         release_controller(hub, caller)
@@ -444,7 +444,7 @@ fn player_mode(hub: Shared<Mutex<State>>, name: str, given: Fields, caller: Call
 }
 
 /// `observe`, `inventory` and `status`.
-fn look_around(hub: Shared<Mutex<State>>, name: str, args: PlayerArgs, caller: Caller) -> Outcome needs { std.sys.Clock } fails { std.json.Bad } {
+fn look_around(hub: Hub, name: str, args: PlayerArgs, caller: Caller) -> Outcome needs { std.sys.Clock } fails { std.json.Bad } {
     let me = selector_of("agent_id", caller.player)
     let pictured = name == "observe" && args.pictured
     let result = if pictured {
@@ -482,7 +482,7 @@ fn look_around(hub: Shared<Mutex<State>>, name: str, args: PlayerArgs, caller: C
 }
 
 /// Every tool that sends an action.
-fn act_as_player(hub: Shared<Mutex<State>>, name: str, args: PlayerArgs, caller: Caller) -> Outcome needs { std.sys.Clock } fails { std.json.Bad } {
+fn act_as_player(hub: Hub, name: str, args: PlayerArgs, caller: Caller) -> Outcome needs { std.sys.Clock } fails { std.json.Bad } {
     let input = args.input.clone()
     input.set_str("agent_id", caller.player)
     // Requests of a player have names of their own, which no other caller's can equal.

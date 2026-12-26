@@ -59,8 +59,8 @@ test "a seed fixes the scatter" {
 }
 
 test "every group gets its own version 4 UUID" {
-    let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-    defer Shared.release_mutex(move hub)
+    let hub = Hub.without_bells(State.new("secret", "run"))
+    defer hub.release()
     let first = uuid_from(fresh_bytes(hub))
     assert first != uuid_from(fresh_bytes(hub)) && is_group_id(first) && first[14..15] == "4"
     assert !is_group_id(first.replace("-", "_")) && !is_group_id(first[1..])

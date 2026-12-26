@@ -234,7 +234,7 @@ fn PersistCall.outcome(c: PersistCall, got: Answer, now: i64) -> Outcome fails {
     done(message, data)
 }
 
-fn persistent_data(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn persistent_data(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     let c = PersistCall.read(args)?

@@ -9,7 +9,7 @@
 namespace bridge.parity.player_binding
 
 /// Runs the steps and tells what came of each, and when.
-fn play(hub: Shared<Mutex<bridge.State>>, bound: bridge.BoundPlayer, admin: bridge.Caller, look: u64, steps: Vec<str>) -> str needs { std.sys.Clock } {
+fn play(hub: bridge.Hub, bound: bridge.BoundPlayer, admin: bridge.Caller, look: u64, steps: Vec<str>) -> str needs { std.sys.Clock } {
     let out: Vec<str> = []
     let mine = bound.clone()
     let began = std.sys.Clock.now()
@@ -20,7 +20,7 @@ fn play(hub: Shared<Mutex<bridge.State>>, bound: bridge.BoundPlayer, admin: brid
     bridge.json_list(out)
 }
 
-fn step(hub: Shared<Mutex<bridge.State>>, mut bound: bridge.BoundPlayer, admin: bridge.Caller, look: u64, given: bridge.Fields) -> str needs { std.sys.Clock } fails { bridge.BadArgs } {
+fn step(hub: bridge.Hub, mut bound: bridge.BoundPlayer, admin: bridge.Caller, look: u64, given: bridge.Fields) -> str needs { std.sys.Clock } fails { bridge.BadArgs } {
     match given.text("op")? ?? "" {
         "claim" => {
             let by = admin.clone()
@@ -40,7 +40,7 @@ fn step(hub: Shared<Mutex<bridge.State>>, mut bound: bridge.BoundPlayer, admin: 
             "null"
         },
         "cancel" => {
-            Shared.with_mutex(hub, { mut s => bridge.cancel_ticket(mut s, look) })
+            Shared.with_mutex(hub.state, { mut s => bridge.cancel_ticket(mut s, look) })
             "null"
         },
         "close" => {
@@ -59,10 +59,10 @@ fn steps_of(given: bridge.Fields, name: str) -> Vec<str> fails { std.json.Bad } 
 }
 
 /// Binds the player once a pack is there, and plays both lists.
-fn play_both(hub: Shared<Mutex<bridge.State>>, agent: str, first: Vec<str>, second: Vec<str>) -> str needs { std.sys.Clock, std.tasks.Tasks } {
-    while !Shared.with_mutex(hub, { s => s.connected && s.job_world.len() > 0 }) { std.sys.Clock.sleep(std.time.millis(5)) }
+fn play_both(hub: bridge.Hub, agent: str, first: Vec<str>, second: Vec<str>) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    while !Shared.with_mutex(hub.state, { s => s.connected && s.job_world.len() > 0 }) { std.sys.Clock.sleep(std.time.millis(5)) }
     let admin = bridge.Caller { controller: "administrator" }
-    Shared.with_mutex(hub, { mut s => s.open_controller(admin) })
+    Shared.with_mutex(hub.state, { mut s => s.open_controller(admin) })
     let bound = bridge.bind_player(hub, admin, agent) catch { bridge.NotBound {} => return "\"PLAYER_BINDING_REQUIRED\"" }
     let look = bound.open_look(hub, std.u64.MAX)
     scope {
@@ -83,9 +83,9 @@ fn play_script() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         let port = (given.whole("port", 1, 65_535)? ?? 0).to_u16()
         let agent = given.text("agent")? ?? ""
         let (first, second) = (steps_of(given, "main")?, steps_of(given, "side")?)
-        let hub = Shared.new_mutex<bridge.State>(bridge.State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
-        defer Shared.release_mutex(move hub)
-        Shared.with_mutex(hub, { mut s => s.settings.usual.mode = "manual" })
+        let hub = bridge.Hub.new(bridge.State.new(std.Uuid.v4()?.text(), std.Uuid.v4()?.text()))
+        defer hub.release()
+        Shared.with_mutex(hub.state, { mut s => s.settings.usual.mode = "manual" })
         let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 16 }, workers: 4 })?
         defer pool.release()
         let listener = http.listen_on(bridge.bind_address()?, port)?

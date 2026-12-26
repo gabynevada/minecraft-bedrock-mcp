@@ -16,7 +16,7 @@ const BIOME_SUGGESTIONS: u64 = 6
 /// Java Edition names and the Bedrock IDs that differ from them.
 const BIOME_JAVA_NAMES: str = "badlands=mesa eroded_badlands=mesa_bryce wooded_badlands=mesa_plateau_stone mushroom_fields=mushroom_island nether_wastes=hell windswept_hills=extreme_hills windswept_forest=extreme_hills_plus_trees windswept_gravelly_hills=extreme_hills_mutated windswept_savanna=savanna_mutated dark_forest=roofed_forest old_growth_pine_taiga=mega_taiga old_growth_spruce_taiga=redwood_taiga_mutated old_growth_birch_forest=birch_forest_mutated snowy_plains=ice_plains ice_spikes=ice_plains_spikes snowy_taiga=cold_taiga stony_shore=stone_beach snowy_beach=cold_beach sparse_jungle=jungle_edge swamp=swampland end=the_end"
 
-fn biome(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn biome(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     match need(args.word("op", ["locate", "get", "list"])?, "op")? {
@@ -44,8 +44,8 @@ fn biome(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
 }
 
 /// Runs a `biomeOp`. An older pack would never answer it, so such a pack is refused here.
-fn biome_ask(hub: Shared<Mutex<State>>, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
-    if Shared.with_mutex(hub, { s => s.connected && !s.features.biomes }) {
+fn biome_ask(hub: Hub, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+    if Shared.with_mutex(hub.state, { s => s.connected && !s.features.biomes }) {
         return Answer {
             failed: true
             message: "The connected behavior pack does not support biome queries; rebuild and redeploy it."
@@ -85,7 +85,7 @@ fn biome_list_text(data: str) -> str fails { std.json.Bad } {
 }
 
 /// Every biome. The pack is asked once per connection, because the answer is long and fixed.
-fn known_biomes(hub: Shared<Mutex<State>>) -> Vec<Biome> needs { std.sys.Clock } fails { Outcome } {
+fn known_biomes(hub: Hub) -> Vec<Biome> needs { std.sys.Clock } fails { Outcome } {
     try {
         if kept_biomes(hub) is .Some(list) { return read_biomes(list)? }
         let got = biome_ask(hub, "\"type\":\"biomeOp\",\"op\":\"list\"")?
@@ -236,11 +236,11 @@ fn BiomeOrigin.read(args: Fields) -> BiomeOrigin fails { BadArgs } {
 }
 
 /// The part of a task that names the origin.
-fn BiomeOrigin.resolve(from: BiomeOrigin, hub: Shared<Mutex<State>>) -> str fails { Outcome } {
+fn BiomeOrigin.resolve(from: BiomeOrigin, hub: Hub) -> str fails { Outcome } {
     let tail: str = if from.dimension.len() > 0 { ",\"dimension\":\"${from.dimension}\"" } else { "" }
     if from.player.len() > 0 { return "\"playerName\":${from.player}$tail" }
     if from.location.len() > 0 { return "\"location\":${from.location}$tail" }
-    let names = Shared.with_mutex(hub, { s =>
+    let names = Shared.with_mutex(hub.state, { s =>
         let out: Vec<str> = []
         for p in s.players { out.push(p.name.clone()) }
         out
@@ -261,7 +261,7 @@ fn place_text(at: std.json.Cursor) -> str fails { std.json.Bad } {
 
 // ── get ────────────────────────────────────────────────────────────────────
 
-fn get_biome(hub: Shared<Mutex<State>>, from: str) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+fn get_biome(hub: Hub, from: str) -> Outcome needs { std.sys.Clock } fails { Outcome } {
     let got = biome_ask(hub, "\"type\":\"biomeOp\",\"op\":\"get\",$from")?
     biome_outcome(got) catch { std.json.Bad { .. } => failed("$BIOME_ERROR$BAD_RESULT") }
 }
@@ -353,7 +353,7 @@ fn search_failure(why: SearchLost) -> Outcome {
 }
 
 /// Runs several searches at once, as the TypeScript bridge does. None of them stays pending.
-fn search_all(hub: Shared<Mutex<State>>, tasks: Vec<str>) -> Vec<Answer> needs { std.sys.Clock } fails { Outcome } {
+fn search_all(hub: Hub, tasks: Vec<str>) -> Vec<Answer> needs { std.sys.Clock } fails { Outcome } {
     let ids: Vec<str> = []
     let out: Vec<Answer> = []
     let lost: Option<SearchLost> = try {
@@ -367,14 +367,14 @@ fn search_all(hub: Shared<Mutex<State>>, tasks: Vec<str>) -> Vec<Answer> needs {
         std.json.Bad { .. } => .Some(.Garbled),
     }
     if lost is .Some(why) {
-        Shared.with_mutex(hub, { mut s => for id in ids { let _ = s.forget(id) } })
+        Shared.with_mutex(hub.state, { mut s => for id in ids { let _ = s.forget(id) } })
         fail search_failure(why)
     }
     out
 }
 
 /// Widens the search box until the biome turns up, then looks closer.
-fn locate_biome(hub: Shared<Mutex<State>>, move from: BiomeOrigin, wanted: str, radius: f64) -> Outcome
+fn locate_biome(hub: Hub, move from: BiomeOrigin, wanted: str, radius: f64) -> Outcome
     needs { std.sys.Clock } fails { Outcome }
 {
     let target = resolve_biome(wanted, known_biomes(hub)?)?
@@ -392,7 +392,7 @@ fn locate_biome(hub: Shared<Mutex<State>>, move from: BiomeOrigin, wanted: str, 
     }
 }
 
-fn search_biome(hub: Shared<Mutex<State>>, target: Biome, dimension: str, start: str, radius: f64) -> Outcome
+fn search_biome(hub: Hub, target: Biome, dimension: str, start: str, radius: f64) -> Outcome
     needs { std.sys.Clock } fails { std.json.Bad, Outcome }
 {
     let cost = SearchCost {}
@@ -422,7 +422,7 @@ fn search_biome(hub: Shared<Mutex<State>>, target: Biome, dimension: str, start:
 /// The engine samples a big box coarsely, so it can miss a thin region and report a farther one.
 /// Anything nearer lies within the distance found, so this searches that square again as four finer
 /// tiles for as long as the answer gets better.
-fn refine_biome(hub: Shared<Mutex<State>>, id: str, first: Located, found: Flat, mut cost: SearchCost) -> Flat
+fn refine_biome(hub: Hub, id: str, first: Located, found: Flat, mut cost: SearchCost) -> Flat
     needs { std.sys.Clock } fails { std.json.Bad, Outcome }
 {
     let best = found
@@ -470,7 +470,7 @@ fn compass_name(degrees: i64) -> str {
 }
 
 /// The height to stand at in a column, or `null` when it is all air.
-fn surface_above(hub: Shared<Mutex<State>>, x: str, z: str) -> str
+fn surface_above(hub: Hub, x: str, z: str) -> str
     needs { std.sys.Clock } fails { std.json.Bad, Outcome }
 {
     let probe = "\"type\":\"dimQuery\",\"query\":\"getTopSolidBlock\",\"x\":$x,\"z\":$z,\"yMax\":320"
@@ -479,7 +479,7 @@ fn surface_above(hub: Shared<Mutex<State>>, x: str, z: str) -> str
     js_number(top.field("location")?.field("y")?.as_f64()? + 1.0)
 }
 
-fn found_biome(hub: Shared<Mutex<State>>, target: Biome, seen: Located, at: Flat, cost: SearchCost) -> Outcome
+fn found_biome(hub: Hub, target: Biome, seen: Located, at: Flat, cost: SearchCost) -> Outcome
     needs { std.sys.Clock } fails { std.json.Bad }
 {
     let distance = biome_distance(seen.origin, at)
@@ -532,8 +532,8 @@ fn biome_list_id(s: State) -> str {
     "$BIOME_LIST_KEY$since ${s.generation ?? ""}"
 }
 
-fn kept_biomes(hub: Shared<Mutex<State>>) -> Option<str> {
-    Shared.with_mutex(hub, { s =>
+fn kept_biomes(hub: Hub) -> Option<str> {
+    Shared.with_mutex(hub.state, { s =>
         let id = biome_list_id(s)
         for p in s.pending { if p.id == id { return p.result.clone() } }
         Option<str>.None
@@ -541,8 +541,8 @@ fn kept_biomes(hub: Shared<Mutex<State>>) -> Option<str> {
 }
 
 /// Keeps the list and drops one from an earlier connection.
-fn keep_biomes(hub: Shared<Mutex<State>>, list: str) {
-    Shared.with_mutex(hub, { mut s =>
+fn keep_biomes(hub: Hub, list: str) {
+    Shared.with_mutex(hub.state, { mut s =>
         let id = biome_list_id(s)
         s.pending.retain({ p => !p.id.starts_with(BIOME_LIST_KEY) })
         s.pending.push(Pending { id, result: .Some(list.clone()) })
@@ -557,16 +557,16 @@ fn turn_number(id: str) -> Option<u64> {
 
 /// Waits until every earlier `locate` is over, and returns the marker to leave with. A seed search
 /// blocks the game's only script thread, so one call searches at a time.
-fn join_locates(hub: Shared<Mutex<State>>) -> str needs { std.sys.Clock } {
-    let mine = Shared.with_mutex(hub, { mut s =>
+fn join_locates(hub: Hub) -> str needs { std.sys.Clock } {
+    let mine = Shared.with_mutex(hub.state, { mut s =>
         s.next_id += 1
         s.pending.push(Pending { id: "$BIOME_TURN_KEY${s.next_id}" })
         s.next_id
     })
-    while Shared.with_mutex(hub, { s => s.pending.any({ p => (turn_number(p.id) ?? mine) < mine }) }) {
+    while Shared.with_mutex(hub.state, { s => s.pending.any({ p => (turn_number(p.id) ?? mine) < mine }) }) {
         std.sys.Clock.sleep(std.time.millis(1))
     }
     "$BIOME_TURN_KEY$mine"
 }
 
-fn leave_locates(hub: Shared<Mutex<State>>, turn: str) { Shared.with_mutex(hub, { mut s => s.pending.retain({ p => p.id != turn }) }) }
+fn leave_locates(hub: Hub, turn: str) { Shared.with_mutex(hub.state, { mut s => s.pending.retain({ p => p.id != turn }) }) }

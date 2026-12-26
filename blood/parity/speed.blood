@@ -39,9 +39,9 @@ fn run() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
         sample(mut out, warmup, rounds) { bytes(bridge.render.encode_all(drawings, bridge.render.PNG_LEVEL)) }
         sample(mut out, warmup, rounds) { bytes(bridge.render.render_voxel_views(scene)) }
         sample(mut out, warmup, rounds) { bytes(bridge.render.render_voxel_views_parallel(scene)) }
-        sample(mut out, warmup, rounds) { bytes(bridge.render.encode_all(drawings, 3)) }
+        sample(mut out, warmup, rounds) { bytes(bridge.render.encode_all(drawings, 6)) }
         out.push_u64_le(bytes(bridge.render.encode_all(drawings, bridge.render.PNG_LEVEL)))
-        out.push_u64_le(bytes(bridge.render.encode_all(drawings, 3)))
+        out.push_u64_le(bytes(bridge.render.encode_all(drawings, 6)))
     }
     std.sys.Stdio.write_out(out)?
 }

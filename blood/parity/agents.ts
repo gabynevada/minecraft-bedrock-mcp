@@ -209,6 +209,8 @@ async function call(side: Side, c: Case): Promise<Result> {
   pack.world.begin(c.script);
   await c.before?.(side);
   pack.world.pace = c.pace ?? "waits";
+  // What the last call left may end now. Otherwise a fast bridge could ask before the next tick.
+  pack.world.tickAgents();
   pack.world.looksNeeded = c.looks ?? 0;
   pack.world.usualWait = c.tool === "sequence" ? 31_000 : 1000;
   const started = Date.now();

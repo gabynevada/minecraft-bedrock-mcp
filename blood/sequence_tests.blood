@@ -5,8 +5,8 @@ namespace bridge
 /// What a tool says without a pack: why it refuses the arguments, or the message of its result.
 priv fn said(tool: str, text: str) -> str {
     provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks.Deterministic } {
-        let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-        defer Shared.release_mutex(move hub)
+        let hub = Hub.without_bells(State.new("secret", "run"))
+        defer hub.release()
         let result = try { call_tool(hub, tool, std.json.Cursor.new(text), Caller {})? } catch { BadArgs { why } => return why }
         if result is .Some(done) { done.message.clone() } else { "no such tool" }
     }
@@ -52,16 +52,16 @@ test "only a step that never started may run again" {
 
 test "step messages end after 4,096 JavaScript characters" {
     assert utf16_start("a😀b", 2) == "a" && utf16_start("a😀b", 3) == "a😀" && utf16_start("ab", 5) == "ab"
-    let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-    defer Shared.release_mutex(move hub)
+    let hub = Hub.without_bells(State.new("secret", "run"))
+    defer hub.release()
     let log = StepLog {}
     for _ in 0..3 { log.add(hub, Step { kind: "execute" }, 1, Outcome { success: true, message: "é".repeat(3000) }) }
     assert utf16_len(log.summary) == 4096 && log.records.len() == 3 && log.records[2].contains(r#""index":2,"type":"execute","attempts":1,"success":true"#)
 }
 
 test "results that are too large together keep only their outcome" {
-    let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-    defer Shared.release_mutex(move hub)
+    let hub = Hub.without_bells(State.new("secret", "run"))
+    defer hub.release()
     let log = StepLog { bytes: DETAIL_BYTES }
     log.add(hub, Step { kind: "execute", named: .Some("look") }, 2, Outcome { success: true, message: "x".repeat(600), data: "[1]", images: ["QUJD"] })
     assert log.omitted == 1 && log.omitted_images == 1 && log.images.len() == 0
@@ -71,9 +71,9 @@ test "results that are too large together keep only their outcome" {
 }
 
 test "sequences share the room for results, and say when it ran out" {
-    let hub = Shared.new_mutex<State>(State.new("secret", "run"))
-    defer Shared.release_mutex(move hub)
-    Shared.with_mutex(hub, { mut s => s.sequence_bytes = [(ADMIN_OWNER, OWNER_SEQUENCE_BYTES - 200)] })
+    let hub = Hub.without_bells(State.new("secret", "run"))
+    defer hub.release()
+    Shared.with_mutex(hub.state, { mut s => s.sequence_bytes = [(ADMIN_OWNER, OWNER_SEQUENCE_BYTES - 200)] })
     let log = StepLog {}
     log.add(hub, Step { kind: "execute" }, 1, Outcome { success: true, message: "x".repeat(10) })
     log.add(hub, Step { kind: "execute" }, 1, Outcome { success: true, message: "x".repeat(200) })

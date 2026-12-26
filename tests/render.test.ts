@@ -100,7 +100,7 @@ test("factual plans retain unread cells outside the known structure extent", () 
   ).toBe(true);
 });
 
-/** Decode the PNGs our encoder writes (8-bit RGB, filter 0/1 rows). */
+/** Decode the PNGs our encoder writes (8-bit RGB, filter 0 or 2 rows). */
 function decodePng(png: Uint8Array): {
   width: number;
   height: number;
@@ -135,8 +135,8 @@ function decodePng(png: Uint8Array): {
     const filter = raw[y * (stride + 1)];
     for (let i = 0; i < stride; i++) {
       const v = raw[y * (stride + 1) + 1 + i]!;
-      const left = filter === 1 && i >= 3 ? rgb[y * stride + i - 3]! : 0;
-      rgb[y * stride + i] = (v + left) & 0xff;
+      const above = filter === 2 && y ? rgb[(y - 1) * stride + i]! : 0;
+      rgb[y * stride + i] = (v + above) & 0xff;
     }
   }
   return {

@@ -91,7 +91,7 @@ enum Miscast { Unanswered(NoAnswer), Refused(str) }
 struct Band { from: i64, to: i64, whole: bool = true }
 
 /// Casts the whole frame, a few tasks at a time. A task that takes too long is sent again in halves.
-pub fn cast_view(hub: Shared<Mutex<State>>, camera: Camera) -> CastView
+pub fn cast_view(hub: Hub, camera: Camera) -> CastView
     needs { std.sys.Clock }
     fails { ViewFailed, NotConnected, WorldChanged, NoAnswer }
 {

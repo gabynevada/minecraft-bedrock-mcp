@@ -19,10 +19,10 @@ struct UsualStates { block: str, states: Fields }
 
 /// Finds the usual states of every block, in the order given. Asks the pack for those it does not
 /// know, and keeps them until the world goes away.
-fn look_up_defaults(w: Work, hub: Shared<Mutex<State>>, blocks: Vec<str>) -> Map<str, Fields> needs { std.sys.Clock } fails { Halted } {
+fn look_up_defaults(w: Work, hub: Hub, blocks: Vec<str>) -> Map<str, Fields> needs { std.sys.Clock } fails { Halted } {
     let known: Map<str, Fields> = Map.new<str, Fields>()
     let missing: Vec<str> = []
-    Shared.with_mutex(hub, { h =>
+    Shared.with_mutex(hub.state, { h =>
         for block in blocks {
             if known.contains(block) || missing.contains(block) { continue }
             match h.usual_states.find_index({ u => u.block == block }) {
@@ -57,7 +57,7 @@ fn look_up_defaults(w: Work, hub: Shared<Mutex<State>>, blocks: Vec<str>) -> Map
     }) catch { WorldChanged {} => fail Halted { why: WORLD_CHANGED } }
     if w.world_changed(hub) { fail Halted { why: WORLD_CHANGED } }
     if problem is .Some(first) { fail Halted { why: first.1.clone() } }
-    Shared.with_mutex(hub, { mut h =>
+    Shared.with_mutex(hub.state, { mut h =>
         for u in found {
             // Answers from a world that has gone since are used, but not kept.
             if h.epoch != w.hub_epoch { break }

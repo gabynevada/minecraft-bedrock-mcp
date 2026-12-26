@@ -211,13 +211,13 @@ fn Observation.coverage(o: Observation) -> str {
 fn Observation.capture(o: Observation) -> str { "{\"startedAt\":${o.started_ms},\"completedAt\":${o.done_ms}}" }
 
 /// Reads a volume for a tool. Every problem is worded as in TypeScript.
-fn observe(hub: Shared<Mutex<State>>, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { Halted } {
+fn observe(hub: Hub, bounds: Bounds) -> Observation needs { std.sys.Clock } fails { Halted } {
     bounds.check_size()?
     read_volume(hub, bounds) catch { NotConnected {} | WorldChanged {} => fail Halted { why: WORLD_CHANGED } }
 }
 
 /// The result of reading a structure. `verb` starts the message, and `op` names the operation.
-fn ReadOrder.run(o: ReadOrder, hub: Shared<Mutex<State>>, verb: str, op: str, label: str) -> Outcome needs { std.sys.Clock } {
+fn ReadOrder.run(o: ReadOrder, hub: Hub, verb: str, op: str, label: str) -> Outcome needs { std.sys.Clock } {
     let seen = observe_shared(hub, o.bounds) catch { Halted { why } => return failed("$label$why") }
     let total = seen.volume.indices.len()
     let complete = seen.observed == total
@@ -232,7 +232,7 @@ fn ReadOrder.run(o: ReadOrder, hub: Shared<Mutex<State>>, verb: str, op: str, la
 }
 
 /// `block_query` with `op: "read"`.
-fn read_blocks(hub: Shared<Mutex<State>>, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
+fn read_blocks(hub: Hub, args: Fields) -> Outcome needs { std.sys.Clock } fails { BadArgs, Outcome } {
     let order = ReadOrder.read(args, "op")?
     need_world(hub, .Some(false))?
     order.run(hub, "Read", "\"op\":\"read\"", QUERY_ERROR)

@@ -117,7 +117,7 @@ fn system_number(args: Fields, name: str) -> Option<f64> fails { BadArgs } { arg
 /// What an action did: its message, and its result as JSON text or empty.
 struct SystemResult { message: str, result: str = "" }
 
-fn system(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn system(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock, std.tasks.Tasks } fails { BadArgs, Outcome }
 {
     let category = need(args.word("category", ["scoreboard", "screen", "sequence"])?, "category")?
@@ -143,12 +143,12 @@ fn system(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
 }
 
 /// Runs a command that must succeed.
-fn system_command(hub: Shared<Mutex<State>>, command: str) needs { std.sys.Clock } fails { Outcome } {
+fn system_command(hub: Hub, command: str) needs { std.sys.Clock } fails { Outcome } {
     let _ = ask_ok(hub, SYSTEM_ERROR, command_task(command))?
 }
 
 /// A member of what the pack knows about scores.
-fn ask_scores(hub: Shared<Mutex<State>>, fields: str, name: str) -> str needs { std.sys.Clock } fails { Outcome } {
+fn ask_scores(hub: Hub, fields: str, name: str) -> str needs { std.sys.Clock } fails { Outcome } {
     let data = need_data(ask_ok(hub, SYSTEM_ERROR, "\"type\":\"scoreboardOp\",$fields")?, SYSTEM_ERROR)?
     let value = member(std.json.Cursor.new(data), name) ?? fail failed("$SYSTEM_ERROR$BAD_RESULT")
     let kind = value.kind() catch { std.json.Bad { .. } => fail failed("$SYSTEM_ERROR$BAD_RESULT") }
@@ -173,7 +173,7 @@ const NO_SCORE: str = ""
 
 /// The score that a change led to, or [[NO_SCORE]]. The change stands even if reading it fails, and `*` or a
 /// selector has no single score.
-fn score_after(hub: Shared<Mutex<State>>, who: str, id: str) -> str needs { std.sys.Clock } {
+fn score_after(hub: Hub, who: str, id: str) -> str needs { std.sys.Clock } {
     if stands_for_several(who) { return NO_SCORE }
     try {
         let found = ask_scores(hub, "\"op\":\"getScore\",\"objectiveId\":${quoted(id)},\"player\":${quoted(who)}", "score")?
@@ -186,7 +186,7 @@ fn score_after(hub: Shared<Mutex<State>>, who: str, id: str) -> str needs { std.
 
 fn stands_for_several(who: str) -> bool { who == "*" || who.starts_with("@") }
 
-fn run_scoreboard(hub: Shared<Mutex<State>>, args: Fields, action: str, wanted: str) -> SystemResult
+fn run_scoreboard(hub: Hub, args: Fields, action: str, wanted: str) -> SystemResult
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     let objective = args.text("objective_id")?
@@ -221,7 +221,7 @@ fn run_scoreboard(hub: Shared<Mutex<State>>, args: Fields, action: str, wanted: 
         _ => {},
     }
     // The others are about one player, who need not be online.
-    let who = if wanted.len() > 0 { wanted.clone() } else { Shared.with_mutex(hub, { s => s.local_name() }) }
+    let who = if wanted.len() > 0 { wanted.clone() } else { Shared.with_mutex(hub.state, { s => s.local_name() }) }
     if who.len() == 0 { fail refused("No player available") }
     let quoted_name: str = std.json.encode(who)
     let holder = if stands_for_several(who) { who.clone() } else { command_word(who) }
@@ -255,7 +255,7 @@ fn run_scoreboard(hub: Shared<Mutex<State>>, args: Fields, action: str, wanted: 
     }
 }
 
-fn run_screen(hub: Shared<Mutex<State>>, args: Fields, action: str, who: Player) -> SystemResult
+fn run_screen(hub: Hub, args: Fields, action: str, who: Player) -> SystemResult
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     let name = who.name.clone()

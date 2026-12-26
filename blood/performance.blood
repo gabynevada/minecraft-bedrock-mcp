@@ -78,12 +78,15 @@ struct Meter {
     pack: str = "null"
 }
 
+/// The time for measurements. It stands still in tests that Blood interprets, which have no real clock.
+fn measured_ns() -> u64 { if std.perf.steps() > 0 { 0 } else { std.perf.now_ns() } }
+
 /// Notes a new task. `fields` are its members but the ID.
 fn Meter.begin(mut m: Meter, id: str, fields: str) {
     let task = std.json.Cursor.new("{$fields}")
     let kind = text_member(task, "type") ?? ""
     let op = text_member(task, "op")
-    let t = RunningTask { id: id.clone(), kind: if op is .Some(name) { "$kind.$name" } else { kind.clone() }, bytes: fields.len() + TASK_ID_BYTES, units: 1.0, queued_ns: std.perf.now_ns() }
+    let t = RunningTask { id: id.clone(), kind: if op is .Some(name) { "$kind.$name" } else { kind.clone() }, bytes: fields.len() + TASK_ID_BYTES, units: 1.0, queued_ns: measured_ns() }
     if kind == "blockWriteBatchOp" { t.units = count_items(task, "operations") ?? 0.0 }
     if kind == "blockQueryOp" { t.measure(task, op ?? "") }
     m.running.push(move t)
@@ -143,7 +146,7 @@ fn RunningTask.settle(mut t: RunningTask, answer: std.json.Cursor) {
 }
 
 fn Meter.sent(mut m: Meter, tasks: Vec<Task>) {
-    let now = std.perf.now_ns()
+    let now = measured_ns()
     for t in mut m.running { if tasks.any({ other => other.id == t.id }) { t.sent_ns = now } }
 }
 
@@ -184,7 +187,7 @@ fn Meter.end(mut m: Meter, i: u64, how: TaskEnd, run_ms: Option<f64>) {
         if at >= MAX_TASK_KINDS { return }
         m.kinds.push(TaskStats { kind: t.kind.clone() })
     }
-    let now = std.perf.now_ns()
+    let now = measured_ns()
     let end: u64 = match how { .Completed => 0, .Failed => 1, .Cancelled => 2, .TimedOut => 3 }
     m.kinds[at].ends[end] += 1
     m.kinds[at].bytes += t.bytes

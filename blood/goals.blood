@@ -11,8 +11,6 @@ const MAX_ACTIVE_GOALS: u64 = 64
 const MAX_GOAL_WAITERS: u64 = 64
 /// How long a goal that ended is remembered.
 const KEEP_GOAL_MS: f64 = 600_000.0
-/// How often a call looks whether a goal has changed.
-const GOAL_LOOK_NS: u64 = 2_000_000
 const CONTROL_LIMIT: str = "CONTROL_LIMIT"
 const MODEL_CALL_LIMIT: str = "MODEL_CALL_LIMIT"
 /// How long a join, a respawn or a visit to a chest may take.
@@ -178,6 +176,7 @@ fn State.launch_goal(mut s: State, i: u64, wall: f64) {
         r.memory.progress = .Some(move p)
     }
     s.goals.records[i] = move r
+    s.signals.goals.count += 1
 }
 
 /// Tells a goal to stop: a paused one at once, a running one when its thread is done. Returns the
@@ -208,39 +207,42 @@ fn State.revoke_order(mut s: State, caller: Caller, agent: str, fight: bridge.go
 // ── Turns ──────────────────────────────────────────────────────────────────
 
 /// Waits until no other call changes the goal. [[end_goal_turn]] must follow.
-fn wait_goal_turn(hub: Shared<Mutex<State>>, serial: u64) needs { std.sys.Clock } {
-    let mine = Shared.with_mutex(hub, { mut s =>
+fn wait_goal_turn(hub: Hub, serial: u64) needs { std.sys.Clock } {
+    let mine = Shared.with_mutex(hub.state, { mut s =>
         let i = s.goal_at(serial) ?? return 0
         s.goals.records[i].next_turn += 1
         s.goals.records[i].next_turn - 1
     })
     loop {
-        let ready = Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn == mine } else { true } })
+        let (ready, seen) = Shared.with_mutex(hub.state, { s => (if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn == mine } else { true }, s.signals.goals.count) })
         if ready { return }
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 
-fn end_goal_turn(hub: Shared<Mutex<State>>, serial: u64) {
-    Shared.with_mutex(hub, { mut s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn += 1 } })
+fn end_goal_turn(hub: Hub, serial: u64) {
+    Shared.with_mutex(hub.state, { mut s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].turn += 1 } })
+    hub.tell_goals()
 }
 
 /// Halts a goal and waits until its player is free.
-fn halt_and_wait(hub: Shared<Mutex<State>>, serial: u64, state: str) needs { std.sys.Clock } {
+fn halt_and_wait(hub: Hub, serial: u64, state: str) needs { std.sys.Clock } {
     let (now, wall) = (std.sys.Clock.now(), goal_wall())
-    let task = Shared.with_mutex(hub, { mut s => if s.goal_at(serial) is .Some(i) { s.halt_goal(i, state, now, wall) } else { Option<str>.None } })
+    let task = Shared.with_mutex(hub.state, { mut s => if s.goal_at(serial) is .Some(i) { s.halt_goal(i, state, now, wall) } else { Option<str>.None } })
     if task is .Some(id) { wait_errands(hub, [id.clone()], false) }
-    while Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].runs } else { false } }) {
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+    loop {
+        let (runs, seen) = Shared.with_mutex(hub.state, { s => (if s.goal_at(serial) is .Some(i) { s.goals.records[i].runs } else { false }, s.signals.goals.count) })
+        if !runs { return }
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 
 // ── The tool ───────────────────────────────────────────────────────────────
 
-fn agent_goal(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
+fn agent_goal(hub: Hub, args: Fields, caller: Caller) -> Outcome needs { std.sys.Clock } fails { BadArgs } {
     let request = bridge.goal.read_goal_request(args.json())?
     let wall = goal_wall()
-    let stopping = Shared.with_mutex(hub, { mut s =>
+    let stopping = Shared.with_mutex(hub.state, { mut s =>
         if !s.stopping { s.prune_goals(wall) }
         s.stopping
     })
@@ -249,7 +251,7 @@ fn agent_goal(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcom
     match request {
         .Start(start) => claim_goal(hub, start, caller),
         .List => {
-            let list = Shared.with_mutex(hub, { s => json_list([r.json() for r in s.goals.records if r.owner == owner]) })
+            let list = Shared.with_mutex(hub.state, { s => json_list([r.json() for r in s.goals.records if r.owner == owner]) })
             Outcome { success: true, message: "", data: "{\"goals\":$list}", is_wordless: true }
         },
         .Wait { goal_id, wait_ms } => wait_for_goal(hub, goal_id, wait_ms, caller),
@@ -260,12 +262,12 @@ fn agent_goal(hub: Shared<Mutex<State>>, args: Fields, caller: Caller) -> Outcom
 
 fn no_goal() -> Outcome { agent_refused("GOAL_NOT_FOUND") }
 
-fn goal_status(hub: Shared<Mutex<State>>, id: str, owner: str) -> Outcome {
-    Shared.with_mutex(hub, { s => if s.find_goal(id, owner) is .Some(i) { s.goals.records[i].told() } else { no_goal() } })
+fn goal_status(hub: Hub, id: str, owner: str) -> Outcome {
+    Shared.with_mutex(hub.state, { s => if s.find_goal(id, owner) is .Some(i) { s.goals.records[i].told() } else { no_goal() } })
 }
 
-fn goal_told(hub: Shared<Mutex<State>>, serial: u64) -> Outcome {
-    Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].told() } else { no_goal() } })
+fn goal_told(hub: Hub, serial: u64) -> Outcome {
+    Shared.with_mutex(hub.state, { s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].told() } else { no_goal() } })
 }
 
 /// Whether nobody waits for a call any more, or its connection to the world is over.
@@ -275,11 +277,11 @@ fn State.has_left(s: State, caller: Caller) -> bool {
 }
 
 /// Waits until a goal pauses or ends. It takes no turn, so that the goal can still be stopped.
-fn wait_for_goal(hub: Shared<Mutex<State>>, id: str, ms: u64, caller: Caller) -> Outcome needs { std.sys.Clock } {
+fn wait_for_goal(hub: Hub, id: str, ms: u64, caller: Caller) -> Outcome needs { std.sys.Clock } {
     let owner = caller.owner()
     let begun = std.sys.Clock.now()
     // Whether the call waits, and the stops that it knows of.
-    let found = Shared.with_mutex(hub, { mut s =>
+    let found = Shared.with_mutex(hub.state, { mut s =>
         let i = s.find_goal(id, owner) ?? return Result<(u64, u64, bool), Outcome>.Err(no_goal())
         let r = s.goals.records[i].clone()
         let waits = ms > 0 && !has_goal_ended(r.state) && r.state != "paused" && !s.has_left(caller)
@@ -293,39 +295,42 @@ fn wait_for_goal(hub: Shared<Mutex<State>>, id: str, ms: u64, caller: Caller) ->
     }
     while waits {
         let now = std.sys.Clock.now()
-        waits = Shared.with_mutex(hub, { mut s =>
+        let (goes_on, seen) = Shared.with_mutex(hub.state, { mut s =>
             s.expire(now)
-            let i = s.goal_at(serial) ?? return false
-            if now < begun + ms * 1_000_000 && s.goals.records[i].stops == stops && !s.has_left(caller) { return true }
+            let seen = s.signals.goals.count
+            let i = s.goal_at(serial) ?? return (false, seen)
+            if now < begun + ms * 1_000_000 && s.goals.records[i].stops == stops && !s.has_left(caller) { return (true, seen) }
             s.goals.records[i].waiters -= 1
-            false
+            (false, seen)
         })
-        if waits { std.sys.Clock.sleep(std.time.nanos(LOOK_AGAIN_NS)) }
+        waits = goes_on
+        // Short, because the caller may leave.
+        if waits { hub.nap(.Goals, seen, LOOK_AGAIN_NS) }
     }
-    if Shared.with_mutex(hub, { s => s.has_left(caller) }) { return agent_refused(REQUEST_CANCELLED) }
+    if Shared.with_mutex(hub.state, { s => s.has_left(caller) }) { return agent_refused(REQUEST_CANCELLED) }
     goal_told(hub, serial)
 }
 
 /// The caller for work that goes on when its client hangs up. Its ticket ends the work when the bridge
 /// stops. Always paired with [[end_detached]].
-fn detached(hub: Shared<Mutex<State>>, caller: Caller) -> (Caller, u64) needs { std.sys.Clock } {
+fn detached(hub: Hub, caller: Caller) -> (Caller, u64) needs { std.sys.Clock } {
     raise_shield(hub)
     let link = caller.own_link(hub)
-    link.ticket = Shared.with_mutex(hub, { mut s => s.open_ticket(0) })
+    link.ticket = Shared.with_mutex(hub.state, { mut s => s.open_ticket(0) })
     let who = caller.clone()
     who.link = .Some(link)
     (who, link.ticket)
 }
 
-fn end_detached(hub: Shared<Mutex<State>>, ticket: u64) {
-    Shared.with_mutex(hub, { mut s => s.close_ticket(ticket) })
+fn end_detached(hub: Hub, ticket: u64) {
+    Shared.with_mutex(hub.state, { mut s => s.close_ticket(ticket) })
     lower_shield(hub)
 }
 
 /// Pauses, updates, resumes or cancels a goal, once it is the call's turn.
-fn change_goal(hub: Shared<Mutex<State>>, id: str, action: str, conduct: Option<bridge.goal.Conduct>, caller: Caller) -> Outcome needs { std.sys.Clock } {
+fn change_goal(hub: Hub, id: str, action: str, conduct: Option<bridge.goal.Conduct>, caller: Caller) -> Outcome needs { std.sys.Clock } {
     let owner = caller.owner()
-    let serial = Shared.with_mutex(hub, { s => if s.find_goal(id, owner) is .Some(i) { Option.Some(s.goals.records[i].serial) } else { Option<u64>.None } }) ?? return no_goal()
+    let serial = Shared.with_mutex(hub.state, { s => if s.find_goal(id, owner) is .Some(i) { Option.Some(s.goals.records[i].serial) } else { Option<u64>.None } }) ?? return no_goal()
     wait_goal_turn(hub, serial)
     let result = match action {
         "pause" => {
@@ -342,7 +347,7 @@ fn change_goal(hub: Shared<Mutex<State>>, id: str, action: str, conduct: Option<
             end_detached(hub, ticket)
             done
         },
-        _ => Shared.with_mutex(hub, { mut s =>
+        _ => Shared.with_mutex(hub.state, { mut s =>
             let i = s.goal_at(serial) ?? return no_goal()
             if s.goals.records[i].state != "paused" { return agent_refused("PAUSE_GOAL_BEFORE_UPDATE") }
             let wanted = conduct.clone() ?? bridge.goal.Conduct {}
@@ -356,8 +361,8 @@ fn change_goal(hub: Shared<Mutex<State>>, id: str, action: str, conduct: Option<
     result
 }
 
-fn resume_goal(hub: Shared<Mutex<State>>, serial: u64, who: Caller) -> Outcome needs { std.sys.Clock } {
-    let r = Shared.with_mutex(hub, { s => if s.goal_at(serial) is .Some(i) { Option.Some(s.goals.records[i].clone()) } else { Option<GoalRecord>.None } }) ?? return no_goal()
+fn resume_goal(hub: Hub, serial: u64, who: Caller) -> Outcome needs { std.sys.Clock } {
+    let r = Shared.with_mutex(hub.state, { s => if s.goal_at(serial) is .Some(i) { Option.Some(s.goals.records[i].clone()) } else { Option<GoalRecord>.None } }) ?? return no_goal()
     if r.state == "running" { return r.told() }
     if r.state != "paused" { return agent_refused("GOAL_NOT_PAUSED") }
     if goal_wall() >= r.expires_at {
@@ -368,10 +373,10 @@ fn resume_goal(hub: Shared<Mutex<State>>, serial: u64, who: Caller) -> Outcome n
     let me = goal_self(hub, who, selector_of("agent_id", r.agent)) ?? return agent_refused(lost)
     if me.generation != r.generation {
         let wall = goal_wall()
-        Shared.with_mutex(hub, { mut s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].end("needs_plan", "WORLD_OR_CHARACTER_CHANGED", wall) } })
+        Shared.with_mutex(hub.state, { mut s => if s.goal_at(serial) is .Some(i) { s.goals.records[i].end("needs_plan", "WORLD_OR_CHARACTER_CHANGED", wall) } })
         return goal_told(hub, serial)
     }
-    Shared.with_mutex(hub, { mut s => s.open_controller(r.caller) })
+    Shared.with_mutex(hub.state, { mut s => s.open_controller(r.caller) })
     let handoff = agent_delegate(hub, who, selector_of("agent_id", r.agent), r.caller) catch {
         AgentLost { .. } => {
             close_controller(hub, r.caller.controller)
@@ -383,7 +388,7 @@ fn resume_goal(hub: Shared<Mutex<State>>, serial: u64, who: Caller) -> Outcome n
         return handoff
     }
     let wall = goal_wall()
-    Shared.with_mutex(hub, { mut s => if s.goal_at(serial) is .Some(i) { s.launch_goal(i, wall) } })
+    Shared.with_mutex(hub.state, { mut s => if s.goal_at(serial) is .Some(i) { s.launch_goal(i, wall) } })
     goal_told(hub, serial)
 }
 
@@ -393,7 +398,7 @@ fn resume_goal(hub: Shared<Mutex<State>>, serial: u64, who: Caller) -> Outcome n
 struct GoalSelf { agent: str, generation: str, lifecycle: str }
 
 /// Asks how a player stands. There is no answer for one that is not in the world.
-fn goal_self(hub: Shared<Mutex<State>>, who: Caller, selector: Fields) -> Option<GoalSelf> needs { std.sys.Clock } {
+fn goal_self(hub: Hub, who: Caller, selector: Fields) -> Option<GoalSelf> needs { std.sys.Clock } {
     let result = agent_execute(hub, who, status_input(selector))
     let c = std.json.Cursor.new(result.data)
     if !result.success || (text_member(c, "player_name") ?? "").len() == 0 { return .None }
@@ -409,10 +414,10 @@ fn goal_print(g: bridge.goal.GoalStart) -> str {
 enum ClaimState { Mine, Shared, Refused(str) }
 
 /// Starts a goal, or returns the one that the same request has started already.
-fn claim_goal(hub: Shared<Mutex<State>>, start: bridge.goal.GoalStart, caller: Caller) -> Outcome needs { std.sys.Clock } {
+fn claim_goal(hub: Hub, start: bridge.goal.GoalStart, caller: Caller) -> Outcome needs { std.sys.Clock } {
     let key = change_key([caller.owner(), start.request_id.clone()])
     let print = goal_print(start)
-    let claim = Shared.with_mutex(hub, { mut s =>
+    let claim = Shared.with_mutex(hub.state, { mut s =>
         if s.goals.claims.find_index({ c => c.key == key }) is .Some(i) {
             return if s.goals.claims[i].print == print { ClaimState.Shared } else { ClaimState.Refused("REQUEST_ID_CONFLICT") }
         }
@@ -429,36 +434,38 @@ fn claim_goal(hub: Shared<Mutex<State>>, start: bridge.goal.GoalStart, caller: C
     let result = start_goal(hub, start, who)
     end_detached(hub, ticket)
     let wall = goal_wall()
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         if s.goals.claims.find_index({ c => c.key == key }) is .Some(i) {
             s.goals.claims[i].settled_at = wall
             s.goals.claims[i].goal = text_member(std.json.Cursor.new(result.data), "goal_id") ?? ""
             s.goals.claims[i].result = .Some(result.clone())
         }
     })
+    hub.tell_goals()
     result
 }
 
 /// Waits for the first request, and tells how its goal stands now.
-fn shared_claim(hub: Shared<Mutex<State>>, key: str) -> Outcome needs { std.sys.Clock } {
+fn shared_claim(hub: Hub, key: str) -> Outcome needs { std.sys.Clock } {
     loop {
-        let told = Shared.with_mutex(hub, { s =>
-            let i = s.goals.claims.find_index({ c => c.key == key }) ?? return Option<Outcome>.Some(no_goal())
-            let first = s.goals.claims[i].result.clone() ?? return Option<Outcome>.None
+        let (told, seen) = Shared.with_mutex(hub.state, { s =>
+            let seen = s.signals.goals.count
+            let i = s.goals.claims.find_index({ c => c.key == key }) ?? return (Option<Outcome>.Some(no_goal()), seen)
+            let first = s.goals.claims[i].result.clone() ?? return (Option<Outcome>.None, seen)
             let id = s.goals.claims[i].goal
-            if s.goals.records.find_index({ r => r.id == id }) is .Some(at) { .Some(s.goals.records[at].told()) } else { .Some(first) }
+            (if s.goals.records.find_index({ r => r.id == id }) is .Some(at) { .Some(s.goals.records[at].told()) } else { .Some(first) }, seen)
         })
         if told is .Some(result) { return result.clone() }
-        std.sys.Clock.sleep(std.time.nanos(GOAL_LOOK_NS))
+        hub.nap(.Goals, seen, NAP_NS)
     }
 }
 
 fn is_persistent(g: bridge.goal.Goal) -> bool { if g is .Protect(p) { p.persistent } else { false } }
 
-fn start_goal(hub: Shared<Mutex<State>>, start: bridge.goal.GoalStart, who: Caller) -> Outcome needs { std.sys.Clock } {
+fn start_goal(hub: Hub, start: bridge.goal.GoalStart, who: Caller) -> Outcome needs { std.sys.Clock } {
     let why = start.goal.refuses(start.conduct)
     if why.len() > 0 { return agent_refused(why) }
-    if start.decision == "jev" && !Shared.with_mutex(hub, { s => s.goals.has_service }) { return agent_refused("JEV_NOT_CONFIGURED") }
+    if start.decision == "jev" && !Shared.with_mutex(hub.state, { s => s.goals.has_service }) { return agent_refused("JEV_NOT_CONFIGURED") }
     let selector = if start.agent.len() > 0 { selector_of("agent", start.agent) } else { selector_of("agent_id", start.agent_id) }
     // A persistent goal may begin with a player that is away or dead.
     if is_persistent(start.goal) {
@@ -467,7 +474,7 @@ fn start_goal(hub: Shared<Mutex<State>>, start: bridge.goal.GoalStart, who: Call
     let me = goal_self(hub, who, selector) ?? return agent_refused("GOAL_START_UNAVAILABLE")
     let (id, key) = (uuid_from(fresh_bytes(hub)), uuid_from(fresh_bytes(hub)))
     let wall = goal_wall()
-    let added = Shared.with_mutex(hub, { mut s => s.add_goal(start, who, me, id, key, wall) })
+    let added = Shared.with_mutex(hub.state, { mut s => s.add_goal(start, who, me, id, key, wall) })
     let (serial, goal) = match added {
         .Err(refusal) => return agent_refused(refusal),
         .Ok(place) => place.clone(),
@@ -510,12 +517,12 @@ fn State.add_goal(mut s: State, start: bridge.goal.GoalStart, who: Caller, me: G
 }
 
 /// Gives the player to a new goal and lets it begin.
-fn hand_to_goal(hub: Shared<Mutex<State>>, serial: u64, goal: Caller, who: Caller, agent: str) -> Outcome needs { std.sys.Clock } {
+fn hand_to_goal(hub: Hub, serial: u64, goal: Caller, who: Caller, agent: str) -> Outcome needs { std.sys.Clock } {
     let handoff = agent_delegate(hub, who, selector_of("agent_id", agent), goal) catch { AgentLost { .. } => agent_refused("HANDOFF_RESULT_UNKNOWN") }
-    let stopping = Shared.with_mutex(hub, { s => s.stopping })
+    let stopping = Shared.with_mutex(hub.state, { s => s.stopping })
     if !handoff.success || stopping { close_controller(hub, goal.controller) }
     let wall = goal_wall()
-    Shared.with_mutex(hub, { mut s =>
+    Shared.with_mutex(hub.state, { mut s =>
         let i = s.goal_at(serial) ?? return no_goal()
         if !handoff.success {
             s.goals.records[i].end("needs_plan", handoff.message, wall)
@@ -531,7 +538,7 @@ fn hand_to_goal(hub: Shared<Mutex<State>>, serial: u64, goal: Caller, who: Calle
 
 /// Brings a player that is away or dead back into the world. Returns `join` or `respawn`, or nothing
 /// when it was there. Ported from `src/controller/persistent.ts`, like the rest of recovery.
-fn revive(hub: Shared<Mutex<State>>, who: Caller, selector: Fields) -> str needs { std.sys.Clock } fails { bridge.goal.Fault } {
+fn revive(hub: Hub, who: Caller, selector: Fields) -> str needs { std.sys.Clock } fails { bridge.goal.Fault } {
     let state = agent_execute(hub, who, status_input(selector))
     if !state.success || state.data.len() == 0 { fail bridge.goal.Fault { reason: state.message } }
     let action: str = match text_member(std.json.Cursor.new(state.data), "lifecycle") ?? "" {

@@ -49,7 +49,7 @@ fn entities_search_schema(op: str, filter: str, placed: bool) -> str {
     "{\"type\":\"object\",\"properties\":${members.json()},\"required\":[$needed],\"additionalProperties\":false}"
 }
 
-fn entities(hub: Shared<Mutex<State>>, args: Fields) -> Outcome
+fn entities(hub: Hub, args: Fields) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     let ops = ["query", "count", "remove", "tag_add", "tag_remove", "spawn", "group_query", "group_remove"]
@@ -117,7 +117,7 @@ fn read_tags(args: Fields) -> Vec<str> fails { BadArgs } {
     tags
 }
 
-fn search_entities(hub: Shared<Mutex<State>>, args: Fields, op: str) -> Outcome
+fn search_entities(hub: Hub, args: Fields, op: str) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     let task = entities_search_task(args, op)?
@@ -173,8 +173,8 @@ fn is_group_id(id: str) -> bool {
 }
 
 /// Ends the call when the pack is too old to know owned groups. `label` starts the message.
-fn need_owned_groups(hub: Shared<Mutex<State>>, label: str) fails { Outcome } {
-    if Shared.with_mutex(hub, { s => s.features.entity_groups }) { return }
+fn need_owned_groups(hub: Hub, label: str) fails { Outcome } {
+    if Shared.with_mutex(hub.state, { s => s.features.entity_groups }) { return }
     fail Outcome {
         success: false
         message: "${label}Connected behavior pack does not support owned entity groups; rebuild and redeploy it."
@@ -184,7 +184,7 @@ fn need_owned_groups(hub: Shared<Mutex<State>>, label: str) fails { Outcome } {
     }
 }
 
-fn entities_group(hub: Shared<Mutex<State>>, args: Fields, op: str) -> Outcome
+fn entities_group(hub: Hub, args: Fields, op: str) -> Outcome
     needs { std.sys.Clock } fails { BadArgs, Outcome }
 {
     args.only(["op", "group_id"])?
@@ -309,8 +309,8 @@ fn point_json(p: bridge.render.Vec3) -> str {
 
 /// 32 bytes that nobody without the hub's secret can guess, different on every call. A tool has
 /// no source of random bytes of its own.
-fn fresh_bytes(hub: Shared<Mutex<State>>) -> [u8; 32] {
-    Shared.with_mutex(hub, { mut s =>
+fn fresh_bytes(hub: Hub) -> [u8; 32] {
+    Shared.with_mutex(hub.state, { mut s =>
         s.next_id += 1
         std.crypto.hmac_sha256(s.token, "entities ${s.next_id}")
     })
@@ -345,7 +345,7 @@ fn luck_from(bytes: [u8]) -> u64 {
 
 /// Spawns a group while a temporary ticking area keeps its chunks loaded. The task is sent once:
 /// after an answer that never came, a second one could double the group.
-fn spawn_owned(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+fn spawn_owned(hub: Hub, s: SpawnArgs) -> Outcome needs { std.sys.Clock } fails { Outcome } {
     need_world(hub, .None)?
     let bytes = fresh_bytes(hub)
     let group = uuid_from(bytes)
@@ -404,7 +404,7 @@ fn SpawnArgs.outcome(s: SpawnArgs, got: Answer, group: str) -> Outcome fails { s
 
 /// Summons the entities with one batch of commands, while a temporary ticking area keeps their chunks
 /// loaded.
-fn spawn_free(hub: Shared<Mutex<State>>, s: SpawnArgs) -> Outcome needs { std.sys.Clock } fails { Outcome } {
+fn spawn_free(hub: Hub, s: SpawnArgs) -> Outcome needs { std.sys.Clock } fails { Outcome } {
     need_world(hub, .None)?
     let points = s.layout(luck_from(fresh_bytes(hub)))
     let commands: Vec<str> = []

@@ -36,8 +36,8 @@ fn AreaBox.corners(b: AreaBox) -> str {
 }
 
 /// Whether every chunk of the box is loaded. A pack that cannot tell counts as no.
-fn AreaBox.is_loaded(b: AreaBox, hub: Shared<Mutex<State>>, link: Link) -> bool needs { std.sys.Clock } {
-    if !Shared.with_mutex(hub, { s => s.features.readiness }) { return false }
+fn AreaBox.is_loaded(b: AreaBox, hub: Hub, link: Link) -> bool needs { std.sys.Clock } {
+    if !Shared.with_mutex(hub.state, { s => s.features.readiness }) { return false }
     let probe = "\"type\":\"blockQueryOp\",\"op\":\"loaded\",\"from\":${point_json(b.low)},\"to\":${point_json(b.high)}"
     try {
         let got = ask_on(hub, link, "", probe)?
@@ -55,15 +55,15 @@ struct HeldArea {
 }
 
 /// [[ask_on]] even when the client has hung up.
-fn ask_anyway(hub: Shared<Mutex<State>>, link: Link, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
+fn ask_anyway(hub: Hub, link: Link, task: str) -> Answer needs { std.sys.Clock } fails { Outcome } {
     raise_shield(hub)
     defer lower_shield(hub)
     ask_on(hub, link, "", task)?
 }
 
 /// A name for a ticking area that no other call uses, even one in the same millisecond.
-fn area_name(hub: Shared<Mutex<State>>) -> str needs { std.sys.Clock } {
-    let serial = Shared.with_mutex(hub, { mut s =>
+fn area_name(hub: Hub) -> str needs { std.sys.Clock } {
+    let serial = Shared.with_mutex(hub.state, { mut s =>
         s.next_id += 1
         s.next_id
     })
@@ -81,17 +81,17 @@ fn base36(n: u64) -> str {
 
 /// Adds an area and waits until its chunks are loaded, or long enough that they should be. Without
 /// the area the caller's work still goes ahead. The area goes again when the client hangs up.
-fn AreaBox.hold(b: AreaBox, hub: Shared<Mutex<State>>, link: Link) -> HeldArea needs { std.sys.Clock } fails { WorldChanged } {
+fn AreaBox.hold(b: AreaBox, hub: Hub, link: Link) -> HeldArea needs { std.sys.Clock } fails { WorldChanged } {
     let name = area_name(hub)
     // Listed first, so that it is removed when the same world comes back after a lost connection.
-    Shared.with_mutex(hub, { mut s => s.areas.push(name.clone()) })
+    Shared.with_mutex(hub.state, { mut s => s.areas.push(name.clone()) })
     let held = false
     let unsure = false
     let add = command_task("tickingarea add ${b.corners()} $name")
     try { held = !ask_anyway(hub, link, add)?.failed } catch {
         Outcome { .. } => unsure = true,
     }
-    if !held && !unsure { Shared.with_mutex(hub, { mut s => s.forget_area(name) }) }
+    if !held && !unsure { Shared.with_mutex(hub.state, { mut s => s.forget_area(name) }) }
     let area = HeldArea { name, link, held, unsure }
     errdefer area.release(hub)
     if link.is_over(hub) { fail WorldChanged {} }
@@ -107,10 +107,10 @@ fn AreaBox.hold(b: AreaBox, hub: Shared<Mutex<State>>, link: Link) -> HeldArea n
 
 /// Removes the area. One that cannot be removed now stays listed, so that it goes when the same
 /// world comes back or the bridge shuts down.
-fn HeldArea.release(a: HeldArea, hub: Shared<Mutex<State>>) needs { std.sys.Clock } {
+fn HeldArea.release(a: HeldArea, hub: Hub) needs { std.sys.Clock } {
     // An unanswered add may still have worked, and removing a missing area does no harm.
     if (!a.held && !a.unsure) || a.link.is_lost(hub) { return }
     let remove = command_task("tickingarea remove ${a.name}")
     let gone = try { !ask_anyway(hub, a.link, remove)?.failed } catch { Outcome { .. } => false }
-    if gone { Shared.with_mutex(hub, { mut s => s.forget_area(a.name) }) }
+    if gone { Shared.with_mutex(hub.state, { mut s => s.forget_area(a.name) }) }
 }
