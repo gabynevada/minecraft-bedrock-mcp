@@ -134,6 +134,10 @@ These resources match the TypeScript bridge:
 A sequence checks every step before it runs the first.
 
 - `hub.blood`: the queue between tool calls and the pack.
+- `wake.blood`: `Hub`, the state that all threads share, and how they wake each other. A thread that has
+  to wait takes a nap for one topic. Whoever changes something that ends such waits counts it in
+  `State.signals`, and calls `Hub.tell` afterwards unless it naps itself. Never add a loop that sleeps
+  and looks again.
 - `calls.blood`: the requests under way: whose they are, which thread works for them, and whether the
   client is still there.
 - `crew.blood`: the threads that answer requests, which start when they are needed.
@@ -374,6 +378,22 @@ parity/real.sh parity/reads.ts blood=/tmp/blood-bridge ts=../dist/bedrock-mcp
 parity/real.sh parity/scan-real.ts blood=/tmp/blood-bridge ts=../dist/bedrock-mcp
 ```
 
+`parity/request-speed.ts` times whole requests with a fake game that answers at once, so that only the
+bridges count. Milliseconds from request to result, and of processor time, on an M1 Max on 2026-12-25:
+
+| Request                   | TS → Blood | Processor time, TS → Blood |
+| ------------------------- | ---------- | -------------------------- |
+| `tools/list`              | 12 → 1.0   | 11 → 0.15                  |
+| One simple call           | 5.8 → 5.6  | 1.1 → 0.4                  |
+| 16 at once, each          | 6 → 1 to 6 | 0.3 → 0.16                 |
+| Scan of 32x16x32 as text  | 10 → 10    | 2.3 → 1.5                  |
+| The same with its picture | 29 → 13    | 22 → 5                     |
+
+Both bridges wait 4 ms for more work before they answer a poll, which a simple call mostly consists of.
+Whether calls that come at once meet that pause is luck in Blood, which explains the wide range.
+On a real server these gains disappear behind the ticks: there a scan of 16x16x16 took 445 ms with this
+bridge, 455 ms with the one before it and 451 ms with TypeScript.
+
 `bun parity/scan.ts /tmp/blood-bridge` compares `scan` with the TypeScript bridge on fake
 worlds, without Minecraft. `--parts=4 --part=0` runs a quarter of it.
 
@@ -400,12 +420,13 @@ Medians in milliseconds from `parity/render-speed.ts`, one thread, on a busy M1 
 
 | Scene                   | Draw, TS → Blood | Draw and encode, TS → Blood |
 | ----------------------- | ---------------- | --------------------------- |
-| Solid 32³, 4 views      | 63 → 5.3         | 120 → 33                    |
-| Mixed 64×32×64, 1 view  | 60 → 4.1         | 50 → 16                     |
-| Mixed 64×32×64, 4 views | 166 → 14         | 221 → 54                    |
+| Solid 32³, 4 views      | 54 → 5.2         | 89 → 12                     |
+| Mixed 64×32×64, 1 view  | 38 → 4.2         | 45 → 7.0                    |
+| Mixed 64×32×64, 4 views | 125 → 14         | 158 → 26                    |
 
-Four views on four tasks take 14 and 23 ms. PNG compression now takes most of the time,
-and is no faster than zlib.
+Four views on four tasks take 3.3 and 7.7 ms. Blood compresses at level 3 and TypeScript at level 6,
+because level 6 takes three times as long here. The files are some 6 to 17% larger for that. So pictures of
+almost 2 MiB, the most that a result holds, can come with the result on one side and as a resource on the other.
 
 ## Surveys
 
@@ -416,8 +437,8 @@ include the PNG and its base64.
 | ------------------------------------ | ---------- | ---------- |
 | Hills, trees, a lake and houses, 64² | Analysis   | 4.1 → 0.08 |
 |                                      | Text maps  | 1.0 → 0.07 |
-|                                      | Map        | 12 → 5.0   |
-|                                      | 3D picture | 170 → 19   |
+|                                      | Map        | 11 → 1.5   |
+|                                      | 3D picture | 173 → 14   |
 | Checkerboard, 64²                    | Analysis   | 9.1 → 0.42 |
 | Clear site, 32³                      | Site check | 1.7 → 0.04 |
 | Town, 32³                            | Site check | 1.7 → 0.26 |
@@ -525,6 +546,12 @@ Medians in microseconds from `--part=speed`, one thread, on a busy M1 Max:
 | One attacker           | 1.8 → 9.4        | 6.2 → 7.8        | 8.5 → 3.8           |
 | 21 attackers, 37 items | 9.7 → 76         | 59 → 82          | 553 → 328           |
 | One quarry             | 1.5 → 6.8        | 4.5 → 4.0        | 3.8 → 2.4           |
+
+Reading an observation is slower than in TypeScript, but takes microseconds a few times a second.
+
+`parity/goal-speed.ts` times a whole fight of a `protect` goal with a fake game and a fake service that
+answer at once: 6.5 ms from one look to the next, with a question and an order in between, against
+13 ms for TypeScript. Questions share one connection.
 
 The client checks a certificate's chain, name and dates against the roots of the system, and sends
 nothing before that. It does not check whether a certificate was revoked. Blood's TLS was never audited,
