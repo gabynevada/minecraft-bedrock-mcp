@@ -51,7 +51,16 @@ For a gabled roof, the two slopes take **opposite** values (e.g. 2 and 3) so eac
 
 `minecraft:wooden_door["direction"=<int>,"door_hinge_bit"=<bool>,"open_bit"=<bool>,"upper_block_bit"=<bool>]`
 
-- `direction`: empirically `1` = the door faces south / opens toward +Z. Place one test door and read it back to map the other values for your orientation; they are rotation-sensitive.
+**Trap — `minecraft:cardinal_direction` is rotated 90° from the doorway axis.** On Bedrock doors, `direction` and `minecraft:cardinal_direction` are aliases, and the cardinal name does **not** match the passage axis the closed door blocks (e.g. `"south"` sits on the West edge and blocks an East–West passage, leaving a North–South doorway standing open when unpowered):
+
+| `direction` | `minecraft:cardinal_direction` | Closed leaf sits on | Blocks travel along |
+| ----------- | ------------------------------ | ------------------- | ------------------- |
+| 0           | `"south"`                      | West (−X) edge      | East–West           |
+| 1           | `"west"`                       | North (−Z) edge     | North–South         |
+| 2           | `"north"`                      | East (+X) edge      | East–West           |
+| 3           | `"east"`                       | South (+Z) edge     | North–South         |
+
+- Use `direction` from the table above, and do not "fix" a readback just because `minecraft:cardinal_direction` looks 90° off from the corridor axis.
 - **Place the LOWER half only (`upper_block_bit=false`). The engine auto-generates the matching upper half.** Explicitly `setblock`-ing the upper half throws "unknown error". Then read both halves back to confirm.
 - The auto-placed door may not adopt the exact state you intended. If verification fails, clear both blocks and re-place the lower with a fully explicit state, then re-verify.
 - `door_hinge_bit` flips the hinge side; `open_bit` set on the lower propagates to the upper (a real linked door — good functional test).
