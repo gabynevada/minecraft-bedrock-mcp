@@ -20,7 +20,7 @@ priv fn State.start(mut s: State, request: u64, name: str, profile: str, now: u6
 
 priv fn refusal_of(s: State, id: str) -> str {
     let i = s.pending.find_index({ p => p.id == id }) ?? return ""
-    (s.pending[i].refused ?? ("", "")).0
+    if s.pending[i].refused is .Some(r) { r.0.clone() } else { "" }
 }
 
 test "a call whose client hung up queues nothing more, except under a shield" {

@@ -696,7 +696,7 @@ async function run(command: string[], cwd: string, input?: Uint8Array) {
   return new Uint8Array(stdout);
 }
 
-/** Blood 0.0.23 only builds the entry point that the manifest names. */
+/** Blood 0.0.28 only builds the entry point that the manifest names. */
 async function buildDriver(dir: string): Promise<string> {
   for (const file of ["canvas", "png", "style", "parity/foundation"])
     await copyFile(
@@ -705,7 +705,7 @@ async function buildDriver(dir: string): Promise<string> {
     );
   writeFileSync(
     join(dir, "package.blood"),
-    'Package {\n    name: "bridge"\n    entry: "bridge.parity.main"\n    toolchain: "0.0.23"\n}\n'
+    'Package {\n    name: "bridge"\n    entry: "bridge.parity.main"\n    toolchain: "0.0.28"\n}\n'
   );
   await run(buildCommand(dir), dir);
   return join(dir, "driver");

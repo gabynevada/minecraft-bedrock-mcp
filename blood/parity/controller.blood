@@ -32,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
     defer signals.close() ?? ()
     let near = http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)
-    provide { std.tasks.PoolTasks, bridge.KnownRoots(""), http.DnsLookup } {
+    provide { std.tasks.PoolTasks, bridge.KnownRoots(""), http.DnsLookup, tls.Unaudited } {
         provide { http.tls.Live, http.Client.Reactor(near) } { if args[0] == "embodied" { bridge.run_embodied(args[1..], service, signals) } else { bridge.run_controller(args[1..], service, signals) } }
     }
 }

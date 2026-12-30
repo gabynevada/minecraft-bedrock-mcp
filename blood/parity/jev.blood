@@ -116,12 +116,12 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.js
     let near = http.ClientReactorConfig.default().with_allow_private_ips(true)
     let out: str = match c.field("trust")?.as_str()? {
         // As in the bridge: only HTTPS to public addresses, and the roots of the system.
-        "live" => provide { http.DnsLookup, http.Client.Live } { run_all(base, key, cases) },
-        "none" => provide { http.DnsLookup, http.Client.Reactor(near.with_allow_http(true)) } { run_all(base, key, cases) },
-        "system" => provide { http.DnsLookup, http.Client.Reactor(near) } { run_all(base, key, cases) },
+        "live" => provide { http.DnsLookup, tls.Unaudited, http.Client.Live } { run_all(base, key, cases) },
+        "none" => provide { http.DnsLookup, tls.Unaudited, http.Client.Reactor(near.with_allow_http(true)) } { run_all(base, key, cases) },
+        "system" => provide { http.DnsLookup, tls.Unaudited, http.Client.Reactor(near) } { run_all(base, key, cases) },
         pem => provide { std.sys.TlsRoots.Test } {
             std.sys.TlsRoots.Test.set_pem(pem)
-            provide { http.DnsLookup, http.Client.Reactor(near) } { run_all(base, key, cases) }
+            provide { http.DnsLookup, tls.Unaudited, http.Client.Reactor(near) } { run_all(base, key, cases) }
         },
     }
     std.sys.Stdio.write_out(out)?

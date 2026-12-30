@@ -15,7 +15,7 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 MCP_BRIDGE_TOKEN=... ./bridge call world '{"action":"get_time"}'
 ```
 
-`package.blood` pins Blood 0.0.23. The build needs Clang 16 or newer.
+`package.blood` pins Blood 0.0.28. The build needs Clang 16 or newer.
 
 ## What it does
 
@@ -614,4 +614,5 @@ service.
   `std.json.Doc` can be told another one.
 - The decision service must speak TLS 1.3 and answer with at most 8 MiB. A name lookup cannot be
   interrupted, and neither can the reading of the certificates in the first second.
+- `tools/call` replies close the HTTP/1.1 connection (`Connection: close` with chunked encoding) instead of pipelining further requests on the same socket, because Blood 0.0.28 `BodyPlan.Worker` routes keep half-closed sockets open across clean peer `FIN` while `Outcome.Pull` reports client hang-ups immediately.
 - State names that are not ASCII may come in another order. Minecraft has none.
