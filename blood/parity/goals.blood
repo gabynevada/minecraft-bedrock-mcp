@@ -13,7 +13,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         service = .Some(fake)
     }
     let near = http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)
-    provide { std.tasks.PoolTasks, bridge.KnownRoots(""), http.DnsLookup } {
+    provide { std.tasks.PoolTasks, bridge.KnownRoots(""), http.DnsLookup, tls.Unaudited } {
         provide { http.tls.Live, http.Client.Reactor(near) } { bridge.serve(token, service) }
     }
 }

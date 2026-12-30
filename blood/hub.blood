@@ -197,6 +197,8 @@ pub struct State {
     early_hang_ups: Vec<u64> = []
     /// Requests whose reply is not out yet.
     answered: Vec<u64> = []
+    /// Finished `tools/call` replies waiting for the reactor to stream them out.
+    replies: Vec<PendingReply> = []
     /// Questions for the wiki, and whether anyone reads them. See [[serve_wiki]].
     wiki: Vec<WikiAsk> = []
     wiki_open: bool = false

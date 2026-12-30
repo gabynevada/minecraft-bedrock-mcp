@@ -74,6 +74,17 @@ test "registration reads the world and its players" {
     assert s.world == "Test" && s.players.len() == 1 && s.players[0].name == "Ada" && s.alive(5) && s.generation is .None
 }
 
+priv fn answer(hub: Hub, body: [u8], caller: Caller, head: RpcHead = RpcHead {}) -> Reply needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let asked_msg = read_message(head, body)
+    if asked_msg is .Call(asked) && asked.method == "tools/call" && param_problems(asked.method, asked.params.text(body)).len() == 0 {
+        Shared.with_mutex(hub.state, { mut s => s.mark_used(caller.controller) })
+        return call(hub, asked.id, std.json.Cursor.new(asked.params.text(body)), caller) catch {
+            std.json.Bad { .. } => rpc_error(400, asked.id, -32700, "Parse error: the request body is not a valid MCP request"),
+        }
+    }
+    answer_checked(hub, asked_msg, body, caller)
+}
+
 test "MCP answers discovery, lists tools and refuses what it does not know" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, std.sys.Fs.Empty } {
         let hub = Hub.without_bells(State.new("secret", "run"))

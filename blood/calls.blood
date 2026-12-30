@@ -24,6 +24,15 @@ struct ActiveCall {
 /// An action that must stop when its client hangs up. `caller` asked for it with `request`.
 struct Acting { caller: Caller, request: Fields }
 
+/// A finished `tools/call` reply waiting for the reactor to send its chunks.
+struct PendingReply {
+    request: u64
+    body: str
+    offset: u64 = 0
+}
+
+const REPLY_CHUNK: u64 = 32_768
+
 /// Why no worker begins with a request.
 @derive(Copy)
 enum Unadmitted {
@@ -37,7 +46,7 @@ fn ActiveCall.link(c: ActiveCall) -> Link { c.caller.link ?? Link { epoch: 0, co
 
 /// Starts the work on a request of `who`, unless its client has already hung up or there is no room.
 /// See [[State.admit]]. [[State.end_call]] ends it.
-fn State.begin_call(mut s: State, request: u64, who: Caller, name: str, profile: str, fresh: str, now: u64) -> Caller fails { Unadmitted } {
+fn State.begin_call(mut s: State, request: u64, who: Caller, name: str, profile: str, fresh: str, now: u64, deferred: bool = false) -> Caller fails { Unadmitted } {
     if s.early_hang_ups.find_index({ r => r == request }) is .Some(i) {
         let _ = s.early_hang_ups.swap_remove(i) ?? 0
         fail Unadmitted.Gone
@@ -50,8 +59,50 @@ fn State.begin_call(mut s: State, request: u64, who: Caller, name: str, profile:
         },
     }
     caller.link = .Some(Link { epoch: s.epoch, connected: s.connected, ticket: s.open_ticket(request) })
-    s.calls.push(ActiveCall { thread: std.perf.thread_id(), request, caller: caller.clone() })
+    s.calls.push(ActiveCall { thread: if deferred { 0 } else { std.perf.thread_id() }, request, caller: caller.clone() })
     caller
+}
+
+/// Binds a worker thread to a deferred call, returning `false` if the client already hung up.
+fn State.claim_call(mut s: State, request: u64, thread: u64) -> bool {
+    let i = s.calls.find_index({ c => c.request == request }) ?? return false
+    if s.calls[i].gone { return false }
+    s.calls[i].thread = thread
+    true
+}
+
+/// Ends a deferred `tools/call` and queues its reply body for the reactor to stream out.
+fn State.finish_pull_call(mut s: State, request: u64, move reply: Reply, now: u64) {
+    let i = s.calls.find_index({ c => c.request == request }) ?? return
+    let call = s.calls.swap_remove(i) ?? return
+    s.close_ticket(call.link().ticket)
+    let owner = call.caller.controller.clone()
+    if !call.gone {
+        s.answered.push(request)
+        s.replies.push(PendingReply { request, body: reply.body.clone() })
+        s.touch(owner, now)
+    }
+    s.drop_unused(owner)
+}
+
+/// Writes the next chunk of a finished `tools/call` reply, or waits while its worker runs.
+fn State.pull_reply(mut s: State, request: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    if s.replies.find_index({ r => r.request == request }) is .Some(i) {
+        let raw = std.bytes.of_str(s.replies[i].body)
+        let len = raw.len()
+        let from = s.replies[i].offset
+        let to = std.num.min(from + REPLY_CHUNK, len)
+        if to > from { out.push_bytes(raw[from..to]) }
+        s.replies[i].offset = to
+        if to >= len {
+            s.replies.retain({ r => r.request != request })
+            return .Done
+        }
+        return .More
+    }
+    if s.stopping { return .Abort }
+    if s.calls.any({ c => c.request == request && !c.gone }) { return .Wait }
+    .Abort
 }
 
 /// Ends it. The server says later that the reply is out, unless the client has already gone. A reply
@@ -72,6 +123,7 @@ fn State.end_call(mut s: State, request: u64, reply: Reply, now: u64) {
 /// The server is done with a request: the reply is out, or the client hung up. One that the full queue
 /// `refused` never had a worker.
 fn State.close_request(mut s: State, request: u64, refused: bool, now: u64) {
+    s.replies.retain({ r => r.request != request })
     if s.listeners.find_index({ l => l.request == request }) is .Some(i) {
         let owner = s.listeners[i].owner.clone()
         s.listeners.retain({ l => l.request != request })
@@ -102,6 +154,7 @@ fn State.open_requests(s: State, key: str) -> u64 {
 /// The call of this thread, if it works for one, or the one that the thread acts for.
 fn State.this_call(s: State) -> Option<u64> {
     let thread = if s.acting_for > 0 { s.acting_for } else { std.perf.thread_id() }
+    if thread == 0 { return .None }
     .Some(s.calls.find_index({ c => c.thread == thread }) ?? return .None)
 }
 

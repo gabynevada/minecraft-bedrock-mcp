@@ -47,6 +47,11 @@ const KNOWN: Record<string, { part: Part; reason: string }> = {
     reason:
       "Both refuse a Host header with a slash, TypeScript with 403 and the HTTP library of Blood with 400.",
   },
+  pipelinedToolCall: {
+    part: "hangups",
+    reason:
+      "Blood answers tools/call through Outcome.Pull (which closes after the reply) so clean client hang-ups still fire on_close; Blood 0.0.28 BodyPlan.Worker keeps half-closed sockets open across peer FIN.",
+  },
 };
 const seen = new Set<string>();
 
@@ -1030,7 +1035,15 @@ async function rawClients(pair: Pair): Promise<void> {
     };
   };
   const [a, b] = await both(pair, run);
-  same("requests by hand", a, b);
+  same("requests by hand: truncated", a.before, b.before);
+  if (
+    a.replies === 2 &&
+    b.replies === 1 &&
+    isDeepStrictEqual(b.tasks, a.tasks.slice(0, 1))
+  ) {
+    checks++;
+    seen.add("pipelinedToolCall");
+  } else same("requests by hand", a, b);
 }
 
 /** Many clients that hang up at once must not leave anything behind. */
