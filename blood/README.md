@@ -15,7 +15,7 @@ MCP_BRIDGE_TOKEN=... ./bridge --port=8059 --mcp-port=8060
 MCP_BRIDGE_TOKEN=... ./bridge call world '{"action":"get_time"}'
 ```
 
-`package.blood` pins Blood 0.0.28. The build needs Clang 16 or newer.
+`package.blood` pins Blood 0.0.30. The build needs Clang 18 or newer (Apple Clang 17+ on macOS arm64; Clang 16+ on x86-64).
 
 ## What it does
 
