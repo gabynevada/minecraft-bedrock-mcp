@@ -173,8 +173,8 @@ fn end_of(timeout_ns: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
 
 /// TLS whose waits end when the bridge shuts down.
 layer PatientTls(hub: Hub): http.Tls needs { http.Tls, std.sys.Clock } {
-    fn connect(fd: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } { http.Tls.connect(fd, config)? }
-    fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } { http.Tls.connect_start(fd, config)? }
+    fn connect(move fd: std.os.Fd, config: http.TlsConnectConfig) -> Result<http.TlsOpened, http.TlsConnectError> { http.Tls.connect(move fd, config) }
+    fn connect_start(move fd: std.os.Fd, config: http.TlsConnectConfig) -> Result<http.TlsStream, http.TlsConnectError> { http.Tls.connect_start(move fd, config) }
     fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
         let until = end_of(timeout_ns)
         loop {
@@ -260,15 +260,13 @@ fn read_page(hub: Hub, route: WikiRoute, url: str, until: u64) -> (WikiReply, Op
         },
     }
     request = (move request).with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
-    let raw = fd.borrow().raw_fd().to_u64()
-    let stream = http.Tls.connect_start(raw, http.TlsConnectConfig { server_name: to.host.clone(), alpn_h2: false, timeout_ms: ms }) catch {
-        bad => {
-            std.sys.Net.close_quiet(move fd)
-            fail explain(bad, url, until)
+    let stream = match http.Tls.connect_start(move fd, http.TlsConnectConfig { server_name: to.host.clone(), alpn_h2: false, timeout_ms: ms }) {
+        .Ok(s) => move s,
+        .Err(http.TlsConnectError { fd: returned, error }) => {
+            std.sys.Net.close_quiet(move returned)
+            fail explain(error, url, until)
         },
     }
-    // The stream owns the socket now.
-    let _ = std.os.into_raw(move fd)
     let shaken = http.Tls.handshake_within(stream, .Some(ms * 1_000_000)) catch {
         bad => {
             http.Tls.close(move stream)

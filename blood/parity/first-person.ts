@@ -267,7 +267,7 @@ try {
     );
   writeFileSync(
     join(dir, "package.blood"),
-    'Package {\n    name: "bridge"\n    entry: "bridge.parity.view.main"\n    toolchain: "0.0.28"\n}\n'
+    'Package {\n    name: "bridge"\n    entry: "bridge.parity.view.main"\n    toolchain: "0.0.30"\n}\n'
   );
   const build = Bun.spawnSync(buildCommand(dir), { cwd: dir });
   if (!build.success)
